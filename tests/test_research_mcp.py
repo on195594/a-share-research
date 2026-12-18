@@ -18,7 +18,7 @@ from a_share_research.evidence import EvidenceError
 from a_share_research.research_mcp import ModelError, ResearchSession
 from support import memos
 from support.reports import load_material
-from support.valuation import material as company_material
+
 
 pytestmark = pytest.mark.anyio
 
@@ -86,23 +86,6 @@ def test_unpriced_draft_and_prior_status_accept_uncited_open_items(scan_db):
              {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。"}]
     parsed = research_mcp.Decision.model_validate(good | {"prior_status": prior})
     assert parsed.valuation.not_priced and [i.model_dump() for i in parsed.prior_status] == prior
-
-
-async def test_author_system_and_tool_declarations_match_across_captured_companies(scan_db):
-    moutai = bind(scan_db)
-    other = company_material()
-    assert other.code != moutai.material.code
-    run_id = db.create_run(scan_db, other.code, status="running")
-    prefixes = []
-    for run in (moutai, ResearchSession(scan_db, run_id, other)):
-        async with connected(run) as client:
-            resource = await client.read_resource("research://run/context")
-            ctx = json.loads(resource.contents[0].text)
-            stage = ctx["stage_tools"]["author"]
-            tools = [t.model_dump_json(by_alias=True, exclude_none=True) for t in (await client.list_tools()).tools
-                     if t.name in [stage["submit"], *stage["evidence"]]]
-            prefixes.append((ctx["system_prompt"], tools))
-    assert prefixes[0] == prefixes[1]
 
 
 @pytest.mark.parametrize("years", [0.01, 1e-10])

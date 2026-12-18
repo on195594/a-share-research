@@ -1,7 +1,11 @@
 """Scheduled CLI delivery, through the ashare subprocess boundary."""
 from datetime import datetime
+import importlib.util
 from io import StringIO
 import json
+import os
+from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -9,10 +13,71 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from support.hermes import SOURCE
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / 'ops/hermes'
+
+
+def _load_hermes(name):
+    spec = importlib.util.spec_from_file_location(name.replace('-', '_'), SOURCE / f'{name}.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 sys.path.insert(0, str(SOURCE))
 import ashare_schedule as schedule
+
+
+@pytest.fixture
+def ashare_cli(tmp_path, monkeypatch):
+    """A real subprocess boundary with scripted MCP data and exit statuses."""
+    config = tmp_path / "hermes-assistant.json"
+    config.write_text(json.dumps({"url": "https://stock.test/mcp", "token": "fixture-assistant"}))
+    config.chmod(0o600)
+    monkeypatch.setenv("ASHARE_HERMES_CONFIG", str(config))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    program = tmp_path / "ashare"
+    program.write_text(f"#!{sys.executable}\n" + """\
+import json
+from pathlib import Path
+import sys
+
+root = Path(__file__).parent
+config_flag, config, verb, name, json_flag, raw = sys.argv[1:]
+assert (config_flag, config, verb, json_flag) == ('--config', str(root / 'hermes-assistant.json'), 'call', '--json')
+args = json.loads(raw)
+with (root / 'calls.jsonl').open('a') as calls:
+    print(json.dumps([name, args]), file=calls)
+reply = json.loads((root / (name + '.reply')).read_text())
+if reply['delay']:
+    import time
+    time.sleep(reply['delay'])
+
+def echo_inputs(value):
+    if isinstance(value, dict):
+        return {k: echo_inputs(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [echo_inputs(v) for v in value]
+    if isinstance(value, str) and value in ('$request_id', '$expected_activation_id', '$slot', '$job', '$run_id'):
+        return args[value[1:]]
+    return value
+
+print(json.dumps({'ok': True, 'result': {'data': echo_inputs(reply['data'])}}))
+print(reply['stderr'], file=sys.stderr)
+sys.exit(reply['code'])
+""")
+    program.chmod(0o700)
+
+    class Client:
+        def reply(self, name, data=None, *, code=0, stderr="", delay=0):
+            (tmp_path / (name + ".reply")).write_text(json.dumps(dict(data=data, code=code, stderr=stderr, delay=delay)))
+
+        @property
+        def calls(self):
+            log = tmp_path / "calls.jsonl"
+            return [(name, args) for name, args in map(json.loads, log.read_text().splitlines())] if log.exists() else []
+
+    return Client()
 
 
 @pytest.fixture
@@ -455,3 +520,112 @@ def test_failed_monitor_keeps_scan_without_ack(ashare_cli):
     schedule.deliver(**args, stdout=stdout)
     assert stdout.getvalue() == partial + '【定时任务失败】monitor_error：监控采集失败\n'
     assert ashare_cli.calls == [('schedule_run', args)]
+
+
+@pytest.fixture
+def installer_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
+    for job in ("stop-alert", "daily-brief", "annual-submit", "annual-status", "capital-decide"):
+        monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
+    repo = tmp_path / "repo"
+    shutil.copytree(SOURCE, repo / "ops/hermes", ignore=shutil.ignore_patterns("__pycache__"))
+
+    shutil.copyfile(ROOT / ".gitignore", repo / ".gitignore")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+    git("init", "-q")
+    git("add", "ops/hermes")
+    # Commit only the isolated fixture copy, never the working repository.
+    git("-c", "user.name=Hermes Test", "-c", "user.email=hermes-test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture scripts")
+    return repo, git
+
+
+def run_install(repo, target, *args):
+    return subprocess.run([sys.executable, str(repo / "ops/hermes/install.py"),
+                           "--target", str(target), *args], capture_output=True, text=True)
+
+
+def test_install_copies_dependencies_before_entries(tmp_path, monkeypatch):
+    installer = _load_hermes("install")
+    replace = installer.os.replace
+    modules = {"ashare_schedule.py"}
+
+    def install_file(temporary, dest):
+        if dest.name not in modules:
+            assert modules <= {item.name for item in dest.parent.iterdir()}
+        replace(temporary, dest)
+
+    monkeypatch.setattr(installer.os, "replace", install_file)
+    installer.copy_scripts(tmp_path / "installed")
+
+
+def test_install_lifecycle(installer_repo, tmp_path):
+    repo, _ = installer_repo
+    target = tmp_path / "target"
+    result = run_install(repo, target)
+    assert result.returncode == 1 and "缺失" in result.stdout
+    assert not target.exists()
+    target.mkdir()
+    unrelated = target / "unrelated.sh"
+    unrelated.write_text("unrelated host script\n")
+    unrelated.chmod(0o640)
+    before = unrelated.stat()
+    installer = _load_hermes("install")
+    result = run_install(repo, target, "--apply")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.count("一致 ") == len(installer.scripts())
+    assert unrelated.read_text() == "unrelated host script\n"
+    assert (unrelated.stat().st_mode, unrelated.stat().st_mtime_ns) == (before.st_mode, before.st_mtime_ns)
+    for source in installer.scripts():
+        assert installer.fingerprint(source) == installer.fingerprint(target / source.name)
+    installed = target / "a-share-advisor-weekly.sh"
+    installed.write_text(installed.read_text() + "# changed\n")
+    result = run_install(repo, target, "--check")
+    assert result.returncode == 1 and "不同 a-share-advisor-weekly.sh" in result.stdout
+    assert run_install(repo, target, "--apply").returncode == 0
+    installed.chmod(installed.stat().st_mode ^ 0o111)
+    result = run_install(repo, target, "--check")
+    assert result.returncode == 1 and "不同 a-share-advisor-weekly.sh" in result.stdout
+
+
+@pytest.mark.parametrize("change", ["modified", "staged", "untracked"])
+def test_apply_refuses_dirty_source(installer_repo, tmp_path, change):
+    repo, git = installer_repo
+    source = repo / "ops/hermes" / ("extra.sh" if change == "untracked" else "a-share-advisor-weekly.sh")
+    source.write_text("# uncommitted fixture mutation\n")
+    if change == "staged":
+        git("add", "ops/hermes")
+    target = tmp_path / "not-created"
+    result = run_install(repo, target, "--apply")
+    assert result.returncode == 1
+    assert "未提交改动" in result.stdout
+    assert not target.exists()
+
+
+def test_apply_refuses_ignored_script(installer_repo, tmp_path):
+    repo, git = installer_repo
+    (repo / ".gitignore").write_text("ops/hermes/*.local.sh\n")
+    git("add", ".gitignore")
+    git("-c", "user.name=Hermes Test", "-c", "user.email=hermes-test@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Add gitignore")
+    (repo / "ops/hermes/secret.local.sh").write_text("#!/usr/bin/env bash\n")
+    target = tmp_path / "not-created"
+    result = run_install(repo, target, "--apply")
+    assert result.returncode == 1
+    assert "被忽略的脚本文件" in result.stdout
+    assert not target.exists()
+
+
+def test_install_waits_for_the_weekly_delivery_lock(installer_repo, tmp_path):
+    import fcntl
+    repo, _ = installer_repo
+    path = tmp_path / 'advisor/weekly.lock'
+    path.parent.mkdir()
+    with path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        target = tmp_path / 'target'
+        result = run_install(repo, target, '--apply')
+    assert result.returncode == 1 and '任务正在运行' in result.stdout and not target.exists()

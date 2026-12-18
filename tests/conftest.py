@@ -1,5 +1,3 @@
-import os
-
 import pytest
 
 
@@ -103,140 +101,12 @@ def reading_server(server):
 
 
 @pytest.fixture
-def live_server(tmp_path):
-    """Independent HTTP clients, concurrency and transport tests need a real listener."""
-    import socket
-    import subprocess
-    import sys
-    import time
-    from pathlib import Path
-
-    import httpx
-
-    from a_share_research import api_keys, db
-
-    conn = db.migrate_database(tmp_path / "app.db")
-    token = api_keys.create(conn, "isolated-http-test")
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    env = {**os.environ, "DATA_DIR": str(tmp_path), "PUBLIC_BASE_URL": url,
-           "DEV_LOGIN": "1", "SESSION_SECRET": "isolated-test-only-not-a-real-secret"}
-    log_path = tmp_path / "web.log"
-    log = log_path.open("w")
-    process = subprocess.Popen([sys.executable, "-m", "uvicorn", "a_share_research.web:app",
-                                "--fd", str(listener.fileno()), "--log-level", "error"],
-                               pass_fds=(listener.fileno(),), env=env,
-                               cwd=Path(__file__).resolve().parents[1],
-                               stdout=log, stderr=log)
-    listener.close()
-    client = httpx.Client(trust_env=False, headers={"Authorization": f"Bearer {token}"})
-    try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            assert process.poll() is None, f"isolated web process exited; log: {log_path}"
-            try:
-                if client.get(url + "/login", timeout=1).status_code == 200:
-                    break
-            except httpx.TransportError:
-                pass
-            time.sleep(0.05)
-        else:
-            pytest.fail("isolated web did not become ready")
-        yield conn, client, url
-    finally:
-        client.close()
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-        conn.close()
-        log.close()
-
-
-@pytest.fixture
 def mcp_tools(tmp_path, mcp_app):
     from fastapi.testclient import TestClient
     from support.mcp import ORIGIN
 
     with TestClient(mcp_app(tmp_path / "app.db"), base_url=ORIGIN) as client:
         yield client
-
-
-@pytest.fixture
-def ashare_cli(tmp_path, monkeypatch):
-    """A real subprocess boundary with scripted MCP data and exit statuses."""
-    import json
-    import sys
-
-    config = tmp_path / "hermes-assistant.json"
-    config.write_text(json.dumps({"url": "https://stock.test/mcp", "token": "fixture-assistant"}))
-    config.chmod(0o600)
-    monkeypatch.setenv("ASHARE_HERMES_CONFIG", str(config))
-    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
-    program = tmp_path / "ashare"
-    program.write_text(f"#!{sys.executable}\n" + """\
-import json
-from pathlib import Path
-import sys
-
-root = Path(__file__).parent
-config_flag, config, verb, name, json_flag, raw = sys.argv[1:]
-assert (config_flag, config, verb, json_flag) == ('--config', str(root / 'hermes-assistant.json'), 'call', '--json')
-args = json.loads(raw)
-with (root / 'calls.jsonl').open('a') as calls:
-    print(json.dumps([name, args]), file=calls)
-reply = json.loads((root / (name + '.reply')).read_text())
-if reply['delay']:
-    import time
-    time.sleep(reply['delay'])
-
-def echo_inputs(value):
-    if isinstance(value, dict):
-        return {k: echo_inputs(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [echo_inputs(v) for v in value]
-    if isinstance(value, str) and value in ('$request_id', '$expected_activation_id', '$slot', '$job', '$run_id'):
-        return args[value[1:]]
-    return value
-
-print(json.dumps({'ok': True, 'result': {'data': echo_inputs(reply['data'])}}))
-print(reply['stderr'], file=sys.stderr)
-sys.exit(reply['code'])
-""")
-    program.chmod(0o700)
-
-    class Client:
-        def reply(self, name, data=None, *, code=0, stderr="", delay=0):
-            (tmp_path / (name + ".reply")).write_text(json.dumps(dict(data=data, code=code, stderr=stderr, delay=delay)))
-
-        @property
-        def calls(self):
-            log = tmp_path / "calls.jsonl"
-            return [(name, args) for name, args in map(json.loads, log.read_text().splitlines())] if log.exists() else []
-
-    return Client()
-
-
-@pytest.fixture
-def mcp_http(tmp_path, mcp_app):
-    from fastapi.testclient import TestClient
-    from a_share_research.tools.control import Gate
-    from support.mcp import ORIGIN
-
-    gate = Gate(limit=1)
-    with TestClient(mcp_app(tmp_path / "app.db", gate=gate), base_url=ORIGIN) as client:
-        yield client, gate
-
-
-@pytest.fixture
-def policy_book(tmp_path):
-    from support.positions import policy_account_book
-
-    yield from policy_account_book(tmp_path)
 
 
 @pytest.fixture
@@ -261,13 +131,6 @@ def disclosure_replay(conn):
     from support.scans import replay_disclosure
 
     return replay_disclosure(conn)
-
-
-@pytest.fixture
-def position_book(tmp_path):
-    from support.positions import cost_book
-
-    yield from cost_book(tmp_path)
 
 
 @pytest.fixture
@@ -342,56 +205,6 @@ def owner_request(web):
 
 
 @pytest.fixture
-def local_policy(tmp_path, monkeypatch):
-    import sqlite3
-    from contextlib import closing
-    from types import SimpleNamespace
-
-    from a_share_research import db, deploy
-    from a_share_research.policy import registry
-    from support.policy import bind_empty_ledger, scoped_parameters
-
-    def setup(state=None, *, parameters=None):
-        data = state.data if state else tmp_path / 'data'
-        data.mkdir(exist_ok=True)
-        database = data / 'app.db'
-        params = parameters or scoped_parameters()
-        with closing(db.migrate_database(database)) as conn:
-            from a_share_research import api_keys
-
-            principal = api_keys.authenticate(conn, api_keys.create(conn, 'local-policy'))
-            bind_empty_ledger(conn, principal, data)
-            manifest = registry.register(conn, params)
-            activation = registry.activate(
-                conn, manifest['identity'], expected_id=0,
-                request_id='predecessor', reason='synthetic initial fixture',
-            )
-
-        def count():
-            with closing(sqlite3.connect(database)) as conn:
-                return conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0]
-
-        summary = dict(
-            activation_id=activation['id'],
-            identity=manifest['identity'],
-            schema_version=manifest['schema_version'],
-            policy=manifest['policy'],
-        )
-        local = SimpleNamespace(
-            current='old-web',
-            database=database,
-            manifest=manifest,
-            activation=activation,
-            summary=summary,
-            count=count,
-        )
-        if not state:
-            monkeypatch.setattr(deploy, 'describe', lambda service: dict(image=local.current, running=True))
-        return local
-    return setup
-
-
-@pytest.fixture
 def backup_source(tmp_path):
     from datetime import datetime
     from decimal import Decimal
@@ -432,26 +245,5 @@ def book(tmp_path):
     sha = evidence.store(directory, b'Structural account test evidence, not a broker statement')
     ledger.initialize(conn, principal, 'a', Opening(positions={}, cash='200000'),
                       datetime.fromisoformat('2026-10-01T00:00:00+08:00'), directory, sha, tolerance=Decimal('0'))
-    yield conn, principal, directory, sha
-    conn.close()
-
-
-@pytest.fixture
-def branch(tmp_path):
-    from datetime import datetime
-    from decimal import Decimal
-
-    from a_share_research import api_keys, db
-    from a_share_research.account import evidence, ledger, position_store
-    from support.positions import seed
-
-    conn = db.migrate_database(tmp_path / 'app.db')
-    principal = api_keys.authenticate(conn, api_keys.create(conn, 'structural'))
-    directory = tmp_path / 'account-evidence'
-    sha = evidence.store(directory, b'Structural analysis evidence')
-    seeds = [seed(), seed(code='600002', cycle_id='legacy:2')]
-    ledger.initialize(conn, principal, 'a', dict(positions={s.code: s.shares for s in seeds}, cash='10000'),
-                      datetime.fromisoformat('2026-11-01T00:00:00+08:00'), directory, sha, tolerance=Decimal(0))
-    position_store.initialize(conn, principal, 'a', seeds, directory, [sha])
     yield conn, principal, directory, sha
     conn.close()

@@ -523,13 +523,11 @@ form.inline { display: inline; margin: 0; }
 .holdings-table tbody .num { font-size: var(--text-body); }
 .ledger-table { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); border-collapse: separate; border-spacing: 0; overflow: hidden; }
 .ledger-table th, .ledger-table td { vertical-align: top; }
-.ledger-table tbody tr:last-child > *, .ledger-table tfoot tr:last-child > * { border-bottom: 0; }
+.ledger-table tbody tr:last-child > * { border-bottom: 0; }
 .ledger-table small { display: block; color: var(--muted); font-weight: 400; font-size: var(--text-compact); }
 .ledger-table thead small { display: inline; margin-left: 2px; }
 .ledger-table thead small::before { content: "/"; margin-right: 2px; }
 .ledger-table tbody th a { font-weight: 650; }
-.ledger-table tfoot th, .ledger-table tfoot td { font-weight: 400; }
-.ledger-table tfoot .total > * { font-weight: 700; border-top: 2px solid var(--line); color: var(--accent); }
 .ledger-table td.pos, .ledger-table td.flag { font-weight: 650; }
 .ledger-table td.pos small { color: var(--positive); }
 .ledger-table td.flag small { color: var(--caution); }
@@ -1078,7 +1076,6 @@ details.block[open] { padding-bottom: 14px; }
 .funnel { list-style: none; padding: 0; margin: 0 0 8px; }
 .funnel li { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-top: 1px solid var(--line); font-size: var(--text-sm); }
 .funnel li:last-child { border-bottom: 1px solid var(--line); font-weight: 600; }
-.picks .tag { display: block; margin: 8px 0 0; }
 
 .matrix-wrap { margin: 12px 0 4px; }
 .matrix { font-size: var(--text-compact); border-collapse: separate; border-spacing: 2px; table-layout: fixed; }

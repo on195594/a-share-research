@@ -22,7 +22,9 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers import cninfo_disclosures
-from a_share_research.report import BlindSecondCheckRun, DiscoveryScreenRun, DiscoveryTrigger, PublicDisclosureEvent
+from a_share_research.report import (
+    BlindSecondCheckRun, DiscoveryScreenRun, DiscoveryTrigger, PublicDisclosureEvent, period_of,
+)
 from a_share_research.screening_factors import windfall
 
 log = logging.getLogger(__name__)
@@ -90,12 +92,6 @@ INCOME_FIELDS = "ts_code,ann_date,f_ann_date,end_date,report_type,n_income_attr_
 
 _next_tick = 0.0
 _last_periodic = ""
-
-
-def reset_cooldown() -> None:
-    global _next_tick, _last_periodic
-    _next_tick = 0.0
-    _last_periodic = ""
 
 
 def _finite(value: object) -> float | None:
@@ -544,7 +540,7 @@ def match_cninfo_periodic(raw_rows: list[dict], pool: dict[str, dict], covered: 
         title = re.sub(r"<[^>]+>", "", str(raw.get("announcementTitle") or ""))
         if not title or any(word in title for word in CNINFO_SKIP_WORDS):
             continue
-        period = _iso_period(scans.period_of(title) or sources.title_period(title))
+        period = _iso_period(period_of(title) or sources.title_period(title))
         if period is None or covered.get(code, "") >= period:
             continue
         ts = raw.get("announcementTime")
@@ -778,7 +774,7 @@ def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None
         return []
     matches = [doc for doc in docs if doc.url and doc.announced == best["announced"]
                and scans.FORECAST.search(doc.title)
-               and material.estimate_source(doc.title) == best["source"] and scans.period_of(doc.title) == best["period"]]
+               and material.estimate_source(doc.title) == best["source"] and period_of(doc.title) == best["period"]]
     if not matches:
         return []
     chosen = max(matches, key=lambda d: (any(w in d.title for w in ("修正", "修订", "更新", "更正")), d.url))

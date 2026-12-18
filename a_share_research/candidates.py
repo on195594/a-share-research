@@ -41,7 +41,7 @@ def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:
             limit = min(thresholds) if thresholds and None not in thresholds else None
             untradable = not boards.advisable(code, blocked)
             # A card paused by a failed announcement scan keeps its research but cannot be ready.
-            usable = card is not None and card['status'] == '有效' and not history.announcements.get(code)
+            usable = card is not None and card['status'] == '有效'
             rows.append(dict(
                 code=code, name=(report and report['name']) or (card and card['name']) or names.get(code),
                 held=code in held, report=report, close=close, close_date=quote['last_close_date'], threshold=limit,

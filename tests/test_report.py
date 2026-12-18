@@ -225,3 +225,13 @@ def test_current_report_allows_omitting_material_replay_and_review_binding(tmp_p
     assert loaded_hist['stored']['material_sha256'] == 'a' * 64
     assert loaded_hist['stored']['replay_of'] == 42
     assert loaded_hist['stored']['review_binding']['completed'] is True
+
+
+def test_report_schema_describes_public_views():
+    from a_share_research.contract import JUDGMENT_CONTRACT, MIN_INDEPENDENT_SECOND_CHECK_CONTRACT
+    assert report.SCHEMA_VERSION == 3 and JUDGMENT_CONTRACT >= MIN_INDEPENDENT_SECOND_CHECK_CONTRACT == 26
+    properties = set(report._CURRENT_ADAPTER.json_schema()['properties'])
+    assert {'summary', 'risks', 'checkpoints'} <= properties and set(report.FAILED_FIELDS) <= properties
+    assert set(report.CARD_FIELDS) <= set(report.COMPACT_FIELDS)
+    for view in (report.COMPACT_FIELDS, report.CARD_FIELDS, report.FAILED_FIELDS):
+        assert view and len(set(view)) == len(view)

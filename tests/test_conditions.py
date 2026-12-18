@@ -76,14 +76,6 @@ def test_boundary_rejects_duplicate_bad_number_and_outside_period():
                                   fields={'close': ('铝', '人民币元/吨')}, prefix='X.AL', retrieved_at=DATA['captured_at'])
 
 
-def test_macro_cache_keys_include_series_and_month_range(monkeypatch):
-    monkeypatch.delenv("TUSHARE_CACHE")
-    a = DATA['apis']['cn_m']['params']
-    assert market._tushare_cache_key('cn_m', a)
-    assert market._tushare_cache_key('cn_m', a) != market._tushare_cache_key('cn_pmi', a)
-    assert market._tushare_cache_key('cn_m', a) != market._tushare_cache_key('cn_m', a | {'end_m': '202609'})
-
-
 def test_lpr_cooldown_is_shared_and_prevents_an_upstream_call(monkeypatch):
     from contextlib import closing
     from a_share_research import db

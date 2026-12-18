@@ -4,10 +4,12 @@ The disclosure page is the first page of 中国电信 2026 三季报 (run 335), 
 """
 import json
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
-from a_share_research import db, memo, research, research_mcp, workspace
+from a_share_research import db, memo, research, research_mcp, research_queries, workspace
+from a_share_research.drafts import open_questions
 from a_share_research.material import Material
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
@@ -518,7 +520,7 @@ def test_current_buy_publishes_host_valuation_and_stance(conn, monkeypatch):
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run)
-    card = service.company_card(conn, "603606")
+    card = research_queries.company_card(conn, "603606")
     body = service.report_view(conn, card["report_id"])["report"]
     assert card["stance_calc"] == body["stance_calc"] == memos.decision(m)["stance"]
     assert card["stance_calc"]["action"] == "现在分批"
@@ -530,7 +532,7 @@ def test_current_buy_publishes_host_valuation_and_stance(conn, monkeypatch):
 def test_failed_source_identity_is_recorded_without_overwriting_last_card(conn, monkeypatch):
     from a_share_research import service
 
-    old = service.company_card(conn, "600519")["report_id"]
+    old = research_queries.company_card(conn, "600519")["report_id"]
     monkeypatch.setattr(research, "gather", lambda code: _moutai())
     run = service.submit(conn, "600519", "bad-source", independent=True)
 
@@ -543,4 +545,108 @@ def test_failed_source_identity_is_recorded_without_overwriting_last_card(conn, 
     research.execute(conn, run)
     failed = conn.execute("SELECT passed, body FROM reports WHERE run_id=?", (run,)).fetchone()
     assert not failed["passed"] and json.loads(failed["body"])["failure"]["category"] == "source_input"
-    assert service.company_card(conn, "600519")["report_id"] == old
+    assert research_queries.company_card(conn, "600519")["report_id"] == old
+
+
+CAPTURED_OPEN_QUESTIONS = json.loads((Path(__file__).parent / "data/review-open-questions-20261105.json").read_text())
+
+
+@pytest.mark.parametrize("report_id,extra", [
+    ("106", None),
+    ("108", None),
+    ("108", {"type": "omission", "where": "risks[0]"}),
+    ("108", {"type": "omission", "where": "missing"}),
+    ("108", {"type": "omission", "where": "stance"}),
+    ("108", {"type": "omission", "where": "valuation"}),
+])
+def test_reviewed_nonblocking_open_questions_ship(report_id, extra):
+    problems = [p | {"blocking": False} | (extra or {}) for p in CAPTURED_OPEN_QUESTIONS[report_id]["problems"]]
+    assert open_questions(problems, reviewed=True) == problems
+    assert open_questions(problems, reviewed=False) is None
+    if extra:
+        problems[0]["id"] = None
+        assert open_questions(problems, reviewed=True) is None
+
+
+@pytest.mark.parametrize("problems,reviewed", [
+    ([p | {"blocking": False} for p in CAPTURED_OPEN_QUESTIONS["108"]["problems"]], False),
+    ([{"blocking": True} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k != "blocking"}], True),
+    ([{"blocking": None} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k != "blocking"}], True),
+    ([{"id": None, "blocking": False} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k not in ("id", "blocking")}], True),
+    (CAPTURED_OPEN_QUESTIONS["108"]["problems"], True),
+    ([{"where": "risks[0]", "problem": "引文不在所引页"}], False),
+    ([], True),
+])
+def test_non_shippable_open_questions_block(problems, reviewed):
+    assert open_questions(problems, reviewed=reviewed) is None
+
+
+def _execute_open_questions(tmp_path, monkeypatch, problems, *, blocking=None, evidence=""):
+    conn = db.migrate_database(tmp_path / "isolated.db")
+    run = db.create_run(conn, MOUTAI.code)
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MOUTAI))
+
+    def reviewed(session):
+        issues = [{"text": p["problem"], "evidence": evidence} for p in problems]
+        categories = [blocking if blocking and i == 1 else "omission" if p["type"] == "omission" else "judgment"
+                      for i, p in enumerate(problems)]
+        for turn in range(3 if blocking else 1):
+            memos.write(session, memos.TEXT.replace("现金流波动", "现金流" + "仍" * turn + "波动"))
+            receipt = session._submit({})
+            assert session._classify_result(memos.classified(receipt))["status"] == "review"
+            verdict = session._review(memos.APPROVE | {"issues": issues})
+            result = session._classify_result(memos.classified(verdict, *categories))
+            assert result["status"] == (("rejected" if turn < 2 else "failed") if blocking else "complete")
+
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(conn, run)
+    row = conn.execute("SELECT r.status, p.passed, p.body FROM runs r JOIN reports p ON p.run_id = r.id").fetchone()
+    from a_share_research.model_profile import judgment_identity
+    frozen = json.loads(conn.execute("SELECT identity FROM runs WHERE id=?", (run,)).fetchone()[0])
+    assert json.loads(row["body"])["judgment"] == judgment_identity(frozen)
+    conn.close()
+    return row["status"], row["passed"], json.loads(row["body"])
+
+
+@pytest.mark.parametrize("report_id,where", [("106", None), ("108", None), ("108", "memo[2]")])
+def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch, report_id, where):
+    problems = deepcopy(CAPTURED_OPEN_QUESTIONS[report_id]["problems"])
+    status, passed, body = _execute_open_questions(tmp_path, monkeypatch, problems, evidence="[T.revenue]" if where else "")
+    assert [q["where"] for q in body["open_questions"]] == [where or "missing"] * len(problems)
+    if where:
+        assert body["evidence_index"][2]["question_ids"] == [q["id"] for q in body["open_questions"]]
+        assert all("question_ids" not in p for i, p in enumerate(body["evidence_index"]) if i != 2)
+    assert (status, passed) == ("done", 1) and "failure" not in body and "problems" not in body
+    assert [q["id"] for q in body["open_questions"]] == [f"R1.{i+1}" for i in range(len(problems))]
+    assert body["gaps"][-len(problems):] == [f"复核认为尚未完成：{p['problem']}" for p in problems]
+    assert [q["type"] for q in body["open_questions"]] == ["question"] * len(problems)
+    from a_share_research import service
+    conn = db.migrate_database(tmp_path / "isolated.db")
+    conn.execute('PRAGMA query_only=ON')
+    before = conn.total_changes
+    card = research_queries.company_card(conn, body["code"][:6])
+    assert card["status"] == "有效" and card["open_questions"] == body["open_questions"]
+    assert research_queries.card_or_none(conn, body["code"][:6])["open_questions"] == body["open_questions"]
+    assert service.report_view(conn, card["report_id"], compact=True)["report"]["open_questions"] == body["open_questions"]
+    assert conn.total_changes == before
+    conn.close()
+
+
+@pytest.mark.parametrize("blocking", ["fact", "basis", "calculation"])
+def test_a_disputed_claim_still_fails_the_report(tmp_path, monkeypatch, blocking):
+    problems = deepcopy(CAPTURED_OPEN_QUESTIONS["108"]["problems"])
+    status, passed, body = _execute_open_questions(tmp_path, monkeypatch, problems, blocking=blocking)
+    assert len(body["review_audit"]["rounds"]) == 3
+    assert body["facts"] == {} and body["facts_reviewed"] is True
+    assert not {"memo", "risks", "checkpoints", "verdict"} & body.keys()
+    assert (status, passed) == ("failed", 0) and body["failure"]["category"] == "substantive_review"
+    assert "open_questions" not in body
+
+
+def test_an_unresolved_omission_publishes_with_its_label(tmp_path, monkeypatch):
+    problems = deepcopy(CAPTURED_OPEN_QUESTIONS["108"]["problems"])
+    problems[0] |= {"type": "omission", "where": "risks[0]"}
+    status, passed, body = _execute_open_questions(tmp_path, monkeypatch, problems)
+    assert (status, passed) == ("done", 1) and "failure" not in body
+    assert body["open_questions"][0]["type"] == "omission"
+    assert body["gaps"][-len(problems)] == f"复核指出遗漏：{problems[0]['problem']}"

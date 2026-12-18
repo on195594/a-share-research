@@ -221,16 +221,6 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
     )
 
 
-def adjudicate(holdings: Mapping[str, Holding], closes: Mapping[str, Decimal], legs: Sequence[Leg], *,
-               cash: Decimal, total_assets: Decimal, risk_policy: dict[str, Any],
-               pool_drawdown: Decimal) -> dict[str, Any]:
-    """Dictionary view of ``adjudicate_plan`` for external callers and JSON serialization."""
-    return adjudicate_plan(
-        holdings, closes, legs, cash=cash, total_assets=total_assets,
-        risk_policy=risk_policy, pool_drawdown=pool_drawdown,
-    ).to_dict()
-
-
 def compare(snapshot: MonitorSnapshot, sales: dict[str, int], *, fees: Decimal, cash: Decimal | None = None) -> dict:
     if not sales or any(not re.fullmatch(r"[0-9]{6}", code) or not risk.valid_shares(n)
                         for code, n in sales.items()):

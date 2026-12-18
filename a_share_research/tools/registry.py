@@ -926,7 +926,7 @@ _TOOLS = (
     _tool('research_status', '按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算',
           ResearchStatus, ResearchStatusData, _research_status),
     _tool('research_card', '读取指定公司论点卡', Company, ResearchCardData,
-          lambda c, a: Payload(data=service.company_card(c.connection, a.code))),
+          lambda c, a: Payload(data=research_queries.company_card(c.connection, a.code))),
     _tool('research_report', '读取报告及证据', Report, ResearchReportData, _research_report),
     _tool('research_reports', '分页列出指定公司的研究报告编号、期间、复核结果与结论，新报告在前；默认只列盲研究',
           CompanyReports, CompanyReportsData, _company_reports),

@@ -9,9 +9,9 @@ import pandas as pd
 
 from a_share_research.material import financial_series
 
-DATA = Path(__file__).resolve().parents[1] / "data"
-CAPTURES = json.loads((DATA / "financial-series-captures.json").read_text())["companies"]
-FINANCIAL_DATA = json.loads((DATA / "600519-financials.json").read_text())
+_DATA = Path(__file__).resolve().parents[1] / "data"
+CAPTURES = json.loads((_DATA / "financial-series-captures.json").read_text())["companies"]
+FINANCIAL_DATA = json.loads((_DATA / "600519-financials.json").read_text())
 
 
 def frames(captured):

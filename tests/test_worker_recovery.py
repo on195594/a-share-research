@@ -17,7 +17,7 @@ from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA
 from support.reports import MATERIAL
-from support.scans import CapturedSources
+from support.scans import CapturedSources, enqueue_scan
 
 
 def _legacy_run(conn, code, kind, request_id=None, *, status="queued"):
@@ -221,7 +221,7 @@ def test_recovery_only_changes_owned_work(conn, lane):
     untouched = [*cli, *legacy, *([research_run] if lane == "fast" else [])]
     before = [row(conn, run) for run in untouched]
     capital_task(conn, "running")
-    scan = scans.submit(conn)
+    scan = enqueue_scan(conn)
     conn.execute("UPDATE scans SET status='running' WHERE id=?", (scan,))
     batch = service.create_batch(conn, "recovery-batch")
     db.update_batch(conn, batch, status="screening")
@@ -326,7 +326,7 @@ def test_fast_lane_scores_and_ignores_legacy_price_runs(conn, monkeypatch):
 
 
 def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
-    scan = scans.submit(conn)
+    scan = enqueue_scan(conn)
     batch = service.create_batch(conn, "scan-then-batch")
     monkeypatch.setattr(scans, "MarketSources", CapturedSources)
     capture = json.loads((DATA / "batch-candidate-matrix.json").read_text())

@@ -1,4 +1,5 @@
 """Annual admission and mechanical screening recovery."""
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -8,15 +9,15 @@ import pytest
 
 from support.continuation import insert_captured_report
 from a_share_research.report import BatchScreenRun, UserQuestionRun
-from a_share_research import batches, charts, db, research_queries, screening, service
+from a_share_research import api_keys, batches, charts, db, research_queries, screening, service
 from a_share_research.policy import registry
+from a_share_research.tools.registry import Context, ToolError, invoke
 from support.batches import LARGE_RULE, groups as tracked_groups
 from support.policy import scoped_parameters
 from support.templates import ENV
 
 DATA = Path(__file__).parent / "data"
 PRICES = json.loads((DATA / 'screen-prices.json').read_text())
-MARKET = json.loads((DATA / 'screen-entry-market.json').read_text())
 HISTORICAL_RULE = LARGE_RULE | batches.NEW_RULE | {
     'small': batches.NEW_RULE['small'] | {'picks': 3, 'picks_per_industry': 1, 'mechanical_per_industry': 1},
 }
@@ -101,6 +102,15 @@ def test_annual_tool_replays_existing_batch_and_preserves_conflict(tmp_path, ann
         with pytest.raises(ToolError) as error:
             invoke(ctx, 'research_batch_annual_request', {'year': '2020'})
         assert (error.value.status, error.value.code) == (409, 'conflict')
+        frozen_groups = tracked_groups([{'code': '600519.SH'}], small=[])
+        conn.execute("UPDATE batches SET status='frozen',as_of='20261127',frozen_at=?,groups=? WHERE id=?",
+                     (result['created_at'], json.dumps(frozen_groups), original))
+        status = invoke(ctx, 'research_batch_annual_status', {'year': year, 'compact': False})['data']
+        assert status['batch'] == {
+            'id': original, 'status': 'frozen', 'created_at': result['created_at'],
+            'error': None, 'frozen_at': result['created_at'], 'as_of': '20261127',
+            'groups': frozen_groups, 'h1_meta': None, 'research_gaps': [],
+        }
         assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
     finally:
         conn.close()
@@ -281,27 +291,23 @@ def test_all_s10_members_enter_and_score_even_outside_sq3(version):
     assert values['SQ3'] == batches.group_return(PRICES['entry'], PRICES['mark'], codes[1:2], 3, 0.002)
 
 
-@pytest.mark.parametrize('seats', [3, 5])
-def test_empty_group_with_seats_is_cash(seats):
-    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, LARGE_RULE['cost']) == pytest.approx(-0.002)
-    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, 0) == 0
-    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], 0, LARGE_RULE['cost']) is None
-
-
-def test_empty_candidate_pool_has_no_return_while_empty_selection_pays_cost():
-    batch = {'rule': V13_RULE, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
-             'groups': {'S10': {'codes': [], 'candidates': [], 'seats': 10}, 'L5': {'codes': [], 'seats': 5}}}
-    values = batches.returns(batch)['values']
-    assert values['S10'] is None
-    assert values['L5'] == pytest.approx(-V13_RULE['cost'])
-
-
 @pytest.mark.parametrize('rule', [LARGE_RULE, V12_RULE, V13_RULE], ids=['v11', 'v12', 'v13'])
 @pytest.mark.parametrize('status', batches.ENTERED)
-def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(rule, status):
+def test_empty_pool_and_cash_returns(rule, status):
+    for seats in (3, 5):
+        assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, LARGE_RULE['cost']) == pytest.approx(-0.002)
+        assert batches.group_return(PRICES['entry'], PRICES['mark'], [], seats, 0) == 0
+    assert batches.group_return(PRICES['entry'], PRICES['mark'], [], 0, LARGE_RULE['cost']) is None
+
+    v13_empty = {'rule': V13_RULE, 'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
+                 'groups': {'S10': {'codes': [], 'candidates': [], 'seats': 10}, 'L5': {'codes': [], 'seats': 5}}}
+    v13_values = batches.returns(v13_empty)['values']
+    assert v13_values['S10'] is None
+    assert v13_values['L5'] == pytest.approx(-V13_RULE['cost'])
+
     batch = {'id': 1, 'status': status, 'created_at': '2026-09-18', 'rule': rule,
              'entry': PRICES['entry'], 'marks': {'latest': PRICES['mark']},
-             'groups': tracked_groups([], q5=[], l5=[], sq3=[], sl3=[]), 'h1_meta':None}
+             'groups': tracked_groups([], q5=[], l5=[], sq3=[], sl3=[]), 'h1_meta': None}
     results = batches.returns(batch)
     groups = ['L5', 'Q5'] + (['SQ3', 'SL3'] if 'small' in rule else [])
     assert all(results['values'][g] == pytest.approx(-rule['cost']) for g in groups)
@@ -320,19 +326,6 @@ def test_cash_returns_render_while_missing_marks_and_zero_seats_stay_uncomputed(
     for missing in ({'entry': None}, {'marks': {}}, {'marks': {'latest': None}}):
         assert batches.returns(batch | missing) is None
         assert charts.batch_returns(batch | missing, None, {}) is None
-
-
-def test_csi1000_mapping_and_shared_total_return_entry_derivation():
-    assert screening.PRICE_INDEX['H00852.CSI'] == '000852.SH'
-    assert 'H00852.CSI' in batches.NEW_RULE['benchmarks']
-    assert 'H00852.CSI' not in LARGE_RULE['benchmarks']
-    # The same entry arithmetic is validated on captured CSI800/300 rows. No CSI1000
-    # response is available offline; do not relabel another index's prices as CSI1000.
-    for code in LARGE_RULE['benchmarks']:
-        total = MARKET['index_daily'][code][0]
-        price = MARKET['index_daily'][screening.PRICE_INDEX[code]][0]
-        assert screening.benchmark_entry_point(total['pre_close'], price['open'], price['pre_close']) == (
-            total['pre_close'] * price['open'] / price['pre_close'])
 
 
 def _render_two_pools(small_rows):
@@ -362,3 +355,153 @@ def test_failed_task_remains_linked_without_report():
     html = _render_two_pools([row])
     small_matrix = html.split('id="small-candidates"', 1)[1].split('</table>', 1)[0]
     assert 'href="/runs/987"' in small_matrix
+
+
+@pytest.fixture
+def annual(tmp_path, annual_clock):
+    database = tmp_path / 'annual.db'
+    with closing(db.migrate_database(database)) as conn:
+        token = api_keys.create(conn, 'annual-schedule')
+        ctx = Context(conn, database, api_keys.authenticate(conn, token))
+        yield ctx, annual_clock
+
+
+def _schedule_run(ctx, job, slot):
+    return invoke(ctx, 'schedule_run', {'job': job, 'slot': slot})['data']
+
+
+def _schedule_ack(ctx, row):
+    return invoke(ctx, 'schedule_ack', {'run_id': row['run_id']})['data']
+
+
+def test_daily_ticks_wait_for_third_sse_session_then_admit_once(annual):
+    ctx, clock = annual
+    conn = ctx.connection
+    for day in ('2025-12-01', '2026-01-01', '2026-02-01', '2026-03-01', '2026-04-30',
+                '2026-05-01', '2026-05-06', '2026-05-07', '2026-05-08', '2026-05-09', '2026-10-23'):
+        clock[0] = day + 'T20:00:00+08:00'
+        row = _schedule_run(ctx, 'annual_submit', day)
+        assert row['status'] == 'ready' and row['text'] == ''
+        assert row['result']['created'] == (day == '2026-05-08')
+        if day < '2026-05-08':
+            assert row['result']['batch'] is None
+        assert _schedule_run(ctx, 'annual_submit', day) == row
+        assert _schedule_ack(ctx, row) == _schedule_run(ctx, 'annual_submit', day)
+    assert conn.execute('SELECT request_id FROM batches ORDER BY id DESC').fetchone()[0] == 'annual:2026'
+    assert conn.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
+
+
+def test_calendar_outage_retries_the_same_slot(annual, monkeypatch):
+    from a_share_research.core.market_data import MarketDataError
+    from a_share_research.market import CloseHistory
+
+    ctx, _ = annual
+    with monkeypatch.context() as patch:
+        def unavailable(*args):
+            raise MarketDataError('交易日历暂不可用')
+        patch.setattr(CloseHistory, 'trading_days', unavailable)
+        row = _schedule_run(ctx, 'annual_submit', '2026-05-08')
+        assert row['status'] == 'failed' and row['error_code'] == 'unavailable'
+        assert ctx.connection.execute('SELECT count(*) FROM batches').fetchone()[0] == 0
+    retry = _schedule_run(ctx, 'annual_submit', '2026-05-08')
+    assert retry['run_id'] == row['run_id'] and retry['result']['created']
+
+
+def test_first_tick_after_missed_may_only_admits_current_year(annual):
+    ctx, clock = annual
+    clock[0] = '2026-11-30T20:00:00+08:00'
+    row = _schedule_run(ctx, 'annual_submit', '2026-11-30')
+    assert row['result']['created'] and row['result']['year'] == '2026'
+    assert ctx.connection.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 1
+
+
+def test_hourly_status_repeats_until_ack_and_delivers_new_events(annual):
+    ctx, clock = annual
+    conn = ctx.connection
+
+    def hourly(stamp):
+        clock[0] = stamp + ':30:00+08:00'
+        return _schedule_run(ctx, 'annual_status', stamp)
+
+    assert _schedule_ack(ctx, hourly('2026-11-01T09'))['text'] == ''
+    batch_id = service.create_batch(conn, 'manual')
+    sample = json.loads((DATA / 'batch-candidate-matrix.json').read_text())
+    screening._save(conn, batch_id, status='frozen', step='research', as_of='20261030', frozen_at=clock[0],
+                    universe={'rows': sample['rows']}, groups=tracked_groups(sample['rows'], small=[]))
+    assert hourly('2026-11-01T11')['text'] == ''
+    assert screening.tick(conn)
+    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
+    stored = service.annual_batch(conn, '2026')['batch']
+    assert stored['status'] == 'frozen' and stored['error'] is None
+    status = invoke(ctx, 'research_batch_annual_status', {'year': '2026'})['data']
+    gap, = status['gaps']
+    assert stored['research_gaps'] == [gap] and '生效政策尚未启用' in gap
+    first, second = (hourly(f'2026-11-01T{hour}') for hour in (12, 13))
+    assert first['text'] == second['text'] and gap in first['text']
+    completed = second
+    # Two different results are ready at once. A later acknowledgement of the older row
+    # must retain both delivered events, including the one absent when that row was built.
+    conn.execute("UPDATE batches SET status='failed' WHERE id=?", (batch_id,))
+    failed = hourly('2026-11-01T15')
+    assert '失败' in failed['text'] and gap in failed['text']
+    _schedule_ack(ctx, failed)
+    clock[0] = '2026-11-01T15:31:00+08:00'
+    _schedule_ack(ctx, completed)
+    assert _schedule_ack(ctx, hourly('2026-11-01T16'))['text'] == ''
+    conn.execute("UPDATE batches SET status='tracking' WHERE id=?", (batch_id,))
+    assert _schedule_ack(ctx, hourly('2026-11-01T17'))['text'] == ''
+
+    # A different assistant still gets its first notification, and the next year starts fresh.
+    token = api_keys.create(conn, 'other-assistant')
+    other = Context(conn, ctx.database, api_keys.authenticate(conn, token))
+    assert gap in _schedule_run(other, 'annual_status', '2026-11-01T17')['text']
+    next_year = hourly('2027-01-01T00')
+    assert next_year['text'] == '' and not next_year['state'].get('seen')
+
+
+def test_hourly_status_stuck_boundary_and_terminal_messages(annual):
+    ctx, clock = annual
+    conn = ctx.connection
+    clock[0] = '2026-11-01T10:00:00+08:00'
+    batch_id = service.create_batch(conn, 'manual')
+    tail = '详情见批次页。\n'
+    head = f'【年度初筛】2026 批次 #{batch_id}'
+    for hour, status, body in [
+        (10, 'queued', ''),
+        (11, 'queued', '（排队中）创建超过 48 小时仍未完成，请查看 Research 服务。'),
+        (12, 'failed', '（失败）失败：未记录原因。可通过研究工具手动重开年度批次。'),
+        (13, 'frozen', ''),
+    ]:
+        clock[0] = f'2026-11-03T{hour}:00:00+08:00'
+        conn.execute('UPDATE batches SET status=?,as_of=?,frozen_at=? WHERE id=?',
+                     (status, '2026-11-02', clock[0] if status == 'frozen' else None, batch_id))
+        row = _schedule_run(ctx, 'annual_status', clock[0][:13])
+        assert row['status'] == 'ready' and row['text'] == (head + body + '\n' + tail if body else '')
+        _schedule_ack(ctx, row)
+
+
+def test_closed_batch_is_completed_not_stuck(annual):
+    ctx, clock = annual
+    batch_id = service.create_batch(ctx.connection, 'manual')
+    clock[0] = '2026-11-03T12:00:00+08:00'
+    ctx.connection.execute("UPDATE batches SET status='closed',as_of='2026-11-02',frozen_at=? WHERE id=?",
+                           ('2026-11-02T11:30:00+08:00', batch_id))
+    assert _schedule_run(ctx, 'annual_status', '2026-11-03T12')['text'] == ''
+
+
+def test_unadmitted_submit_expires_after_its_day(annual):
+    ctx, clock = annual
+    clock[0] = '2026-12-01T10:00:00+08:00'
+    row = _schedule_run(ctx, 'annual_submit', '2026-11-30')
+    assert row['status'] == 'expired' and row['text'] == ''
+    assert not ctx.connection.execute('SELECT id FROM batches').fetchone()
+
+
+@pytest.mark.parametrize('job,slot', [('annual_status', '2026-11-01T10:00'), ('annual_status', '2026-05-08T21'),
+                                      ('annual_submit', '2026-05')])
+def test_annual_slots_must_be_canonical_and_started(annual, job, slot):
+    ctx, _ = annual
+    with pytest.raises(ToolError) as exc:
+        _schedule_run(ctx, job, slot)
+    assert exc.value.code == 'invalid_arguments'
+    assert not ctx.connection.execute('SELECT id FROM scheduled_runs').fetchone()

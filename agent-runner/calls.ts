@@ -7,7 +7,7 @@ import type {
 import { RunnerError, sha256 } from "./profile.ts";
 import type { Pi, ResolvedRole } from "./runtime.ts";
 
-export type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
+type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
 
 const ERROR_KINDS = new Set<string>([
@@ -80,7 +80,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
   return { meta, accepted: error_kind ? null : response, raw: response };
 }
 
-export type CallMeta = Awaited<ReturnType<typeof attempt>>["meta"];
+type CallMeta = Awaited<ReturnType<typeof attempt>>["meta"];
 type AttemptOutcome = Awaited<ReturnType<typeof attempt>>;
 const ended = new Error("attempt ended without a message");
 
@@ -144,7 +144,7 @@ export function auditedStream(request: Invocation,
   return output;
 }
 
-export interface SessionRecorderOptions {
+interface SessionRecorderOptions {
   sessionDir: string;
   filename: string;
   step: "author" | "review";
@@ -154,7 +154,6 @@ export interface SessionRecorderOptions {
 }
 
 export interface SessionRecorder {
-  filePath: string;
   recordAttempt: (meta: CallMeta) => void;
   unsubscribe: () => void;
 }
@@ -198,7 +197,6 @@ export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionReco
     if (event.type === "message_end") sm.appendMessage(sanitize(event.message));
   });
   return {
-    filePath,
     recordAttempt(meta: CallMeta) {
       lastErrorKind = meta.error_kind;
       sm.appendCustomEntry("model_attempt", { step, ...meta });

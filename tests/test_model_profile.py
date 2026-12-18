@@ -10,7 +10,9 @@ import pytest
 from pydantic import ValidationError
 
 from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process, worker
-from a_share_research.model_profile import PROFILE, PROFILE_PATH, PROFILE_SHA256
+from a_share_research.model_profile import PROFILE, PROFILE_PATH
+
+_DEFAULT_SHA256 = hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest()
 from support import memos
 from support.reports import MATERIAL
 
@@ -30,7 +32,7 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
 
     base = model_profile.load_active()
     assert base.profile == PROFILE
-    assert base.sha256 == PROFILE_SHA256
+    assert base.sha256 == _DEFAULT_SHA256
     assert base.raw == PROFILE_PATH.read_bytes()
     assert base.override_used is False
 
@@ -51,14 +53,14 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
     assert active.profile.roles["author"].reasoning == "high"
     assert active.profile.roles["reviewer"] == PROFILE.roles["reviewer"]
     assert active.profile.roles["portfolio"] == PROFILE.roles["portfolio"]
-    assert active.sha256 != PROFILE_SHA256
+    assert active.sha256 != _DEFAULT_SHA256
     assert active.sha256 == hashlib.sha256(active.raw).hexdigest()
 
     # A portfolio-only override leaves research, review and capital decisions on their own models.
     override.write_text(json.dumps({"portfolio": new_author}))
     isolated = model_profile.load_active()
     assert isolated.profile.roles == PROFILE.roles | {"portfolio": model_profile.Model(**new_author)}
-    assert isolated.sha256 not in (PROFILE_SHA256, active.sha256)
+    assert isolated.sha256 not in (_DEFAULT_SHA256, active.sha256)
 
     # Invalid overrides are rejected at the boundary.
     for bad in ({}, {"author": new_author, "extra": 1}, {"author": new_author | {"reasoning": "extreme"}}):
@@ -193,7 +195,7 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     summary = json.loads(capsys.readouterr().out)
     assert summary["override_active"] is False
     assert summary["source"] == str(PROFILE_PATH)
-    assert summary["profile_sha256"] == PROFILE_SHA256
+    assert summary["profile_sha256"] == _DEFAULT_SHA256
 
     # Divergent candidate reports override_active=True and candidate path.
     cand_file = tmp_path / "cand.json"
@@ -205,7 +207,7 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     assert cand_summary["source"] == str(cand_file)
     assert cand_summary["author"]["reasoning"] == "high"
     assert cand_summary["portfolio"] == PROFILE.roles["portfolio"].model_dump()
-    assert cand_summary["profile_sha256"] != PROFILE_SHA256
+    assert cand_summary["profile_sha256"] != _DEFAULT_SHA256
 
 
 def test_python_and_node_read_profile_sha256_match(tmp_path):
@@ -519,7 +521,7 @@ def test_runner_env_and_preflight_resolve_the_same_current_pi_release(tmp_path, 
 
     def fake_run(cmd, *, env, capture_output, text, timeout):
         seen_envs.append(env)
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"profile_sha256": PROFILE_SHA256}), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"profile_sha256": _DEFAULT_SHA256}), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     checked = runner_process.check_profile(model_profile.load_active())

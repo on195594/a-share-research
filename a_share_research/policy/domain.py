@@ -9,18 +9,14 @@ from pydantic import StrictBool
 
 from a_share_research.account.reconciliation import Money, Value
 from a_share_research.policy.framework_catalog import (
-    DEFAULT_STOP_LOSS_PCT as DEFAULT_STOP_LOSS_PCT,
     FRAMEWORK_ALIASES as FRAMEWORK_ALIASES,
     get_stop_loss_pct as get_stop_loss_pct,
     infer_framework as infer_framework,
-    is_unsupported_financial_industry as is_unsupported_financial_industry,
-    valuation_framework as valuation_framework,
 )
 
 # Idle-cash benchmark sleeve (CSI 800 ETF, portfolio-risk guide section 2): quasi-cash with no
 # stock framework or stop lines. Its market value contributes to portfolio assets.
 BENCHMARK = "515800"
-BENCHMARK_NAME = "中证800ETF"
 
 
 class PriceQuote(Value):

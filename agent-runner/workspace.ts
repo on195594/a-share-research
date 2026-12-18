@@ -6,7 +6,7 @@ import type { Pi } from "./runtime.ts";
 
 export const FILE_TOOLS = new Set(["read", "grep", "edit", "write"]);
 
-export class WorkspaceError extends Error {}
+class WorkspaceError extends Error {}
 
 // Resolve through the nearest existing ancestor, so a path whose parents do not exist yet is judged
 // by where it would land, not by its spelling.

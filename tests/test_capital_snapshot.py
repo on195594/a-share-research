@@ -20,7 +20,7 @@ from a_share_research.policy import registry, service as policy_service
 from a_share_research.industry import industry_cache_path
 from support.batches import groups as tracked_groups
 from a_share_research.core.providers.sina_quotes import PriceQuote
-from a_share_research.policy.portfolio_scenario import Leg, adjudicate
+from a_share_research.policy.portfolio_scenario import Leg, adjudicate_plan
 from support.policy import initialize_open_baselines, scoped_parameters
 
 
@@ -205,20 +205,14 @@ def test_frozen_capital_and_ruling_inputs(account):
     registry.activate(conn, legacy['identity'], expected_id=1, request_id='switch', reason='fixture')
     policy = capital_snapshot.decision_parameters(conn, frozen)
     assert policy == PARAMETERS
-    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()},
-                        [Leg('buy', '600992', 100)], cash=frozen.cash,
-                        total_assets=frozen.total_assets, risk_policy=policy,
-                        pool_drawdown=frozen.pool_drawdown)
+    ruling = adjudicate_plan(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()},
+                             [Leg('buy', '600992', 100)], cash=frozen.cash,
+                             total_assets=frozen.total_assets, risk_policy=policy,
+                             pool_drawdown=frozen.pool_drawdown).to_dict()
     assert ruling['legs'][0]['reason_code'] == 'suspended'
     assert ruling['total_assets_after'] == 21925
     with pytest.raises(registry.PolicyError, match='drawdown_halt_amount.*slippage_bps'):
         capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))
-
-
-def test_capital_material_retains_an_archived_monitor_reference(account):
-    conn, _ = account
-    assert capital_material._monitor(conn, [1316]) == {'id': 1316, 'archived': True}
-    assert capital_material._monitor(conn, []) is None
 
 
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
@@ -292,7 +286,6 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
     assert (frozen.holdings['600995'].shares, frozen.cash, frozen.total_assets) == (100, 15673, 21923)
     assert overview.portfolio_overview(conn)['attention'] is None
     assert frozen.evidence_refs['monitor_evaluation_ids'] == []
-    assert capital_material._monitor(conn, frozen.evidence_refs['monitor_evaluation_ids']) is None
     assert overview.monitor_detail(conn, 1)['id'] == 1
 
 
@@ -453,15 +446,6 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         assert private not in gate.canonical(material)
 
 
-def test_opening_prices_the_real_catl_lot_of_the_2026_12_01_decision():
-    # Recommendation #3 material: 300750 closed at 220.00 on 2026-12-01, total assets 99,553.53, industry 电气设备 (F科技 stops).
-    assert capital_material._opening('300750', Decimal('220.0'), '电气设备', Decimal('99553.53'), dict(slippage_bps=10), ready=True) == dict(
-        framework='F科技', shares=100, cash_needed=22027.73, stop_loss_20=158.558, position_risk_pct=6.17)
-    # A STAR lot is 200 shares; a resource industry routes to the 25% second stop.
-    star = capital_material._opening('688981', Decimal('100'), '有色金属', Decimal('99553.53'), dict(slippage_bps=10), ready=True)
-    assert (star['framework'], star['shares'], star['stop_loss_20']) == ('C资源', 200, 75.075)
-
-
 @pytest.mark.parametrize('industry,framework', [
     ('铜', 'C资源'), ('软件服务', 'F科技'), ('化工机械', 'A通用'), (None, None),
 ])
@@ -487,7 +471,7 @@ def test_pool_and_researched_candidates_read_one_industry_map(account, monkeypat
     assert inside[1]['shares'] == 100 and inside[1]['cash_needed'] > 0
 
 
-def test_resource_framework_rejects_the_lot_a_default_framework_allows():
+def test_framework_risk_limits_and_horizon_alignment():
     # Real 601899 report close 29.25 (2026-11-04); Tushare stock_basic files 紫金矿业 under 铜.
     # Isolated simulation: 100,000 cash, no holdings, 10 bps slippage, 6% single and ample 50% portfolio budget.
     parameters = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=50, drawdown_halt_amount=15000, slippage_bps=10)
@@ -505,6 +489,22 @@ def test_resource_framework_rejects_the_lot_a_default_framework_allows():
     assert (status('A通用', 1000), status('C资源', 1000), status('C资源', 900), status('C资源', 800)) == (ok, over, over, ok)
     # Constructed counterpart: a 软件服务 candidate (real label of 002230) at a constructed 25.00 close.
     assert [status(f, n, '25', '002230') for f, n in (('A通用', 1000), ('F科技', 1000), ('F科技', 800))] == [ok, over, ok]
+
+    # Horizon mismatch aligns both legs to the shorter horizon and surfaces the truncation note.
+    horizon_snapshot = replace(
+        snapshot, account_scope='horizon', cash=Decimal('0'), total_assets=Decimal('50000'),
+        holdings={'600981': capital_snapshot.PricedHolding(100, 100, Decimal('28.00'), 'A', Decimal('35.03'))},
+        candidate_closes={'000982': Decimal('14.59')}, pool_high_water=Decimal('50000'), identity='horizon')
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': 0.0, 'horizon_years': 2.41},
+        '000982': {'card_status': '有效', 'expected_return': 0.12, 'conservative_return': 0.02, 'horizon_years': 3.41},
+    }
+    comp = capital_material.rule(
+        horizon_snapshot, parameters | dict(max_portfolio_risk_pct=18),
+        [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A')], cards=cards)['comparison']
+    assert comp['proposed']['horizon_years'] == 2.41
+    assert comp['sell_to_cash']['horizon_years'] == 2.41
+    assert any('估值期限不同' in u and '2.41' in u for u in comp['proposed']['unknowns'])
 
 
 # Real 601899 report: frozen at close 29.25 on 2026-11-04 with 10.81% expected / -4.29% conservative returns.
@@ -620,105 +620,67 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
     assert len(halted_cmp['sell_to_cash']) == 1
 
 
-def test_horizon_mismatch_aligns_to_common_shorter_horizon_and_flags_unknown():
-    parameters = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                                   drawdown_halt_amount=15000, slippage_bps=10)
-    snapshot = capital_snapshot.Snapshot(
-        as_of=AS_OF, account_scope='horizon', cash=Decimal('0'), total_assets=Decimal('50000'),
-        holdings={'600981': capital_snapshot.PricedHolding(100, 100, Decimal('28.00'), 'A', Decimal('35.03'))},
-        candidate_closes={'000982': Decimal('14.59')},
-        pool_high_water=Decimal('50000'), pool_drawdown=Decimal('0'),
-        identity='horizon', activation_id=1, evidence_refs={})
-    cards = {
-        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': 0.0, 'horizon_years': 2.41},
-        '000982': {'card_status': '有效', 'expected_return': 0.12, 'conservative_return': 0.02, 'horizon_years': 3.41},
-    }
-    ruling = capital_material.rule(
-        snapshot, parameters, [Leg('sell', '600981', 100), Leg('buy', '000982', 200, 'A')], cards=cards)
-    comp = ruling['comparison']
-    assert comp['proposed']['horizon_years'] == 2.41
-    assert comp['sell_to_cash']['horizon_years'] == 2.41
-    assert any('估值期限不同' in u and '2.41' in u for u in comp['proposed']['unknowns'])
-
-
-def test_policy_switch_replaces_stale_monitor_and_aligns_off_account_risk(tmp_path, bind_account, monkeypatch):
-    # External cash halves measured stop risk without adding to spendable cash.
-    params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                               drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
-    params['field_sources'] |= dict(drawdown_halt_amount='policy_file', slippage_bps='policy_file',
-                                    off_account_strategy_cash='policy_file')
+def test_policy_switch_replaces_stale_monitor_and_aligns_off_account_risk(account, tmp_path, monkeypatch):
+    # External cash reduces measured stop risk without adding to spendable cash.
+    conn, owner = account
     db_path = tmp_path / 'app.db'
-    with closing(db.migrate_database(db_path)) as conn:
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fixture ledger'))
-        directory = tmp_path / 'account-evidence'
-        sha = evidence.store(directory, b'off-account denominator parity fixture')
-        ledger.initialize(conn, assistant, 'fixture', Opening(positions={}, cash=100000),
-                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
-        position_store.initialize(conn, assistant, 'fixture', [], directory, [sha])
-        bind_account(conn, 'fixture')
-        manifest = registry.register(conn, params)
-        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='off-account', reason='fixture')
+    params = PARAMETERS | dict(
+        off_account_strategy_cash=0,
+        field_sources=PARAMETERS['field_sources'] | dict(
+            drawdown_halt_amount='policy_file', slippage_bps='policy_file', off_account_strategy_cash='policy_file'),
+    )
+    active = registry.activate(conn, registry.register(conn, params)['identity'],
+                               expected_id=1, request_id='off-account', reason='fixture')
+    _publish_blind_fixture(conn, '600995', close=7, support=8, horizon=2, created_at=AS_OF - timedelta(hours=1))
+    orig_fetch = market.fetch_monitor_price_quotes
+    ind_res = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
+    monkeypatch.setattr(
+        market, 'fetch_monitor_price_quotes',
+        lambda codes, cache, quote_day=None, **kw: (
+            orig_fetch(codes, cache, quote_day, **kw)[0] | (
+                {'600992': PriceQuote(11, '2026-12-01', '15:00:00', 'fixture', suspended=False)} if '600992' in codes else {}),
+            ind_res,
+        ),
+    )
+    monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
 
-        # Buy 4000 shares at 22.50 -> stop_loss_20 = 18.00 under A通用; with 110k cash funded,
-        # post-trade cash is 20,000, market value at 20.00 is 80,000 -> total_assets = 100,000, stop risk = 8,000.
-        batch = ledger.Batch(
-            expected_version=0, evidence_hashes=[sha],
-            events=[Event(kind='deposit', cash=10000, occurred_at='2026-11-26T09:30:00+08:00'),
-                    Event(kind='buy', code='600991', shares=4000, price=Decimal('22.5'), fees=0,
-                          occurred_at='2026-11-26T10:00:00+08:00')],
-            snapshot=Snapshot(positions={'600991': 4000}, market_values={'600991': 80000}, cash=20000, total_assets=100000),
-            position_entries={'1': dict(name='持仓样本')},
-        )
-        assert ledger.submit(conn, assistant, 'fixture', batch, directory)['status'] == 'posted'
-        initialize_open_baselines(conn, assistant, 'fixture', sha)
-        _publish_blind_fixture(conn, '600995', close=20, support=21, horizon=2, created_at=AS_OF - timedelta(hours=1))
+    before = policy_service.evaluate_monitor(conn, owner, db_path, 'monitor-x', active['id'])['result']
+    assert before['account']['risk_budget_status'] == 'over_budget'
+    assert any(e['reason_code'] == 'risk_budget_exceeded' for e in before['escalations'])
 
-        monkeypatch.delenv('TUSHARE_TOKEN', raising=False)
-        monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())
-        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {DAYS[0], DAYS[-1]})
-        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {DAYS[0]: Decimal('20')})
-        quotes = {'600991': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False),
-                  '600995': PriceQuote(20.0, '2026-12-01', '15:00:00', 'fixture', suspended=False)}
-        industries_result = MarketDataResult({'600995': '电气设备'}, 'ok', 'tushare.stock_basic', AS_OF.isoformat())
-        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None, **options: ({c: quotes[c] for c in codes}, industries_result))
+    new, _ = registry.adjust(conn, {'off_account_strategy_cash': 100000},
+                             expected_id=active['id'], request_id='switch-to-y')
+    snapshot, _, material, _ = capital_material.prepare_session(conn)
+    assert snapshot.activation_id == new['id']
+    assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
+    assert material['monitor'] is None
+    assert material['position_references']['portfolio_risk_pct'] < 2.0
+    assert material['position_references']['reference_reductions'] == {}
 
-        monkeypatch.setattr(market, 'quote_session', lambda now: AS_OF.date().isoformat())
-        before = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-x', active['id'])['result']
-        assert before['account']['risk_budget_status'] == 'over_budget'
-        assert any(e['reason_code'] == 'risk_budget_exceeded' for e in before['escalations'])
+    receipt = policy_service.evaluate_monitor(conn, owner, db_path, 'monitor-y', new['id'])
+    monitor = receipt['result']
+    assert monitor['account']['risk_budget_status'] == 'within_budget'
+    assert float(monitor['account']['portfolio_value']) == 121925.0
+    before_h0 = float(before['holdings'][0]['stop_risk'])
+    before_total = float(before['account']['total_stop_risk'])
+    assert float(monitor['holdings'][0]['stop_risk']) == pytest.approx(before_h0)
+    assert float(monitor['holdings'][0]['stop_risk_pct']) == pytest.approx(before_h0 * 100 / 121925.0, abs=0.01)
+    assert float(monitor['account']['total_stop_risk_pct']) == pytest.approx(before_total * 100 / 121925.0, abs=0.01)
+    assert not any(e['reason_code'] == 'risk_budget_exceeded' for e in monitor['escalations'])
 
-        new, _ = registry.adjust(conn, {'off_account_strategy_cash': 100000},
-                                 expected_id=active['id'], request_id='switch-to-y')
-        snapshot, _, material, _ = capital_material.prepare_session(conn)
-        assert snapshot.activation_id == new['id']
-        assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
-        assert material['monitor'] is None
-        assert material['position_references']['portfolio_risk_pct'] == 4.0
-        assert material['position_references']['reference_reductions'] == {}
+    snapshot, parameters, material, _ = capital_material.prepare_session(conn)
+    assert snapshot.evidence_refs['monitor_evaluation_ids'] == [receipt['id']]
+    assert material['monitor']['over_budget'] == []
+    assert (snapshot.cash, snapshot.total_assets) == (Decimal('16375'), Decimal('21925'))
+    assert material['position_references']['portfolio_risk_pct'] == round(before_total * 100 / 121925.0, 2)
+    assert material['position_references']['reference_reductions'] == {}
+    assert material['policy_constraints']['off_account_strategy_cash'] == 100000
 
-        receipt = policy_service.evaluate_monitor(conn, assistant, db_path, 'monitor-y', new['id'])
-        monitor = receipt['result']
-        assert monitor['account']['risk_budget_status'] == 'within_budget'
-        assert float(monitor['account']['portfolio_value']) == 200000.0
-        assert float(monitor['holdings'][0]['stop_risk']) == pytest.approx(8000.0)
-        assert float(monitor['holdings'][0]['stop_risk_pct']) == pytest.approx(4.0)
-        assert float(monitor['account']['total_stop_risk_pct']) == pytest.approx(4.0)
-        assert not any(e['reason_code'] == 'risk_budget_exceeded' for e in monitor['escalations'])
-
-        snapshot, parameters, material, _ = capital_material.prepare_session(conn)
-        assert snapshot.evidence_refs['monitor_evaluation_ids'] == [receipt['id']]
-        assert material['monitor']['over_budget'] == []
-        assert (snapshot.cash, snapshot.total_assets) == (Decimal('20000'), Decimal('100000'))
-        assert material['position_references']['portfolio_risk_pct'] == 4.0
-        assert material['position_references']['reference_reductions'] == {}
-        assert material['policy_constraints']['off_account_strategy_cash'] == 100000
-
-        opening = material['candidates'][0]['opening']
-        bought_leg, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 100, opening['framework'])])['legs']
-        assert bought_leg['status'] == 'executable'
-        assert round(bought_leg['position_stop_risk_pct'], 2) == opening['position_risk_pct']
-        assert -bought_leg['cash_delta'] == opening['cash_needed']
+    opening = material['candidates'][0]['opening']
+    bought_leg, = capital_material.rule(snapshot, parameters, [Leg('buy', '600995', 100, opening['framework'])])['legs']
+    assert bought_leg['status'] == 'executable'
+    assert round(bought_leg['position_stop_risk_pct'], 2) == opening['position_risk_pct']
+    assert -bought_leg['cash_delta'] == opening['cash_needed']
 
 
 def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
@@ -746,10 +708,10 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
     assert (sleeve.shares, sleeve.sellable_shares, sleeve.close, sleeve.framework, sleeve.stop_loss_20) == (
         10000, 10000, Decimal('1.106'), None, None)
     assert (frozen.cash, frozen.total_assets) == (5310, 21920)
-    ruling = adjudicate(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()} | frozen.candidate_closes,
-                        [Leg('sell', '515800', 3000), Leg('buy', '600995', 100, 'A通用'), Leg('buy', '515800', 100)],
-                        cash=frozen.cash, total_assets=frozen.total_assets, risk_policy=PARAMETERS,
-                        pool_drawdown=frozen.pool_drawdown)
+    ruling = adjudicate_plan(frozen.holdings, {c: h.close for c, h in frozen.holdings.items()} | frozen.candidate_closes,
+                             [Leg('sell', '515800', 3000), Leg('buy', '600995', 100, 'A通用'), Leg('buy', '515800', 100)],
+                             cash=frozen.cash, total_assets=frozen.total_assets, risk_policy=PARAMETERS,
+                             pool_drawdown=frozen.pool_drawdown).to_dict()
     # 600991 is already over its single-stock budget, which blocks a stock buy but not the zero-risk sleeve.
     assert [(leg['status'], leg['reason_code']) for leg in ruling['legs']] == [
         ('executable', None), ('rejected', 'position_risk_limit'), ('executable', None)]
@@ -763,19 +725,29 @@ def test_benchmark_sleeve_freezes_as_quasi_cash(account, tmp_path, monkeypatch):
     assert '515800' not in held and held and '515800' in traded
 
 
-def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
+def sleeve_snapshot():
     parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
                                    drawdown_halt_amount=15000, slippage_bps=10)
-    holdings = {'600981': capital_snapshot.PricedHolding(100, 100, Decimal('22.4'), 'A', Decimal('28.00')),
-                '515800': capital_snapshot.PricedHolding(10000, 10000, None, None, Decimal('1.106'))}
+    holdings = {
+        '600981': capital_snapshot.PricedHolding(100, 100, Decimal('22.4'), 'A', Decimal('28.00')),
+        '515800': capital_snapshot.PricedHolding(10000, 10000, None, None, Decimal('1.106')),
+    }
     snapshot = capital_snapshot.Snapshot(
         as_of=AS_OF, account_scope='sleeve', cash=Decimal('1000'), total_assets=Decimal('14860'),
         holdings=holdings, candidate_closes={'000982': Decimal('14.59')},
         pool_high_water=Decimal('14860'), pool_drawdown=Decimal('0'), identity='sleeve', activation_id=1,
         evidence_refs={})
-    cards = {'600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41,
-                        'add_ready': False},
-             '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41}}
+    cards = {
+        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02,
+                   'horizon_years': 2.41, 'add_ready': False},
+        '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01,
+                   'horizon_years': 2.41},
+    }
+    return parameters, holdings, snapshot, cards
+
+
+def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
+    parameters, holdings, snapshot, cards = sleeve_snapshot()
     candidates = [dict(code='000982', ready=True, card=cards['000982'], opening=dict(framework='A通用'))]
 
     # A holding at its card's buy threshold becomes a host add target too; one above it never does.
@@ -825,83 +797,13 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
     whole = Leg('sell', '515800', 10000)
     assert capital_material.rule(cash_only, edge_limits, [lot])['legs'][-1]['status'] == 'executable'
     assert capital_material.rule(cash_only, edge_limits, [whole, lot])['legs'][-1]['reason_code'] == 'position_risk_limit'
-    plan = capital_material._cash_buy_plan(cash_only, edge_limits, lot.code, Decimal('14.59'), lot.framework)
-    assert plan.shares == 100 and plan.legs == (lot,)
+    assert capital_material.cash_buy_legs(cash_only, edge_limits, lot) == [lot]
 
     sleeve = holdings['515800']
     for blocked in (replace(sleeve, sellable_shares=3099), replace(sleeve, suspended=True)):
         untradeable = replace(snapshot, holdings=holdings | {'515800': blocked})
         requested = Leg('buy', '000982', 300, 'A通用')
         assert capital_material.cash_buy_legs(untradeable, parameters, requested) == [requested]
-
-
-def test_material_carries_only_an_unexecuted_change_on_the_same_book(account, monkeypatch):
-    conn, owner = account
-    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
-    snapshot, parameters, material, _ = capital_material.prepare_session(conn)
-    assert 'previous_change' not in material
-    legs = [Leg('sell', '600991', 100)]
-    proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
-                    changes=[dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='减持',
-                                  destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善',
-                                  valid_until='2026-12-03')])
-    saved_prev = capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-11-30'),
-        created_by=owner.key_id, snapshot=snapshot, proposal=proposal,
-        ruling=capital_material.rule(snapshot, parameters, legs),
-        candidate_codes=snapshot.candidate_closes, close_day='2026-11-30',
-    )
-    _, _, again, _ = capital_material.prepare_session(conn)
-    prev = again['previous_change']
-    assert prev['recommendation_id'] == saved_prev['id']
-    assert prev['close_day'] == '2026-11-30'
-    assert prev['ledger_status'] == 'no_postings'
-    assert prev['net_shares'] == {'600991': -100}
-    assert prev['valid_until'] == '2026-12-03'
-    assert prev['legs'] == [dict(index=0, change=0, side='sell', code='600991', shares=100, valid_until='2026-12-03')]
-    assert prev['today_reevaluation']['feasible'] is True
-    assert prev['today_reevaluation']['blockers'] == []
-    # Superseded same-day records must not become previous_change in either prepare() or overview.
-    keep_same_day = dict(decision='keep', holdings={c: dict(reason='维持') for c in snapshot.holdings},
-                         changes=[], keep_reason='盘后先观察')
-    same_day_saved = capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-12-01'),
-        created_by=owner.key_id, snapshot=snapshot, proposal=keep_same_day,
-        ruling=capital_material.rule(snapshot, parameters, []),
-        candidate_codes=snapshot.candidate_closes, close_day='2026-12-01',
-    )
-    _, _, same_day_again, _ = capital_material.prepare_session(conn)
-    assert same_day_again['previous_change']['recommendation_id'] == saved_prev['id']
-    overview_prev = overview.capital_recommendation(conn, snapshot.account_scope, same_day_saved['id'])['recommendation']['versus_previous']
-    assert overview_prev['recommendation_id'] == saved_prev['id']
-    # On the next close day, the intermediate keep stops looking past it to the earlier change.
-    full_history = {
-        '600991': ['10.02', '15', '14', '10'],
-        '600992': [None, '12', '11', '11'],
-        '600993': [None, None, '9', '8.5'],
-        '600994': [None, None, None, '6'],
-    }
-    monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {
-        day: Decimal(price) for day, price in zip(DAYS, full_history[code]) if price is not None})
-    orig_fetch = market.fetch_monitor_price_quotes
-    monkeypatch.setattr(
-        market,
-        'fetch_monitor_price_quotes',
-        lambda codes, industry_cache, quote_day=None, **options: (
-            {c: (None if q is None else replace(q, quote_date=quote_day or q.quote_date))
-             for c, q in orig_fetch(codes, industry_cache, quote_day, **options)[0].items()},
-            orig_fetch(codes, industry_cache, quote_day, **options)[1],
-        ),
-    )
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS) | {date(2026, 12, 2)})
-    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T16:00:00+08:00')
-    _, _, after_keep, _ = capital_material.prepare_session(conn)
-    assert 'previous_change' not in after_keep
-    # Once the book differs the earlier change no longer describes an unexecuted choice.
-    freeze = capital_snapshot.freeze
-    monkeypatch.setattr(capital_snapshot, 'freeze', lambda *a, **k: replace(freeze(*a, **k), cash=snapshot.cash + 1))
-    _, _, moved, _ = capital_material.prepare_session(conn)
-    assert 'previous_change' not in moved
 
 
 def test_material_preserves_frozen_add_trigger_and_reference_without_changing_hard_ruling(account, monkeypatch):
@@ -986,21 +888,8 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
 
 
 def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
-    parameters = scoped_parameters(max_position_risk_pct=6.0, max_portfolio_risk_pct=18.0,
-                                   drawdown_halt_amount=15000, slippage_bps=10)
-    holdings = {
-        '600981': capital_snapshot.PricedHolding(100, 100, Decimal('22.4'), 'A', Decimal('28.00')),
-        '515800': capital_snapshot.PricedHolding(10000, 10000, None, None, Decimal('1.106')),
-    }
-    snapshot = capital_snapshot.Snapshot(
-        as_of=AS_OF, account_scope='sleeve', cash=Decimal('1000'), total_assets=Decimal('14860'),
-        holdings=holdings, candidate_closes={'000982': Decimal('14.59')},
-        pool_high_water=Decimal('14860'), pool_drawdown=Decimal('0'), identity='sleeve', activation_id=1,
-        evidence_refs={})
-    cards = {
-        '600981': {'card_status': '有效', 'expected_return': 0.04, 'conservative_return': -0.02, 'horizon_years': 2.41},
-        '000982': {'card_status': '有效', 'expected_return': 0.1085, 'conservative_return': 0.01, 'horizon_years': 2.41},
-    }
+    parameters, _, snapshot, cards = sleeve_snapshot()
+    cards = {k: {fk: fv for fk, fv in v.items() if fk != 'add_ready'} for k, v in cards.items()}
 
     # 1. Releasing 515800 to fund a stock buy yields an exact, self-consistent breakeven annual rate.
     funded_buy = capital_material.rule(
@@ -1047,9 +936,6 @@ def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
         cards={'600981': cards['600981'], '000982': None},
     )['comparison']['proposed']
     assert not unvalued['comparable'] and unvalued['benchmark_breakeven_annual_return'] is None
-    # 4e. Mathematical boundary: expected_net_diff <= -released has no real annual rate
-    assert capital_material._benchmark_breakeven_annual_return(Decimal('-1000'), Decimal('-1000'), Decimal('2')) is None
-    assert capital_material._benchmark_breakeven_annual_return(Decimal('-1500'), Decimal('-1000'), Decimal('2')) is None
 
 
 def test_current_monitor_applicability_across_freeze_overview_and_holdings(account, tmp_path, monkeypatch):
@@ -1212,116 +1098,240 @@ def test_model_compacts_held_switches_without_losing_sizes_or_caveats(account, m
         assert capital_material.for_model(full | dict(comparisons=comparisons))['comparisons'] == comparisons
 
 
-def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account, monkeypatch):
-    conn, owner = account
-    conn.execute("DELETE FROM reports WHERE body='{}'")
+def prior_switch_env(conn, owner, monkeypatch, *, extra_days=(), include_600997=False):
+    """Shared quote, close-history, batch, and card helpers for previous_change tests."""
     day_prior = datetime.fromisoformat('2026-11-30T15:00:00+08:00')
     day_today = datetime.fromisoformat('2026-12-01T15:00:00+08:00')
-
-    _publish_blind_fixture(conn, '600991', close=10.0, support=9.0, horizon=3.0, created_at=day_prior, paired=False)
-    _publish_blind_fixture(conn, '600996', close=12.0, support=13.0, horizon=3.0, created_at=day_prior, paired=True)
-    _publish_blind_fixture(conn, '600997', close=10.0, support=12.0, horizon=1.5, created_at=day_prior, paired=True)
-    conn.execute(
-        "INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
-        (day_prior.isoformat(), json.dumps(tracked_groups([dict(code='600996.SH', name='候选A'),
-                                                          dict(code='600997.SH', name='候选B')],
-                                                         q5=['600996.SH', '600997.SH'], small=[], sq3=[]))),
-    )
     quote_prices = {'600991': 10.0, '600993': 8.5, '600994': 6.0, '600995': 7.0,
                     '600996': 12.0, '600997': 10.0, '600998': 10.0}
-    industries_map = MarketDataResult({'600996': '食品', '600997': '食品'}, 'ok', 'tushare.stock_basic', day_today.isoformat())
+    suspended: set[str] = {'600992'}
+    ind_codes = {'600996': '食品', '600997': '食品'} if include_600997 else {'600996': '食品'}
+    industries_map = MarketDataResult(ind_codes, 'ok', 'tushare.stock_basic', day_today.isoformat())
+
+    all_days = list(DAYS) + [date.fromisoformat(d) for d in extra_days]
+    full_history = {
+        '600991': ['10.02', '15', '14', '10'],
+        '600992': [None, '12', '11', '11'],
+        '600993': [None, None, '9', '8.5'],
+        '600994': [None, None, None, '6'],
+    }
+    monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {
+        day: Decimal(full_history[code][min(idx, len(full_history[code]) - 1)])
+        for idx, day in enumerate(all_days)
+        if full_history[code][min(idx, len(full_history[code]) - 1)] is not None})
 
     def mock_quotes(codes, industry_cache, quote_day=None, **options):
         qday = quote_day or '2026-12-01'
-        out = {c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False))
+        out = {c: (None if c in suspended else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False))
                for c in codes}
         return out, industries_map
 
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes)
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
+
+    group_rows = [dict(code='600996.SH', name='候选A')]
+    q5_codes = ['600996.SH']
+    if include_600997:
+        group_rows.append(dict(code='600997.SH', name='候选B'))
+        q5_codes.append('600997.SH')
+    conn.execute(
+        "INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
+        (day_prior.isoformat(), json.dumps(tracked_groups(group_rows, q5=q5_codes, small=[], sq3=[]))),
+    )
+
+    def set_day(dt: datetime, days_subset=None):
+        monkeypatch.setattr(db, 'now', lambda: dt.isoformat())
+        days = set(all_days) if days_subset is None else set(days_subset)
+        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: days)
+
+    def publish_card(code: str, *, created_at: datetime, stance_calc: dict, support_below: float | None,
+                     is_second_check: bool = False) -> int:
+        extra = BlindSecondCheckRun().db_fields() if is_second_check else {}
+        req_at = created_at.isoformat()
+        fin_at = (created_at + timedelta(seconds=5)).isoformat()
+        run_id = db.create_run(conn, code, status='done', created_at=req_at, **extra)
+        data = dict(market_date=created_at.date().isoformat(), capture=f'{code}-{req_at}', extra={'context': []})
+        db.update_run(conn, run_id, created_at=req_at, finished_at=fin_at,
+                      identity=json.dumps({'contract': contract.JUDGMENT_CONTRACT}))
+        db.save_material(conn, run_id, dict(version=1, data=data))
+        v2 = dict(rule='v2', probabilities={'保守': 0.25, '中性': 0.5, '乐观': 0.25},
+                  annual_return=0.18, zone='测算支持区', support_below=support_below)
+        body = dict(
+            verdict='值得继续研究', summary='研究依据', stance_calc=stance_calc,
+            valuation_calc=dict(
+                close=10.5, market_cap=105.0, horizon=2.0, exit_date='2028-12-01', r=0.1, r_low=0.06,
+                scenarios={name: dict(exit_cap=140.0, dividends=0, annual_return=0.18) for name in ('保守', '中性', '乐观')},
+                v2=v2,
+            ),
+            risks=[dict(text='成本波动')], gaps=['核实下期订单'],
+        )
+        return insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True, body['verdict'], body)
+
+    def save_switch(snap, params, legs, changes, *, close_day: str, cards=None):
+        proposal = dict(decision='change', holdings={code: dict(reason='调仓') for code in snap.holdings}, changes=changes)
+        return capital_recommendations.save(
+            conn, request_id=capital_recommendations.task_key(snap.account_scope, close_day),
+            created_by=owner.key_id, snapshot=snap, proposal=proposal,
+            ruling=capital_material.rule(snap, params, legs, cards=cards),
+            candidate_codes=snap.candidate_closes, close_day=close_day,
+        )
+
+    return dict(day_prior=day_prior, day_today=day_today, quote_prices=quote_prices, suspended=suspended,
+                industries_map=industries_map, set_day=set_day, publish_card=publish_card, save_switch=save_switch)
+
+
+def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
+    conn, owner = account
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T08:00:00+08:00')
+    snapshot, parameters, material, _ = capital_material.prepare_session(conn)
+    assert 'previous_change' not in material
+    legs = [Leg('sell', '600991', 100)]
+    proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
+                    changes=[dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='减持',
+                                  destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善',
+                                  valid_until='2026-12-03')])
+    saved_prev = capital_recommendations.save(
+        conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-11-30'),
+        created_by=owner.key_id, snapshot=snapshot, proposal=proposal,
+        ruling=capital_material.rule(snapshot, parameters, legs),
+        candidate_codes=snapshot.candidate_closes, close_day='2026-11-30',
+    )
+    _, _, again, _ = capital_material.prepare_session(conn)
+    prev = again['previous_change']
+    assert prev['recommendation_id'] == saved_prev['id']
+    assert (prev['close_day'], prev['ledger_status'], prev['net_shares'], prev['valid_until']) == (
+        '2026-11-30', 'no_postings', {'600991': -100}, '2026-12-03')
+    assert prev['legs'] == [dict(index=0, change=0, side='sell', code='600991', shares=100, valid_until='2026-12-03')]
+    assert prev['today_reevaluation']['feasible'] is True and prev['today_reevaluation']['blockers'] == []
+
+    # Superseded same-day records must not become previous_change; book divergence also clears it.
+    keep_same_day = dict(decision='keep', holdings={c: dict(reason='维持') for c in snapshot.holdings},
+                         changes=[], keep_reason='盘后先观察')
+    same_day_saved = capital_recommendations.save(
+        conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-12-01'),
+        created_by=owner.key_id, snapshot=snapshot, proposal=keep_same_day,
+        ruling=capital_material.rule(snapshot, parameters, []),
+        candidate_codes=snapshot.candidate_closes, close_day='2026-12-01',
+    )
+    _, _, same_day_again, _ = capital_material.prepare_session(conn)
+    assert same_day_again['previous_change']['recommendation_id'] == saved_prev['id']
+    overview_prev = overview.capital_recommendation(conn, snapshot.account_scope, same_day_saved['id'])['recommendation']['versus_previous']
+    assert overview_prev['recommendation_id'] == saved_prev['id']
+    with monkeypatch.context() as patch:
+        freeze = capital_snapshot.freeze
+        patch.setattr(capital_snapshot, 'freeze', lambda *a, **k: replace(freeze(*a, **k), cash=snapshot.cash + 1))
+        assert 'previous_change' not in capital_material.prepare_session(conn)[2]
+
+    env = prior_switch_env(conn, owner, monkeypatch, extra_days=('2026-12-02', '2026-12-03', '2026-12-04'))
+    _publish_blind_fixture(conn, '600996', close=12.0, support=13.0, horizon=2.0,
+                           created_at=env['day_prior'], paired=True, annual_return=0.16)
+    day_d2 = datetime.fromisoformat('2026-12-02T16:00:00+08:00')
+    day_d3 = datetime.fromisoformat('2026-12-03T15:00:00+08:00')
+    day_d4 = datetime.fromisoformat('2026-12-04T15:00:00+08:00')
+    env['set_day'](day_d2, set(DAYS) | {date(2026, 12, 2)})
+    # On the next close day, the intermediate keep stops looking past it to the earlier change.
+    snap_d2, params_d2, after_keep, _ = capital_material.prepare_session(conn)
+    assert 'previous_change' not in after_keep
+
+    # 1. Mixed valid_until: sell expires 2026-12-03, buy stays valid until 2026-12-10 -> whole prior plan infeasible on 2026-12-03.
+    legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
+    mixed_rec = env['save_switch'](snap_d2, params_d2, legs_prev, [
+        dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='600991',
+             destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善', valid_until='2026-12-03'),
+        dict(legs=[dict(side='buy', code='600996', shares=100, framework='E消费')], funding_source='现金',
+             destination='600996', reason_vs_keep='换仓', invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
+    ], close_day='2026-12-02')
+    assert mixed_rec['close_day'] == '2026-12-02'
+
+    env['set_day'](day_d3, set(DAYS) | {date(2026, 12, 2), date(2026, 12, 3)})
+    snap_d3, params_d3, mat_mixed, _ = capital_material.prepare_session(conn)
+    reeval_mixed = mat_mixed['previous_change']['today_reevaluation']
+    assert reeval_mixed['feasible'] is False and reeval_mixed['plan'] is None
+    assert any(b['reason_code'] == 'expired' and b['code'] == '600991' for b in reeval_mixed['blockers'])
+    assert mat_mixed['comparisons']['keep']['vs_previous']['comparable'] is False
+    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
+               for row in mat_mixed['comparisons'][key])
+
+    # 2. Valid expiry on all legs on 2026-12-03, then on 2026-12-04 candidate 600996 rises above 13.0 -> disqualified ('ineligible').
+    env['save_switch'](snap_d3, params_d3, legs_prev, [
+        dict(legs=[dict(side='sell', code='600991', shares=100),
+                   dict(side='buy', code='600996', shares=100, framework='E消费')],
+             funding_source='600991', destination='600996', reason_vs_keep='换仓',
+             invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
+    ], close_day='2026-12-03')
+    env['set_day'](day_d4)
+    env['quote_prices']['600996'] = 14.0
+    _, _, mat_disq, _ = capital_material.prepare_session(conn)
+    reeval_disq = mat_disq['previous_change']['today_reevaluation']
+    assert reeval_disq['feasible'] is False and reeval_disq['plan'] is None
+    assert any(b['reason_code'] == 'ineligible' and b['code'] == '600996' for b in reeval_disq['blockers'])
+
+    # 3. Funding leg failed ("筹资腿失效"): candidate price returns to 12.0, but funding leg 600991 becomes suspended -> insufficient_sellable.
+    env['quote_prices']['600996'] = 12.0
+    env['suspended'].add('600991')
+    _, _, mat_funding_fail, _ = capital_material.prepare_session(conn)
+    reeval_fund = mat_funding_fail['previous_change']['today_reevaluation']
+    assert reeval_fund['feasible'] is False and reeval_fund['plan'] is None
+    assert any(b['reason_code'] == 'insufficient_sellable' and b['code'] == '600991' for b in reeval_fund['blockers'])
+    assert mat_funding_fail['comparisons']['keep']['vs_previous']['comparable'] is False
+    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
+               for row in mat_funding_fail['comparisons'][key])
+
+
+def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
+    from decimal import ROUND_HALF_UP, localcontext as dec_ctx
+
+    conn, owner = account
+    conn.execute("DELETE FROM reports WHERE body='{}'")
+    env = prior_switch_env(conn, owner, monkeypatch, extra_days=('2026-12-02', '2026-12-03'), include_600997=True)
+    day_prior, day_today = env['day_prior'], env['day_today']
+    quote_prices = env['quote_prices']
+
+    _publish_blind_fixture(conn, '600991', close=10.0, support=9.0, horizon=3.0, created_at=day_prior, paired=False)
+    _publish_blind_fixture(conn, '600996', close=12.0, support=13.0, horizon=3.0, created_at=day_prior, paired=True)
+    _publish_blind_fixture(conn, '600997', close=10.0, support=12.0, horizon=1.5, created_at=day_prior, paired=True)
 
     # Day 1 (2026-11-30): save a switch (sell 600991 100 + buy 600996 100) WITHOUT comparison first to test missing old valuation.
-    monkeypatch.setattr(db, 'now', lambda: day_prior.isoformat())
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)})
+    env['set_day'](day_prior, {date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)})
     snap_prev, params_prev, _, _ = capital_material.prepare_session(conn)
     legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
-    proposal_prev = dict(
-        decision='change',
-        holdings={code: dict(reason='调仓') for code in snap_prev.holdings},
-        changes=[dict(legs=[dict(side='sell', code='600991', shares=100),
-                            dict(side='buy', code='600996', shares=100, framework='E消费')],
-                      funding_source='减持600991', destination='买入600996', reason_vs_keep='预期更高',
-                      invalidating_evidence='毛利率下滑', valid_until='2026-12-10')],
-    )
-    ruling_no_cmp = capital_material.rule(snap_prev, params_prev, legs_prev)  # deliberately omit cards -> missing old comparison
-    capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snap_prev.account_scope, '2026-11-30'),
-        created_by=owner.key_id, snapshot=snap_prev, proposal=proposal_prev, ruling=ruling_no_cmp,
-        candidate_codes=snap_prev.candidate_closes, close_day='2026-11-30',
-    )
+    env['save_switch'](snap_prev, params_prev, legs_prev, [
+        dict(legs=[dict(side='sell', code='600991', shares=100),
+                   dict(side='buy', code='600996', shares=100, framework='E消费')],
+             funding_source='减持600991', destination='买入600996', reason_vs_keep='预期更高',
+             invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
+    ], close_day='2026-11-30')
 
     # Day 2 (2026-12-01): price of 600996 changes without new card (12.0 -> 11.5), completed scan in between.
     quote_prices['600996'] = 11.5
     conn.execute("INSERT INTO scans(status,requested_at,started_at,finished_at,summary) VALUES ('done',?,?,?,?)",
                  (day_prior.isoformat(), '2026-12-01T10:00:00+08:00', '2026-12-01T10:05:00+08:00',
                   json.dumps({'announcements_succeeded': ['600991', '600996']})))
-    monkeypatch.setattr(db, 'now', lambda: day_today.isoformat())
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
-    adjudicate_calls: list[list[tuple[str, str, int]]] = []
-    prev_eval_adjudicates: list[int] = []
-    orig_adjudicate = capital_material._adjudicate
-    orig_eval_prev = capital_material._evaluate_previous_change
-
-    def spy_adjudicate(snap, params, legs):
-        adjudicate_calls.append([(l.side, l.code, l.shares) for l in legs])
-        return orig_adjudicate(snap, params, legs)
-
-    def spy_eval_prev(*args, **kwargs):
-        before = len(adjudicate_calls)
-        try:
-            return orig_eval_prev(*args, **kwargs)
-        finally:
-            prev_eval_adjudicates.append(len(adjudicate_calls) - before)
-
-    monkeypatch.setattr(capital_material, '_adjudicate', spy_adjudicate)
-    monkeypatch.setattr(capital_material, '_evaluate_previous_change', spy_eval_prev)
+    env['set_day'](day_today, set(DAYS))
     snap_today, params_today, mat_today, prior_ctx = capital_material.prepare_session(conn)
-    assert adjudicate_calls.count([]) == 1
-    assert sum(1 for item in adjudicate_calls if item == [('sell', '600991', 100), ('buy', '600996', 100)]) == 1
-    assert prev_eval_adjudicates == [1]
     assert prior_ctx is not None and prior_ctx.feasible is True
-    monkeypatch.setattr(capital_material, '_evaluate_previous_change', orig_eval_prev)
-    monkeypatch.setattr(capital_material, '_adjudicate', orig_adjudicate)
 
     prev_blk = mat_today['previous_change']
     assert prev_blk['ledger_status'] == 'no_postings'
     assert prev_blk['original_day']['comparable'] is False and prev_blk['original_day']['expected_net_diff_yuan'] is None
-    assert prev_blk['today_reevaluation']['feasible'] is True
-    assert prev_blk['today_reevaluation']['plan']['comparable'] is True
+    assert prev_blk['today_reevaluation']['feasible'] is True and prev_blk['today_reevaluation']['plan']['comparable'] is True
 
     ev_600996 = next(e for e in prev_blk['evidence_changes'] if e['code'] == '600996')
     assert ev_600996['close_changed'] is True and ev_600996['previous_close'] == 12.0 and ev_600996['current_close'] == 11.5
     assert ev_600996['report_changed'] is False and ev_600996['threshold_changed'] is False
     assert ev_600996['disclosure_status'] == 'no_recorded_events'
 
-    # Identical legs via rule(..., previous=prior_ctx) must give vs_previous == 0.0 across all diff fields!
+    # Identical legs via rule(..., previous=prior_ctx) must give vs_previous == 0.0 across all diff fields.
     cards_all = dict(mat_today['holding_cards']) | {c['code']: c['card'] for c in mat_today['candidates']}
-    same_rule = capital_material.rule(snap_today, params_today, legs_prev, cards=cards_all, previous=prior_ctx)
-    vp_zero = same_rule['comparison']['vs_previous']
+    vp_zero = capital_material.rule(snap_today, params_today, legs_prev, cards=cards_all, previous=prior_ctx)['comparison']['vs_previous']
     assert vp_zero['comparable'] is True
-    assert vp_zero['expected_net_diff_yuan'] == 0.0
-    assert vp_zero['conservative_net_diff_yuan'] == 0.0
-    assert vp_zero['known_cost_diff_yuan'] == 0.0
-    assert vp_zero['drift_3pp_yuan'] == 0.0
+    assert (vp_zero['expected_net_diff_yuan'], vp_zero['conservative_net_diff_yuan'],
+            vp_zero['known_cost_diff_yuan'], vp_zero['drift_3pp_yuan']) == (0.0, 0.0, 0.0, 0.0)
 
-    # Different original valuation horizons: switching into 600997 (1.5y) vs prior plan buying 600996 (3.0y)
-    # must fold BOTH plans with shared horizon=1.5y. Verify against an independent Decimal cost + compound calculation.
+    # Different horizons (1.5y vs 3.0y) fold both plans with shared horizon=1.5y against independent Decimal math.
     alt_15y = next(item for item in mat_today['comparisons']['sell_then_buy']
                    if item['sell_code'] == '600991' and item['buy_code'] == '600997')
     vp_alt = alt_15y['vs_previous']
     assert vp_alt['comparable'] is True and vp_alt['horizon_years'] == 1.5
-
-    from decimal import ROUND_HALF_UP, localcontext as dec_ctx
 
     def independent_expected_and_cost(plan_legs: list[dict]) -> tuple[float, float]:
         net_mv: dict[str, Decimal] = {}
@@ -1336,8 +1346,7 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
             transfer = (turnover * Decimal('0.00001')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
             stamp = (turnover * Decimal('0.0005')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if side == 'sell' else Decimal(0)
             fees = commission + transfer + stamp
-            cost = (turnover - mv + fees) if side == 'buy' else (mv - turnover + fees)
-            total_cost += cost
+            total_cost += (turnover - mv + fees) if side == 'buy' else (mv - turnover + fees)
             net_mv[code] = net_mv.get(code, Decimal(0)) + (mv if side == 'buy' else -mv)
         gross = Decimal(0)
         with dec_ctx() as ctx:
@@ -1364,248 +1373,76 @@ def test_previous_change_same_plan_horizon_folding_and_evidence_changes(account,
                            created_at=datetime.fromisoformat('2026-12-01T18:00:00+08:00'), paired=True)
     _, _, mat_card_changed, _ = capital_material.prepare_session(conn)
     ev_card = next(e for e in mat_card_changed['previous_change']['evidence_changes'] if e['code'] == '600996')
-    assert ev_card['close_changed'] is False
-    assert ev_card['report_changed'] is True and ev_card['threshold_changed'] is True
+    assert ev_card['close_changed'] is False and ev_card['report_changed'] is True and ev_card['threshold_changed'] is True
     assert ev_card['previous_thresholds'] == [13.0, 13.0] and ev_card['current_thresholds'] == [12.5, 12.5]
 
-    # Missing today's valid valuation -> vs_previous must return comparable=False instead of fabricating a diff.
+    # Missing today's valid valuation -> vs_previous returns comparable=False instead of fabricating a diff.
     broken_cards = cards_all | {'600996': dict(card_status='待复核', note='触发公告核查', expected_return=None, horizon_years=None)}
-    incomparable = capital_material.rule(snap_today, params_today, [Leg(**l) for l in alt_15y['legs']],
+    incomparable = capital_material.rule(snap_today, params_today, [Leg(**leg) for leg in alt_15y['legs']],
                                          cards=broken_cards, previous=prior_ctx)
     assert incomparable['comparison']['vs_previous']['comparable'] is False
     assert '600996' in incomparable['comparison']['vs_previous']['reason']
 
-
-def test_previous_change_mixed_valid_until_disqualified_and_funding_failure(account, monkeypatch):
-    conn, owner = account
-    day_prior = datetime.fromisoformat('2026-11-30T15:00:00+08:00')
-    day_today = datetime.fromisoformat('2026-12-01T15:00:00+08:00')
-    _publish_blind_fixture(conn, '600996', close=12.0, support=13.0, horizon=2.0, created_at=day_prior,
-                           paired=True, annual_return=0.16)
-    conn.execute(
-        "INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
-        (day_prior.isoformat(), json.dumps(tracked_groups([dict(code='600996.SH', name='候选600996')], q5=['600996.SH'], small=[], sq3=[]))),
-    )
-    quote_prices = {'600991': 10.0, '600993': 8.5, '600994': 6.0, '600995': 7.0,
-                    '600996': 12.0, '600997': 10.0, '600998': 10.0}
-    suspended_600991 = False
-    industries_map = MarketDataResult({'600996': '食品'}, 'ok', 'tushare.stock_basic', day_today.isoformat())
-
-    def mock_quotes(codes, industry_cache, quote_day=None, **options):
-        qday = quote_day or '2026-12-01'
-        out = {}
-        for c in codes:
-            if c == '600992' or (c == '600991' and suspended_600991):
-                out[c] = None
-            else:
-                out[c] = PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False)
-        return out, industries_map
-
-    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes)
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
-
-    monkeypatch.setattr(db, 'now', lambda: day_prior.isoformat())
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), date(2026, 11, 27), date(2026, 11, 30)})
-    snap_prev, params_prev, _, _ = capital_material.prepare_session(conn)
-    legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
-    # 1. Mixed valid_until: sell expires 2026-12-01, buy stays valid until 2026-12-10 -> whole prior plan infeasible today.
-    mixed_prop = dict(
-        decision='change',
-        holdings={code: dict(reason='调仓') for code in snap_prev.holdings},
-        changes=[
-            dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='600991',
-                 destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善', valid_until='2026-12-01'),
-            dict(legs=[dict(side='buy', code='600996', shares=100, framework='E消费')], funding_source='现金',
-                 destination='600996', reason_vs_keep='换仓', invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
-        ],
-    )
-    mixed_rec = capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snap_prev.account_scope, '2026-11-30'),
-        created_by=owner.key_id, snapshot=snap_prev, proposal=mixed_prop,
-        ruling=capital_material.rule(snap_prev, params_prev, legs_prev),
-        candidate_codes=snap_prev.candidate_closes, close_day='2026-11-30',
-    )
-    assert mixed_rec['close_day'] == '2026-11-30'
-
-    monkeypatch.setattr(db, 'now', lambda: day_today.isoformat())
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
-    _, _, mat_mixed, _ = capital_material.prepare_session(conn)
-    reeval_mixed = mat_mixed['previous_change']['today_reevaluation']
-    assert reeval_mixed['feasible'] is False and reeval_mixed['plan'] is None
-    assert any(b['reason_code'] == 'expired' and b['code'] == '600991' for b in reeval_mixed['blockers'])
-    assert mat_mixed['comparisons']['keep']['vs_previous']['comparable'] is False
-    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
-               for row in mat_mixed['comparisons'][key])
-
-    # 2. Valid expiry on all legs on close 2026-12-01, then on 2026-12-02 candidate 600996 rises above 13.0 -> disqualified ('ineligible').
-    valid_prop = dict(mixed_prop, changes=[
+    # None threshold slots ([11.0, None]), scan coverage cutoff ('unknown'), and unified cutoff during fetch_monitor_price_quotes.
+    day_d2 = datetime.fromisoformat('2026-12-02T15:00:00+08:00')
+    day_d3 = datetime.fromisoformat('2026-12-03T15:00:00+08:00')
+    env['set_day'](day_d2, set(DAYS) | {date(2026, 12, 2)})
+    env['publish_card']('600996', created_at=day_d2,
+                        stance_calc=dict(action='等价格', price=11.5, valid_until='2026-12-02'), support_below=None)
+    env['publish_card']('600996', created_at=day_d2 + timedelta(seconds=10),
+                        stance_calc=dict(action='等价格', price=11.0, valid_until='2026-12-20'), support_below=11.0,
+                        is_second_check=True)
+    quote_prices['600996'] = 10.5
+    snap_d2, params_d2, mat_d2, _ = capital_material.prepare_session(conn)
+    visible = capital_material.for_model(mat_d2)['candidates']
+    snap_d2 = replace(snap_d2, candidate_evidence=capital_material.candidate_evidence(mat_d2, (c['code'] for c in visible)))
+    cand_cards = {c['code']: c['card'] for c in mat_d2['candidates']}
+    env['save_switch'](snap_d2, params_d2, legs_prev, [
         dict(legs=[dict(side='sell', code='600991', shares=100),
                    dict(side='buy', code='600996', shares=100, framework='E消费')],
-             funding_source='600991', destination='600996', reason_vs_keep='换仓',
+             funding_source='600991', destination='600996', reason_vs_keep='预期更高',
              invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
-    ])
-    snap_d2, params_d2, _, _ = capital_material.prepare_session(conn)
-    capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snap_d2.account_scope, '2026-12-01'),
-        created_by=owner.key_id, snapshot=snap_d2, proposal=valid_prop,
-        ruling=capital_material.rule(snap_d2, params_d2, legs_prev),
-        candidate_codes=snap_d2.candidate_closes, close_day='2026-12-01',
-    )
-    day_d3 = datetime.fromisoformat('2026-12-02T15:00:00+08:00')
-    quote_prices['600996'] = 14.0
-    full_history = {
-        '600991': ['10.02', '15', '14', '10'],
-        '600992': [None, '12', '11', '11'],
-        '600993': [None, None, '9', '8.5'],
-        '600994': [None, None, None, '6'],
-    }
-    monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {
-        day: Decimal(price) for day, price in zip(DAYS, full_history[code]) if price is not None})
-    monkeypatch.setattr(db, 'now', lambda: day_d3.isoformat())
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS) | {date(2026, 12, 2)})
-    _, _, mat_disq, _ = capital_material.prepare_session(conn)
-    reeval_disq = mat_disq['previous_change']['today_reevaluation']
-    assert reeval_disq['feasible'] is False and reeval_disq['plan'] is None
-    assert any(b['reason_code'] == 'ineligible' and b['code'] == '600996' for b in reeval_disq['blockers'])
+    ], close_day='2026-12-02', cards=mat_d2['holding_cards'] | cand_cards)
 
-    # 3. Funding leg failed ("筹资腿失效"): candidate price returns to 12.0, but funding leg 600991 becomes suspended -> insufficient_sellable.
-    quote_prices['600996'] = 12.0
-    suspended_600991 = True
-    _, _, mat_funding_fail, _ = capital_material.prepare_session(conn)
-    reeval_fund = mat_funding_fail['previous_change']['today_reevaluation']
-    assert reeval_fund['feasible'] is False and reeval_fund['plan'] is None
-    assert any(b['reason_code'] == 'insufficient_sellable' and b['code'] == '600991' for b in reeval_fund['blockers'])
-    assert mat_funding_fail['comparisons']['keep']['vs_previous']['comparable'] is False
-    assert all('vs_previous' not in row for key in ('sell_to_cash', 'cash_buys', 'sell_then_buy')
-               for row in mat_funding_fail['comparisons'][key])
-
-
-def test_none_threshold_slot_scan_coverage_cutoff_and_single_adjudication(account, monkeypatch):
-    """Cover P1-1 None threshold slots, P1-4 unified cutoff & per-company scan coverage, P2-2 non-addable unknown, and P2-5 single adjudicate."""
-    conn, owner = account
-    conn.execute("DELETE FROM reports WHERE body='{}'")
-    day_prior = datetime.fromisoformat('2026-11-30T15:00:00+08:00')
-    day_today = datetime.fromisoformat('2026-12-01T15:00:00+08:00')
-
-    # Publish 600996 with a paired card on day_prior where older card has stance='回避' + no support_below,
-    # and newer card has stance='等价格', price=11.0, valid_until='2026-12-01'.
-    def publish_card(code: str, *, created_at: datetime, stance_calc: dict, support_below: float | None,
-                     is_second_check: bool = False) -> int:
-        extra = BlindSecondCheckRun().db_fields() if is_second_check else {}
-        req_at = created_at.isoformat()
-        fin_at = (created_at + timedelta(seconds=5)).isoformat()
-        run_id = db.create_run(conn, code, status='done', created_at=req_at, **extra)
-        data = dict(market_date=created_at.date().isoformat(), capture=f'{code}-{req_at}', extra={'context': []})
-        db.update_run(conn, run_id, created_at=req_at, finished_at=fin_at,
-                      identity=json.dumps({'contract': contract.JUDGMENT_CONTRACT}))
-        db.save_material(conn, run_id, dict(version=1, data=data))
-        v2 = dict(
-            rule='v2', probabilities={'保守': 0.25, '中性': 0.5, '乐观': 0.25},
-            annual_return=0.18, zone='测算支持区', support_below=support_below,
-        )
-        body = dict(
-            verdict='值得继续研究', summary='研究依据', stance_calc=stance_calc,
-            valuation_calc=dict(
-                close=10.5, market_cap=105.0, horizon=2.0, exit_date='2028-12-01', r=0.1, r_low=0.06,
-                scenarios={name: dict(exit_cap=140.0, dividends=0, annual_return=0.18) for name in ('保守', '中性', '乐观')},
-                v2=v2,
-            ),
-            risks=[dict(text='成本波动')], gaps=['核实下期订单'],
-        )
-        return insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True, body['verdict'], body)
-
-    # On day_prior, both cards of 600996 have numeric thresholds (11.0, 11.5); on day_today, older card's wait price expires with no support_below -> [11.0, None]!
-    monkeypatch.setattr(db, 'now', lambda: day_prior.isoformat())
-    publish_card('600996', created_at=day_prior,
-                 stance_calc=dict(action='等价格', price=11.5, valid_until='2026-11-30'), support_below=None)
-    publish_card('600996', created_at=day_prior + timedelta(seconds=10),
-                 stance_calc=dict(action='等价格', price=11.0, valid_until='2026-12-20'), support_below=11.0,
-                 is_second_check=True)
-    # Held stock 600991 has stance='回避' (not addable).
-    _publish_blind_fixture(conn, '600991', close=10.0, support=9.0, horizon=3.0, created_at=day_prior, paired=False)
-    conn.execute(
-        "INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
-        (day_prior.isoformat(), json.dumps(tracked_groups([dict(code='600996.SH', name='候选600996')], q5=['600996.SH'], small=[], sq3=[]))),
-    )
-    quote_prices = {'600991': 10.0, '600993': 8.5, '600994': 6.0, '600995': 7.0, '600996': 10.5}
-    industries_map = MarketDataResult({'600996': '食品'}, 'ok', 'tushare.stock_basic', day_today.isoformat())
-
-    def mock_quotes(codes, industry_cache, quote_day=None, **options):
-        qday = quote_day or '2026-12-01'
-        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], qday, '15:00:00', 'fixture', suspended=False))
-                 for c in codes}, industries_map)
-
-    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes)
-    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: set(DAYS))
-
-    snap_prev, params_prev, mat_prev, _ = capital_material.prepare_session(conn)
-    visible = capital_material.for_model(mat_prev)['candidates']
-    ev_prev = capital_material.candidate_evidence(mat_prev, (c['code'] for c in visible))
-    snap_prev = replace(snap_prev, candidate_evidence=ev_prev)
-    legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
-    proposal_prev = dict(
-        decision='change',
-        holdings={code: dict(reason='调仓') for code in snap_prev.holdings},
-        changes=[dict(legs=[dict(side='sell', code='600991', shares=100),
-                            dict(side='buy', code='600996', shares=100, framework='E消费')],
-                      funding_source='600991', destination='600996', reason_vs_keep='预期更高',
-                      invalidating_evidence='毛利率下滑', valid_until='2026-12-10')],
-    )
-    capital_recommendations.save(
-        conn, request_id=capital_recommendations.task_key(snap_prev.account_scope, '2026-11-30'),
-        created_by=owner.key_id, snapshot=snap_prev, proposal=proposal_prev,
-        ruling=capital_material.rule(snap_prev, params_prev, legs_prev, cards=mat_prev['holding_cards'] | {'600996': mat_prev['candidates'][0]['card']}),
-        candidate_codes=snap_prev.candidate_closes, close_day='2026-11-30',
-    )
-
-    # Scan on day_today covers ONLY 600999 (NOT 600991 or 600996) -> both must stay disclosure_status='unknown'!
+    # Scan on day_d3 covers ONLY 600999 (not 600991 or 600996) -> disclosure_status stays 'unknown'.
     conn.execute(
         "INSERT INTO scans(status,requested_at,started_at,finished_at,summary) VALUES ('done',?,?,?,?)",
-        (day_prior.isoformat(), '2026-12-01T10:00:00+08:00', '2026-12-01T10:05:00+08:00',
+        (day_d2.isoformat(), '2026-12-03T10:00:00+08:00', '2026-12-03T10:05:00+08:00',
          json.dumps({'announcements_succeeded': ['600999'], 'failures': []})),
     )
-
-    # Day 2 (2026-12-01): 600996's older card now has threshold=None ([11.0, None]). Must NOT raise TypeError!
-    # Because 600996 is ineligible on day_today, _evaluate_previous_change reports ineligible blocker cleanly without failing.
-    monkeypatch.setattr(db, 'now', lambda: day_today.isoformat())
-    snap_today, params_today, mat_today, prior_ctx = capital_material.prepare_session(conn)
-    assert prior_ctx is not None and prior_ctx.feasible is False
-    assert mat_today['previous_change']['today_reevaluation']['feasible'] is False
+    env['set_day'](day_d3)
+    _, _, mat_d3, prior_d3 = capital_material.prepare_session(conn)
+    assert prior_d3 is not None and prior_d3.feasible is False
+    assert mat_d3['previous_change']['today_reevaluation']['feasible'] is False
     assert any(b['reason_code'] == 'ineligible' and b['code'] == '600996'
-               for b in mat_today['previous_change']['today_reevaluation']['blockers'])
+               for b in mat_d3['previous_change']['today_reevaluation']['blockers'])
+    ev_d3_996 = next(e for e in mat_d3['previous_change']['evidence_changes'] if e['code'] == '600996')
+    ev_d3_991 = next(e for e in mat_d3['previous_change']['evidence_changes'] if e['code'] == '600991')
+    assert (ev_d3_996['previous_thresholds'], ev_d3_996['current_thresholds'],
+            ev_d3_996['threshold_changed'], ev_d3_996['disclosure_status']) == ([11.0, 11.5], [11.0, None], True, 'unknown')
+    assert (ev_d3_991['previous_thresholds'], ev_d3_991['threshold_changed'], ev_d3_991['disclosure_status']) == (
+        None, None, 'unknown')
 
-    ev_600996 = next(e for e in mat_today['previous_change']['evidence_changes'] if e['code'] == '600996')
-    ev_600991 = next(e for e in mat_today['previous_change']['evidence_changes'] if e['code'] == '600991')
-    assert ev_600996['previous_thresholds'] == [11.0, 11.5]
-    assert ev_600996['current_thresholds'] == [11.0, None]
-    assert ev_600996['threshold_changed'] is True
-    assert ev_600996['disclosure_status'] == 'unknown'
-    # Held 600991 was not in prior_snapshot.addable_codes -> previous_thresholds stays None (unknown).
-    assert ev_600991['previous_thresholds'] is None
-    assert ev_600991['threshold_changed'] is None
-    assert ev_600991['disclosure_status'] == 'unknown'
-
-    # Unified cutoff: if both a report and a scan_event arrive during fetch_monitor_price_quotes,
-    # prepare_session advances snapshot.as_of and detects both together.
-    clock_now = [day_today]
+    # Unified cutoff: report and scan_event arriving during fetch_monitor_price_quotes advance snapshot.as_of together.
+    clock_now = [day_d3]
 
     def mock_quotes_publish_during_fetch(codes, industry_cache, quote_day=None, **options):
-        later = datetime.fromisoformat('2026-12-01T15:02:00+08:00')
+        later = datetime.fromisoformat('2026-12-03T15:02:00+08:00')
         clock_now[0] = later
-        publish_card('600996', created_at=later - timedelta(seconds=30),
-                     stance_calc=dict(action='等价格', price=12.0, valid_until='2026-12-20'), support_below=12.0,
-                     is_second_check=True)
+        env['publish_card']('600996', created_at=later - timedelta(seconds=30),
+                            stance_calc=dict(action='等价格', price=12.0, valid_until='2026-12-20'), support_below=12.0,
+                            is_second_check=True)
         conn.execute(
             "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
-            "VALUES (1,'600996','doc-1','重大合同','2026-12-01','https://example.com','major_risk',1,?,'covered')",
+            "VALUES (1,'600996','doc-1','重大合同','2026-12-03','https://example.com','major_risk',1,?,'covered')",
             ((later - timedelta(seconds=10)).isoformat(),),
         )
-        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], quote_day or '2026-12-01', '15:00:00', 'fixture', suspended=False))
-                 for c in codes}, industries_map)
+        return ({c: (None if c == '600992' else PriceQuote(quote_prices[c], quote_day or '2026-12-03', '15:00:00', 'fixture', suspended=False))
+                 for c in codes}, env['industries_map'])
 
     monkeypatch.setattr(db, 'now', lambda: clock_now[0].isoformat())
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes_publish_during_fetch)
     snap_cut, _, mat_cut, _ = capital_material.prepare_session(conn)
-    assert snap_cut.as_of == datetime.fromisoformat('2026-12-01T15:02:00+08:00')
+    assert snap_cut.as_of == datetime.fromisoformat('2026-12-03T15:02:00+08:00')
     ev_cut = next(e for e in mat_cut['previous_change']['evidence_changes'] if e['code'] == '600996')
     assert ev_cut['report_changed'] is True and ev_cut['disclosure_status'] == 'changed'

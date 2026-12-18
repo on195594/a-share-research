@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from a_share_research.workspace import evidence_files
-from a_share_research import api_keys, db, overview, reading, research, service
+from a_share_research import api_keys, db, overview, reading, research, research_queries, service
 from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
 from a_share_research.tools import Context
@@ -44,7 +44,7 @@ def _aware_copy(conn, report_id: int, created_at: str, snapshot=SNAPSHOT) -> int
 
 
 def _latest_blind(conn, code):
-    return conn.execute(service.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()[0]
+    return conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()[0]
 
 
 # ---------- permission gates ----------
@@ -314,7 +314,7 @@ def test_blind_inputs_and_readers_never_use_a_holdings_report(conn):
     aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
 
     assert _latest_blind(conn, '603606') == blind
-    assert service.company_card(conn, '603606')['report_id'] == blind
+    assert research_queries.company_card(conn, '603606')['report_id'] == blind
     assert research._prior_report(conn, '603606', 10 ** 6)['report_id'] == blind
     assert research._prior_report(conn, '603606', 10 ** 6, holdings=True)['report_id'] == aware
     assert reading.latest_reports(conn, codes=['603606'])[0]['id'] == blind

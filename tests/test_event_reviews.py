@@ -10,7 +10,7 @@ from pathlib import Path
 from pydantic import ValidationError
 import pytest
 
-from a_share_research import db, memo, research, research_mcp, workspace, research_queries, scans, service, sources
+from a_share_research import db, memo, report, research, research_mcp, workspace, research_queries, scans, service, sources
 from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
 from support import memos
@@ -32,18 +32,18 @@ def test_earnings_call_notice_is_not_a_periodic_report():
 @pytest.mark.parametrize('event_id', sorted(REVIEWS))
 def test_production_reports_settle_events_by_reading_and_citing(event_id):
     case = REVIEWS[event_id]
-    assert scans.event_evidence(case['body'], case['event'])['state'] == case['expected']
+    assert report.event_evidence(case['body'], case['event'])['state'] == case['expected']
 
 
 def test_forecast_is_superseded_only_by_a_cited_later_periodic_report():
     case = REVIEWS[6]
-    found = scans.event_evidence(case['body'], case['event'])
+    found = report.event_evidence(case['body'], case['event'])
     # Report 165 never read the 2026-10-15 forecast but quoted the 2026-10-17 Q3 report.
     assert found['state'] == 'superseded' and found['sources'] == ['D1']
     assert found['label'].endswith('（不等于风险排除）')
     earlier = deepcopy(case['body'])
     earlier['sources']['D1']['document']['period'] = '2026-06-30'  # Period-mismatch variant.
-    assert scans.event_evidence(earlier, case['event'])['state'] == 'not_read'
+    assert report.event_evidence(earlier, case['event'])['state'] == 'not_read'
 
 
 def test_forecast_is_superseded_only_by_its_own_issuers_periodic_report():
@@ -52,56 +52,56 @@ def test_forecast_is_superseded_only_by_its_own_issuers_periodic_report():
     assert case['body']['sources']['D1']['document']['code'] == '002648.SZ' and event['code'] == '002648'
     bare = deepcopy(case['body'])
     bare['sources']['D1']['document']['code'] = '002648'  # Suffix-free variant of the same issuer.
-    assert scans.event_evidence(bare, event)['state'] == 'superseded'
+    assert report.event_evidence(bare, event)['state'] == 'superseded'
     # Peer variant: report 70's real 长江电力 Q3 report (600900.SH, 2026-09-30, announced after the
     # forecast) sits under D1 with case 6's citations, as a peer read for comparison would.
     peer = deepcopy(case['body'])
     peer['sources']['D1']['document'] = deepcopy(REVIEWS[3]['body']['sources']['D1']['document'])
     assert peer['sources']['D1']['document']['period'] == '2026-09-30'
-    assert scans.event_evidence(peer, event)['state'] == 'not_read'
+    assert report.event_evidence(peer, event)['state'] == 'not_read'
     for variant in (None, '', '002648.XX', 2648):  # Missing or malformed issuer codes.
         unknown = deepcopy(case['body'])
         if variant is None:
             del unknown['sources']['D1']['document']['code']
         else:
             unknown['sources']['D1']['document']['code'] = variant
-        assert scans.event_evidence(unknown, event)['state'] == 'not_read', variant
+        assert report.event_evidence(unknown, event)['state'] == 'not_read', variant
     for code in (None, '', 'abc'):  # The event's own code must also normalize.
-        assert scans.event_evidence(case['body'], {**event, 'code': code})['state'] == 'not_read', code
+        assert report.event_evidence(case['body'], {**event, 'code': code})['state'] == 'not_read', code
     # A directly read and cited announcement needs no issuer match: report 70 settles its own Q3 event.
-    assert scans.event_evidence(REVIEWS[3]['body'], {**REVIEWS[3]['event'], 'code': None})['state'] == 'included'
+    assert report.event_evidence(REVIEWS[3]['body'], {**REVIEWS[3]['event'], 'code': None})['state'] == 'included'
 
 
 def test_open_question_unable_and_uncited_states_stay_open():
     case = REVIEWS[11]
     event, body = case['event'], case['body']
-    assert scans.event_evidence(body, event)['items'] == ['answer[0]']
+    assert report.event_evidence(body, event)['items'] == ['answer[0]']
     questioned = deepcopy(body)
     questioned['open_questions'] = [{'id': 'q1', 'where': 'answer[0]', 'problem': '变体：复核未结'}]
-    assert scans.event_evidence(questioned, event)['state'] == 'open'
+    assert report.event_evidence(questioned, event)['state'] == 'open'
     questioned['open_questions'][0]['where'] = 'answer'
-    assert scans.event_evidence(questioned, event)['state'] == 'open'
+    assert report.event_evidence(questioned, event)['state'] == 'open'
     # A retrospective uncertainty statement has no bearing on this announcement's current disposition.
     cited = deepcopy(body)
     cited['answer'][0]['text'] += '（变体：上期无法判断，本期已核实）'
-    assert scans.event_evidence(cited, event)['state'] == 'included'
+    assert report.event_evidence(cited, event)['state'] == 'included'
     cited['sources']['D7']['disposition'] = 'included'
-    assert scans.event_evidence(cited, event)['state'] == 'included'
+    assert report.event_evidence(cited, event)['state'] == 'included'
     cited['open_questions'] = questioned['open_questions']
-    assert scans.event_evidence(cited, event)['state'] == 'open'
+    assert report.event_evidence(cited, event)['state'] == 'open'
     cited['sources']['D7']['disposition'] = 'unable'
-    assert scans.event_evidence(cited, event)['state'] == 'unable'
+    assert report.event_evidence(cited, event)['state'] == 'unable'
     uncited = deepcopy(body)
     uncited['answer'][0]['cites'] = [c for c in uncited['answer'][0]['cites'] if c.get('source') != 'D7']
-    assert scans.event_evidence(uncited, event)['state'] == 'read_uncited'
+    assert report.event_evidence(uncited, event)['state'] == 'read_uncited'
     # A table cite (`ref`) is not a reading of the announcement.
     uncited['answer'][0]['cites'].append({'ref': 'T.revenue', 'source': 'D7'})
     uncited['sources']['D7']['disposition'] = 'included'
-    assert scans.event_evidence(uncited, event)['state'] == 'read_uncited'
+    assert report.event_evidence(uncited, event)['state'] == 'read_uncited'
     uncited['sources']['D7']['disposition'] = 'immaterial'
     # The reduced capture omitted read pages; restore the page recorded in its original quote.
     uncited['sources']['D7']['pages'] = [c['page'] for c in body['answer'][0]['cites'] if c.get('source') == 'D7']
-    review = scans.event_evidence(uncited, event)
+    review = report.event_evidence(uncited, event)
     assert review['state'] == 'immaterial' and review['state'] in scans.RESOLVED
     assert review['label'] == '已核查与核心判断无关（不等于风险排除）'
 
@@ -111,9 +111,9 @@ def test_explicit_unable_forecast_is_not_superseded():
     event = case['event']
     body = deepcopy(case['body'])
     body['sources']['D99'] = {'document': {'url': event['url']}, 'pages': [], 'disposition': 'unable'}
-    assert scans.event_evidence(body, event)['state'] == 'unable'
+    assert report.event_evidence(body, event)['state'] == 'unable'
     del body['sources']['D99']['disposition']
-    assert scans.event_evidence(body, event)['state'] == 'superseded'
+    assert report.event_evidence(body, event)['state'] == 'superseded'
 
 
 @pytest.mark.parametrize('location', ['stance', 'valuation.rationale[0]', 'valuation.not_priced', 'methods[0]'])
@@ -133,7 +133,7 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
         body['valuation'] = {'rationale': [claim]}
     else:
         body['valuation'] = {'not_priced': claim}
-    assert scans.event_evidence(body, event)['state'] == 'read_uncited'
+    assert report.event_evidence(body, event)['state'] == 'read_uncited'
     body['sources']['D7']['disposition'] = 'included'
     run = service.submit(conn, event['code'], 'relocated-citation')
     insert_captured_report(conn, run, event['code'], '艾力斯', '2026-09-30', True, '需要谨慎', body)
@@ -144,7 +144,7 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
     # One settled quote elsewhere cannot close the announcement while this quote is still disputed.
     body['risks'].append(claim)
     body['open_questions'] = [{'where': location.split('.')[0], 'problem': '变体：该处公告影响待核'}]
-    assert scans.event_evidence(body, event)['state'] == 'open'
+    assert report.event_evidence(body, event)['state'] == 'open'
 
 
 def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_events():
@@ -184,7 +184,7 @@ def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # 
     first = run_scan(conn)
     assert first['summary']['queued_runs'] == []
     assert {e['action'] for e in first['events']} == {'deferred'}
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     assert {e['review']['state'] for e in card['pending_events']} == {'awaiting_research'}
     db.update_run(conn, active, status='failed', error='变体：人工研究失败', finished_at='2026-10-30T19:00:00+08:00')
     second = run_scan(conn, at='2026-10-31T18:00:00+08:00')
@@ -209,12 +209,12 @@ def test_retry_keeps_frozen_events_and_moves_their_run(conn):  # noqa: F811
     run_id, = first['summary']['queued_runs']
     request = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0])
     db.update_run(conn, run_id, status='failed', error='变体：研究失败', finished_at='2026-10-30T19:00:00+08:00')
-    assert {e['review']['state'] for e in scans.open_events(conn, '603606')} == {'research_failed'}
+    assert {e['review']['state'] for e in research_queries.open_events(conn, '603606')} == {'research_failed'}
     retried = service.retry_run(conn, run_id)
     assert service.retry_run(conn, run_id) == retried
     assert json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (retried,)).fetchone()[0]) == request
     assert {e['run_id'] for e in scans.events(conn)} == {retried}
-    assert {e['review']['state'] for e in scans.open_events(conn, '603606')} == {'researching'}
+    assert {e['review']['state'] for e in research_queries.open_events(conn, '603606')} == {'researching'}
     # The retried task, not a fresh scan dispatch, owns the events: no second paid run.
     assert run_scan(conn, at='2026-10-31T18:00:00+08:00')['summary']['queued_runs'] == []
 
@@ -289,13 +289,13 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  
     run_id, = run_scan(conn, source)['summary']['queued_runs']
     insert_captured_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], deepcopy(BODY))
     db.update_run(conn, run_id, status='done', finished_at='2026-10-31T10:00:00+08:00')
-    event, = scans.open_events(conn, '603606')
+    event, = research_queries.open_events(conn, '603606')
     assert event['review']['state'] == 'not_read'
     manual = service.submit(conn, '603606', 'manual-cites')
     insert_captured_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'],
                    citing(BODY, captured_events(source, '603606')))
     db.update_run(conn, manual, status='done', finished_at='2026-11-01T10:00:00+08:00')
-    assert scans.open_events(conn, '603606') == []
+    assert research_queries.open_events(conn, '603606') == []
 
 
 @pytest.mark.parametrize('primary,disposition', [(True, 'included'), (False, 'unable'), (False, 'immaterial')])

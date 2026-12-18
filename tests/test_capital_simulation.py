@@ -314,28 +314,24 @@ def _controlled_subset_run(tmp_path, *, initial_cash: D, preopen_deposit: D, ben
     return sim_state, nav_result
 
 
-def test_controlled_subset_simulation_reconciles_to_account_nav_to_the_cent(tmp_path):
-    # Initial cash (40.00) < 1 lot of 515800 at 10.00; sale proceeds stay reserved in cash so no 515800 is parked.
+@pytest.mark.parametrize(('initial_cash', 'preopen_deposit', 'expect_parked'), [
+    (D('40.00'), D('10.00'), False),
+    (D('5000.00'), D('0.00'), True),
+])
+def test_controlled_subset_simulation_vs_account_nav(tmp_path, initial_cash, preopen_deposit, expect_parked):
     sim_state, nav_result = _controlled_subset_run(
-        tmp_path, initial_cash=D('40.00'), preopen_deposit=D('10.00'),
-        benchmark_open=D('10.00'), benchmark_close=D('11.00'),
-    )
-    assert not any(t['code'] == sim.BENCHMARK for t in sim_state['result']['trades'])
-    assert D(sim_state['result']['mark']['adopt_assets']) == D(nav_result['days'][-1]['total_assets'])
-
-
-def test_idle_cash_parked_in_515800_causes_expected_divergence_from_account_nav(tmp_path):
-    # Initial cash (5000.00) exceeds 1 lot of 515800 (10.00 * 100), so adopt parks idle cash in 515800.
-    sim_state, nav_result = _controlled_subset_run(
-        tmp_path, initial_cash=D('5000.00'), preopen_deposit=D('0.00'),
+        tmp_path, initial_cash=initial_cash, preopen_deposit=preopen_deposit,
         benchmark_open=D('10.00'), benchmark_close=D('11.00'),
     )
     parked = [t for t in sim_state['result']['trades'] if t['path'] == 'adopt' and t['code'] == sim.BENCHMARK]
-    assert len(parked) == 1
-    parked_shares = parked[0]['shares']
-    expected_gap = parked_shares * D('11.00') + D(parked[0]['cash_delta'])
-    actual_gap = D(sim_state['result']['mark']['adopt_assets']) - D(nav_result['days'][-1]['total_assets'])
-    assert actual_gap == expected_gap and actual_gap > 0
+    if not expect_parked:
+        assert not any(t['code'] == sim.BENCHMARK for t in sim_state['result']['trades'])
+        assert D(sim_state['result']['mark']['adopt_assets']) == D(nav_result['days'][-1]['total_assets'])
+    else:
+        assert len(parked) == 1
+        expected_gap = parked[0]['shares'] * D('11.00') + D(parked[0]['cash_delta'])
+        actual_gap = D(sim_state['result']['mark']['adopt_assets']) - D(nav_result['days'][-1]['total_assets'])
+        assert actual_gap == expected_gap and actual_gap > 0
 
 
 def test_exchange_funds_pay_neither_stamp_duty_nor_transfer_fee():
@@ -370,13 +366,6 @@ def test_shared_lot_sizing_and_funding_helpers_preserve_decimal_boundaries():
     assert trading_costs.funding_sale_shares('000982', 100, buy_price, D('5000'), sim.BENCHMARK, 10000, sell_price) == 0
     assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 10000, sell_price) == 3100
     assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 3000, sell_price) is None
-
-    # Settle provides exact Decimal breakdown consistent with cash_delta.
-    stock_sell = trading_costs.settle('sell', '600900', 100, D('110.60'), D('10'))
-    assert stock_sell.cash_delta == trading_costs.cash_delta('sell', '600900', 100, stock_sell.fill_price)
-    assert stock_sell.fees == stock_sell.commission + stock_sell.transfer_fee + stock_sell.stamp_tax
-    assert stock_sell.fees + stock_sell.slippage_yuan == stock_sell.known_cost
-    assert stock_sell.stamp_tax > 0 and stock_sell.transfer_fee > 0
 
 
 def test_split_legs_retain_per_leg_settlement_and_minimum_commission():

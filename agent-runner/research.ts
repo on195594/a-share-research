@@ -28,7 +28,7 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
   }, { open: true });
 }
 
-export type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
+type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
 
 /** The model runtime's classifier entry points; classifier calls route checks and do not spend the model budget. */
 export type Classifier = Pick<CodingAgent.ModelRuntime, "getModelOfType" | "classify">;

@@ -17,28 +17,6 @@ from a_share_research.core.market_data import (
 from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
 
 
-@pytest.mark.parametrize("payload,error", [
-    ([{"trade_date": "20260623", "close": "10.5"}], SCHEMA_CHANGED),
-    (pd.DataFrame({"trade_date": ["20260623"], "close": [10.5]}), MISSING_COLUMNS),
-    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [float("nan")]}), SCHEMA_CHANGED),
-    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [0.0]}), SCHEMA_CHANGED),
-    (pd.DataFrame({"trade_date": ["20260623"], "open": [10.0], "high": [9.0], "low": [8.0], "close": [10.5]}), SCHEMA_CHANGED),
-    (pd.DataFrame({"trade_date": ["2026-06-1a"], "open": [10.0], "high": [11.0], "low": [9.0], "close": [10.5], "vol": [100.0]}), SCHEMA_CHANGED),
-])
-def test_fetch_close_price_rejects_malformed_or_inconsistent_bars(payload, error):
-    result = TushareMarketDataProvider(token="fake-token", client=Client(payload)).fetch_close_price("600036", "2026-06-23")
-    assert result.status == "failed" and result.error_code == error
-
-
-def test_scalar_price_rejects_malformed_date():
-    provider = TushareMarketDataProvider(token="fake-token")
-    result = provider.fetch_close_price("600036", "not-a-date")
-    assert result.status == "failed"
-    assert result.error_code == INVALID_ARGUMENT
-    assert result.value is None
-    assert result.error_message is not None
-
-
 class Client:
     def __init__(self, frame):
         self.frame = frame
@@ -50,11 +28,6 @@ class Client:
 
     daily = index_daily
     trade_cal = index_daily
-
-
-def bars(days=("20260623", "20260622")):
-    return pd.DataFrame({"trade_date": days, "open": 10, "high": 11,
-                         "low": 9, "close": 10.5, "vol": 100})
 
 
 @pytest.mark.parametrize("symbol", ["H00300.CSI", "H00922.CSI", "000300.SH", "399001.SZ"])
@@ -135,26 +108,3 @@ def test_historical_index_cache_recovers(monkeypatch, defect, expected_error, al
         assert result.status == 'ok' and result.value.to_dict('records') == [{'date': day, 'close': series[day]}]
     assert len(client.calls) == (1 if already_cached else 2)
     pd.testing.assert_frame_equal(market.cached_response('index_daily', params), good)
-
-
-@pytest.mark.parametrize(("target", "status", "age"), [
-    ("2026-06-23", "ok", 0), ("2026-06-27", "degraded", 4),
-])
-def test_nearest_close_retains_observation_date(target, status, age):
-    client = Client(bars())
-    result = TushareMarketDataProvider(token="fake-token", client=client).fetch_close_price("600036", target)
-    assert result.status == status and result.value == 10.5
-    assert result.source_as_of == "2026-06-23"
-    assert result.freshness_days == age
-    assert client.calls[0]["end_date"] == target.replace("-", "")
-
-
-@pytest.mark.parametrize(("frame", "error"), [
-    (bars().iloc[:0], EMPTY_RESPONSE),
-    (bars(("20260610",)), SOURCE_STALE),
-    (bars(("20260628",)), SOURCE_STALE),
-])
-def test_nearest_close_never_uses_unbounded_or_future_price(frame, error):
-    result = TushareMarketDataProvider(token="fake-token", client=Client(frame)).fetch_close_price("600036", "2026-06-27")
-    assert result.status == "failed" and result.value is None
-    assert result.error_code == error

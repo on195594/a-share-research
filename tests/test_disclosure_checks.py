@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import companies, disclosure_checks as checks, forecasts, material, research_queries, scans, service
+from a_share_research import companies, disclosure_checks as checks, forecasts, material, research_queries, scans
 from a_share_research.tools import advisor_text
 from support.financials import CAPTURES, frames
 from support.scans import CapturedSources, run_scan
@@ -327,7 +327,7 @@ def _source_with(source, mutate):
 
 
 def _effective(conn, code):
-    card = service.company_card(conn, code)
+    card = research_queries.company_card(conn, code)
     return checks.latest(scans.stored_checks(conn, card['report_id']))
 
 
@@ -360,7 +360,7 @@ def test_same_identity_numeric_conflict_does_not_pick_arrival_or_hash(disclosure
     assert all(c['outcome'] == 'undetermined' and '冲突' in c['reason'] for c in current)
     assert all(c['observed'] == {'low': None, 'high': None} for c in current)
     assert all(c['evidence']['value']['low'] is not None for c in current)
-    assert all(c['observed'] == {'low': None, 'high': None} for c in service.company_card(conn, code)['checks'])
+    assert all(c['observed'] == {'low': None, 'high': None} for c in research_queries.company_card(conn, code)['checks'])
     assert second['status'] == 'done'
     # A repeat or reappearance of the original cannot silently resolve a numeric conflict.
     run_scan(conn, source, '2026-11-02T18:00:00+08:00')
@@ -427,7 +427,7 @@ def test_mechanical_failure_visible_separate_from_directory_and_cleared(disclosu
     broken = Broken(source.items)
     first = run_scan(conn, broken)
     second = run_scan(conn, broken, '2026-11-01T18:00:00+08:00')
-    card = service.company_card(conn, code)
+    card = research_queries.company_card(conn, code)
     failure = card.get('check_failure')
     assert failure and failure['report_id'] == card['report_id'] and failure['scan_id'] == second['id']
     assert research_queries.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks.get((code, card['report_id'])) == failure
@@ -441,13 +441,13 @@ def test_mechanical_failure_visible_separate_from_directory_and_cleared(disclosu
     check_fn = scans._check_disclosures
     monkeypatch.setattr(scans, '_check_disclosures', lambda *a, **k: None)
     skipped = run_scan(conn, source, '2026-11-02T18:00:00+08:00')
-    assert service.company_card(conn, code)['check_failure']['scan_id'] == second['id']
+    assert research_queries.company_card(conn, code)['check_failure']['scan_id'] == second['id']
     monkeypatch.setattr(scans, '_check_disclosures', check_fn)
     # A successful fetch clears the current failure even if a later scan step fails.
     monkeypatch.setattr(scans, '_dispatch', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('variant: after recovery')))
     recovered = run_scan(conn, source, '2026-11-03T18:00:00+08:00')
     assert skipped['status'] == 'done' and recovered['status'] == 'failed'
-    restored = service.company_card(conn, code)
+    restored = research_queries.company_card(conn, code)
     assert restored['check_failure'] is None
     assert not any(e.get('kind') == 'check_failure' for e in restored['pending_events'])
     # Weekly retains failure history, even though the current card recovered.

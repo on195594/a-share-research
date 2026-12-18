@@ -180,9 +180,41 @@ def read_active_policy(conn: sqlite3.Connection, *, error_cls=RequestError) -> t
     return state['activation'], state['manifest']
 
 
+def validate_effective_manifest(
+    manifest: dict,
+    *,
+    now: datetime | None = None,
+    error_cls=RequestError,
+) -> dict:
+    """Validate installed policy parameters and their confirmation/effective window."""
+    from a_share_research.policy import risk
+
+    parameters = manifest['parameters']
+    try:
+        risk.validate_parameters(parameters)
+    except risk.RiskPolicyError as exc:
+        raise error_cls(f'政策参数无效：{exc}', 409) from None
+    check_time = datetime.fromisoformat(db.now()) if now is None else now
+    if (parameters['source'] == 'not_applied_account_scope_required'
+            or risk.policy_window_status(parameters, check_time) is not None):
+        raise error_cls('当前政策参数未确认或不在生效期内', 409)
+    return manifest
+
+
+def read_effective_policy(
+    conn: sqlite3.Connection,
+    *,
+    now: datetime | None = None,
+    error_cls=RequestError,
+) -> tuple[dict, dict]:
+    activation, manifest = read_active_policy(conn, error_cls=error_cls)
+    validate_effective_manifest(manifest, now=now, error_cls=error_cls)
+    return activation, manifest
+
+
 def active_untradable_boards(conn: sqlite3.Connection) -> list[str]:
-    """Read the board restrictions bound to the verified, installed policy identity."""
-    _, manifest = read_active_policy(conn)
+    """Read the board restrictions bound to the verified, effective policy identity."""
+    _, manifest = read_effective_policy(conn)
     return manifest['parameters'].get('untradable_boards', [])
 
 

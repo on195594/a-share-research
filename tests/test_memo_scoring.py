@@ -104,7 +104,7 @@ def test_mixed_schemas_preserve_card_forecasts_and_all_scoring_samples(scored_co
             assert bool(card.pop("links")) == (v == 3)
             cards.append((card, disclosure_checks.items(full)))
         conn.commit()
-        public = service.company_card(conn, "603606")
+        public = research_queries.company_card(conn, "603606")
         pair = ready_set.period_evidence(conn, public, date(2026, 11, 6))
         assert public["report_id"] == 3 and pair.status == "已独立二检"
         scores = samples(conn, path)
@@ -151,7 +151,7 @@ def test_second_check_requires_the_first_memo_to_settle_material_disclosure(scor
     index = [*current["evidence_index"], paragraph]
     covered = current | {"sources": {"D2": source}, "evidence_index": index}
     conn.execute("UPDATE reports SET body=? WHERE id=3", (json.dumps(covered),))
-    card = service.company_card(conn, "603606")
+    card = research_queries.company_card(conn, "603606")
     assert research_queries.event_reviews(conn, "603606")[0]["review"]["items"] == ["memo[5]"]
 
     def check(body, expected):

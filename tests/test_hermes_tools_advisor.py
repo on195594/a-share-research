@@ -2,13 +2,15 @@
 from copy import deepcopy
 from datetime import date, datetime
 import json
+from pathlib import Path
 
 import pytest
 
 from a_share_research.policy import research_cards
 from a_share_research import disclosure_checks
 from a_share_research.tools import advisor_text
-from support.hermes import ROOT
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture
@@ -52,9 +54,9 @@ def test_scan_and_weekly_show_check_failures_gaps_and_open_events(conn, disclosu
     from support.scans import AT, CapturedSources, run_scan
     from support.valuation import BODY, assumptions
 
-    from a_share_research import db, scans, service, valuation
+    from a_share_research import db, research_queries, scans, service, valuation
     code, _, source = disclosure_replay
-    report_id = service.company_card(conn, code)['report_id']
+    report_id = research_queries.company_card(conn, code)['report_id']
     body = json.loads(conn.execute('SELECT body FROM reports WHERE id=?', (report_id,)).fetchone()[0])
     body['valuation_calc'] = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
     conn.execute('UPDATE reports SET body=? WHERE id=?', (json.dumps(body, ensure_ascii=False), report_id))

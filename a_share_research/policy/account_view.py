@@ -5,9 +5,9 @@ import json
 import sqlite3
 from typing import Any
 
-from a_share_research import db
+from a_share_research import db, research_queries
 from a_share_research.account import ledger
-from a_share_research.policy import registry, risk
+from a_share_research.policy import registry
 from a_share_research.policy.domain import BENCHMARK
 
 
@@ -100,12 +100,7 @@ def effective_policy(
                                 (expected_id, activation['id'])).fetchone()
         raise registry.PolicyError('生效政策已变化，请读取当前指针',
                                    code='policy_activation_changed' if previous else None)
-    parameters = manifest['parameters']
-    risk.validate_parameters(parameters)
-    check_time = datetime.fromisoformat(db.now()) if now is None else now
-    if (parameters['source'] == 'not_applied_account_scope_required'
-            or risk.policy_window_status(parameters, check_time) is not None):
-        raise registry.PolicyError('当前政策参数未确认或不在生效期内')
+    research_queries.validate_effective_manifest(manifest, now=now, error_cls=registry.PolicyError)
     return activation, manifest
 
 

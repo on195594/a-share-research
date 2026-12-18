@@ -15,16 +15,10 @@ from a_share_research.db import SHANGHAI
 from a_share_research.market import ScreenError
 from a_share_research.core import boards, stock_codes
 from a_share_research.core.market_data import compact_date, months_after as _months_after, positive_finite as _positive
-from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, POLL_COLUMNS, TrackedGroup, entry_codes, horizons_complete, load, group_return, returns, small_rule
-# Keep the existing import surface for callers and frozen backtest experiments.
+from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, POLL_COLUMNS, TrackedGroup, entry_codes, horizons_complete, load, returns, small_rule
 from a_share_research.screening_factors import (
-    announced_by, annual_rows,
-    indicator_check, factors, market_filters, windfall, cycle_peak, percentiles, score, pick, rank_candidates,
+    indicator_check, factors, market_filters, cycle_peak, rank_candidates,
 )
-
-__all__ = [
-    "announced_by", "annual_rows", "group_return", "percentiles", "pick", "score", "windfall",
-]
 
 log = logging.getLogger(__name__)
 

@@ -1,5 +1,4 @@
 """Pre-trade records for an inline fictional account."""
-import asyncio
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -19,6 +18,17 @@ from a_share_research.policy.portfolio_scenario import Leg
 from support.policy import scoped_parameters as policy
 from support.batches import groups
 from support.mcp import tool_data
+
+
+@pytest.fixture
+def mcp_http(tmp_path, mcp_app):
+    from fastapi.testclient import TestClient
+    from a_share_research.tools.control import Gate
+    from support.mcp import ORIGIN
+
+    gate_limit = Gate(limit=1)
+    with TestClient(mcp_app(tmp_path / "app.db", gate=gate_limit), base_url=ORIGIN) as client:
+        yield client, gate_limit
 
 
 PARAMETERS = policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
@@ -189,14 +199,6 @@ def test_proposal_reports_field_paths_before_writing(account):
         ledger.validate_proposal(keep | dict(keep_reason='等待订单', alternatives=[
             dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')], verdict='不在材料中')]),
             snapshot, snapshot.candidate_closes)
-
-
-def test_direction_cannot_override_legs(account):
-    _, _, snapshot = account
-    proposal = rotation()
-    proposal['holdings']['600981']['action'] = 'exit'
-    with pytest.raises(ValueError, match='action'):
-        ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes)
 
 
 @pytest.mark.parametrize('legs, proposed, executable', [
@@ -511,33 +513,6 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
     assert data['simulation'] == result | {'error': None}
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
-    page = asyncio.run(web.account_nav(owner_request('/account/nav')))
-    soup = BeautifulSoup(page.body, 'html.parser')
-    table = soup.find(attrs={'aria-label': '建议增值'}).table
-    rows = table.tbody.find_all('tr')
-    assert [r.th.get_text(strip=True) for r in rows] == ['2026-05-29', '2026-05-28', '2026-05-27']
-    assert [r.find_all('td')[1].get_text(strip=True) for r in rows] == [
-        '宿主减仓', 'AI 自主重复2026-05-27，不计入合计', 'AI 自主']
-    assert '卖出 600981 100 股' in table.tbody.get_text() and '2 笔已成交' in table.tbody.get_text()
-    assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
-    totals = soup.find(attrs={'aria-label': '建议增值合计'})
-    assert [card.dt.get_text(strip=True) for card in totals.find_all('div')] == ['宿主减仓 · 至今', 'AI 自主 · 至今']
-    for card in totals.find_all('div'):
-        assert [v.get_text(strip=True) for v in card.find_all('dd')] == [
-            '+20.30', '单条加权均值 +0.14%', '3 个月 +5.20（+0.04%）', '6 个月（主期限） +20.30（+0.14%）']
-    picks = soup.find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
-    assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
-        '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
-
-
-@pytest.mark.parametrize('research', [[], [dict(code='600981', gap_index=0)]])
-def test_new_recommendations_reject_retired_research_field(account, research):
-    conn, creator, snapshot = account
-    proposal = rotation() | dict(research=research)
-    with pytest.raises(ValidationError, match='research'):
-        ledger.save(conn, request_id='new', created_by=creator, snapshot=snapshot, proposal=proposal,
-                    ruling=ruling(snapshot, proposal), candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
-    assert _latest(conn, snapshot.account_scope) is None
 
 
 def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_snapshot, web, owner_request, mcp_http):
@@ -713,75 +688,9 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     assert '基准盈亏平衡年化' not in legacy_html and '检查点参考' not in legacy_html
 
 
-def test_split_sell_attribution_follows_cumulative_executed_shares(tmp_path):
-    from a_share_research import capital_material
-    from a_share_research.policy import portfolio_scenario as ps
-
-    with closing(db.migrate_database(tmp_path / 'm2_exp.db')) as conn:
-        owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
-        params = policy(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(
-            drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
-        manifest = registry.register(conn, params)
-        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='m2-policy', reason='m2 exp')
-
-        def run_case(day: str, raw_legs: list[dict]) -> tuple[ps.Adjudication, dict]:
-            snapshot = ledger.Snapshot(
-                as_of=datetime.fromisoformat(f'{day}T15:00:00+08:00'), account_scope='m2-exp',
-                cash=Decimal('5000'), total_assets=Decimal('10000'),
-                holdings={'600001': ledger.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))},
-                candidate_closes={}, ready_codes=(), addable_codes=(),
-                pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
-                identity=manifest['identity'], activation_id=active['id'],
-                evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
-            )
-            proposal = dict(
-                decision='change',
-                holdings={'600001': dict(reason='控制单股止损风险')},
-                changes=[dict(legs=raw_legs, funding_source='减持持仓', destination='现金',
-                              reason_vs_keep='满足超限约束', invalidating_evidence='无', valid_until='2026-12-31')],
-            )
-            parsed = ledger.validate_proposal(proposal, snapshot, snapshot.candidate_closes)
-            adj = ps.adjudicate_plan(
-                snapshot.holdings, {'600001': Decimal('10')},
-                [Leg(**leg) for leg in raw_legs],
-                cash=snapshot.cash, total_assets=snapshot.total_assets,
-                risk_policy=params, pool_drawdown=snapshot.pool_drawdown,
-            )
-            ruled = capital_material.rule(snapshot, params, [Leg(**leg) for leg in raw_legs])
-            saved = ledger.save(
-                conn, request_id=ledger.task_key('m2-exp', day), created_by=owner.key_id,
-                snapshot=snapshot, proposal=proposal, ruling=ruled,
-                candidate_codes=snapshot.candidate_closes, close_day=day, parsed=parsed,
-            )
-            conn.execute('INSERT INTO capital_simulations(recommendation_id, state) VALUES (?, ?)',
-                         (saved['id'], gate.canonical(dict(result=dict(
-                             legs=[], trades=[], first_fill=day, finished=False, checkpoints={},
-                             mark=dict(date=day, adopt_assets='10000.00', hold_assets='10000.00', difference='10.00'))))))
-            return adj, saved
-
-        adj_200, saved_200 = run_case('2026-12-01', [dict(side='sell', code='600001', shares=200)])
-        adj_split, saved_split = run_case('2026-12-02', [
-            dict(side='sell', code='600001', shares=100),
-            dict(side='sell', code='600001', shares=100),
-        ])
-        adj_100, saved_100 = run_case('2026-12-03', [dict(side='sell', code='600001', shares=100)])
-
-        assert adj_200.reductions['600001']['required_shares'] == 100
-        assert [leg.settlement.fees for leg in adj_200.legs] == [Decimal('6.02')]
-        assert [leg.settlement.fees for leg in adj_split.legs] == [Decimal('5.51'), Decimal('5.51')]
-        assert [leg.settlement.fees for leg in adj_100.legs] == [Decimal('5.51')]
-        assert saved_200['ruling']['origin'] == 'ai'
-        assert saved_split['ruling']['origin'] == 'ai'
-        assert saved_100['ruling']['origin'] == 'host'
-
-        rows = {r['close_day']: r for r in overview.capital_scores(conn, 'm2-exp')['rows']}
-        assert rows['2026-12-01']['origin'] == 'ai'
-        assert rows['2026-12-02']['origin'] == 'ai'
-        assert rows['2026-12-03']['origin'] == 'host'
-
-
 def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
     from a_share_research import capital_material
+    from a_share_research.policy import portfolio_scenario as ps
 
     with closing(db.migrate_database(tmp_path / 'm2_edges.db')) as conn:
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'fixture', role='owner'))
@@ -821,6 +730,73 @@ def test_attribution_edge_cases_and_legacy_compatibility(tmp_path):
             legs=legs, funding_source='减持', destination='现金',
             reason_vs_keep='示例', invalidating_evidence='无', valid_until='2026-12-31',
         )
+
+        # 0. Reject retired `research` field and conflicting explicit holding action direction.
+        edge_snap = make_snapshot('reject-edges', '2026-12-01', base_holding)
+        edge_prop = dict(
+            decision='change',
+            holdings={'600001': dict(reason='调整')},
+            changes=[mk_change([dict(side='sell', code='600001', shares=100)])],
+        )
+        for bad_research in ([], [dict(code='600001', gap_index=0)]):
+            bad_prop = edge_prop | dict(research=bad_research)
+            with pytest.raises(ValidationError, match='research'):
+                ledger.save(conn, request_id='bad-research', created_by=owner.key_id, snapshot=edge_snap,
+                            proposal=bad_prop, ruling=ruling(edge_snap, bad_prop),
+                            candidate_codes=edge_snap.candidate_closes, close_day='2026-12-01')
+        assert _latest(conn, 'reject-edges') is None
+        bad_dir = dict(edge_prop, holdings={'600001': dict(reason='调整', action='exit')})
+        with pytest.raises(ValueError, match='action'):
+            ledger.validate_proposal(bad_dir, edge_snap, edge_snap.candidate_closes)
+
+        # 0b. Split-sell attribution follows cumulative executed shares against host reduction budget.
+        split_params = policy(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(
+            drawdown_halt_amount=15000, slippage_bps=10, off_account_strategy_cash=0)
+        split_snap = ledger.Snapshot(
+            as_of=datetime.fromisoformat('2026-12-01T15:00:00+08:00'), account_scope='m2-exp',
+            cash=Decimal('5000'), total_assets=Decimal('10000'),
+            holdings={'600001': ledger.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))},
+            candidate_closes={}, ready_codes=(), addable_codes=(),
+            pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
+            identity=manifest['identity'], activation_id=active['id'],
+            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+        )
+
+        def run_split(day: str, raw_legs: list[dict]) -> tuple[ps.Adjudication, dict]:
+            snap_day = replace(split_snap, as_of=datetime.fromisoformat(f'{day}T15:00:00+08:00'))
+            prop = dict(decision='change', holdings={'600001': dict(reason='控制单股止损风险')},
+                        changes=[mk_change(raw_legs)])
+            parsed = ledger.validate_proposal(prop, snap_day, snap_day.candidate_closes)
+            adj = ps.adjudicate_plan(
+                snap_day.holdings, {'600001': Decimal('10')}, [Leg(**leg) for leg in raw_legs],
+                cash=snap_day.cash, total_assets=snap_day.total_assets,
+                risk_policy=split_params, pool_drawdown=snap_day.pool_drawdown,
+            )
+            ruled = capital_material.rule(snap_day, split_params, [Leg(**leg) for leg in raw_legs])
+            saved = ledger.save(
+                conn, request_id=ledger.task_key('m2-exp', day), created_by=owner.key_id,
+                snapshot=snap_day, proposal=prop, ruling=ruled,
+                candidate_codes=snap_day.candidate_closes, close_day=day, parsed=parsed,
+            )
+            conn.execute('INSERT INTO capital_simulations(recommendation_id, state) VALUES (?, ?)',
+                         (saved['id'], gate.canonical(dict(result=dict(
+                             legs=[], trades=[], first_fill=day, finished=False, checkpoints={},
+                             mark=dict(date=day, adopt_assets='10000.00', hold_assets='10000.00', difference='10.00'))))))
+            return adj, saved
+
+        adj_200, saved_200 = run_split('2026-12-01', [dict(side='sell', code='600001', shares=200)])
+        adj_split, saved_split = run_split('2026-12-02', [
+            dict(side='sell', code='600001', shares=100),
+            dict(side='sell', code='600001', shares=100),
+        ])
+        adj_100, saved_100 = run_split('2026-12-03', [dict(side='sell', code='600001', shares=100)])
+        assert adj_200.reductions['600001']['required_shares'] == 100
+        assert [leg.settlement.fees for leg in adj_200.legs] == [Decimal('6.02')]
+        assert [leg.settlement.fees for leg in adj_split.legs] == [Decimal('5.51'), Decimal('5.51')]
+        assert [leg.settlement.fees for leg in adj_100.legs] == [Decimal('5.51')]
+        assert (saved_200['ruling']['origin'], saved_split['ruling']['origin'], saved_100['ruling']['origin']) == ('ai', 'ai', 'host')
+        split_rows = {r['close_day']: r['origin'] for r in overview.capital_scores(conn, 'm2-exp')['rows']}
+        assert split_rows == {'2026-12-01': 'ai', '2026-12-02': 'ai', '2026-12-03': 'host'}
 
         # 1. Cross-changes split exceeds required_shares -> ai, net_trades=-200, action='reduce'.
         cross = freeze('cross', '2026-12-01', base_holding, [
@@ -1010,49 +986,88 @@ def test_candidate_evidence_freezing_and_invariant_validation(account):
         ledger.validate_candidate_evidence([halted], **(base_frozen | {'ruling_legs': buy_leg}))
 
 
-def test_postings_since_interval_isolates_future_voids_and_previous_change_ledger_status(bound_snapshot, web, owner_request, tmp_path):
+def test_postings_since_interval_isolates_future_voids_and_previous_change_ledger_status(bound_snapshot, web, owner_request, tmp_path, monkeypatch):
     conn, creator, snapshot, token, sha = bound_snapshot
     assistant = api_keys.authenticate(conn, token)
-    snap_wm1 = replace(snapshot, posted_batch_id=0)
+    prop = rotation()
+    prop['holdings']['000980'] = dict(reason='订单仍按期交付')
 
-    proposal = rotation()
-    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
-    rec1 = save_for_close(conn, creator, snap_wm1, '2026-11-25', proposal)
+    # Legacy snapshots without posted_batch_id fall back to timestamp intervals strictly after ledger opening.
+    snap1 = replace(snapshot, account_scope='real-legacy', posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'))
+    snap2 = replace(snapshot, account_scope='real-legacy', posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-28T15:00:00+08:00'))
+    rec1_legacy = save_for_close(conn, creator, snap1, '2026-11-27', prop)
+    rec2_legacy = save_for_close(conn, creator, snap2, '2026-11-28', prop)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-28T15:00:00+08:00')
+    same_sec_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=0, evidence_hashes=[sha],
+        events=[dict(kind='buy', occurred_at='2026-11-28T14:55:00+08:00', code='600981', shares=100, price=10),
+                dict(kind='sell', occurred_at='2026-11-28T14:56:00+08:00', code='600981', shares=100, price=10)],
+        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
+                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+    assert same_sec_batch['status'] == 'posted'
+    assert overview.capital_recommendation(conn, 'real-legacy', rec2_legacy['id'])['recommendation']['versus_previous']['ledger_status'] == 'unknown'
+    assert ledger.postings_since(conn, 'book', rec1_legacy['snapshot'], until_snapshot=rec2_legacy['snapshot']) == (False, 0)
+
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T10:00:00+08:00')
+    mid_batch = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=same_sec_batch['version'], evidence_hashes=[sha],
+        events=[dict(kind='buy', occurred_at='2026-11-29T09:50:00+08:00', code='600981', shares=100, price=10),
+                dict(kind='sell', occurred_at='2026-11-29T09:51:00+08:00', code='600981', shares=100, price=10)],
+        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
+                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+    assert mid_batch['status'] == 'posted'
+    snap3 = replace(snapshot, account_scope='real-legacy', posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-29T15:00:00+08:00'))
+    rec3_legacy = save_for_close(conn, creator, snap3, '2026-11-29', prop)
+    legacy_event_id, = conn.execute('SELECT id FROM account_journal WHERE batch_id=? ORDER BY id LIMIT 1',
+                                    (mid_batch['receipt_id'],)).fetchone()
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T15:00:00+08:00')
+    legacy_void = account_ledger.submit(conn, assistant, 'book', dict(
+        expected_version=mid_batch['version'], evidence_hashes=[sha],
+        void_event_ids=[legacy_event_id],
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
+                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
+    assert legacy_void['status'] == 'posted'
+    assert ledger.postings_since(conn, 'book', rec2_legacy['snapshot'], until_snapshot=rec3_legacy['snapshot']) == (True, 2)
+    assert ledger.postings_since(conn, 'book', rec2_legacy['snapshot']) == (True, 1)
+
+    # Bounded posted_batch_id intervals isolate future voids from historical recommendations.
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T00:01:00+08:00')
+    snap_wm1 = replace(snapshot, posted_batch_id=legacy_void['receipt_id'],
+                       holdings=snapshot.holdings | {'600981': ledger.PricedHolding(300, 300, Decimal('18'), 'A', Decimal('20'))},
+                       cash=Decimal('6000'), total_assets=Decimal('13000'))
+    save_for_close(conn, creator, snap_wm1, '2026-11-25', prop)
     rec2 = save_for_close(conn, creator, replace(snap_wm1, as_of=datetime.fromisoformat('2026-11-26T15:00:00+08:00')),
-                          '2026-11-26', proposal)
-    hist_before = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
+                          '2026-11-26', prop)
+    hist_before = overview.capital_recommendation(conn, snap_wm1.account_scope, rec2['id'])['recommendation']
     assert hist_before['versus_previous']['ledger_status'] == 'no_postings'
     assert '期间账本无新入账或冲销，上次尚未入账执行' in web.home(owner_request('/')).body.decode()
 
-    # Deposit batch posted AFTER rec2, then later voided -> historical page rec2 must stay 'no_postings',
-    # while bounded postings_since retains effective trades as of the upper watermark without leaking future voids.
     trade_batch = account_ledger.submit(conn, assistant, 'book', dict(
-        expected_version=0, evidence_hashes=[sha],
+        expected_version=legacy_void['version'], evidence_hashes=[sha],
         events=[dict(kind='buy', occurred_at='2026-11-27T10:00:00+08:00', code='600981', shares=100, price=10),
                 dict(kind='sell', occurred_at='2026-11-27T11:00:00+08:00', code='600981', shares=100, price=10)],
-        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
-                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
+        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
+                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
     assert trade_batch['status'] == 'posted'
     snap_wm2 = replace(snap_wm1, posted_batch_id=trade_batch['receipt_id'],
                        as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'))
-    rec3 = save_for_close(conn, creator, snap_wm2, '2026-11-27', proposal)
-    rec3_view = overview.capital_recommendation(conn, snapshot.account_scope, rec3['id'])['recommendation']
+    rec3 = save_for_close(conn, creator, snap_wm2, '2026-11-27', prop)
+    rec3_view = overview.capital_recommendation(conn, snap_wm1.account_scope, rec3['id'])['recommendation']
     assert rec3_view['versus_previous']['ledger_status'] == 'postings_recorded'
     latest_html = web.home(owner_request('/')).body.decode()
     assert '持仓与现金相同，但期间账本有新入账或冲销' in latest_html
     assert '上次未执行' not in latest_html and '尚未入账执行' not in latest_html
 
-    # Voiding one trade from batch 2 in batch 3 must not leak back into rec2 or the [rec2, rec3] interval!
     event_id, = conn.execute('SELECT id FROM account_journal WHERE batch_id=? ORDER BY id LIMIT 1',
                              (trade_batch['receipt_id'],)).fetchone()
     void_batch = account_ledger.submit(conn, assistant, 'book', dict(
         expected_version=trade_batch['version'], evidence_hashes=[sha],
         void_event_ids=[event_id],
-        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
-                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
+        snapshot=dict(positions={'600981': 200, '000980': 100}, cash=7000,
+                      market_values={'600981': 4000, '000980': 1000}, total_assets=12000)), tmp_path)
     assert void_batch['status'] == 'posted'
 
-    hist_after_void = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
+    hist_after_void = overview.capital_recommendation(conn, snap_wm1.account_scope, rec2['id'])['recommendation']
     assert hist_after_void['versus_previous']['ledger_status'] == 'no_postings'
     assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
     assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
@@ -1073,55 +1088,6 @@ def test_executable_legs_framework_fallback_across_rejected_buy():
     legs = ledger.executable_legs(record)
     assert len(legs) == 1
     assert (legs[0].index, legs[0].change, legs[0].framework, legs[0].valid_until) == (1, 1, 'A通用', '2026-12-03')
-
-
-def test_legacy_timestamp_postings_since_excludes_same_second_future_batches_and_voids(bound_snapshot, tmp_path, monkeypatch):
-    conn, creator, snapshot, token, sha = bound_snapshot
-    assistant = api_keys.authenticate(conn, token)
-    # bound_snapshot initializes the ledger at 2026-11-27T09:00:00+08:00; legacy snapshots without posted_batch_id
-    # fall back to timestamp intervals strictly after ledger opening.
-    snap1 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'))
-    snap2 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-28T15:00:00+08:00'))
-    prop = rotation()
-    prop['holdings']['000980'] = dict(reason='订单仍按期交付')
-    rec1 = save_for_close(conn, creator, snap1, '2026-11-27', prop)
-    rec2 = save_for_close(conn, creator, snap2, '2026-11-28', prop)
-
-    # Batch submitted in the EXACT same second as rec2.as_of (after rec2 in real time) must stay excluded from rec2!
-    monkeypatch.setattr(db, 'now', lambda: '2026-11-28T15:00:00+08:00')
-    same_sec_batch = account_ledger.submit(conn, assistant, 'book', dict(
-        expected_version=0, evidence_hashes=[sha],
-        events=[dict(kind='buy', occurred_at='2026-11-28T14:55:00+08:00', code='600981', shares=100, price=10),
-                dict(kind='sell', occurred_at='2026-11-28T14:56:00+08:00', code='600981', shares=100, price=10)],
-        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
-                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
-    assert same_sec_batch['status'] == 'posted'
-    hist = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
-    assert hist['versus_previous']['ledger_status'] == 'unknown'
-    assert ledger.postings_since(conn, 'book', rec1['snapshot'], until_snapshot=rec2['snapshot']) == (False, 0)
-
-    # Strict middle-second batch IS included, and a void in the exact same second as snap3 is NOT treated as pre-snap3.
-    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T10:00:00+08:00')
-    mid_batch = account_ledger.submit(conn, assistant, 'book', dict(
-        expected_version=same_sec_batch['version'], evidence_hashes=[sha],
-        events=[dict(kind='buy', occurred_at='2026-11-29T09:50:00+08:00', code='600981', shares=100, price=10),
-                dict(kind='sell', occurred_at='2026-11-29T09:51:00+08:00', code='600981', shares=100, price=10)],
-        snapshot=dict(positions={'600981': 400, '000980': 100}, cash=5000,
-                      market_values={'600981': 8000, '000980': 1000}, total_assets=14000)), tmp_path)
-    assert mid_batch['status'] == 'posted'
-    snap3 = replace(snapshot, posted_batch_id=None, as_of=datetime.fromisoformat('2026-11-29T15:00:00+08:00'))
-    rec3 = save_for_close(conn, creator, snap3, '2026-11-29', prop)
-    event_id, = conn.execute('SELECT id FROM account_journal WHERE batch_id=? ORDER BY id LIMIT 1',
-                             (mid_batch['receipt_id'],)).fetchone()
-    monkeypatch.setattr(db, 'now', lambda: '2026-11-29T15:00:00+08:00')
-    void_batch = account_ledger.submit(conn, assistant, 'book', dict(
-        expected_version=mid_batch['version'], evidence_hashes=[sha],
-        void_event_ids=[event_id],
-        snapshot=dict(positions={'600981': 300, '000980': 100}, cash=6000,
-                      market_values={'600981': 6000, '000980': 1000}, total_assets=13000)), tmp_path)
-    assert void_batch['status'] == 'posted'
-    assert ledger.postings_since(conn, 'book', rec2['snapshot'], until_snapshot=rec3['snapshot']) == (True, 2)
-    assert ledger.postings_since(conn, 'book', rec2['snapshot']) == (True, 1)
 
 
 def test_previous_change_detects_net_zero_roundtrip_and_takes_valid_until_from_executable_legs(account):

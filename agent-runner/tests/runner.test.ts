@@ -15,7 +15,6 @@ import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-a
 import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
-import { attachSessionRecorder } from "../calls.ts";
 import { runFast } from "../fast.ts";
 import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
@@ -148,47 +147,72 @@ async function overPipe<T>(respond: (request: RpcRequest) => Promise<object | un
 
 let sessionSeq = 0;
 
+interface MockMcpOptions {
+  context: object;
+  toolNames: string[];
+  contextUri?: string;
+  recordContextRead?: boolean;
+  events?: string[];
+  onModelError?: (params: any) => void;
+  onToolCall: (name: string, args: JsonObject) => object | Promise<object>;
+}
+
+function mockMcpResponder({
+  context, toolNames, contextUri, recordContextRead = false, events, onModelError, onToolCall,
+}: MockMcpOptions) {
+  return async ({ id, method, params }: RpcRequest) => {
+    if (id === undefined) return;
+    let result: object;
+    if (method === "server/discover") {
+      result = discovery;
+    } else if (method === "resources/read") {
+      if (contextUri) assert.equal(params.uri, contextUri);
+      if (recordContextRead) events?.push(params.uri);
+      result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
+    } else if (method === "tools/list") {
+      result = { tools: toolNames.map(name => ({
+        name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      })) };
+    } else if (method === "research/model_error" && onModelError) {
+      onModelError(params);
+      result = {};
+    } else {
+      assert.equal(method, "tools/call");
+      const data = await onToolCall(params.name, params.arguments);
+      result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
+    }
+    return { jsonrpc: "2.0" as const, id, result };
+  };
+}
+
 function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object | Promise<object>,
                 options: WorkerOptions = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
   const modelErrors: JsonObject[] = [];
   const sessionDir = join(dir, `sessions-${++sessionSeq}`);
   const workspace = workspaceDirs(`workspace-${sessionSeq}`);
-  async function respond({ id, method, params }: RpcRequest) {
-    if (id === undefined) return;
-    let result;
-    if (method === "server/discover") {
-      result = discovery;
-    } else if (method === "resources/read") {
-      assert.equal(params.uri, "research://run/context");
-      result = { contents: [{ uri: params.uri, text: JSON.stringify({ run_id: 1, question: "initial question",
-        system_prompt: "author instructions", prompt: "initial question initial material",
-        remaining_ms: options.remainingMs ?? 600_000, effective_model_call_limit: options.budget ?? 30,
-        profile_sha256: (options.profile ?? profile).sha256, ...researchTools, workspace, ...options.context }) }] };
-    } else if (method === "tools/list") {
-      result = { tools: (options.toolNames ?? [...controls, ...evidence]).map(name =>
-        ({ name, description: name, inputSchema: { type: "object", properties: {} } })) };
-    } else if (method === "research/model_error") {
+  const respond = mockMcpResponder({
+    contextUri: "research://run/context",
+    context: { run_id: 1, question: "initial question",
+      system_prompt: "author instructions", prompt: "initial question initial material",
+      remaining_ms: options.remainingMs ?? 600_000, effective_model_call_limit: options.budget ?? 30,
+      profile_sha256: (options.profile ?? profile).sha256, ...researchTools, workspace, ...options.context },
+    toolNames: options.toolNames ?? [...controls, ...evidence],
+    onModelError: params => {
       modelErrors.push({ kind: params.kind });
-      events.push(method);
-      result = {};
-    } else {
-      assert.equal(method, "tools/call");
-      const name = params.name;
+      events.push("research/model_error");
+    },
+    onToolCall: async (name, args) => {
       events.push(name);
-      let data;
       if (name === "record_call") {
         await setImmediate();
-        audits.push(params.arguments);
+        audits.push(args);
         events.push("audit settled");
-        data = options.auditError ? rejected : { call_id: audits.length };
-      } else {
-        data = await reply(name, params.arguments);
+        return options.auditError ? rejected : { call_id: audits.length };
       }
-      result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
-    }
-    return { jsonrpc: "2.0" as const, id, result };
-  }
+      return reply(name, args);
+    },
+  });
   const research = (client: McpClient) => runResearch(client, pi, models, options.profile ?? profile,
     fakeStream(turns, requests), options.classifier ?? unusedClassifier, 1, sessionDir);
   async function inMemory() {
@@ -598,18 +622,9 @@ test("worker-advertised tool names drive author and review tools and malformed c
   const badReceipt = worker([["submit"]], () => ({ ...review, system_prompt: undefined }), { memory: true });
   await assert.rejects(badReceipt.run, { code: 1 });
   assert.deepEqual(badReceipt.events, ["record_call", "audit settled", "submit", "closed"]);
-});
-
-test("the in-memory MCP transport carries the same worker protocol as the stdio pipe", async () => {
-  const runs = [];
-  for (const memory of [false, true]) {
-    const w = worker([["submit"], ["review_submit"]], name => name === "submit" ? review : done, { memory });
-    await w.run();
-    runs.push({ events: w.events, steps: w.audits.map(a => a.step), tools: w.requests.map(r => r.tools) });
-  }
-  assert.deepEqual(runs[1], runs[0]);
-  assert.deepEqual(runs[0].events, ["record_call", "audit settled", "submit", "record_call", "audit settled",
-    "review_submit", "closed"]);
+  const badAudit = worker([["submit"]], () => done, { auditError: true });
+  await assert.rejects(badAudit.run, { code: 1 });
+  assert.deepEqual(badAudit.events, ["record_call", "audit settled", "closed"]);
 });
 
 test("each provider attempt is charged to the call budget and audited before a transient error retries", async () => {
@@ -724,19 +739,6 @@ test("research session identity follows the initial system instructions and tool
   assert.notEqual(ids[0], ids[3]);
 });
 
-test("audit rejection and provider errors end the process path before any tool side effect", async () => {
-  const audit = worker([["submit"]], () => done, { auditError: true });
-  await assert.rejects(audit.run, { code: 1 });
-  assert.deepEqual(audit.events, ["record_call", "audit settled", "closed"]);
-  const provider = worker([{ error: "private vendor detail" }], () => done);
-  await assert.rejects(provider.run, { code: 3, message: "provider_error" });
-  assert.deepEqual(provider.events, audit.events);
-  assert.equal(provider.audits[0].error_kind, "provider_error");
-  assert.deepEqual(Object.keys(provider.audits[0]).sort(),
-    ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
-  assert.doesNotMatch(JSON.stringify(provider.audits), /private vendor detail/);
-});
-
 const capitalContext = "fast://task/context";
 const task = { task_id: 1, step: "capital_decide", role: "author", budget: "capital_decision_attempts",
   tools: ["evaluate_legs", "submit_proposal"], submit: "submit_proposal" as string | null,
@@ -752,41 +754,29 @@ function capitalWorker(turns: Turn[], {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
   const tools = ["record_call", "finish_text", "evaluate_legs", "submit_proposal"];
   let attempt = 0, submissions = 0, evaluations = 0;
-  async function respond({ id, method, params }: RpcRequest) {
-    if (id === undefined) return;
-    let result;
-    if (method === "server/discover") {
-      result = discovery;
-    } else if (method === "resources/read") {
-      assert.equal(params.uri, capitalContext);
-      events.push(params.uri);
-      result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
-    } else if (method === "tools/list") {
-      result = { tools: tools.map(name => ({ name, description: name,
-        inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
-    } else {
-      assert.equal(method, "tools/call");
-      const name = params.name;
+  const respond = mockMcpResponder({
+    contextUri: capitalContext,
+    recordContextRead: true,
+    events,
+    context,
+    toolNames: tools,
+    onToolCall: async (name, args) => {
       events.push(name);
-      let data;
       if (name === "record_call") {
         await setImmediate();
-        audits.push(params.arguments);
+        audits.push(args);
         events.push("audit settled");
-        data = auditError ? rejected : { attempt: ++attempt };
-      } else if (name === "finish_text") {
-        assert.deepEqual(params.arguments, { text: "answer" });
-        data = {};
-      } else if (name === "evaluate_legs") {
-        data = evaluateReply(++evaluations);
-      } else {
-        assert.ok(tools.includes(name));
-        data = ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
+        return auditError ? rejected : { attempt: ++attempt };
       }
-      result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
-    }
-    return { jsonrpc: "2.0" as const, id, result };
-  }
+      if (name === "finish_text") {
+        assert.deepEqual(args, { text: "answer" });
+        return {};
+      }
+      if (name === "evaluate_legs") return evaluateReply(++evaluations);
+      assert.ok(tools.includes(name));
+      return ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
+    },
+  });
   const work = (client: McpClient) => runFast(client, pi, async () => models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
@@ -919,25 +909,17 @@ const batch = { scan_id: 1, system_prompt: "label instructions", prompt: "titles
 
 function labelWorker(turns: Turn[], { context = batch as JsonObject, reject = false } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  async function respond({ id, method, params }: RpcRequest) {
-    if (id === undefined) return;
-    let result;
-    if (method === "server/discover") {
-      result = discovery;
-    } else if (method === "resources/read") {
-      events.push(params.uri);
-      result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
-    } else if (method === "tools/list") {
-      result = { tools: ["record_call", "submit_labels"].map(name => ({ name, description: name,
-        inputSchema: { type: "object", properties: {}, additionalProperties: false } })) };
-    } else {
-      events.push(params.name);
-      if (params.name === "record_call") audits.push(params.arguments);
-      const data = params.name === "submit_labels" && reject ? rejected : { status: "accepted" };
-      result = { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: "error" in data };
-    }
-    return { jsonrpc: "2.0" as const, id, result };
-  }
+  const respond = mockMcpResponder({
+    context,
+    recordContextRead: true,
+    events,
+    toolNames: ["record_call", "submit_labels"],
+    onToolCall: (name, args) => {
+      events.push(name);
+      if (name === "record_call") audits.push(args);
+      return name === "submit_labels" && reject ? rejected : { status: "accepted" };
+    },
+  });
   const work = (client: McpClient) => runLabel(client, pi, models, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
@@ -1064,17 +1046,12 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
     run_id: 1, effective_model_call_limit: 10, remaining_ms: 600_000,
     profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", ...researchTools,
   };
-  await overPipe(async ({ id, method, params }) => {
-    if (id === undefined) return;
-    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
-    if (method === "resources/read") return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(runContext) }] } };
-    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: tools.map(name => ({ name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false } })) } };
-    if (method === "tools/call") {
-      const data = params.name === "record_call" ? (audits.push(params.arguments), { call_id: audits.length })
-        : params.name === "submit" ? review : done;
-      return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify(data) }], structuredContent: data, isError: false } };
-    }
-  }, client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit"], ["review_submit"]], requests),
+  await overPipe(mockMcpResponder({
+    context: runContext,
+    toolNames: tools,
+    onToolCall: (name, args) => name === "record_call" ? (audits.push(args), { call_id: audits.length })
+      : name === "submit" ? review : done,
+  }), client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit"], ["review_submit"]], requests),
     unusedClassifier, 1, join(extDir, "sessions")), events);
   const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
   assert.equal(reviewAudit.identity.model_source, "extension");
@@ -1082,7 +1059,7 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
 });
 
 async function runCliWithMcp(args: string[], env: Record<string, string | undefined>,
-                             respond: (request: RpcRequest) => object | undefined) {
+                             respond: (request: RpcRequest) => object | undefined | Promise<object | undefined>) {
   const child = spawn(process.execPath, ["agent-runner/main.ts", ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, ...env },
@@ -1090,8 +1067,8 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
   const rl = createInterface({ input: child.stdout });
-  rl.on("line", line => {
-    const response = respond(JSON.parse(line));
+  rl.on("line", async line => {
+    const response = await respond(JSON.parse(line));
     if (response) child.stdin.write(JSON.stringify(response) + "\n");
   });
   const code = await new Promise<number | null>((resolve, reject) => {
@@ -1109,18 +1086,12 @@ test("capital fast mode resolves only author and ignores a broken reviewer; bad 
   brokenReviewer.roles.reviewer = { ...config, provider: "broken-provider", model: "no-such-reviewer" };
   await writeFile(brokenReviewerPath, JSON.stringify(brokenReviewer));
 
-  const capitalResponder = ({ id, method, params }: RpcRequest) => {
-    if (id === undefined) return;
-    if (method === "server/discover") return { jsonrpc: "2.0", id, result: discovery };
-    if (method === "resources/read") {
-      assert.equal(params.uri, capitalContext);
-      const context = { ...task, profile_sha256: sha256(JSON.stringify(brokenReviewer)), max_attempts: limits.capital_decision_attempts + 1 };
-      return { jsonrpc: "2.0", id, result: { contents: [{ uri: params.uri, text: JSON.stringify(context) }] } };
-    }
-    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
-      .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
-    assert.fail(`Unexpected capital request ${method}`);
-  };
+  const capitalResponder = mockMcpResponder({
+    contextUri: capitalContext,
+    context: { ...task, profile_sha256: sha256(JSON.stringify(brokenReviewer)), max_attempts: limits.capital_decision_attempts + 1 },
+    toolNames: ["evaluate_legs", "submit_proposal", "record_call"],
+    onToolCall: method => assert.fail(`Unexpected capital request ${method}`),
+  });
 
   const capitalLimit = await runCliWithMcp(
     ["fast", "--task-id", "1", "--profile", brokenReviewerPath],
@@ -1147,14 +1118,6 @@ test("capital fast mode resolves only author and ignores a broken reviewer; bad 
   assert.equal(missingSessionDir.code, 2);
   assert.match(missingSessionDir.stderr, /--session-dir/);
 
-  const capitalSessionDir = await runCliWithMcp(
-    ["fast", "--task-id", "1", "--session-dir", join(cliDir, "sessions"), "--profile", profilePath],
-    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
-    capitalResponder,
-  );
-  assert.equal(capitalSessionDir.code, 2);
-  assert.match(capitalSessionDir.stderr, /--session-dir/);
-
   const missingCreds = await runCliWithMcp(
     ["fast", "--task-id", "1", "--profile", brokenReviewerPath],
     { PI_AGENT_DIR: cliDir },
@@ -1164,19 +1127,6 @@ test("capital fast mode resolves only author and ignores a broken reviewer; bad 
   assert.match(missingCreds.stderr, /author/);
   assert.match(missingCreds.stderr, /openai\/gpt-4o/);
   assert.match(missingCreds.stderr, /No configured credentials/);
-
-  // Removed --replay flag is rejected at CLI parse time.
-  const removedReplay = await runCliWithMcp(
-    ["run", "--run-id", "1", "--session-dir", join(cliDir, "sessions"), "--replay", "7", "--profile", profilePath],
-    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" },
-    capitalResponder,
-  );
-  assert.equal(removedReplay.code, 2);
-
-  const labelWithTask = await runCliWithMcp(["label", "--task-id", "1", "--profile", profilePath],
-    { PI_AGENT_DIR: cliDir, OPENAI_API_KEY: "offline-test" }, capitalResponder);
-  assert.equal(labelWithTask.code, 2);
-  assert.match(labelWithTask.stderr, /label --scan-id N/);
 });
 
 async function runCheck(profileArg: string, env: Record<string, string | undefined>) {
@@ -1565,35 +1515,4 @@ test("failed provider calls never leak raw errorMessage into SessionManager JSON
   const assistants = sm.buildSessionContext().messages.filter(m => m.role === "assistant");
   assert.equal(assistants.length, 1);
   assert.equal(assistants[0].errorMessage, "provider_error");
-
-  // Direct recorder safeguard: even if an Agent emits a raw errorMessage on message_end, sanitize rewrites it.
-  const directDir = join(dir, "sessions-direct-redact");
-  const rawSecret = "Authorization: Bearer raw-direct-secret-42";
-  const agent = new pi.core.Agent({
-    initialState: { systemPrompt: "sys", model: models.author!.model, thinkingLevel: "medium", tools: [] },
-    streamFn: (model) => {
-      const stream = pi.ai.createAssistantMessageEventStream();
-      const message: AssistantMessage = {
-        ...pi.ai.fauxAssistantMessage([], { stopReason: "error", errorMessage: rawSecret }),
-        api: model.api, provider: model.provider, model: model.id, usage,
-      };
-      stream.push({ type: "error", reason: "error", error: message });
-      return stream;
-    },
-  });
-  const recorder = attachSessionRecorder(pi, agent, {
-    sessionDir: directDir, filename: "run-9-author.jsonl", step: "author",
-    role: models.author!, runId: 9, profileSha256: profile.sha256,
-  });
-  try {
-    await agent.prompt("check");
-  } finally {
-    recorder.unsubscribe();
-  }
-  const directRaw = await readFile(recorder.filePath, "utf8");
-  assert.doesNotMatch(directRaw, /raw-direct-secret-42|Authorization/);
-  const directSm = pi.SessionManager.open(recorder.filePath, directDir);
-  const directAssistant = directSm.buildSessionContext().messages.find(m => m.role === "assistant");
-  assert.ok(directAssistant && directAssistant.role === "assistant");
-  assert.equal(directAssistant.errorMessage, "provider_error");
 });

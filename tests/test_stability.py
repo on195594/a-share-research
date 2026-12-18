@@ -220,7 +220,8 @@ def test_cli_keeps_modes_apart(tmp_path, capsys):
             stability.main(['--db', str(database), *argv])
 
 def test_profiles_separate_same_company_trials_including_failed_runs(tmp_path):
-    from a_share_research.model_profile import PROFILE_SHA256, run_identity
+    from a_share_research.model_profile import load_active, run_identity
+    default_sha256 = load_active().sha256
 
     database = tmp_path / 'profiles.db'
     conn = db.migrate_database(database)
@@ -234,12 +235,12 @@ def test_profiles_separate_same_company_trials_including_failed_runs(tmp_path):
     natural = _load().observed(conn, '2026-11-01', None)
     conn.close()
     group, = natural['groups']
-    assert group['profile_sha256'] == PROFILE_SHA256 and [r['report'] for r in group['reports']] == [125, 132]
+    assert group['profile_sha256'] == default_sha256 and [r['report'] for r in group['reports']] == [125, 132]
     result = _load().experiment([(database, r) for r in (116, 125, 132, 9001)])
     older, newer = result['profiles']
     assert result['summary']['companies'] == 1 and result['summary']['mixed_config']
     assert older['profile_sha256'] == '未记录' and older['median_agreement'] is None
-    assert newer['profile_sha256'] == PROFILE_SHA256 and newer['outcomes'] == {'priced': 2, 'failed': 1}
+    assert newer['profile_sha256'] == default_sha256 and newer['outcomes'] == {'priced': 2, 'failed': 1}
     assert newer['median_agreement'] == 1
 
 

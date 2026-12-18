@@ -680,11 +680,6 @@ def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, 
             for line, codes in groups.items()]
 
 
-def monitor_lines(policy: MonitorSnapshot, own_code: str | None = None) -> list[tuple[str, str]]:
-    names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
-    return group_monitor_lines([*policy.escalations, *policy.data_gaps], names, own_code)
-
-
 def monitor_attention(policy: MonitorSnapshot) -> dict:
     names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 

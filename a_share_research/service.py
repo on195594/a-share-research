@@ -15,11 +15,7 @@ from a_share_research import api_keys, batches, companies, db, gate, model_profi
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.evidence import report_source_view, projection
-from a_share_research.research_queries import (
-    LATEST_FORMAL_REPORT_ID as LATEST_FORMAL_REPORT_ID, VERSION, RequestError,
-    card_checks as card_checks, company_card as company_card,
-    ready, request_key,
-)
+from a_share_research.research_queries import VERSION, RequestError, ready, request_key
 from a_share_research.reviewing import audit_view, issue_view, binding_view
 
 class ResearchRequest(BaseModel):
@@ -52,12 +48,6 @@ def _previous_request(conn, requester: str | None, request_id: str, *, status_on
 
 def run_input_mode(conn, run_id: int) -> str | None:
     row = conn.execute(f"SELECT {research_queries.INPUT_MODE} FROM runs u WHERE u.id=?", (run_id,)).fetchone()
-    return row[0] if row else None
-
-
-def report_input_mode(conn, report_id: int) -> str | None:
-    row = conn.execute(f"SELECT {research_queries.INPUT_MODE} FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.id=?",
-                       (report_id,)).fetchone()
     return row[0] if row else None
 
 

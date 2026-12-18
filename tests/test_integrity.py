@@ -179,7 +179,7 @@ def test_pre_cutover_database_is_rejected_read_only(tmp_path):
         conn.execute('PRAGMA user_version = 31')
     before = path.read_bytes()
     problems, counts = integrity.check(path, tmp_path / 'pdf')
-    assert len(problems) == 1 and 'cutover_v32' in problems[0] and counts == {}
+    assert len(problems) == 1 and '低于受支持的 v32 基线' in problems[0] and counts == {}
     assert path.read_bytes() == before
 
 

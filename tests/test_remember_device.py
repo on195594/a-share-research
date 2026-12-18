@@ -1,10 +1,63 @@
 """Real isolated HTTP/SQLite authentication lifecycle; no OAuth/provider mocks."""
 import hashlib
+import os
 import re
+import socket
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import httpx
+import pytest
+
+
+@pytest.fixture
+def live_server(tmp_path):
+    """Independent HTTP clients, concurrency and transport tests need a real listener."""
+    from a_share_research import api_keys, db
+
+    conn = db.migrate_database(tmp_path / "app.db")
+    token = api_keys.create(conn, "isolated-http-test")
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    env = {**os.environ, "DATA_DIR": str(tmp_path), "PUBLIC_BASE_URL": url,
+           "DEV_LOGIN": "1", "SESSION_SECRET": "isolated-test-only-not-a-real-secret"}
+    log_path = tmp_path / "web.log"
+    log = log_path.open("w")
+    process = subprocess.Popen([sys.executable, "-m", "uvicorn", "a_share_research.web:app",
+                                "--fd", str(listener.fileno()), "--log-level", "error"],
+                               pass_fds=(listener.fileno(),), env=env,
+                               cwd=Path(__file__).resolve().parents[1],
+                               stdout=log, stderr=log)
+    listener.close()
+    client = httpx.Client(trust_env=False, headers={"Authorization": f"Bearer {token}"})
+    try:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            assert process.poll() is None, f"isolated web process exited; log: {log_path}"
+            try:
+                if client.get(url + "/login", timeout=1).status_code == 200:
+                    break
+            except httpx.TransportError:
+                pass
+            time.sleep(0.05)
+        else:
+            pytest.fail("isolated web did not become ready")
+        yield conn, client, url
+    finally:
+        client.close()
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        conn.close()
+        log.close()
 
 
 def digest(token):
@@ -30,6 +83,15 @@ def peer(client):
     return other
 
 
+def _browser(client, *, copy_cookies=False):
+    from fastapi.testclient import TestClient
+
+    other = TestClient(client.app, base_url=str(client.base_url), follow_redirects=False)
+    if copy_cookies:
+        other.cookies.update(client.cookies)
+    return other
+
+
 def test_register_existing_session_and_restore_deep_link(server):
     conn, client, url, *_ = server
     token = register(client, url)
@@ -47,14 +109,13 @@ def test_register_existing_session_and_restore_deep_link(server):
     assert client.get(url + '/login', follow_redirects=False).headers['location'] == '/'
 
 
-def test_logout_revokes_device_and_all_its_sessions_only(live_server):
-    conn, a, url = live_server
+def test_logout_revokes_device_and_all_its_sessions_only(server):
+    conn, a, url = server
     register(a, url)
-    stolen = peer(a)
-    stolen.cookies.clear()
+    stolen = _browser(a)
     stolen.cookies.set('remember_device', a.cookies.get('remember_device'))
     assert stolen.get(url + '/policy').status_code == 200
-    b = httpx.Client(trust_env=False)
+    b = _browser(a)
     register(b, url)
     response = a.post(url + '/logout', data={'csrf': csrf(a, url)}, headers={'Origin': url}, follow_redirects=False)
     assert response.status_code == 303
@@ -63,8 +124,8 @@ def test_logout_revokes_device_and_all_its_sessions_only(live_server):
     assert b.get(url + '/policy', follow_redirects=False).status_code == 200
 
 
-def test_csrf_cross_site_and_api_are_not_bypassed(live_server):
-    conn, client, url = live_server
+def test_csrf_cross_site_and_api_are_not_bypassed(server):
+    conn, client, url = server
     client.post(url + '/auth/dev', headers={'Origin': url})
     for path in ('/auth/remember-device', '/logout'):
         assert client.post(url + path, headers={'Origin': url}).status_code == 403
@@ -72,7 +133,7 @@ def test_csrf_cross_site_and_api_are_not_bypassed(live_server):
         assert client.post(url + path, data={'csrf': csrf(client, url)}, headers={'Origin': 'https://evil.example'}).status_code == 403
     register(client, url)
     conn.execute('UPDATE sessions SET expires_at=0')
-    other = peer(client)
+    other = _browser(client, copy_cookies=True)
     assert other.post(url + '/auth/remember-device', headers={'Origin': url}, follow_redirects=False).headers['location'] == '/login'
     # The device cookie restores page reads only: machine endpoints and writes never mint a session from it.
     for path in ('/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp'):

@@ -4,17 +4,26 @@ Condition-only cases exercise template branches, not invented research results.
 """
 import json
 import re
+from decimal import Decimal
 from http.cookies import SimpleCookie
 from pathlib import Path
 
 import pytest
-from a_share_research.oauth_store import token_hash
-from support.batches import LARGE_RULE, groups
-from support.delivery import FAILURE, saved
-from support.templates import ENV, TEMPLATES
-from support.web import page_request
 from bs4 import BeautifulSoup
-from markupsafe import escape
+from markupsafe import Markup, escape
+
+from a_share_research import api_keys, db, research_queries, service, template_filters
+from a_share_research.oauth_store import token_hash
+from a_share_research.policy import registry
+from a_share_research.report import BatchScreenRun, BlindSecondCheckRun, DiscoveryScreenRun, UserQuestionRun
+from support import accounts
+from support.batches import LARGE_RULE, groups
+from support.continuation import insert_captured_report
+from support.delivery import FAILURE, saved
+from support.policy import bind_empty_ledger, scoped_parameters
+from support.scans import enqueue_scan
+from support.templates import ENV, TEMPLATES, render
+from support.web import page_request
 
 ROOT = Path(__file__).resolve().parents[1]
 MACROS = ENV.get_template('_macros.html').module
@@ -65,8 +74,6 @@ def run_progress(web, run_id):
 
 
 def test_research_queue_reports_scan_and_batch_blockers_without_counting_legacy_runs(web):
-    from a_share_research import db, scans, service
-
     conn = web.conn
     conn.execute("INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) "
                  "VALUES ('price', 'price', '603606.SH', 'price-ahead', 'running', ?, '{}')", (db.now(),))
@@ -74,7 +81,7 @@ def test_research_queue_reports_scan_and_batch_blockers_without_counting_legacy_
     html, idle_key = run_progress(web, research)
     assert '同一队列前面还有' not in html and idle_key.endswith('|0|scan:0,batch:0')
 
-    scan = scans.submit(conn)
+    scan = enqueue_scan(conn)
     batch = service.create_batch(conn, 'queue-status-test', created_at='2026-11-30T12:00:00+08:00')
     assert run_progress(web, research)[1] == idle_key
     conn.execute("UPDATE scans SET status='running' WHERE id=?", (scan,))
@@ -133,41 +140,40 @@ def test_financial_periods_preserve_source_dates_and_explain_coverage():
 
 
 def test_financial_table_keeps_comparable_periods_after_preceding_periods_expand():
-
     from support.financials import CAPTURES, frames
+    from support.valuation import RECORD
 
     from a_share_research.material import financial_table
-    template = (TEMPLATES / 'report.html').read_text()
-    start = template.index('    <details class="block" id="data"')
-    end = template.index('    </details>', start) + len('    </details>')
-    table = ENV.from_string('{% from "_macros.html" import financial_period %}' + template[start:end])
     fin = {k: frame[frame.end_date <= '2026-09-30'] for k, frame in frames(CAPTURES['000858']).items()}
-    html = table.render(fin=financial_table(fin, {}))
+    rendered = render('report.html', report=RECORD | {'passed': True}, body={}, rows={}, comparison=None,
+                      fin=financial_table(fin, {}))
+    html = str(BeautifulSoup(rendered, 'html.parser').select_one('#data'))
     assert all(period in html for period in ('2024-12-31', '2025-09-30', '2025-12-31', '2026-09-30'))
     assert '更正版本待核对' in html
 
 
-def navigation(**present):
-    template = (TEMPLATES / 'batch.html').read_text()
-    start = template.index('{% if results or batch.groups')
-    end = template.index('\n{% if results %}\n<section>', start)
-    return ENV.from_string(template[start:end]).render(results=present.pop('results', None), batch=present)
-
-
 def test_batch_navigation_only_links_to_present_focusable_sections():
-    html = navigation(groups={"L5": {"seats": 5, "codes": []}})
-    assert 'href="#selected"' in html
-    assert 'href="#returns"' not in html
+    batch = {'id': 1, 'status': 'frozen', 'created_at': '2026-10-23', 'rule': {'version': 'screen-v1.6'},
+             'groups': {'L5': {'seats': 5, 'codes': []}}, 'h1_meta': None, 'universe': None}
+    html = ENV.get_template('batch.html').render(batch=batch, results=None, pools=[], names={},
+                                                 performance=None, csrf='', frozen_by={})
+    nav = str(BeautifulSoup(html, 'html.parser').select_one('#batch-sections'))
+    assert 'href="#selected"' in nav
+    assert 'href="#returns"' not in nav
 
 
 def test_candidate_factor_periods_and_base_from_frozen_batch():
     captured = json.loads((ROOT / 'tests/data/batch-factor-labels.json').read_text())
-    template = (TEMPLATES / '_batch_pool.html').read_text()
-    start = template.index('{% set years =')
-    end = template.index('</dl>', start) + len('</dl>')
-    factors = ENV.from_string('{% import "_batch.html" as b %}' + template[start:end])
-    for row in captured['rows']:
-        html = factors.render(r=row, batch=captured)
+    batch_tpl = ENV.get_template('batch.html')
+    batch = captured | {'id': 1, 'status': 'frozen', 'created_at': '2026-10-23',
+                        'rule': {'version': 'screen-v1.6'}, 'groups': {}, 'h1_meta': None, 'universe': None}
+    for raw in captured['rows']:
+        row = {'score': 0, **raw}
+        pool = dict(candidates=[row], prefix='', label='', selected=None, ranking=None, universe=None,
+                    mechanical_codes=[], description='', overview=None, sparks={}, market_strip=None,
+                    mechanical_label='', mechanical_short='')
+        html = batch_tpl.render(batch=batch, results=None, pools=[pool], names={}, performance=None,
+                                mechanical=True, csrf='', frozen_by={})
         assert html.count('2023–2025') == 2
         assert '2022→2025' in html and '初筛日 <span class="date">2026-10-23</span>' in html
         expected = ('1.82', '+31.7%', '282.13') if row['code'] == '300750.SZ' else ('1.30', '+163.7%', '2.50')
@@ -175,9 +181,12 @@ def test_candidate_factor_periods_and_base_from_frozen_batch():
         assert f'基数 {expected[2]} 亿' in html
         for missing in ('years', 'profit_dedt'):
             legacy = {key: value for key, value in row.items() if key != missing}
-            html = factors.render(r=legacy, batch=captured)
+            pool_legacy = pool | {'candidates': [legacy]}
+            html = batch_tpl.render(batch=batch, results=None, pools=[pool_legacy], names={}, performance=None,
+                                    mechanical=True, csrf='', frozen_by={})
             assert '2023–2025' not in html and '2022→2025' not in html and '基数' not in html
             assert f'>{expected[0]}</dd>' in html and f'>{expected[1]}</dd>' in html
+    template = (TEMPLATES / '_batch_pool.html').read_text()
     assert '经营现金流合计 ÷ 合并净利润合计' in template
     assert '扣非净利润的 3 年复合增速' in template
     assert 'PE（TTM，归母口径）' in template
@@ -217,13 +226,14 @@ def test_context_queries_execute_against_current_schema_without_writing_research
 
 def test_candidate_matrix_links_flags_to_details():
     captured = json.loads((ROOT / 'tests/data/batch-candidate-matrix.json').read_text())
-    template = (TEMPLATES / '_batch_pool.html').read_text()
-    start = template.index('{% set heat =')
-    end = template.index('{% if not mechanical %}<p class="legend-row', start)
-    matrix = ENV.from_string('{% import "_batch.html" as b %}{% from "_charts.html" import verdict_pips %}'
-                             + template[start:end])
-    html = matrix.render(batch={'rule': {'version': 'screen-v1.1'}}, rows=captured['rows'],
-                         selected_codes=captured['l5'], mechanical_codes=captured['q5'])
+    batch = {'id': 1, 'status': 'frozen', 'created_at': '2026-10-23',
+             'rule': {'version': 'screen-v1.1'}, 'groups': {}, 'h1_meta': None, 'universe': None}
+    pool = dict(candidates=captured['rows'], prefix='', label='', selected={'codes': captured['l5']},
+                mechanical_codes=captured['q5'], description='', overview=None, sparks={}, market_strip=None,
+                mechanical_label='机械前五', mechanical_short='前五', ranking=None, universe=None)
+    html = ENV.get_template('batch.html').render(
+        batch=batch, results=None, pools=[pool], names={r['code']: r['name'] for r in captured['rows']},
+        performance=None, mechanical=False, csrf='', frozen_by={})
     flagged = next(r for r in captured['rows'] if r.get('drawdown'))
     assert f'href="#cand-{flagged["code"]}"' in html and '60日跌超30%' in html
 
@@ -568,3 +578,242 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     assert html.status_code == 200
     text = BeautifulSoup(html.body, 'html.parser').get_text(' ', strip=True)
     assert month in text and '研究' in text and '0.2M' in text and f'当月通过报告 {passed_reports} 份' in text
+
+
+def test_web_app_declares_no_legacy_api_routes(web):
+    assert not any(getattr(r, 'path', '').startswith(('/api/', '/tools')) for r in web.app.routes)
+
+
+def test_analysis_tables_keep_column_alignment_without_inline_styles():
+    body = "| 指标 | 方向 | 数值 |\n| :--- | :---: | ---: |\n| 营收 | **增长** | 12 |"
+    table = BeautifulSoup(template_filters.analysis_markdown(body), "html.parser").table
+    assert not table.select("[style]")
+    assert table.strong.text == "增长"
+    for row in table.select("tr"):
+        assert [cell["data-align"] for cell in row.select("th, td")] == ["left", "center", "right"]
+
+
+def test_highlight_terms_escapes_html_and_marks_matches():
+    rendered = template_filters.highlight_terms("经营<script>现金流</script>改善，现金流充裕", "现金流 改善")
+    assert isinstance(rendered, Markup)
+    assert "<script>" not in str(rendered)
+    assert "&lt;script&gt;" in str(rendered)
+    assert '<mark class="hit-mark">现金流</mark>' in str(rendered)
+    assert '<mark class="hit-mark">改善</mark>' in str(rendered)
+
+
+def test_highlight_terms_handles_empty_query():
+    rendered = template_filters.highlight_terms("<b>原样转义</b>", "")
+    assert str(rendered) == "&lt;b&gt;原样转义&lt;/b&gt;"
+
+
+def test_highlight_terms_never_splits_html_entities():
+    rendered = str(template_filters.highlight_terms("A&B <x> 现金流", "amp lt"))
+    assert rendered == "A&amp;B &lt;x&gt; 现金流"
+    # A term that is itself markup-significant is matched as text and escaped inside the mark.
+    assert str(template_filters.highlight_terms("R&D 投入", "r&d")) == '<mark class="hit-mark">R&amp;D</mark> 投入'
+
+
+def test_base_template_keeps_meta_refresh_and_applies_theme_before_paint(web):
+    html = web.templates.get_template("base.html").render(
+        refresh=4, refresh_key="running|gather|0|", csrf="", asset_version="test"
+    )
+    # The refresh must survive a script that fails to load; app.js cancels it with window.stop().
+    assert '<meta http-equiv="refresh" content="4">' in html and "<noscript>" not in html
+    assert 'data-refresh="4"' in html
+    theme = '<script src="/static/theme.js?v=test"></script>'
+    assert theme in html and html.index(theme) < html.index('<script src="/static/app.js?v=test" defer>')
+
+
+def test_home_separates_missing_monitor_from_unvalued_portfolio():
+    gap = '暂无绑定账户的已保存监控评估'
+    view = dict(account=None, holdings=[], policy=None, attention=None, gaps=[gap])
+    html = render('home.html', view=view)
+    assert gap in html and '暂无待处理事项' not in html and '总资产' not in html
+    figures = dict(total_assets=None, cash=None, cash_pct=None, stop_risk_pct=None)
+    policy = dict(current=True, path='/policy/evaluations/1', as_of='2026-12-07T15:00:00+08:00', figures=figures)
+    view.update(policy=policy, gaps=[], attention=dict(urgent=[], review=[], watch=[]))
+    html = render('home.html', view=view)
+    assert '缺少总资产估值' in html and '现金占比' not in html
+    view['attention'].update(urgent=[dict(who='华东医药', text='跌破止损线')], review=[dict(who='新乳业', text='需要复核')],
+                             watch=[dict(who='观察公司', text='持续观察')])
+    figures.update(total_assets=Decimal('1234567.8'), stock_value=976567.8, stock_pct=79.1, cash=258000, cash_pct=20.9,
+                   stop_risk_pct=Decimal('3.25'), stop_risk_limit_pct=18, stop_risk=40123)
+    html = render('home.html', view=view)
+    assert html.index('总资产') < html.index('跌破止损线') < html.index('需要复核') < html.index('资金决定')
+    assert html.index('<details class="watch-list">') < html.index('持续观察') < html.index('</details>')
+    assert html.count('评估于') == 1 and html.count('1,234,568<small>元</small>') == 1
+    assert '仓位 79.1%' in html and '3.2<small>%</small>' in html and '评估于 2026-12-07 15:00' in html
+    figures.update(cash=None, cash_pct=None, stop_risk=None, stop_risk_limit_pct=None)
+    legacy = render('home.html', view=view)
+    assert '现金余额</dt><dd>未记录' in legacy and '现金占比' not in legacy and '上限' not in legacy
+
+
+def test_medium_width_layout_and_signed_excess_on_portfolio_subpages():
+    nav_html = render(
+        "nav.html",
+        error=None,
+        start="",
+        end="",
+        scores={"rows": []},
+        view={
+            "as_of": "2026-12-07",
+            "benchmark": "中证800",
+            "basis": "按单位净值计",
+            "gaps": [],
+            "days": [{"date": "2026-12-07", "total_assets": "100000.00", "flow": "0", "nav": "1.0500", "benchmark": "5000.00"}],
+            "periods": [
+                {"label": "开户以来", "start": "2026-01-01", "end": "2026-12-07",
+                 "account_return": Decimal("0.05"), "benchmark_return": Decimal("0.02"), "excess_percentage_points": Decimal("3.00")},
+                {"label": "近3月", "start": "2026-09-07", "end": "2026-12-07",
+                 "account_return": Decimal("0.03"), "benchmark_return": Decimal("0.01"), "excess_percentage_points": Decimal("2.00")},
+                {"label": "近1月", "start": "2026-11-07", "end": "2026-12-07",
+                 "account_return": Decimal("-0.01"), "benchmark_return": Decimal("0.01"), "excess_percentage_points": Decimal("-2.00")},
+            ],
+        },
+    )
+    assert '<body class="page-medium">' in nav_html
+    assert '<td class="num pos">+2.00</td>' in nav_html
+    assert '<td class="num flag">-2.00</td>' in nav_html
+
+
+def _publish_candidate_report(conn, sample, request_id, *, run_request=UserQuestionRun(),
+                              intent: str | None = None, requester=None):
+    code = sample['code'][:6]
+    key = research_queries.request_key(requester, request_id) if requester else request_id
+    fields = {'intent': intent, 'payload': {}} if intent is not None else run_request.db_fields()
+    run = db.create_run(conn, code, key, **fields)
+    insert_captured_report(conn, run, code, sample['name'], sample['period'], True, sample['verdict'], sample['body'])
+    db.update_run(conn, run, status='done', finished_at=db.now())
+    return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
+
+
+def test_stock_decision_delta_only_uses_a_linked_blind_baseline(reading_server, monkeypatch):
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
+    _, first, _, follow = json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][:4]
+    original = _publish_candidate_report(conn, first, 'first')
+    unrelated = _publish_candidate_report(conn, follow, 'unrelated')
+    def page():
+        return BeautifulSoup(client.get('/stock/002946').text, 'html.parser')
+    def detail(report_id):
+        return BeautifulSoup(client.get(f'/reports/{report_id}').text, 'html.parser')
+    assert not page().select('.decision-change')
+    assert not detail(unrelated).select('.decision-change, #comparison')
+    linked = follow | {'body': follow['body'] | {'parent_report_id': original}}
+    report_id = _publish_candidate_report(conn, linked, 'linked')
+    saved = page()
+    change = saved.select_one('.decision-change')
+    assert change and change.a['href'] == f'/reports/{original}' and '门槛' in change.get_text()
+    summary = detail(report_id).select_one('#summary')
+    assert summary.select_one('.decision-change') == change
+    assert summary.select_one('.conclusion').text == saved.select_one('.card-thesis').text
+    assert saved.select_one('details#records:not([open]) a[href="/reports/%s"]' % original)
+    assert saved.select_one('.card-thesis') and saved.select_one('.card-section strong')
+    secret = _publish_candidate_report(conn, first, 'aware', run_request=UserQuestionRun(holdings_context=True))
+    mixed = _publish_candidate_report(conn, follow | {'body': follow['body'] | {'parent_report_id': secret}}, 'mixed')
+    assert not page().select('.decision-change')
+    assert not detail(mixed).select('.decision-change')
+
+
+def test_research_library_table_shows_holdings_and_closes_against_the_lower_threshold(reading_server, tmp_path, monkeypatch):
+    conn, client, url, first_id = reading_server
+    assert client.get('/research-library', follow_redirects=False).headers['location'] == '/login'
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
+    owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner-library-test', role='owner'))
+    bind_empty_ledger(conn, owner, tmp_path)
+    policy = registry.register(conn, scoped_parameters(untradable_boards=['STAR']))
+    activation = registry.activate(conn, policy['identity'], expected_id=0, request_id='board-policy', reason='fixture')
+
+    # A structural holding without any research is still listed.
+    sha = conn.execute('SELECT opening_evidence FROM account_books').fetchone()[0]
+    book = conn, owner, tmp_path / 'account-evidence', sha
+    event = accounts.buy(code='603606', price=20)
+    assert accounts.submit(book, accounts.batch(book, events=[event], positions={'603606': 100}, cash='8000'))['status'] == 'posted'
+
+    zijin, milk, repeat = json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][:3]
+    batch = service.create_batch(conn, 'candidate-library')
+    _publish_candidate_report(conn, zijin, f'batch{batch}:601899', requester='screening-batch', run_request=BatchScreenRun())
+    report = _publish_candidate_report(conn, repeat, 'ready:601899:2026-09-30', run_request=BlindSecondCheckRun())
+    # Drop the stance to replay a pre-stance card with a frozen v2 hurdle.
+    legacy = milk | {'body': {key: value for key, value in milk['body'].items() if key != 'stance_calc'}}
+    _publish_candidate_report(conn, legacy, '20261103:002946', requester='event-discovery', run_request=DiscoveryScreenRun())
+
+    star = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-card-stance.json').read_text())['card']
+    snap = dict(identity=policy['identity'], activation_id=activation['id'], account_scope='real')
+    rec = conn.execute("""INSERT INTO capital_recommendations
+        (request_id,created_at,created_by,snapshot,proposal,ruling) VALUES (?,?,?,?,?,'{}')""",
+        ('request', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
+    _publish_candidate_report(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
+                              f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({'closes': {
+        '601899': dict(last_close=zijin['body']['valuation_calc']['close'], last_close_date=zijin['body']['market_date']),
+        '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date'])}})))
+
+    response = client.get('/research-library')
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, 'html.parser')
+    assert page.select_one('nav [aria-current="page"]')['href'] == '/research-library'
+    assert page.select_one('main a[href="/batches"]')
+    assert [a.text for a in page.select('nav a')].count('候选库') == 0
+    baseline = BeautifulSoup(client.get('/batches').text, 'html.parser')
+    assert baseline.select_one('nav [aria-current="page"]').text == '研究库'
+    # Old bookmarks land on the merged page.
+    moved = client.get('/candidates?filter=below', follow_redirects=False)
+    assert moved.status_code == 301 and moved.headers['location'] == '/research-library'
+
+    def row(code):
+        return page.select_one(f'main tbody a[href="/stock/{code}/overview"]').find_parent('tr')
+
+    codes = [a['href'].split('/')[2] for a in page.select('main tbody th a')]
+    assert codes[0] == '603606' and len(codes) == len(set(codes))
+    assert '已持仓' in row('603606').text and '暂无研究' in row('603606').text
+    zijin_row = row('601899').get_text(' ', strip=True)
+    for expected in ('29.25', '29.79', '-1.8%', repeat['verdict']):
+        assert expected in zijin_row, expected
+    assert row('601899').select_one(f'a[href="/reports/{report}"]') and '开仓就绪' not in zijin_row
+    # Signed distances sort from low to high after the holding. Unpriced research comes last.
+    assert codes[1:3] == ['002946', '601899'] and codes[-1] == '600519'
+    assert '17.74' in row('002946').text and '开仓就绪' not in row('002946').text
+    assert '科创板不可交易' in row('688578').text
+    assert row('601899').select_one('time')['datetime'] == '2026-11-05'
+    assert zijin['body']['market_date'] in row('601899').select_one('.close').text
+
+    # Research time wins over insertion order. Equal timestamps use the newest record first.
+    conn.execute("UPDATE reports SET created_at='2026-11-05T16:01:00+08:00' WHERE id=?", (first_id,))
+    recent = BeautifulSoup(client.get('/research-library?recent=1').text, 'html.parser')
+    assert recent.select_one('.library-sort [aria-current]')['href'] == '/research-library?recent=1'
+    assert [a['href'].split('/')[2] for a in recent.select('main tbody th a')] == [
+        '600519', '688578', '002946', '601899', '603606']
+    # The name and a risk paragraph both match. Keep the paragraph under one report link.
+    matches = BeautifulSoup(client.get('/research-library', params={'q': '紫金'}).text, 'html.parser')
+    assert len(matches.select(f'a[href="/reports/{report}"]')) == 1
+    assert matches.select_one(f'a[href^="/reports/{report}?claim=risks:"] mark').text == '紫金'
+
+    # A failed announcement scan keeps the research listed but never ready.
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({
+        'failures': [dict(code='601899', stage='announcements', reason='scan incomplete')]})))
+    page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
+    assert '开仓就绪' not in row('601899').text
+
+
+def test_research_library_never_marks_ready_from_older_cards_behind_a_pre_stance_report(reading_server, monkeypatch):
+    from datetime import date
+    from a_share_research import ready_set
+
+    conn, client, url, *_ = reading_server
+    client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-05T16:00:00+08:00')
+    zijin, _, repeat = json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][:3]
+    _publish_candidate_report(conn, zijin, 'older-1:601899')
+    _publish_candidate_report(conn, repeat, 'older-2:601899')
+    legacy = repeat | {'body': {k: v for k, v in repeat['body'].items() if k != 'stance_calc'}}
+    latest_id = _publish_candidate_report(conn, legacy, 'newest-pre-stance:601899')
+    assert ready_set.period_evidence(conn, {'code': '601899', 'report_id': latest_id}, date(2026, 11, 5)).cards == []
+    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
+        'closes': {'601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date'])}})))
+    page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
+    row = page.select_one('main tbody a[href="/stock/601899/overview"]').find_parent('tr')
+    assert '开仓就绪' not in row.text and f'/reports/{latest_id}' in str(row)

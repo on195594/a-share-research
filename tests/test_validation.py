@@ -300,16 +300,6 @@ def test_draft_submission_tools_reject_relative_call():
     assert [e["loc"] for e in rejected.value.errors()] == [("relative",)]
 
 
-def test_report_header_shows_relative_call():
-    from support.templates import ENV
-    template = (Path(__file__).resolve().parents[1] / "a_share_research/templates/report.html").read_text()
-    line = next(line_text for line_text in template.splitlines() if 'class="relative-call"' in line_text)
-    html = ENV.from_string(line).render(body={"relative": {"call": "跑输", "confidence": 65}})
-    assert "6 个月相对判断：跑输中证800全收益，把握 65%" in html
-    assert "记分" not in html  # single relative calls are no longer scored
-    assert ENV.from_string(line).render(body={}).strip() == ""
-
-
 def test_passed_report_saves_checkpoints_and_strips_extra_relative():
     from a_share_research.drafts import published
     from a_share_research import memo
@@ -708,7 +698,7 @@ def test_batch_contract_is_taken_from_scored_ranking():
     }
     batch['groups'] = ranked_groups(batch['h1_meta']['order'])
     result = offline.score_h1_batch(batch, [], {}, {})
-    assert result['contract'] == 1 and result['profile_sha256'] == model_profile.PROFILE_SHA256
+    assert result['contract'] == 1 and result['profile_sha256'] == model_profile.load_active().sha256
     assert offline.contract_counts([result]) == [{'contract': 1, 'label': '1', 'count': 1}]
 
 

@@ -109,7 +109,6 @@ def load_active(*, override: Path | None = None) -> ActiveProfile:
 
 _RAW_PROFILE = PROFILE_PATH.read_bytes()
 PROFILE = ModelProfile.model_validate_json(_RAW_PROFILE)
-PROFILE_SHA256 = hashlib.sha256(_RAW_PROFILE).hexdigest()
 
 
 def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | None = None,

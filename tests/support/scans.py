@@ -1,5 +1,6 @@
 """Captured reports, disclosures and announcement scan replays."""
 
+import itertools
 import json
 from collections import defaultdict
 from copy import deepcopy
@@ -7,14 +8,14 @@ from datetime import date
 from pathlib import Path
 
 from support.continuation import insert_captured_report
-from a_share_research import db, scans, service, valuation
+from a_share_research import db, research_queries, scans, service, valuation
 from support.valuation import BODY, RECORD, assumptions
 
 DATA = Path(__file__).resolve().parents[1] / 'data'
 ANNOUNCEMENTS = sum((json.loads((DATA / f).read_text())['items'] for f in
                      ('announcements.json', 'periodic-announcements.json')), [])
-CATALOG = {item['code']: item['raw'] for item in ANNOUNCEMENTS}
 DAYS = [date.fromisoformat(d).isoformat() for d in json.loads((DATA / 'backtest-dates.json').read_text())['days']]
+_SEQ = itertools.count(1)
 AT = '2026-10-30T18:00:00+08:00'
 DISCLOSURES = json.loads((DATA / 'disclosure-checks.json').read_text())
 # Captured titles carry no model label; risk replays name theirs explicitly.
@@ -72,8 +73,12 @@ class CapturedSources:
                 'reason': '公告扫描重放未采集卖方预测'}
 
 
+def enqueue_scan(conn, *, requester: str = 'key:1', request_id: str | None = None) -> int:
+    return scans.submit_request(conn, requester, request_id or f'test-scan-{next(_SEQ)}')
+
+
 def run_scan(conn, source=None, at=AT):
-    scan_id = scans.submit(conn)
+    scan_id = enqueue_scan(conn)
     scans.execute(conn, scan_id, source=source or CapturedSources(), at=at)
     return scans.view(conn, scan_id)
 
@@ -106,7 +111,7 @@ def captured_events(source, code):
 
 
 def cite_in_card(conn, code, events):
-    report_id = service.company_card(conn, code)['report_id']
+    report_id = research_queries.company_card(conn, code)['report_id']
     body = json.loads(conn.execute('SELECT body FROM reports WHERE id=?', (report_id,)).fetchone()[0])
     conn.execute('UPDATE reports SET body=? WHERE id=?', (json.dumps(citing(body, events), ensure_ascii=False), report_id))
 

@@ -3,11 +3,10 @@
 import json
 from pathlib import Path
 
-from support.continuation import insert_captured_report
+from support.continuation import RECORDS, insert_captured_report
 from a_share_research import db, service
 from support.reports import MATERIAL
 
-RECORDS = json.loads((Path(__file__).resolve().parents[1] / "data/continuation-records.json").read_text())["records"]
 SUCCESS = next(item["report"] for item in RECORDS if item["report"]["id"] == 143)
 FAILURE = json.loads((Path(__file__).resolve().parents[1] / "data/research-delivery-failure.json").read_text())
 

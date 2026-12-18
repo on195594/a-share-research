@@ -768,7 +768,7 @@ def open(path: Path | None = None, *, read_only: bool = False, timeout: float = 
 def _schema_version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if 0 < version < 32:
-        raise RuntimeError(f"数据库 schema 版本为 {version}，请离线运行 scripts/cutover_v32.py")
+        raise RuntimeError(f"数据库 schema 版本为 {version}，低于受支持的 v32 基线")
     if version > SCHEMA_VERSION:
         raise RuntimeError(f"数据库 schema 版本为 {version}，高于当前支持版本 {SCHEMA_VERSION}；拒绝降级或覆写")
     return version

@@ -15,7 +15,7 @@ import pandas as pd
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import batches, db, screening, service
+from a_share_research import batches, db, screening, screening_factors, service
 from a_share_research.batches import NEW_RULE, small_rule
 from support import offline_scoring
 from support.batches import LARGE_RULE as RULE, groups as tracked_groups, ranked_groups
@@ -106,30 +106,30 @@ def test_only_reports_announced_by_the_screen_date_count():
 
 def test_scores_reproduce_the_live_screen():
     rows = [{k: r[k] for k in r if k != "score"} for r in ROWS["rows"]]
-    ranked = screening.score(rows)
+    ranked = screening_factors.score(rows)
     expected = {r["code"]: r["score"] for r in ROWS["rows"]}
     assert all(r["score"] == pytest.approx(expected[r["code"]]) for r in ranked)
     assert {r["group_size"] for r in ranked if r["industry"] == "食品饮料"} == {26}
-    picked = screening.pick(ranked, 5, 2)  # two industries capped at two each
+    picked = screening_factors.pick(ranked, 5, 2)  # two industries capped at two each
     assert len(picked) == 4 and max(sum(p["industry"] == i for p in picked) for i in ("食品饮料", "家用电器")) == 2
 
 
 def test_percentiles_average_ties():
     pe = ROWS["rows"][0]["pe"]
-    tied = screening.percentiles([pe, pe])
-    assert tied == [0.5, 0.5] and screening.percentiles([pe]) == [0.5]
+    tied = screening_factors.percentiles([pe, pe])
+    assert tied == [0.5, 0.5] and screening_factors.percentiles([pe]) == [0.5]
 
 
 def test_group_return_uses_adjusted_prices_and_cash_seats():
     entry, mark = PRICES["entry"], PRICES["mark"]
     codes = list(entry["prices"])
     # 601600 went ex-dividend after entry (factor 1.108 → 1.1447); adjusted ratio counts the dividend.
-    assert screening.group_return(entry, mark, codes, 5, 0.002) == pytest.approx(-0.056287, abs=1e-5)
+    assert batches.group_return(entry, mark, codes, 5, 0.002) == pytest.approx(-0.056287, abs=1e-5)
     # Two filled seats out of five: the empty seats stay at 1.0.
-    two = screening.group_return(entry, mark, codes[:2], 5, 0.002)
+    two = batches.group_return(entry, mark, codes[:2], 5, 0.002)
     assert two == pytest.approx((24.9 / 25.28 + 39.43 / 44.67 + 3) / 5 * 0.998 - 1)
     unfilled = {**entry, "prices": {**entry["prices"], codes[0]: {"filled": False, "reason": "入场日停牌或无行情"}}}
-    assert screening.group_return(unfilled, mark, codes[:1], 1, 0) == 0
+    assert batches.group_return(unfilled, mark, codes[:1], 1, 0) == 0
 
 
 def test_returns_compare_groups_with_benchmarks():
@@ -159,16 +159,16 @@ RESTATED = pd.DataFrame([
 
 
 def test_restated_statement_is_used_only_after_it_was_announced():
-    pick = lambda as_of: screening.annual_rows(screening.announced_by(RESTATED, as_of), consolidated=True)
+    pick = lambda as_of: screening_factors.annual_rows(screening_factors.announced_by(RESTATED, as_of), consolidated=True)
     assert pick("20260430").loc["20231231", "n_income"] == 248361059.72
     assert pick("20250430").loc["20231231", "n_income"] == 269479234.80
 
 
 def test_windfall_flag_needs_both_a_profit_jump_and_a_low_multiple():
     # Factor values of the 2026-10 batch (as of 2026-10-23).
-    assert screening.windfall({"growth": 1.5721894490314785, "pe": 8.3101}) == {"min_growth": 0.5, "max_pe": 10}  # 株冶集团
-    assert screening.windfall({"growth": 0.27378284819584753, "pe": 7.9025}) is None  # 卫星化学: low PE, modest growth
-    assert screening.windfall({"growth": 0.7764, "pe": 16.2376}) is None  # 燕京啤酒: jump at a normal multiple
+    assert screening_factors.windfall({"growth": 1.5721894490314785, "pe": 8.3101}) == {"min_growth": 0.5, "max_pe": 10}  # 株冶集团
+    assert screening_factors.windfall({"growth": 0.27378284819584753, "pe": 7.9025}) is None  # 卫星化学: low PE, modest growth
+    assert screening_factors.windfall({"growth": 0.7764, "pe": 16.2376}) is None  # 燕京啤酒: jump at a normal multiple
 
 
 def test_returns_use_frozen_groups_and_never_derive_extra_groups_from_h1_metadata():
@@ -179,8 +179,8 @@ def test_returns_use_frozen_groups_and_never_derive_extra_groups_from_h1_metadat
     half = len(codes) // 2
     assert offline_scoring.load().ranking_halves(batch) == (codes[:half], codes[-half:])
     out = screening.returns(batch)["values"]
-    assert out["TOP"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[:half], half, 0.002))
-    assert out["BOTTOM"] == pytest.approx(screening.group_return(PRICES["entry"], PRICES["mark"], codes[-half:], half, 0.002))
+    assert out["TOP"] == pytest.approx(batches.group_return(PRICES["entry"], PRICES["mark"], codes[:half], half, 0.002))
+    assert out["BOTTOM"] == pytest.approx(batches.group_return(PRICES["entry"], PRICES["mark"], codes[-half:], half, 0.002))
     unranked = screening.returns(batch | {"groups": groups})["values"]
     assert "TOP" not in unranked and "BOTTOM" not in unranked
 
@@ -244,11 +244,11 @@ def test_real_market_rows_stay_in_separate_pools():
 def test_frozen_v11_rankings_and_candidates_are_unchanged():
     rows = copy.deepcopy(CAPTURED_SMALL["large_companies"])
     before = copy.deepcopy(rows)
-    ranked = screening.score(copy.deepcopy(rows), RULE)
+    ranked = screening_factors.score(copy.deepcopy(rows), RULE)
     assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_large_ranked"]
     assert rows == before
     live = json.loads((DATA / "screen-rows.json").read_text())["rows"]
-    ranked = screening.score([dict(r) for r in live], RULE)
+    ranked = screening_factors.score([dict(r) for r in live], RULE)
     assert _codes(ranked) == _codes(live)
     assert [r["score"] for r in ranked] == [r["score"] for r in live]
 
@@ -262,7 +262,7 @@ def test_small_ranks_are_local_and_do_not_change_large_ranks():
     counts = Counter(r["industry"] for r in small_rows)
     assert all(r["group_size"] == counts[r["industry"]] for r in small)
     assert all(r["small_group"] == (counts[r["industry"]] < 10) for r in small)
-    combined = {r["code"]: r for r in screening.score(small_rows + large_rows, NEW_RULE)}
+    combined = {r["code"]: r for r in screening_factors.score(small_rows + large_rows, NEW_RULE)}
     assert any(r["score"] != combined[r["code"]]["score"] for r in small)
 
 
@@ -284,7 +284,7 @@ def test_small_cap_trap_participates_in_percentiles_but_takes_no_seat():
                 growth=0.6309412736423259, pe=5.1149)
     rows = CAPTURED_SMALL["small_companies"] + [trap]
     ranked, selected = rank_candidates(rows, SMALL_RULE_OBJ)
-    expected = screening.score(copy.deepcopy(rows), SMALL_RULE_OBJ | {"version": "screen-v1.5"})
+    expected = screening_factors.score(copy.deepcopy(rows), SMALL_RULE_OBJ | {"version": "screen-v1.5"})
     assert [(r["code"], r["score"]) for r in ranked] == [(r["code"], r["score"]) for r in expected]
     assert next(r for r in ranked if r["code"] == trap["code"])["windfall"] == NEW_RULE["windfall_flag"]
     assert trap["code"] in _codes(pick(expected, 10, 2))
@@ -295,7 +295,7 @@ def test_small_cap_trap_participates_in_percentiles_but_takes_no_seat():
 
 def test_historical_small_pool_score_keeps_industry_percentiles():
     rows = copy.deepcopy(CAPTURED_SMALL["small_companies"])
-    ranked = screening.score(rows, RULE | {"min_group": 1})
+    ranked = screening_factors.score(rows, RULE | {"min_group": 1})
     assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_small_ranked"]
 
 
@@ -306,7 +306,7 @@ def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
                       status="ok") for i in range(12)]
     companies.append(dict(code="999999", industry="煤炭", status="gap"))
     legacy = SMALL_RULE_OBJ | {"min_group": 1}
-    old = screening.score([dict(r) for r in companies if r["status"] == "ok"], legacy)
+    old = screening_factors.score([dict(r) for r in companies if r["status"] == "ok"], legacy)
     assert next(r for r in old if r["code"] == "000001")["score"] == 1.0
     ranked, s10 = rank_candidates(companies, SMALL_RULE_OBJ)
     rows = {r["code"]: r for r in ranked}
@@ -429,6 +429,6 @@ def test_legacy_rule_without_warning_and_momentum_settings(monkeypatch):
     legacy['version'] = 'screen-v1'
     for key in ('windfall_flag', 'momentum_days', 'drawdown_flag'):
         legacy.pop(key)
-    assert screening.windfall({'growth': .5, 'pe': 9}, legacy) is None
+    assert screening_factors.windfall({'growth': .5, 'pe': 9}, legacy) is None
     with pytest.raises(screening.ScreenError):
         screening.screen(legacy)

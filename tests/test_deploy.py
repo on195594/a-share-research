@@ -1,16 +1,23 @@
 """Release guards on captured runs in an isolated database; never stops services."""
 
+from contextlib import closing, nullcontext
+from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-from a_share_research import backup, db, deploy, service
+from a_share_research import api_keys, backup, db, deploy, gate, service
+from a_share_research.account import ledger
 from support.backup import database_rows
 from support.continuation import load
+from support.policy import bind_empty_ledger, scoped_parameters
 
 
 def test_idle_guard_on_captured_records(tmp_path):
@@ -178,19 +185,6 @@ def test_release_backup_is_one_verified_evidence_bundle(backup_source,tmp_path):
     assert backup.verify(target)['ok']
 
 
-def test_release_pruning_removes_the_oldest_bundle(backup_source,tmp_path):
-    source = backup_source
-    targets=[]
-    for index in range(4):
-        target=tmp_path/f'backup-pre-structural-20261111-00000{index}.bundle'
-        deploy.create_release_backup(source[0]/'app.db',target)
-        os.utime(target,(1000+index,1000+index))
-        targets.append(target)
-    assert deploy.prune_backups(tmp_path)==[targets[0].name]
-    assert not targets[0].exists() and all(backup.verify(t)['ok'] for t in targets[1:])
-    assert (source[0]/'app.db').exists()
-
-
 def _worker(data=Path('/srv/data'), **environment):
     return {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'TUSHARE_TOKEN': 'secret',
                             'OPENAI_API_KEY': 'key', **environment},
@@ -270,57 +264,583 @@ def test_model_preflight_script_checks_the_effective_profile_without_writing_the
         source.chmod(0o700)
 
 
-def test_deploy_prestop_staging_cleans_up_on_abort_without_touching_database(backup_source, tmp_path, monkeypatch):
-    source_dir, conn, _, sha, _ = backup_source
-    conn.execute("UPDATE runs SET status='done'")
-    conn.commit()
-    evidence_dir = tmp_path / 'evidence'
-    before_bytes = (source_dir / 'app.db').read_bytes()
-    commands = []
+@pytest.fixture
+def local_policy(tmp_path, monkeypatch):
+    def setup(state=None, *, parameters=None):
+        data = state.data if state else tmp_path / 'data'
+        data.mkdir(exist_ok=True)
+        database = data / 'app.db'
+        params = parameters or scoped_parameters()
+        with closing(db.migrate_database(database)) as conn:
+            from a_share_research.policy import registry
 
-    def fake_run(*args):
-        commands.append(args)
-        if args[:2] == ('git', 'rev-parse'):
-            return 'a' * 40
-        if args[:2] == ('git', 'merge-base'):
-            return 'a' * 40
-        if args[:2] == ('git', 'status'):
-            return ''
-        if args[:2] == ('docker', 'image'):
-            return 'sha256:' + 'b' * 64
-        if args[:2] == ('docker', 'inspect') and '--format' in args:
-            return str(source_dir)
-        if args[:2] == ('docker', 'inspect'):
-            return json.dumps([{'Image': 'sha256:' + 'c' * 64, 'State': {'Running': True},
-                               'Config': {'Labels': {'com.docker.compose.config-hash': 'h'}, 'Env': ['GIT_COMMIT=' + 'a' * 40]}}])
-        if args[:2] == ('docker', 'ps'):
-            return 'cid'
-        if args[:2] == ('docker', 'run') and 'Settings' in args[-1]:
-            return ''
-        return ''
+            principal = api_keys.authenticate(conn, api_keys.create(conn, 'local-policy'))
+            bind_empty_ledger(conn, principal, data)
+            manifest = registry.register(conn, params)
+            activation = registry.activate(
+                conn, manifest['identity'], expected_id=0,
+                request_id='predecessor', reason='synthetic initial fixture',
+            )
 
-    def fake_compose(*args):
-        if args[:2] == ('config', '--hash'):
-            return f'{args[2]} h'
-        if args[:2] == ('stop', '-t') and 'web' in args:
-            # Verify pre-stop staging happened while services were still running, then abort before backup.
-            assert any(p.name.startswith('.backup-staging-') for p in source_dir.iterdir())
-            raise RuntimeError('injected stop abort')
-        return ''
+        def count():
+            with closing(sqlite3.connect(database)) as conn:
+                return conn.execute('SELECT COUNT(*) FROM policy_activations').fetchone()[0]
 
+        summary = dict(
+            activation_id=activation['id'],
+            identity=manifest['identity'],
+            schema_version=manifest['schema_version'],
+            policy=manifest['policy'],
+        )
+        local = SimpleNamespace(
+            current='old-web',
+            database=database,
+            manifest=manifest,
+            activation=activation,
+            summary=summary,
+            count=count,
+        )
+        if not state:
+            monkeypatch.setattr(deploy, 'describe', lambda service: dict(image=local.current, running=True))
+        return local
+    return setup
+
+
+def test_verify_active_policy_requires_a_ready_baseline_and_v4_identity(local_policy, tmp_path):
+    local = local_policy()
+    verified = deploy.verify_active_policy(local.database)
+    assert verified == local.summary
+    assert verified['schema_version'] == 4 and local.count() == 1
+
+    old_db = tmp_path / 'pre_cutover.db'
+    with closing(sqlite3.connect(old_db)) as conn:
+        conn.execute('PRAGMA user_version=31')
+    before = old_db.read_bytes()
+    with pytest.raises(RuntimeError, match='v32 基线'):
+        deploy.verify_active_policy(old_db)
+    assert old_db.read_bytes() == before
+
+    # Partial table structure or missing database file fails closed.
+    with pytest.raises(RuntimeError, match='数据库不存在'):
+        deploy.verify_active_policy(tmp_path / 'missing.db')
+    partial_db = tmp_path / 'partial.db'
+    with closing(sqlite3.connect(partial_db)) as conn:
+        conn.execute('CREATE TABLE policy_versions (identity TEXT PRIMARY KEY)')
+        conn.commit()
+    with pytest.raises(RuntimeError, match='schema'):
+        deploy.verify_active_policy(partial_db)
+
+
+def test_verify_active_policy_rejects_inactive_uninstalled_or_corrupt_records(local_policy):
+    local = local_policy()
+
+    # Tampered stored manifest fails closed.
+    with closing(sqlite3.connect(local.database)) as conn:
+        conn.execute('DROP TRIGGER policy_versions_no_update')
+        broken = dict(local.manifest)
+        broken['parameters'] = dict(local.manifest['parameters'], max_position_risk_pct=99.0)
+        conn.execute('UPDATE policy_versions SET manifest=? WHERE identity=?',
+                     (gate.canonical(broken), local.manifest['identity']))
+        conn.commit()
+    with pytest.raises(RuntimeError, match='不可发布|校验失败'):
+        deploy.verify_active_policy(local.database)
+
+    # Restore valid manifest, then point to unregistered legacy identity.
+    with closing(sqlite3.connect(local.database)) as conn:
+        conn.execute('UPDATE policy_versions SET manifest=? WHERE identity=?',
+                     (gate.canonical(local.manifest), local.manifest['identity']))
+        conn.execute('INSERT INTO policy_activations(policy,activated_at,activated_by,identity) VALUES (?,?,?,?)',
+                     ('v0', db.now(), 'legacy', 'policy:unregistered'))
+        conn.commit()
+    with pytest.raises(RuntimeError, match='unregistered'):
+        deploy.verify_active_policy(local.database)
+
+    # Uninstalled schema_version=2 manifest fails closed.
+    with closing(sqlite3.connect(local.database)) as conn:
+        v2 = dict(schema_version=2, policy='v0', parameters=local.manifest['parameters'], identity='policy:v2')
+        conn.execute('INSERT INTO policy_versions VALUES (?,?,?,?,?)',
+                     ('policy:v2', 'v0', db.now(), 0, gate.canonical(v2)))
+        conn.execute('INSERT INTO policy_activations(policy,activated_at,activated_by,identity,request_id,expected_id,reason) '
+                     'VALUES (?,?,?,?,?,?,?)',
+                     ('v0', db.now(), 'local:test', 'policy:v2', 'v2-ptr', 2, 'legacy schema'))
+        conn.commit()
+    with pytest.raises(RuntimeError, match='implementation_changed'):
+        deploy.verify_active_policy(local.database)
+
+    # Empty activations table fails closed.
+    with closing(sqlite3.connect(local.database)) as conn:
+        conn.execute('DROP TRIGGER policy_activations_no_delete')
+        conn.execute('DELETE FROM policy_activations')
+        conn.commit()
+    with pytest.raises(RuntimeError, match='inactive'):
+        deploy.verify_active_policy(local.database)
+
+
+def test_real_expiry_and_account_scope_reject_without_altering_parameters(local_policy):
+    now = datetime.now(db.SHANGHAI)
+    params = scoped_parameters(
+        source='policy_file', account_scope='real', currency='CNY',
+        effective_from=(now - timedelta(days=1)).isoformat(),
+        effective_to=(now + timedelta(hours=1)).isoformat(),
+        confirmed_at=(now - timedelta(hours=2)).isoformat(),
+        confirmation_ref='isolated-owner-confirmation',
+    )
+    local = local_policy(parameters=params)
+    assert deploy.verify_active_policy(local.database, now=now) == local.summary
+
+    with pytest.raises(RuntimeError, match='expired'):
+        deploy.verify_active_policy(local.database, now=now + timedelta(hours=2))
+    with pytest.raises(RuntimeError, match='not_effective'):
+        deploy.verify_active_policy(local.database, now=now - timedelta(days=2))
+
+    with closing(db.open(local.database)) as conn:
+        principal = api_keys.authenticate(conn, api_keys.create(conn, 'test-ledger-scope'))
+        bind_empty_ledger(conn, principal, local.database.parent, account_id='paper-book', account_scope='paper')
+    with pytest.raises(RuntimeError, match='作用域'):
+        deploy.verify_active_policy(local.database, now=now)
+    with closing(db.open(local.database)) as conn:
+        ledger.bind_account(conn, 'a', 'real')
+    assert deploy.verify_active_policy(local.database, now=now) == local.summary
+    assert local.count() == 1
+
+
+def test_host_flock_serializes_releases(tmp_path, monkeypatch):
     (tmp_path / '.git').mkdir()
     monkeypatch.setattr(deploy, 'ROOT', tmp_path)
-    monkeypatch.setattr(deploy, 'run', fake_run)
-    monkeypatch.setattr(deploy, 'compose', fake_compose)
-    monkeypatch.setattr(deploy, 'verify_active_policy', lambda database: {'activation_id': 1, 'identity': 'ok'})
-    monkeypatch.setattr(deploy, 'model_preflight', lambda img, d: {'ok': True, 'pi_version': '1.0', 'profile_sha256': '0' * 64})
-    monkeypatch.setattr(deploy, 'entry_code_changed', lambda *a: False)
+    with deploy.release_lock():
+        with pytest.raises(RuntimeError, match='正在运行'):
+            deploy.deploy('not-even-inspected', tmp_path / 'release')
+    with deploy.release_lock():
+        pass
 
-    with pytest.raises(RuntimeError, match='injected stop abort'):
-        deploy.deploy('aaaaaaa', evidence_dir)
 
-    assert not any(p.name.startswith('.backup-staging-') for p in source_dir.iterdir())
-    assert (source_dir / 'app.db').read_bytes() == before_bytes
-    assert (source_dir / 'account-evidence' / sha).is_file()
-    state = json.loads((evidence_dir / 'release-state.json').read_text())
-    assert state['status'] == 'aborted_restarted'
+@pytest.mark.parametrize('previous_version', [32, 33])
+def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tmp_path, previous_version):
+    """Releases run the new code's idle, policy and backup checks before migrating the live database."""
+    local = local_policy()
+    expected = deploy.verify_active_policy(local.database)
+    with closing(sqlite3.connect(local.database)) as conn:
+        retired_tables = (
+            "CREATE TABLE prices ("
+            " id INTEGER PRIMARY KEY,"
+            " run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id),"
+            " code TEXT NOT NULL,"
+            " name TEXT,"
+            " as_of TEXT NOT NULL,"
+            " expires TEXT NOT NULL,"
+            " body TEXT NOT NULL,"
+            " created_at TEXT NOT NULL,"
+            " company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL"
+            ");"
+            "CREATE INDEX prices_by_code ON prices(code, id);"
+            "CREATE INDEX prices_by_company_id ON prices(company_key, id);"
+            "CREATE TABLE subscriptions ("
+            " code TEXT PRIMARY KEY,"
+            " origin TEXT NOT NULL DEFAULT 'external',"
+            " added_at TEXT NOT NULL,"
+            " last_close REAL,"
+            " last_close_date TEXT,"
+            " company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL"
+            ");"
+            "INSERT INTO runs(request_id,kind,code,status,created_at,intent,request)"
+            " VALUES ('legacy-price','price','603606.SH','done','2026-11-13T15:00:00+08:00','price','{}');"
+            "INSERT INTO prices(run_id,code,name,as_of,expires,body,created_at)"
+            " VALUES (last_insert_rowid(),'603606.SH','东方电缆','2026-11-13','2026-11-20','{}','2026-11-13T15:00:00+08:00');"
+            "INSERT INTO subscriptions(code,added_at) VALUES ('603606.SH','2026-11-13T15:00:00+08:00');"
+        )
+        v32_revert = (
+            "DROP INDEX capital_decision_tasks_by_scope_day; DROP INDEX capital_recommendations_by_scope_day;"
+            "ALTER TABLE capital_decision_tasks DROP COLUMN scope;"
+            "ALTER TABLE capital_decision_tasks DROP COLUMN close_day;"
+            "ALTER TABLE capital_decision_tasks DROP COLUMN ledger_version;"
+            "ALTER TABLE capital_recommendations DROP COLUMN close_day;"
+            "ALTER TABLE capital_recommendations DROP COLUMN ledger_version;"
+        ) if previous_version == 32 else ""
+        conn.executescript(retired_tables + v32_revert + f"PRAGMA user_version = {previous_version};")
+
+    deploy.idle(local.database)
+    assert deploy.verify_active_policy(local.database) == expected
+    target = tmp_path / f'backup-pre-v{previous_version}.bundle'
+    deploy.create_release_backup(local.database, target)
+    with closing(db.migrate_database(local.database)) as conn:
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
+        assert conn.execute("SELECT count(*) FROM runs WHERE kind='price'").fetchone()[0] == 1
+    with closing(sqlite3.connect(target / 'app.db')) as conn:
+        assert conn.execute('PRAGMA user_version').fetchone()[0] == previous_version
+
+
+UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
+WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'PI_EXTENSION': ''},
+          'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
+                      {'type': 'bind', 'source': '/home/owner/.pi', 'target': '/home/owner/.pi'}]}
+
+
+@pytest.fixture
+def operations(tmp_path, monkeypatch, local_policy):
+    def setup(*, missing_fast=False, failure=None, previous_schema=None):
+        data = tmp_path / 'data'
+        data.mkdir(mode=0o700)
+        containers = dict.fromkeys(deploy.COMPOSE_SERVICES, 'old-web')
+        if missing_fast:
+            del containers['worker-fast']
+        state = SimpleNamespace(data=data, evidence=tmp_path / 'release', events=[], expected_schemas=[], containers=containers,
+                                running=dict.fromkeys(containers, True), latest='old-web',
+                                hashes=dict.fromkeys(containers, 'original'), commit=None, entry_diff='')
+
+        def run(*args):
+            state.events.append(args)
+            if args[:2] == ('git', 'rev-parse'):
+                return 'previous' if args[-1] == 'previous^{commit}' else 'revision'
+            if args[:2] == ('git', 'merge-base'):
+                return args[2]
+            if args[:2] == ('git', 'status'):
+                return ''
+            if args[:3] == ('git', 'diff', '--name-only'):
+                assert args[3:6] == (state.commit, 'revision', '--')
+                return state.entry_diff
+            if args[:2] == ('docker', 'ps'):
+                name = args[4].removeprefix('name=^/a-share-research-').removesuffix('$')
+                return name if name in containers else ''
+            if args[:3] == ('docker', 'inspect', '--format'):
+                return str(data)
+            if args[:2] == ('docker', 'inspect'):
+                name = args[-1].removeprefix('a-share-research-')
+                return json.dumps([{'State': {'Running': state.running[name]}, 'Image': containers[name],
+                                    'Config': {'Labels': {'com.docker.compose.config-hash': state.hashes[name]},
+                                               'Env': [f'GIT_COMMIT={state.commit}'] if state.commit else []}}])
+            if args[:3] == ('docker', 'image', 'inspect'):
+                if args[3] == 'a-share-research-web:revision': return 'new-web'
+                if args[3] == 'a-share-research-web:previous': return 'old-web'
+                assert args[3:5] == ('--format', '{{.Created}}')
+                return '2026-11-30T12:00:00+08:00'
+            if args[:3] == ('docker', 'image', 'ls'):
+                assert args[-1] == deploy.IMAGE_REPOSITORY
+                return f'{state.latest} latest'
+            if args[:4] == ('docker', 'compose', 'config', '--hash'):
+                return f'{args[-1]} original'
+            if args == ('docker', 'compose', 'config', '--format', 'json'):
+                volumes = [{'type': 'bind', 'source': str(data), 'target': '/data'}, *WORKER['volumes'][1:]]
+                return json.dumps({'services': {'worker': WORKER | {'volumes': volumes}}})
+            if args[:2] == ('docker', 'tag'):
+                if args[3] == 'a-share-research-web:latest': state.latest = args[2]
+                return ''
+            if args[:3] == ('docker', 'compose', 'stop'):
+                for name in args[5:]:
+                    state.running[name] = False
+                if failure == 'stop':
+                    raise KeyboardInterrupt('stop interrupted')
+                return ''
+            if args[:3] == ('docker', 'compose', 'start'):
+                for name in args[3:]:
+                    state.running[name] = True
+                return ''
+            if args[:4] == ('docker', 'run', '--rm', '--network'):
+                if args[5] == 'old-web':
+                    assert args[4:] == ('none', 'old-web', 'python', '-c',
+                                        "from a_share_research import db; print(getattr(db, 'SCHEMA_VERSION', None) or len(db.MIGRATIONS))")
+                    return str(previous_schema)
+                if failure == 'env':
+                    raise subprocess.CalledProcessError(1, args)
+                return ''
+            if args[:2] == ('docker', 'run'):
+                assert args[:12] == ('docker', 'run', '--rm', '--user', '1000:1000', '-v', f'{data}:/data',
+                                     '-e', 'DATA_DIR=/data', state.latest, 'python', '-m')
+                assert not any(state.running.values())
+                if failure == 'migration':
+                    raise RuntimeError('migration failure')
+                if failure == 'invalid_schema':
+                    return '{"schema_version": true}'
+                if state.latest == 'old-web' and previous_schema is not None:
+                    return json.dumps({'database': '/data/app.db', 'schema_version': previous_schema})
+                return subprocess.check_output([sys.executable, '-m', *args[12:]], text=True,
+                                               env=os.environ | {'DATA_DIR': str(data)})
+            if args == UP:
+                for name in deploy.COMPOSE_SERVICES:
+                    containers[name] = 'old-web' if failure == 'fast_image' and name == 'worker-fast' else state.latest
+                    state.running[name] = not (failure == 'slow_stopped' and name == 'worker')
+                    state.hashes[name] = 'original'
+                return ''
+            raise AssertionError(f'unexpected command: {args}')
+
+        backup_fn = deploy.create_release_backup
+
+        def create_backup(database, destination, **kwargs):
+            state.events.append(('backup',))
+            assert not any(state.running.values())
+            if failure == 'backup':
+                raise RuntimeError('backup failure')
+            return backup_fn(database, destination, **kwargs)
+
+        def ready(port, expected_schema=None):
+            state.events.append(('ready', port))
+            state.expected_schemas.append(expected_schema)
+            schema = previous_schema if containers['web'] == 'old-web' and previous_schema is not None else db.SCHEMA_VERSION
+            return dict(status='ready', schema_version=schema, database_ready=True)
+
+        def preflight(args, env):
+            state.events.append(('preflight', args[args.index('python') - 1]))
+            return subprocess.CompletedProcess(args, 0, json.dumps(state.preflight), '')
+
+        state.preflight = dict(ok=True, pi_version='1.8.0', profile_sha256='a' * 64, roles={})
+        monkeypatch.setattr(deploy, 'release_lock', nullcontext)
+        monkeypatch.setattr(deploy, 'preflight_process', preflight)
+        monkeypatch.setattr(deploy, 'run', run)
+        monkeypatch.setattr(deploy, 'wait_ready', ready)
+        monkeypatch.setattr(deploy, 'create_release_backup', create_backup)
+        state.policy = local_policy(state)
+        return state
+    return setup
+
+
+def release(state, **kwargs):
+    deploy.deploy('revision', state.evidence, **kwargs)
+
+
+def test_release_sequence_checks_env_stops_backs_up_migrates_and_verifies(operations):
+    state = operations()
+    release(state)
+    steps = [*state.events]
+    env_check, migration = [args for args in steps if args[:2] == ('docker', 'run')]
+    assert env_check == ('docker', 'run', '--rm', '--network', 'none', '--env-file', '.env', 'new-web',
+                         'python', '-c', 'from a_share_research.web import Settings; Settings.from_env()')
+    assert migration[-2:] == ('a_share_research.db', 'migrate')
+    ordered = [
+        env_check,
+        ('preflight', 'new-web'),
+        ('docker', 'compose', 'stop', '-t', '65', 'web'),
+        ('docker', 'compose', 'stop', '-t', '30', 'worker', 'worker-fast'),
+        ('backup',),
+        ('docker', 'tag', 'old-web', 'a-share-research-web:rollback-revision'),
+        ('docker', 'tag', 'new-web', 'a-share-research-web:latest'),
+        migration,
+        UP,
+        ('ready', 8620),
+        ('ready', 8621),
+    ]
+    assert [steps.index(s) for s in ordered] == sorted(steps.index(s) for s in ordered)
+    assert all(state.containers[s] == 'new-web' and state.running[s] for s in deploy.COMPOSE_SERVICES)
+    receipts = json.loads((state.evidence / 'web-ready.json').read_text())
+    assert set(receipts) == {'8620', '8621'} and all(r['database_ready'] for r in receipts.values())
+    released = json.loads((state.evidence / 'release-state.json').read_text())
+    assert released['status'] == 'succeeded'
+    assert released['policy'] == released['actual_policy'] == state.policy.summary
+    assert state.policy.count() == 1
+    manifest = json.loads((state.evidence / 'manifest.json').read_text())
+    assert Path(manifest['backup']).exists()
+    assert json.loads((state.evidence / 'model-preflight.json').read_text())['pi_version'] == '1.8.0'
+
+    state.events.clear()
+    deploy.deploy('revision', state.evidence.parent / 'repeat')
+    assert ('backup',) not in state.events and UP not in state.events
+    assert state.policy.count() == 1
+    assert state.expected_schemas == [db.SCHEMA_VERSION] * 4
+
+
+@pytest.mark.parametrize('change', ['service', 'hash'])
+def test_config_changes_need_explicit_flag_before_switch(operations, change):
+    state = operations(missing_fast=change == 'service')
+    if change == 'hash':
+        state.hashes['worker-fast'] = 'changed'
+    with pytest.raises(RuntimeError, match='--allow-config'):
+        release(state)
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+    release(state, allow_config=True)
+    assert UP in state.events
+
+
+@pytest.mark.parametrize('config, entry_diff, held', [
+    (False, '', False), (False, 'a_share_research/screening.py', True), (True, '', True)])
+def test_frozen_batch_passes_only_when_entry_code_and_config_are_unchanged(operations, config, entry_diff, held):
+    state = operations()
+    state.commit, state.entry_diff = 'running', entry_diff
+    if config:  # e.g. the slow worker's --lane in compose.yaml
+        state.hashes['worker'] = 'changed'
+    with closing(db.open(state.data / 'app.db')) as conn:
+        ident = service.create_batch(conn, 'release-guard')
+        conn.execute("UPDATE batches SET status='frozen', step=NULL WHERE id=?", (ident,))
+    if held:
+        with pytest.raises(RuntimeError, match='尚未空闲'):
+            release(state, allow_config=config)
+        assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+    else:
+        release(state)
+        assert json.loads((state.evidence / 'release-state.json').read_text())['frozen_batches_held'] is False
+
+
+def test_allow_frozen_entry_releases_waiting_batch_but_still_blocks_active_entry(operations):
+    state = operations()
+    state.commit, state.entry_diff = 'running', 'a_share_research/screening.py'
+    with closing(db.open(state.data / 'app.db')) as conn:
+        ident = service.create_batch(conn, 'release-override')
+        conn.execute("UPDATE batches SET status='frozen', step='entry' WHERE id=?", (ident,))
+    with pytest.raises(RuntimeError, match='尚未空闲'):
+        release(state, allow_frozen_entry=True)
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+
+    with closing(db.open(state.data / 'app.db')) as conn:
+        conn.execute("UPDATE batches SET step=NULL WHERE id=?", (ident,))
+    release(state, allow_frozen_entry=True)
+    released = json.loads((state.evidence / 'release-state.json').read_text())
+    assert released['frozen_batches_held'] is False
+    assert released['allow_frozen_entry'] is True
+    assert UP in state.events
+
+
+@pytest.mark.parametrize('failure,error', [('stop', KeyboardInterrupt), ('backup', RuntimeError)])
+def test_interrupted_stop_or_backup_restores_running_containers(operations, failure, error):
+    state = operations(failure=failure, missing_fast=True)
+    with pytest.raises(error):
+        release(state, allow_config=True)
+    assert ('docker', 'compose', 'start', 'web', 'worker') in state.events
+    assert all(state.running.values())
+    assert not any(e[:2] == ('docker', 'tag') for e in state.events)
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'aborted_restarted'
+
+
+def test_env_precheck_failure_aborts_before_stopping_containers(operations):
+    state = operations(failure='env')
+    with pytest.raises(subprocess.CalledProcessError):
+        release(state)
+    assert all(state.running.values())
+    assert ('backup',) not in state.events
+    assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
+
+
+@pytest.mark.parametrize('reply, error', [
+    (dict(ok=False, exit_code=2, error='Incompatible pi 1.9.0: FileModelsStore is neither exported nor in '
+                                       'dist/core/models-store.js (ERR_MODULE_NOT_FOUND)'), 'FileModelsStore'),
+    (dict(ok=False, exit_code=2, error='No configured credentials for author (openai-codex/gpt-6.2-sol)'), 'author'),
+    (dict(ok=True), '输出无效')])
+def test_model_preflight_failure_aborts_before_stopping_containers(operations, reply, error):
+    state = operations()
+    state.preflight = reply
+    with pytest.raises(RuntimeError, match=error):
+        release(state)
+    assert all(state.running.values())
+    assert ('backup',) not in state.events
+    assert not any(e[:3] == ('docker', 'compose', 'stop') or e[:2] == ('docker', 'tag') for e in state.events)
+    if reply['ok'] is False:
+        assert json.loads((state.evidence / 'model-preflight.json').read_text())['error'] == reply['error']
+
+
+@pytest.mark.parametrize('failure', ['migration', 'invalid_schema', 'fast_image', 'slow_stopped'])
+def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure):
+    state = operations(failure=failure)
+    with pytest.raises(RuntimeError, match='数据库迁移输出缺少有效 schema_version' if failure == 'invalid_schema' else None):
+        release(state)
+    assert not any(state.running.values())
+    assert (UP not in state.events) == (failure in ('migration', 'invalid_schema'))
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'failed_offline'
+    assert not (state.evidence / 'policy-gate.json').exists()
+
+
+def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, annual_clock):
+    state = operations()
+    original = deploy.run
+    accepted = []
+
+    def run(*args):
+        if args == ('docker', 'compose', 'stop', '-t', '65', 'web'):
+            with closing(db.open(state.data / 'app.db')) as conn:
+                accepted.append(service.request_batch(conn, 'web-owner', 'during-shutdown'))
+        return original(*args)
+
+    monkeypatch.setattr(deploy, 'run', run)
+    with pytest.raises(RuntimeError, match='尚未空闲'):
+        release(state)
+    assert all(state.running.values())
+    assert ('backup',) not in state.events
+    with closing(db.open(state.data / 'app.db')) as conn:
+        assert accepted == [service.request_batch(conn, 'web-owner', 'during-shutdown')]
+
+
+@pytest.mark.parametrize('offline', [True, False])
+def test_rollback_uses_restored_or_current_policy(operations, offline):
+    state = operations()
+    local = state.policy
+    deploy.deploy('revision', state.evidence)
+    if offline:
+        state.running = dict.fromkeys(state.running, False)
+        backup_path = json.loads((state.evidence / 'manifest.json').read_text())['backup']
+        shutil.copyfile(Path(backup_path) / 'app.db', local.database)
+        with pytest.raises(RuntimeError, match='wal'):
+            db.open(local.database)
+    rollback = state.evidence.parent / 'rollback'
+    with pytest.raises(RuntimeError, match='--rollback'):
+        deploy.deploy('previous', rollback)
+    deploy.deploy('previous', rollback, rollback=True)
+    assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
+    assert local.count() == 1
+    assert json.loads((rollback / 'release-state.json').read_text())['actual_policy'] == local.summary
+
+
+def test_offline_rollback_and_repeat_verify_previous_image_schema(operations):
+    # Both images use the v32 baseline. Crossing the cutover requires the original v31 data and release.
+    state = operations(previous_schema=32)
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
+    state.running = dict.fromkeys(deploy.COMPOSE_SERVICES, False)
+    rollback = state.evidence.parent / 'rollback'
+    deploy.deploy('previous', rollback, rollback=True)
+    assert state.expected_schemas == [32, 32]
+    assert all(state.running.values()) and set(state.containers.values()) == {'old-web'}
+    # The previous image may predate the runner's check mode; it already ran on this host.
+    assert not any(e[0] == 'preflight' for e in state.events)
+    assert not (rollback / 'model-preflight.json').exists()
+    assert json.loads((rollback / 'release-state.json').read_text())['status'] == 'succeeded'
+
+    state.events.clear()
+    state.expected_schemas.clear()
+    deploy.deploy('previous', state.evidence.parent / 'repeat-rollback', rollback=True)
+    assert state.expected_schemas == [32, 32]
+    assert UP not in state.events and ('backup',) not in state.events
+
+
+def test_post_switch_policy_drift_stops_new_containers(operations, monkeypatch):
+    from a_share_research.policy import registry
+    state = operations()
+    local = state.policy
+    original_ready = deploy.wait_ready
+    mutated = False
+
+    def drift_on_ready(port, expected_schema=None):
+        nonlocal mutated
+        res = original_ready(port, expected_schema=expected_schema)
+        if not mutated:
+            mutated = True
+            with closing(sqlite3.connect(local.database, isolation_level=None)) as conn:
+                registry.activate(conn, local.manifest['identity'], expected_id=local.activation['id'],
+                                  request_id='concurrent-drift', reason='concurrent switch during release')
+        return res
+
+    monkeypatch.setattr(deploy, 'wait_ready', drift_on_ready)
+    with pytest.raises(RuntimeError, match='发布期间生效政策发生改变'):
+        deploy.deploy('revision', state.evidence)
+    assert local.count() == 2 and not any(state.running.values())
+    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'failed_offline'
+
+
+def test_recover_offline_requires_config_and_rechecks_head(operations):
+    state = operations()
+    with pytest.raises(RuntimeError, match='--recover-offline'):
+        release(state, recover_offline=True, allow_config=True)
+    state.running = dict.fromkeys(state.running, False)
+    with pytest.raises(RuntimeError, match='--allow-config'):
+        release(state, recover_offline=True)
+    with pytest.raises(RuntimeError, match='跨提交'):
+        release(state, recover_offline=True, allow_config=True)
+    state.commit = 'revision'
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
+    release(state, recover_offline=True, allow_config=True)
+    assert all(state.running.values()) and (state.evidence / 'model-preflight.json').exists()
+    assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
+    assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events
+
+
+def test_online_same_image_config_change_keeps_rollback_tag(operations):
+    state = operations()
+    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
+    state.hashes['worker-fast'] = 'changed'
+    release(state, allow_config=True)
+    assert all(state.running.values())
+    assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
+    assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events

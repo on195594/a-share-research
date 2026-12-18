@@ -3,10 +3,14 @@
 Severity/correction/failure mutations below are explicitly adversarial changes to these
 captures, not newly fabricated financial evidence or claims of live coverage.
 """
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime
+import hashlib
 import json
 import sqlite3
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -29,6 +33,7 @@ from support.scans import (
     cite_in_card,
     citing,
     complete_cards_at,
+    enqueue_scan,
     priced,
     replay_disclosure,
     run_scan,
@@ -142,7 +147,7 @@ def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_
                               if i['code'] == '603606' and i.get('period') == '2026-09-30'])
     if cites:
         cite_in_card(conn, '603606', captured_events(source, '603606'))
-    before = service.company_card(conn, '603606')
+    before = research_queries.company_card(conn, '603606')
     runs_before = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
     result = run_scan(conn, source)
     assert result['status'] == 'done' and not result['summary']['failures']
@@ -153,7 +158,7 @@ def test_disclosure_is_covered_only_when_newer_card_cites_it(scan_db, completed_
     assert len(result['summary']['queued_runs']) == count
     assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == runs_before + count
     assert event['run_id'] == (result['summary']['queued_runs'][0] if count else None)
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     assert card['report_id'] == before['report_id']
     assert card['completed_at'] == completed_at
     assert card['status'] == status
@@ -173,7 +178,7 @@ def test_closing_prices_use_latest_scan_id(conn):
                      (AT, json.dumps({'closes': closes})))
     expected = {'600900': middle, '603606': other}
     assert research_queries.ScanHistory(conn).closes == expected
-    assert scans._closing_prices(conn, codes=['600900']) == {'600900': middle}
+    assert research_queries.closing_prices(conn, codes=['600900']) == {'600900': middle}
 
 
 def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db):
@@ -181,8 +186,8 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
     load(conn, code='603606.SH')
     complete_cards_at(conn)
     priced(conn)
-    scan_id = scans.submit(conn)
-    assert scans.submit(conn) == scan_id
+    scan_id = enqueue_scan(conn)
+    assert enqueue_scan(conn) == scan_id
     source = CapturedSources()
     scans.execute(conn, scan_id, source=source, at=AT)
     first = scans.view(conn, scan_id)
@@ -197,7 +202,7 @@ def test_duplicate_scan_is_idempotent_and_request_freezes_public_events(scan_db)
     # Only public announcement identity is frozen: no severity, action, A4b outcome or account data.
     assert all(set(e) == {'id', 'code', 'title', 'announced', 'url', 'kind'} for e in frozen['events'])
     assert {e['run_id'] for e in scans.events(conn)} == {run_id}
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     assert card['status'] == '待复核' and len(card['pending_events']) == 4
     assert card['current']['current_zone'] == valuation.at(priced(conn)['valuation_calc'], 36.03, '2026-10-26')['zone']
     rolled = valuation.at(priced(conn)['valuation_calc'], 36.03, '2026-10-26')
@@ -236,7 +241,7 @@ def test_lazy_refresh_uses_scan_close_and_keeps_holdings(scan_db, tmp_path, orig
 
     # Replay the captured event as deferred to exercise actual dispatch and next-scan backlog recovery.
     event = next(e for e in json.loads((DATA / 'hypotheses_v3.json').read_text())['scan_events'] if e['code'] == code)
-    scan_id = scans.submit(scan_db)
+    scan_id = enqueue_scan(scan_db)
     scan_db.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
                     "VALUES (?,?,?,?,?,?,?,?,?,'deferred')",
                     (scan_id, *[event[k] for k in ('code', 'doc_key', 'title', 'announced', 'url', 'kind',
@@ -310,26 +315,26 @@ def test_pending_state_and_failed_review_completion(conn):
     run = first['summary']['queued_runs'][0]
     for status in ('queued', 'running', 'failed', 'done'):
         db.update_run(conn, run, status=status)
-        assert service.company_card(conn, '603606')['status'] == '待复核'
+        assert research_queries.company_card(conn, '603606')['status'] == '待复核'
     db.update_run(conn, run, status='failed', error='复核未通过', finished_at='2026-10-31T10:00:00+08:00')
     second = run_scan(conn, at='2026-10-31T18:00:00+08:00')
     failure = next(n for n in second['notify'] if n['reason'] == 'review_failed')
     assert failure['latencies'][0]['judgment_completed_at'] == '2026-10-31T10:00:00+08:00'
-    assert service.company_card(conn, '603606')['status'] == '待复核'
+    assert research_queries.company_card(conn, '603606')['status'] == '待复核'
     body = deepcopy(BODY)
     insert_captured_report(conn, run, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
     db.update_run(conn, run, status='done', finished_at='2026-10-31T19:00:00+08:00')
     # The captured report quotes its own annual (D0) and half-year (D1) reports, so those two
     # announcements are included; the two it never read stay visible.
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     read = {body['document']['url'], body['sources']['D1']['document']['url']}
     assert card['status'] == '待复核'
     assert {e['url'] for e in card['pending_events']} == {e['url'] for e in first['events']} - read
     assert {e['review']['state'] for e in card['pending_events']} == {'not_read'}
     conn.execute('UPDATE reports SET body=? WHERE run_id=?',
                  (json.dumps(citing(body, first['events']), ensure_ascii=False), run))
-    assert service.company_card(conn, '603606')['status'] == '有效'
-    assert service.company_card(conn, '603606')['pending_events'] == []
+    assert research_queries.company_card(conn, '603606')['status'] == '有效'
+    assert research_queries.company_card(conn, '603606')['pending_events'] == []
     third = run_scan(conn, at='2026-11-01T18:00:00+08:00')
     assert not any(n['reason'] == 'review_failed' for n in third['notify'])
     assert third['summary']['queued_runs'] == []
@@ -341,7 +346,7 @@ def test_severity_order_daily_budget_backlog_and_shanghai_date(conn, deviated_fi
     records = json.loads((DATA / 'continuation-records.json').read_text())['records']
     codes = sorted({r['report']['code'][:6] for r in records})
     complete_cards_at(conn, codes)
-    scan_id = scans.submit(conn)
+    scan_id = enqueue_scan(conn)
     base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], ANNOUNCEMENTS[0]['code'], NO_RISK)[0]
     for code in codes:
         conn.execute('INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
@@ -363,7 +368,7 @@ def test_severity_order_daily_budget_backlog_and_shanghai_date(conn, deviated_fi
         # Explicit cross-company storage variant of the captured 603960 forecast
         # and report 156 threshold, only testing queue priority (not performance).
         expected = codes[1]
-        report_id = service.company_card(conn, expected)['report_id']
+        report_id = research_queries.company_card(conn, expected)['report_id']
         item = deepcopy(DISCLOSURES['reports'][2]['checkpoints'][0]['forecast'])
         item.update(period='2025-12-31', ref='checkpoints[0]', kind='forecast')
         observation = disclosure_checks.normalize_forecast(DISCLOSURES['tushare']['forecast']['603960.SH'], '603960')[0]
@@ -408,7 +413,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
     prior_at = '2026-11-02T00:30:00+08:00' if case == 'same-day-rescan' else AT  # Friday
     source = CapturedSources([])
     prior_close = {risk_code: scans.normalize_close(source.valuation(risk_code), risk_code, prior_at)}
-    prior = scans.submit(conn)
+    prior = enqueue_scan(conn)
     summary = {'closes': prior_close if case in ('weekend', 'same-day-rescan', 'seen-before') else {}}
     conn.execute("UPDATE scans SET status='done',started_at=?,summary=? WHERE id=?", (prior_at, json.dumps(summary), prior))
     base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
@@ -438,7 +443,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
         source.items.append(item)
     if case == 'seen-before':
         [event] = captured_events(source, risk_code)
-        failed = scans.submit(conn)
+        failed = enqueue_scan(conn)
         conn.execute("UPDATE scans SET status='failed' WHERE id=?", (failed,))
         seed(risk_code, event['doc_key'], event, scan=failed, detected_at=published.isoformat())
 
@@ -456,7 +461,7 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
 
 
 def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     before = card | {'current': {'current_zone': '中性区'}}
     after = card | {'status': '待复核', 'current': {'current_zone': '测算支持区'}}
     event = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
@@ -507,7 +512,7 @@ def test_zone_notification_uses_price_change_at_previous_valuation_date():
     ('测算支持区', '测算透支区'), ('测算透支区', '测算支持区'),
 ])
 def test_zone_reversal_across_neutral_and_boundary_oscillation(conn, first, opposite):
-    card = service.company_card(conn, '603606')
+    card = research_queries.company_card(conn, '603606')
     history, notices = [], []
     before = card | {'current': {'current_zone': '中性区'}}
     for zone, allowed in [(first, True), ('中性区', False), (first, False),
@@ -556,14 +561,14 @@ def test_calendar_window_and_extreme_memory_persist_between_scans(conn, monkeypa
 
 
 def test_scan_failure_recovery_and_unknown_scan(conn):
-    scan_id = scans.submit(conn)
+    scan_id = enqueue_scan(conn)
     conn.execute("UPDATE scans SET status='running' WHERE id=?", (scan_id,))
     scans.recover(conn)
     assert scans.view(conn, scan_id)['status'] == 'failed'
     with pytest.raises(service.RequestError) as exc:
         scans.view(conn, scan_id + 100)
     assert exc.value.status == 404
-    scan_id = scans.submit(conn)
+    scan_id = enqueue_scan(conn)
     # A malformed saved scan summary prevents reconstruction of scan history.
     conn.execute("UPDATE scans SET summary='invalid' WHERE id=?", (scan_id - 1,))
     scans.execute(conn, scan_id, source=CapturedSources(), at=AT)
@@ -584,9 +589,26 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
     path = tmp_path / 'app.db'
     conn = db.migrate_database(path)
     client, token = _assistant_mcp(conn, path, mcp_app)
+    owner = api_keys.create(conn, 'scan-owner-structural-test', role='owner')
+    legacy = 'scan-legacy-session-structural-test'
+    requester = 'agent:' + hashlib.sha256(legacy.encode()).hexdigest()
+    conn.execute('INSERT INTO sessions VALUES (?,?)', (requester, time.time() + 60))
+    conn.commit()
     with client:
         for name, args in (('research_scan_weekly', {}), ('research_scan_read', {'scan_id': 1})):
             assert rpc(client, 'invalid', 'tools/call', {'name': name, 'arguments': args}).status_code == 401
+        for bad_token in (None, 'invalid', owner, legacy):
+            assert rpc(client, bad_token, 'tools/call',
+                       {'name': 'research_scan_request', 'arguments': {'request_id': 'authenticated'}}).status_code == 401
+        assert conn.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
+        # Mappings recorded under retired agent sessions still replay their scan.
+        legacy_scan = scans.submit_request(conn, requester, 'authenticated')
+        assert scans.submit_request(conn, requester, 'authenticated') == legacy_scan
+        assert conn.execute('SELECT requester FROM scan_requests').fetchone()[0] == requester
+        conn.execute('DELETE FROM scan_requests')
+        conn.execute('DELETE FROM scans')
+        conn.commit()
+
         first = tool_data(client, token, 'research_scan_request', {'request_id': 'first'})['data']
         second = tool_data(client, token, 'research_scan_request', {'request_id': 'second'})['data']
         assert first['scan_id'] == second['scan_id'] and first['status'] == 'queued'
@@ -751,7 +773,7 @@ def test_queue_concurrency_and_release_idle_guard(tmp_path):
     def enqueue(_):
         other = db.migrate_database(path)
         try:
-            return scans.submit(other)
+            return enqueue_scan(other)
         finally:
             other.close()
 
@@ -771,7 +793,7 @@ def test_disclosure_scan_append_only_pending_retry_and_cooldown(conn, disclosure
     code, body, source = disclosure_replay
     first = run_scan(conn, source)
     assert first['status'] == 'done' and first['summary']['check_failures'] == []
-    stored = scans.stored_checks(conn, service.company_card(conn, code)['report_id'])
+    stored = scans.stored_checks(conn, research_queries.company_card(conn, code)['report_id'])
     assert len(stored) == len(first['summary']['checks'][code]) == 2
     assert {c['outcome'] for c in stored} == {'deviated', 'missed'}
     assert all(c['scan_id'] == first['id'] and c['scan_event_id'] == first['events'][0]['id'] for c in stored)
@@ -818,7 +840,7 @@ def test_scan_express_revenue_uses_each_observations_period(conn, disclosure_rep
     checkpoint = body['checkpoints'][0]
     body['checkpoints'] = [checkpoint | {'forecast': checkpoint['forecast'] | {'metric': 'T.revenue', 'period': p}}
                            for p in ('2025-12-31', '2026-06-30')]
-    report_id = service.company_card(conn, code)['report_id']
+    report_id = research_queries.company_card(conn, code)['report_id']
     conn.execute('UPDATE reports SET body=? WHERE id=?', (json.dumps(body), report_id))
     source.disclosures = lambda *_: {
         'forecast': [], 'periodic': [], 'express': [express, express | {'end_date': '20260630'}],
@@ -845,20 +867,20 @@ def test_disclosure_failure_does_not_change_announcement_window(scan_db):
     failing = Failure(source.items)
     first = run_scan(conn, failing)
     assert first['status'] == 'done' and first['summary']['failures'] == []
-    assert first['summary']['check_failures'] == [{'code': code, 'report_id': service.company_card(conn, code)['report_id'],
+    assert first['summary']['check_failures'] == [{'code': code, 'report_id': research_queries.company_card(conn, code)['report_id'],
                                                   'stage': 'disclosure_checks', 'reason': '披露取数暂不可用'}]
     assert research_queries.ScanHistory(conn, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get(code) is None
-    card = service.company_card(conn, code)
+    card = research_queries.company_card(conn, code)
     second = run_scan(conn, failing, '2026-10-31T18:00:00+08:00')
     assert second['status'] == 'done' and failing.windows == [(code, 30), (code, 3)]
-    assert service.company_card(conn, code)['status'] == card['status']
+    assert research_queries.company_card(conn, code)['status'] == card['status']
     assert second['summary']['checks'] == {}
 
 
 def test_disclosure_effective_only_and_old_card_date(conn, disclosure_replay):
     code, body, source = disclosure_replay
     first = run_scan(conn, source)
-    card = service.company_card(conn, code)
+    card = research_queries.company_card(conn, code)
     stored = scans.stored_checks(conn, card['report_id'])
     items = {i['ref']: i for i in disclosure_checks.items(body)}
     stored = [c | {'detail': scans.check_detail(c, items[c['ref']], body)} for c in stored]
@@ -868,7 +890,7 @@ def test_disclosure_effective_only_and_old_card_date(conn, disclosure_replay):
     assert first['summary']['checks'][code]
     # Card-day-only variant excludes all disclosures before the new completion day.
     complete_cards_at(conn, [code], at='2026-02-01T18:00:00+08:00')
-    assert scans._check_disclosures(conn, source, code, service.company_card(conn, code), first['id'], AT) is None
+    assert scans._check_disclosures(conn, source, code, research_queries.company_card(conn, code), first['id'], AT) is None
 
 
 def test_disclosures_network_boundary_and_periodic_versions(monkeypatch):
@@ -1003,7 +1025,7 @@ def test_code_entering_scan_history_reviews_old_filing_without_pending_notice(sc
     [event] = [e for e in result['events'] if e['code'] == '603606']
     assert event['action'] == 'queued_review'
     assert event['run_id'] in result['summary']['queued_runs']
-    assert service.company_card(conn, '603606')['status'] == '待复核'
+    assert research_queries.company_card(conn, '603606')['status'] == '待复核'
     pending = [n for n in result['notify'] if n['code'] == '603606' and n['reason'] == 'pending_review']
     assert bool(pending) == scanned_before
 
@@ -1077,7 +1099,7 @@ def test_price_deferred_card_only_filing_suppresses_pending_notice_and_backlog_u
     assert second['summary']['queued_runs'] == []
     [saved] = second['events']
     assert saved['action'] == 'deferred'
-    assert service.company_card(scan_db, code)['status'] == '待复核'
+    assert research_queries.company_card(scan_db, code)['status'] == '待复核'
     assert not any(n['reason'] == 'pending_review' for n in second['notify'])
     assert second['summary']['backlog'] == []
     assert scans.weekly(scan_db, at='2026-10-30T18:00:00+08:00')['backlog'] == []
@@ -1089,3 +1111,180 @@ def test_price_deferred_card_only_filing_suppresses_pending_notice_and_backlog_u
     assert third['summary']['price_deferred'] == []
     assert len(third['summary']['queued_runs']) == 1
     assert scans.events(scan_db)[0]['action'] == 'queued_review'
+
+
+@pytest.fixture
+def scan_event(conn):
+    document = BODY['document']
+    scan = enqueue_scan(conn)
+    conn.execute(
+        'INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) '
+        "VALUES (?,?,?,?,?,?,'periodic',2,?,'deferred')",
+        (scan, RECORD['code'][:6], document['sha256'], document['title'], document['announced'],
+         document['url'], document['retrieved_at']))
+    return scan
+
+
+def test_dispatch_normalizes_both_scope_forms(conn, scan_event, tmp_path):
+    conn.execute("UPDATE reports SET created_at='2026-01-01T00:00:00+08:00'")
+    outputs = []
+    for code in ('603606', '603606.SH'):
+        variant = db.migrate_database(tmp_path / f'{code}.db')
+        conn.backup(variant)
+        try:
+            outputs.append(scans._dispatch(variant, scan_event, '2026-10-30T18:00:00+08:00', {code}))
+        finally:
+            variant.close()
+    assert outputs[0]
+    assert outputs[0] == outputs[1]
+
+
+def test_completed_reviews_carry_what_notifications_read_and_no_payload(conn, scan_event):
+    run = conn.execute('SELECT run_id FROM reports WHERE id=39').fetchone()[0]
+    conn.execute('UPDATE scan_events SET run_id=? WHERE scan_id=?', (run, scan_event))
+    conn.execute("UPDATE runs SET finished_at='2026-10-30T18:00:00+08:00' WHERE id=?", (run,))
+    (review,) = scans.completed_reviews(conn, None, '2026-10-31T18:00:00+08:00')
+    assert {'id', 'code', 'status', 'error', 'finished_at', 'changed'} <= review.keys()
+    assert not review.keys() & {'company_key', 'batch_id', 'request', 'identity', 'material'}
+    assert review['id'] == run
+
+
+REQUESTER = 'key:1'
+OTHER_REQUESTER = 'agent:' + 'b' * 64
+
+
+@pytest.mark.parametrize('status', ['queued', 'running', 'done', 'failed'])
+def test_retry_returns_original_scan_in_every_status(scan_db, status):
+    scan_id = scans.submit_request(scan_db, REQUESTER, 'durable-1')
+    scan_db.execute('UPDATE scans SET status=? WHERE id=?', (status, scan_id))
+    before = [tuple(row) for row in scan_db.execute('SELECT * FROM scan_requests')]
+    assert scans.submit_request(scan_db, REQUESTER, 'durable-1') == scan_id
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
+    assert [tuple(row) for row in scan_db.execute('SELECT * FROM scan_requests')] == before
+
+
+def test_identity_scope_and_active_scan_reuse_are_independent(scan_db):
+    original = scans.submit_request(scan_db, REQUESTER, 'same-key')
+    scan_db.execute("UPDATE scans SET status='done' WHERE id=?", (original,))
+    other = scans.submit_request(scan_db, OTHER_REQUESTER, 'same-key')
+    assert other != original
+    # An unrelated active scan must not replace the original request's terminal result.
+    assert scans.submit_request(scan_db, REQUESTER, 'same-key') == original
+    assert scans.submit_request(scan_db, REQUESTER, 'next-key') == other
+    assert enqueue_scan(scan_db) == other  # Active-scan reuse works across request_ids.
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 2
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 4
+
+
+@pytest.mark.parametrize('active', [False, True])
+def test_mapping_failure_rolls_back_without_orphaning_a_scan(scan_db, active):
+    if active:
+        enqueue_scan(scan_db)
+    before = [tuple(row) for row in scan_db.execute('SELECT * FROM scans')]
+    before_requests = scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0]
+    scan_db.execute("CREATE TRIGGER reject_request BEFORE INSERT ON scan_requests "
+                    "BEGIN SELECT RAISE(ABORT, 'injected mapping failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match='injected mapping failure'):
+        scans.submit_request(scan_db, REQUESTER, 'rejected')
+    assert not scan_db.in_transaction
+    assert [tuple(row) for row in scan_db.execute('SELECT * FROM scans')] == before
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == before_requests
+
+
+def test_concurrent_requests_and_restart_recover_a_completed_scan(tmp_path):
+    path = tmp_path / 'concurrent.db'
+    initial = db.migrate_database(path)
+    initial.close()
+    barrier = threading.Barrier(2)
+
+    def submit(_):
+        connection = db.migrate_database(path)
+        try:
+            barrier.wait(timeout=10)
+            return scans.submit_request(connection, REQUESTER, 'lost-response')
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(submit, range(2)))
+    assert ids[0] == ids[1]
+    connection = db.migrate_database(path)
+    connection.execute("UPDATE scans SET status='done',finished_at=? WHERE id=?", (db.now(), ids[0]))
+    connection.close()
+    # A new connection represents the next client invocation after the response was lost.
+    recovered = db.migrate_database(path)
+    try:
+        assert scans.submit_request(recovered, REQUESTER, 'lost-response') == ids[0]
+        assert recovered.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
+        assert recovered.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 1
+    finally:
+        recovered.close()
+
+
+@pytest.mark.parametrize('request_id', ['', 'x' * 129, '-first', 'has space', 'slash/key', '中文', 'line\n', None, 1])
+def test_invalid_request_keys_do_not_write(scan_db, request_id):
+    with pytest.raises(service.RequestError) as exc:
+        scans.submit_request(scan_db, REQUESTER, request_id)
+    assert exc.value.status == 400
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
+    assert scan_db.execute('SELECT count(*) FROM scan_requests').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('requester', ['', 'key:' + 'a' * 63, 'key:' + 'A' * 64,
+                                     'cookie:' + 'a' * 64, 'agent:' + 'g' * 64, 'grant:0', 'grant:01', None])
+def test_invalid_requesters_do_not_write(scan_db, requester):
+    with pytest.raises(service.RequestError) as exc:
+        scans.submit_request(scan_db, requester, 'valid-key')
+    assert exc.value.status == 400
+    assert scan_db.execute('SELECT count(*) FROM scans').fetchone()[0] == 0
+
+
+def test_request_key_boundary_and_punctuation(scan_db):
+    key = 'A' + '._:-0' * 25 + 'xy'
+    assert len(key) == 128
+    scan_id = scans.submit_request(scan_db, OTHER_REQUESTER, key)
+    assert scans.submit_request(scan_db, OTHER_REQUESTER, key) == scan_id
+
+
+@pytest.fixture
+def tools(tmp_path, mcp_app):
+    """Account-enabled /mcp on a fresh database; each `open_client()` is a new process-level client."""
+    from support.mcp import ORIGIN
+
+    path = tmp_path / 'app.db'
+    connection = db.migrate_database(path)
+    token = api_keys.create(connection, 'hermes-resume-test')
+
+    def open_client():
+        return TestClient(mcp_app(path), base_url=ORIGIN)
+
+    try:
+        yield connection, token, open_client
+    finally:
+        connection.close()
+
+
+def test_retry_after_lost_response_resumes_with_same_credential_and_rejects_bad_requests(tools):
+    from support.mcp import rpc, tool_data, tool_error
+
+    connection, token, open_client = tools
+    key = 'durable-http'
+    args = {'request_id': key}
+    with open_client() as client:
+        # Deliberately discard the first response; the server has committed the request.
+        rpc(client, token, 'tools/call', {'name': 'research_scan_request', 'arguments': args}).close()
+    row = connection.execute('SELECT scan_id FROM scan_requests WHERE request_id=?', (key,)).fetchone()
+    assert row is not None
+    original = row[0]
+    connection.execute("UPDATE scans SET status='done',finished_at=? WHERE id=?", (db.now(), original))
+    # A fresh client has only its stable credential and persisted request key, even after another scan starts.
+    with open_client() as retry:
+        assert enqueue_scan(connection) != original
+        resumed = tool_data(retry, token, 'research_scan_request', args)['data']
+        assert (resumed['scan_id'], resumed['request_id'], resumed['status'], resumed['path']) == (
+            original, key, 'done', f'/scans/{original}')
+        for bad in ('bad key', 'bad\n', 'x' * 129):
+            refused = tool_error(retry, token, 'research_scan_request', {'request_id': bad})
+            assert refused['code'] == 'invalid_arguments' and 'request_id' in refused['message']
+    mapping, = connection.execute('SELECT requester,scan_id FROM scan_requests WHERE request_id=?', (key,))
+    assert tuple(mapping) == (f'key:{api_keys.authenticate(connection, token).key_id}', original)

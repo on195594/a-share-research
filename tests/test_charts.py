@@ -15,7 +15,7 @@ from support.batches import groups as tracked_groups
 from support.financials import CAPTURES, build, frames
 
 from support.continuation import read_body
-from a_share_research import charts, reading, screening
+from a_share_research import batches, charts, reading, screening
 from a_share_research.material import financial_series, financial_table
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -275,7 +275,7 @@ def test_member_returns_reuse_group_return_and_portfolio_matches():
     performance = charts.batch_returns(batch, results, {})
     members = performance["members"]["rows"]
     for code, row in zip(codes, members):
-        expected = screening.group_return(prices["entry"], prices["mark"], [code], 1, 0.002)
+        expected = batches.group_return(prices["entry"], prices["mark"], [code], 1, 0.002)
         assert row["text"] == f"{expected * 100:+.2f}%"
     assert performance["groups"]["rows"][0]["text"] == f"{results['values']['L5'] * 100:+.2f}%"
     assert performance["groups"]["rows"][0]["emphasis"]

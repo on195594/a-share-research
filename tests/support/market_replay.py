@@ -11,7 +11,6 @@ import pandas as pd
 from a_share_research import db
 from a_share_research.core.providers.tushare_common import TushareAPIError
 
-PRICE_DATA = json.loads((Path(__file__).resolve().parents[1] / "data" / "600900-61d.json").read_text())
 DATA = Path(__file__).resolve().parents[1] / "data"
 ROWS = json.loads((DATA / "report_rc_603606_20261031.json").read_text())
 CALENDAR = json.loads((DATA / "backtest-dates.json").read_text())["days"]

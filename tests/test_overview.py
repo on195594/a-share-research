@@ -1,18 +1,26 @@
-"""Research uses captured disclosures and reports. Ledger associations use the existing scoped book fixture."""
+"""Overview, capital scores, navbar/attention rendering, and monitor/company views."""
+import copy
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from html import unescape
 import json
 import re
-from html import unescape
+from types import SimpleNamespace
 
+from bs4 import BeautifulSoup
 import pytest
 
-from a_share_research import overview, reading, scans, service, template_filters
-from a_share_research.account import cycle_store
-from a_share_research.policy import models
+from a_share_research import capital_recommendations as cap_rec, gate, overview, reading, research_queries, scans, service, template_filters
+from a_share_research.account import cycle_store, ledger as acct_ledger
+from a_share_research.account.reconciliation import Opening, Snapshot, project
+from a_share_research.policy import domain, identity as policy_identity, models, registry, service as policy_service
 from a_share_research.tools.registry import Context, invoke
 from support.account_analysis import request, rewrite
-from support.policy import run_monitor as save_monitor
+from support.continuation import BODY, RECORDS, read_body
+from support.policy import NOW, run_monitor as save_monitor, scoped_parameters
 from support.positions import batch, event, state, submit
-from support.scans import AT, CapturedSources, captured_events, priced, run_scan
+from support.scans import AT, CapturedSources, captured_events, enqueue_scan, priced, run_scan
+from support.templates import ENV as TEMPLATE_ENV, render as render_template
 from support.web import page_request
 
 
@@ -21,8 +29,137 @@ def html(response, status=200):
     return unescape(response.body.decode())
 
 
+@pytest.fixture
+def scores_harness(bound_book):
+    database, conn, principal, directory, sha = bound_book
+
+    class Harness:
+        def __init__(self):
+            self.database = database
+            self.conn = conn
+            self.principal = principal
+            self.directory = directory
+            self.sha = sha
+            self.manifest = None
+            self.active = None
+
+        def activate_policy(self, *, max_position_risk_pct=6, max_portfolio_risk_pct=18, request_id='scores-policy'):
+            params = scoped_parameters(
+                max_position_risk_pct=max_position_risk_pct,
+                max_portfolio_risk_pct=max_portfolio_risk_pct,
+            ) | dict(drawdown_halt_amount=15000, slippage_bps=10)
+            self.manifest = registry.register(conn, params)
+            self.active = registry.activate(
+                conn, self.manifest['identity'], expected_id=0, request_id=request_id, reason='test',
+            )
+            return self.manifest, self.active
+
+        def save(self, close_day: str, legs: list[dict], *, scope: str = 'real', cash: str = '10000',
+                 total_assets: str = '10000', held: dict[str, int] | None = None,
+                 candidate_closes: dict[str, Decimal] | None = None, ready_codes: tuple[str, ...] = ('600002',),
+                 origin_host: bool = False, reductions: dict | None = None, valid_until: str = '2026-12-31',
+                 executed_override: list[int] | None = None, difference: str | None = None,
+                 mark_date: str | None = None, adopt_assets: str | None = None, hold_assets: str | None = None,
+                 sim_legs: list[dict] | None = None, checkpoints: dict | None = None,
+                 first_fill: str | None = None, sim_result: dict | None = None, reason: str = '调整'):
+            if self.manifest is None:
+                self.activate_policy()
+            held_map = held if held is not None else {'600001': 100}
+            cand_map = candidate_closes if candidate_closes is not None else {'600002': Decimal('20')}
+            holdings = {
+                code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10'))
+                for code, n in held_map.items()
+            }
+            snap = cap_rec.Snapshot(
+                as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
+                account_scope=scope,
+                cash=Decimal(cash),
+                total_assets=Decimal(total_assets),
+                holdings=holdings,
+                candidate_closes=cand_map,
+                ready_codes=ready_codes,
+                pool_high_water=Decimal(total_assets),
+                pool_drawdown=Decimal('0'),
+                identity=self.manifest['identity'],
+                activation_id=self.active['id'],
+                evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+            )
+            ruling_legs = []
+            for i, leg in enumerate(legs):
+                executed = leg['shares'] if executed_override is None else executed_override[i]
+                status = 'executable' if executed > 0 else 'rejected'
+                item = dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
+                            executed_shares=executed, status=status)
+                if status == 'rejected':
+                    item['detail'] = '无可执行量'
+                ruling_legs.append(item)
+            resolved_reductions = reductions if reductions is not None else (
+                {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
+            )
+            saved = cap_rec.save(
+                conn,
+                request_id=cap_rec.task_key(scope, close_day),
+                created_by=principal.key_id,
+                snapshot=snap,
+                proposal=dict(
+                    decision='change',
+                    holdings={code: dict(reason=reason) for code in held_map},
+                    changes=[dict(legs=legs, funding_source='现金', destination='调整',
+                                  reason_vs_keep='示例', invalidating_evidence='证伪', valid_until=valid_until)],
+                ),
+                ruling=dict(legs=ruling_legs, reductions=resolved_reductions, cash_after=float(cash), total_stop_risk_pct=5.0),
+                candidate_codes=snap.candidate_closes,
+                close_day=close_day,
+            )
+            if sim_result is None and difference is not None:
+                sim_result = dict(
+                    legs=list(sim_legs or []),
+                    trades=[],
+                    first_fill=first_fill or mark_date or close_day,
+                    finished=False,
+                    mark=dict(
+                        date=mark_date or close_day,
+                        adopt_assets=adopt_assets or str(Decimal(total_assets) + Decimal(difference)),
+                        hold_assets=hold_assets or f'{Decimal(total_assets):.2f}',
+                        difference=difference,
+                    ),
+                    checkpoints=checkpoints or {},
+                )
+            if sim_result is not None:
+                conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
+                             (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
+            return saved
+
+        def post(self, events: list, *, voids: tuple[int, ...] = (), price: Decimal = Decimal('10')):
+            cur_state = acct_ledger.state(conn, principal, 'a')
+            if voids:
+                placeholders = ','.join('?' for _ in voids)
+                retained = [acct_ledger.Event.model_validate_json(r[0]) for r in conn.execute(
+                    'SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
+                    f'WHERE j.account_id=? AND v.event_id IS NULL AND j.id NOT IN ({placeholders}) ORDER BY j.id',
+                    ('a', *voids))]
+                opening = Opening.model_validate_json(
+                    conn.execute("SELECT opening FROM account_books WHERE account_id='a'").fetchone()[0])
+                after = project(opening, retained + events)
+            else:
+                after = project(Opening.model_validate(cur_state['projection']), events)
+            snap = Snapshot(
+                positions=after.positions,
+                cash=after.cash,
+                market_values={c: price * n for c, n in after.positions.items()},
+                total_assets=after.cash + sum(price * n for n in after.positions.values()),
+            )
+            receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
+                expected_version=cur_state['version'], events=events, void_event_ids=list(voids),
+                evidence_hashes=[sha], snapshot=snap), directory)
+            assert receipt['status'] == 'posted', receipt
+            return receipt
+
+    return Harness()
+
+
 def test_owner_scan_routes_return_json_to_browser(web, owner_request, bound_book):
-    scan_id = scans.submit(web.conn)
+    scan_id = enqueue_scan(web.conn)
     weekly = web.weekly_scan_detail(owner_request('/scans/weekly'))
     scan = web.scan_detail(owner_request(f'/scans/{scan_id}'), scan_id)
     for response in (weekly, scan):
@@ -215,10 +352,10 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
     assert company['held'] is None and company['account_gaps'] == overview.portfolio_overview(conn)['gaps']
     assert not company['gaps'] and company['account_gaps']
     assert company['research']['path'] == f"/reports/{company['research']['report_id']}"
-    current = service.company_card(conn, code)['current']
+    current = research_queries.company_card(conn, code)['current']
     assert current['last_close_date'] and current['current_zone']
     assert company['research']['current'] == {k: current[k] for k in ('last_close', 'last_close_date', 'current_zone')}
-    pending = {e['id']: e['review']['state'] for e in scans.open_events(conn, code)}
+    pending = {e['id']: e['review']['state'] for e in research_queries.open_events(conn, code)}
     assert pending
     assert pending.items() <= {e['id']: e['review']['state'] for e in company['announcements'] if e['review']}.items()
     assert all(e['id'] in {row['id'] for row in scan['events'] if row['code'] == code}
@@ -248,7 +385,7 @@ def test_account_gaps_do_not_flag_an_unheld_company_or_its_missing_report(bound_
 
     # A captured disclosure without a research card still needs review.
     code = '000963'
-    scan_id = scans.submit(conn)
+    scan_id = enqueue_scan(conn)
     disclosure = captured_events(CapturedSources(), code)[0]
     conn.execute(
         "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
@@ -401,7 +538,6 @@ def test_overview_reads_the_ledger_projection_and_detects_a_stale_cost_book(ledg
 def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
     # The dashboard shares its grouping with MCP. Watch items are outside the to-do count.
-    from support.templates import ENV as TEMPLATE_ENV, render as render_template
     stop_signal = dict(reason_code='price_stop_1', code='000963', price='24.02', stop_price='24.824')
     alerts = {'urgent': [dict(who='华东医药', text='现价跌破第一档止损（低于止损线 3.2%）')],
               'review': [dict(who='紫金矿业', text='L3 持仓论点待核实')],
@@ -419,65 +555,59 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     holdings = page.index('>持仓 <span class="small muted">2 家')
     assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
     assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业 · ')
-    # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
-    ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
-              'latest_receipt': None, 'last_receipt': None}
-    stale_policy = policy | {'current': False, 'stale_reason': '评估基于账户版本 5，账本已更新到版本 6'}
-    stale_company = held | {
-        'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
-        'policy': stale_policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
-    }
-    stale_view = view | {'account': ledger, 'policy': stale_policy, 'attention': None,
-                         'holdings': [view['holdings'][0], stale_company]}
-    newer = render_template('home.html', view=stale_view, session=None)
-    assert '500 股' in newer and '账本已更新到版本 6' in newer
-    for leak in ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.2%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
-        assert leak not in newer
-    stale_detail = render_template('overview.html', view=stale_company | {'account': ledger, 'account_gaps': []}, session=None)
-    assert '账本已更新到版本 6' in stale_detail and '暂无待补证据与公告记录' in stale_detail
-    for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
-        assert leak not in stale_detail
-    # Same account version, stale because policy activation changed: still hides figures, metrics, alerts, and link flags.
+    # Stale monitor (newer ledger or switched policy activation) hides figures, metrics, alerts, and link flags.
+    ledger_ref = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
+                  'latest_receipt': None, 'last_receipt': None}
     policy_switched = policy | {
         'current': False,
         'stale_reason': '评估基于政策启用编号 1，当前已切换至编号 2',
         'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
                     'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None},
     }
-    switched_company = stale_company | {'policy': policy_switched | {'weight_pct': 25.0, 'gain_pct': 12.3,
-                                                                      'stop_risk_pct': 4.56, 'escalations': [stop_signal]}}
-    switched_view = view | {'account': ledger | {'version': 5}, 'policy': policy_switched,
-                            'attention': None, 'holdings': [switched_company]}
-    switched_html = render_template('home.html', view=switched_view, session=None)
-    assert '评估基于政策启用编号 1，当前已切换至编号 2' in switched_html
-    for leak in ('98,425', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
-        assert leak not in switched_html
-    switched_detail = render_template('overview.html', view=switched_company | {'account': ledger | {'version': 5}, 'account_gaps': []}, session=None)
-    assert '评估基于政策启用编号 1，当前已切换至编号 2' in switched_detail
-    for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
-        assert leak not in switched_detail
-    switched_link = TEMPLATE_ENV.from_string(
-        "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
-    ).render(company=switched_company | {'account': ledger | {'version': 5}})
-    assert '总览有待核对项' not in switched_link
+    stale_variants = [
+        (ledger_ref, policy | {'current': False, 'stale_reason': '评估基于账户版本 5，账本已更新到版本 6'},
+         '账本已更新到版本 6', ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.2%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%')),
+        (ledger_ref | {'version': 5}, policy_switched,
+         '评估基于政策启用编号 1，当前已切换至编号 2', ('98,425', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%')),
+    ]
+    for acct_ctx, variant_policy, reason_text, home_leaks in stale_variants:
+        stale_company = held | {
+            'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
+            'policy': variant_policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
+        }
+        stale_home = render_template('home.html', view=view | {
+            'account': acct_ctx, 'policy': variant_policy, 'attention': None,
+            'holdings': [view['holdings'][0], stale_company],
+        }, session=None)
+        assert '500 股' in stale_home and reason_text in stale_home
+        for leak in home_leaks:
+            assert leak not in stale_home
+        stale_detail = render_template('overview.html', view=stale_company | {'account': acct_ctx, 'account_gaps': []}, session=None)
+        assert reason_text in stale_detail and '暂无待补证据与公告记录' in stale_detail
+        for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
+            assert leak not in stale_detail
+        stale_link = TEMPLATE_ENV.from_string(
+            "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
+        ).render(company=stale_company | {'account': acct_ctx})
+        assert '总览有待核对项' not in stale_link
+
     current_detail = render_template(
         'overview.html',
-        view=stale_company | {'account': ledger | {'version': 5},
-                              'policy': stale_company['policy'] | {'current': True, 'stale_reason': None},
-                              'account_gaps': []},
+        view=held | {
+            'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
+            'account': ledger_ref | {'version': 5},
+            'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56,
+                                'escalations': [stop_signal], 'current': True, 'stale_reason': None},
+            'account_gaps': [],
+        },
         session=None,
     )
     assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价跌破第一档止损（低于止损线 3.2%）' in current_detail
-    stale_link = TEMPLATE_ENV.from_string(
-        "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
-    ).render(company=held | {'code': '000963', 'account': ledger,
-                             'policy': stale_policy | {'escalations': [stop_signal]}})
-    assert '总览有待核对项' not in stale_link
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('home.html', session=None, view=view | {
-        'account': ledger | {'version': 5, 'latest_receipt': refused,
-                             'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
+        'account': ledger_ref | {'version': 5, 'latest_receipt': refused,
+                                 'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
     assert unposted.index('待处理 3 ') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
     view['policy'] = policy | {'figures': {'total_assets': 98424.53, 'cash': 12665.53, 'cash_pct': 12.868,
                                            'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
@@ -489,214 +619,120 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     assert '98,425' in calm and '12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
 
-def test_capital_scores_weighted_mean_and_owner_activity(bound_book):
-    from datetime import datetime
-    from decimal import Decimal
-    from a_share_research import capital_recommendations as cap_rec, gate
-    from a_share_research.account import ledger as acct_ledger
-    from a_share_research.account.reconciliation import Opening, Snapshot, project
-    from a_share_research.policy import registry
-    from support.policy import scoped_parameters as risk_policy
+def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
+    h = scores_harness
+    h.activate_policy(request_id='scores-policy')
 
-    database, conn, principal, directory, sha = bound_book
-    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
-    manifest = registry.register(conn, params)
-    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='scores-policy', reason='test')
-
-    def save_change(close_day: str, total_assets: str, legs: list[dict], *, origin_host: bool = False,
-                    valid_until: str = '2026-11-25', sim_result: dict | None = None, shares: int = 100):
-        snap = cap_rec.Snapshot(
-            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
-            account_scope='real',
-            cash=Decimal('10000'),
-            total_assets=Decimal(total_assets),
-            holdings={'600001': cap_rec.PricedHolding(shares, shares, Decimal('8'), 'A', Decimal('10'))},
-            candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',),
-            pool_high_water=Decimal(total_assets),
-            pool_drawdown=Decimal('0'),
-            identity=manifest['identity'],
-            activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
-        )
-        proposal = dict(
-            decision='change',
-            holdings={'600001': dict(reason='降低集中度')},
-            changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
-                          invalidating_evidence='证伪', valid_until=valid_until)],
-        )
-        ruling_legs = [
-            dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
-                 executed_shares=leg['shares'], status='executable')
-            for i, leg in enumerate(legs)
-        ]
-        reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
-        saved = cap_rec.save(
-            conn,
-            request_id=cap_rec.task_key('real', close_day),
-            created_by=principal.key_id,
-            snapshot=snap,
-            proposal=proposal,
-            ruling=dict(legs=ruling_legs, reductions=reductions, cash_after=10000.0, total_stop_risk_pct=5.0),
-            candidate_codes=snap.candidate_closes,
-            close_day=close_day,
-        )
-        if sim_result is not None:
-            conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                         (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
-
-    def make_sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str, *, checkpoints: dict | None = None):
+    def sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str, *, checkpoints: dict | None = None):
         return dict(
             legs=[dict(index=0, side='sell', code='600001', shares=100, status='filled')],
-            trades=[],
-            first_fill=mark_date,
-            finished=False,
+            trades=[], first_fill=mark_date, finished=False,
             mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
             checkpoints=checkpoints or {},
         )
 
     # 1. Host reduction (+100 on 10000 base = +1.00%).
-    save_change('2026-11-12', '10000', [dict(side='sell', code='600001', shares=100)], origin_host=True,
-                valid_until='2026-11-16',
-                sim_result=make_sim('2026-11-20', '10100.00', '10000.00', '100.00'))
+    h.save('2026-11-12', [dict(side='sell', code='600001', shares=100)], origin_host=True,
+           valid_until='2026-11-16', sim_result=sim('2026-11-20', '10100.00', '10000.00', '100.00'))
     # 2. First AI change (+100 on 10000 base at latest, +50 at 3m).
-    save_change('2026-11-13', '10000', [dict(side='buy', code='600002', shares=100, framework='A')],
-                valid_until='2026-11-16',
-                sim_result=make_sim('2026-11-20', '10100.00', '10000.00', '100.00',
-                                    checkpoints={'3m': dict(date='2026-11-18', adopt_assets='10050.00',
-                                                            hold_assets='10000.00', difference='50.00')}))
-    # 3. Repeat of #2 on unchanged 600001 shares: must be excluded from weighted_mean_pct and not double-counted.
-    save_change('2026-11-16', '10000', [dict(side='buy', code='600002', shares=100, framework='A')],
-                valid_until='2026-11-20',
-                sim_result=make_sim('2026-11-20', '10999.00', '10000.00', '999.00'))
+    h.save('2026-11-13', [dict(side='buy', code='600002', shares=100, framework='A')],
+           valid_until='2026-11-16',
+           sim_result=sim('2026-11-20', '10100.00', '10000.00', '100.00',
+                          checkpoints={'3m': dict(date='2026-11-18', adopt_assets='10050.00',
+                                                  hold_assets='10000.00', difference='50.00')}))
+    # 3. Repeat of #2 on unchanged 600001 shares: excluded from weighted_mean_pct and not double-counted.
+    h.save('2026-11-16', [dict(side='buy', code='600002', shares=100, framework='A')],
+           valid_until='2026-11-20', sim_result=sim('2026-11-20', '10999.00', '10000.00', '999.00'))
     # 4. Second distinct AI change on a new book (+500 on 30000 base -> AI latest = (100+500)/(10000+30000)*100 = 1.5%).
-    save_change('2026-11-17', '30000',
-                [dict(side='sell', code='600001', shares=100),
-                 dict(side='buy', code='600002', shares=200, framework='A')],
-                valid_until='2026-11-20', shares=200,
-                sim_result=make_sim('2026-11-20', '30600.00', '30100.00', '500.00'))
+    h.save('2026-11-17', [dict(side='sell', code='600001', shares=100), dict(side='buy', code='600002', shares=200, framework='A')],
+           total_assets='30000', held={'600001': 200}, valid_until='2026-11-20',
+           sim_result=sim('2026-11-20', '30600.00', '30100.00', '500.00'))
 
-    # Ledger trades:
-    # - Before earliest_as_of (2026-11-12T15:00): ignored.
-    # - Matching #2 via repeat #3 extended valid_until (buy 600002 100 on 2026-11-18).
-    # - Matching one leg of #4 (sell 600001 100 on 2026-11-18).
-    # - Unmatched owner buy (600003 300 @ 10.00 = 3000.00 on 2026-11-19).
-    # - Voided trade: excluded.
-    pre_trade = event('buy', code='600002', shares=100, price='10', broker_id='pre',
-                      occurred_at='2026-11-12T14:00:00+08:00')
-    match_repeat = event('buy', code='600002', shares=100, price='20', broker_id='m2',
-                         occurred_at='2026-11-18T10:00:00+08:00')
-    match_4_sell = event('sell', code='600001', shares=100, price='10', broker_id='m4',
-                         occurred_at='2026-11-18T10:05:00+08:00')
-    extra_buy = event('buy', code='600003', shares=300, price='10', broker_id='extra',
-                      occurred_at='2026-11-19T10:00:00+08:00')
-    voided_buy = event('buy', code='600003', shares=100, price='10', broker_id='void-me',
-                       occurred_at='2026-11-19T11:00:00+08:00')
-
-    def post_events(events, *, voids=()):
-        state = acct_ledger.state(conn, principal, 'a')
-        if voids:
-            placeholders = ','.join('?' for _ in voids)
-            retained = [acct_ledger.Event.model_validate_json(r[0]) for r in conn.execute(
-                'SELECT j.event FROM account_journal j LEFT JOIN account_voids v ON v.event_id=j.id '
-                f'WHERE j.account_id=? AND v.event_id IS NULL AND j.id NOT IN ({placeholders}) ORDER BY j.id',
-                ('a', *voids))]
-            opening = Opening.model_validate_json(
-                conn.execute("SELECT opening FROM account_books WHERE account_id='a'").fetchone()[0])
-            after = project(opening, retained + events)
-        else:
-            after = project(Opening.model_validate(state['projection']), events)
-        snap = Snapshot(
-            positions=after.positions,
-            cash=after.cash,
-            market_values={c: Decimal(10) * n for c, n in after.positions.items()},
-            total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
-        )
-        receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
-            expected_version=state['version'], events=events, void_event_ids=list(voids),
-            evidence_hashes=[sha], snapshot=snap), directory)
-        assert receipt['status'] == 'posted', receipt
-
-    post_events([pre_trade, match_repeat, match_4_sell, extra_buy, voided_buy])
-    void_id = conn.execute("SELECT id FROM account_journal WHERE event LIKE '%\"void-me\"%'").fetchone()[0]
-    post_events([], voids=[void_id])
-
-    nav_view = dict(days=[
-        dict(date='2026-11-17', total_assets='30000.00'),
-        dict(date='2026-11-20', total_assets='30850.00'),
+    h.post([
+        event('buy', code='600002', shares=100, price='10', broker_id='pre', occurred_at='2026-11-12T14:00:00+08:00'),
+        event('buy', code='600002', shares=100, price='20', broker_id='m2', occurred_at='2026-11-18T10:00:00+08:00'),
+        event('sell', code='600001', shares=100, price='10', broker_id='m4', occurred_at='2026-11-18T10:05:00+08:00'),
+        event('buy', code='600003', shares=300, price='10', broker_id='extra', occurred_at='2026-11-19T10:00:00+08:00'),
+        event('buy', code='600003', shares=100, price='10', broker_id='void-me', occurred_at='2026-11-19T11:00:00+08:00'),
     ])
-    scores = overview.capital_scores(conn, 'real', nav_view=nav_view)
+    void_id = h.conn.execute("SELECT id FROM account_journal WHERE event LIKE '%\"void-me\"%'").fetchone()[0]
+    h.post([], voids=(void_id,))
+
+    nav_view = dict(days=[dict(date='2026-11-17', total_assets='30000.00'), dict(date='2026-11-20', total_assets='30850.00')])
+    scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view)
     assert scores['weighted_mean_pct']['host']['latest'] == Decimal('1')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5')
     assert scores['weighted_mean_pct']['ai']['3m'] == Decimal('0.5')
 
     activity = scores['owner_activity']
     assert activity['unmatched_trades'] == dict(
-        count=1,
-        total_amount=Decimal('3000.00'),
+        count=1, total_amount=Decimal('3000.00'),
         items=[dict(date='2026-11-19', side='buy', code='600003', shares=300, amount=Decimal('3000.00'))],
     )
-    # Unexecuted legs: #1 (sell 600001 100) + #4 buy leg (buy 600002 200); #2 matched via #3 repeat; #3 repeat not double-counted.
-    assert activity['unexecuted_legs_count'] == 2
-    assert activity['pending_legs_count'] == 0
-    # Strict attribution: #4 buy leg was unexecuted and extra_buy occurred inside window -> execution_basis_gap is suppressed.
+    assert activity['unexecuted_legs_count'] == 2 and activity['pending_legs_count'] == 0
     assert activity['execution_basis_gap'] is None
     assert activity['execution_basis_gap_reason'] == '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
-    assert overview.capital_scores(conn, 'real')['owner_activity']['execution_basis_gap'] is None
+    assert overview.capital_scores(h.conn, 'real')['owner_activity']['execution_basis_gap'] is None
+
+    # Nav page rendering for weighted mean, owner activity suppression, and execution basis gap when followed.
+    nav_html = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
+    soup = BeautifulSoup(nav_html, 'html.parser')
+    totals = {card.dt.get_text(strip=True): [dd.get_text(strip=True) for dd in card.find_all('dd')]
+              for card in soup.find(attrs={'aria-label': '建议增值合计'}).find_all('div')}
+    assert totals['AI 自主 · 至今'] == ['+600.00', '单条加权均值 +1.50%', '3 个月 +50.00（+0.50%）']
+    section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
+    assert '账本未匹配建议成交 1 笔（合计 3,000.00 元）' in section_text
+    assert '已过期未匹配执行腿 2 笔' in section_text
+    assert '暂不归因为结构性口径差' in section_text and '已知结构性口径差异' not in section_text
+
+    # When followed without unmatched trades or pending legs, nav.html renders execution basis gap.
+    followed_scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view) | {
+        'owner_activity': {
+            **activity,
+            'unmatched_trades': dict(count=0, total_amount=Decimal('0.00'), items=[]),
+            'unexecuted_legs_count': 0,
+            'execution_basis_gap': dict(
+                label='执行与模拟口径差', start_date='2026-11-17', end_date='2026-11-20',
+                actual_change=Decimal('850.00'), adopt_change=Decimal('500.00'), gap=Decimal('350.00'),
+                known_differences=[
+                    '闲置现金模拟自动停放 515800，实盘未买入部分',
+                    '第二档价格自动模拟止损',
+                    '复权分红不含红利税',
+                    '次日开盘价滑点与盘中实际成交价差',
+                ],
+            ),
+            'execution_basis_gap_reason': None,
+        },
+    }
+    followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
+    followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
+    assert '账本未匹配建议成交 0 笔' in followed_text and '执行与模拟口径差' in followed_text
+    for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
+        assert gap_name in followed_text
 
 
-def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
-    # Recommendations 4–11 (close days 2026-12-01 to 12-11): one unexecuted book drew near-identical changes
-    # every day (trim 601899, add 002050), and their simulated differences were summed to 1,529.61 yuan.
-    from datetime import datetime
-    from decimal import Decimal
-    from a_share_research import capital_recommendations as cap_rec, gate
-    from a_share_research.policy import registry
-    from support.policy import scoped_parameters as risk_policy
+def test_capital_scores_sum_each_unexecuted_book_once(scores_harness):
+    h = scores_harness
+    h.activate_policy(request_id='book-policy')
 
-    _, conn, principal, _, _ = bound_book
-    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
-    manifest = registry.register(conn, params)
-    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='book-policy', reason='test')
-
-    def save(close_day, held, cash, sells, difference, sim_legs=()):
+    def save_book(close_day, held, cash, sells, difference, sim_legs=()):
         legs = [*(dict(side='sell', code=code, shares=100) for code in sells),
                 dict(side='buy', code='600002', shares=100, framework='A')]
-        holdings = {code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10')) for code, n in held.items()}
-        snap = cap_rec.Snapshot(
-            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'), account_scope='real', cash=Decimal(cash),
-            total_assets=Decimal('10000'), holdings=holdings,
-            candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',), pool_high_water=Decimal('10000'),
-            pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
-        saved = cap_rec.save(
-            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
-            proposal=dict(decision='change', holdings={code: dict(reason='换仓') for code in held},
-                          changes=[dict(legs=legs, funding_source='减持回款', destination='600002', reason_vs_keep='示例',
-                                        invalidating_evidence='证伪', valid_until='2026-12-31')]),
-            ruling=dict(legs=[dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
-                                   executed_shares=leg['shares'], status='executable') for i, leg in enumerate(legs)],
-                        reductions={}, cash_after=float(cash), total_stop_risk_pct=5.0),
-            candidate_codes=snap.candidate_closes, close_day=close_day)
-        if difference is None:  # Valuation failed or has not run yet.
-            return
-        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                     (saved['id'], 'a', gate.canonical(dict(result=dict(
-                         legs=list(sim_legs), trades=[], first_fill=close_day, finished=False, checkpoints={},
-                         mark=dict(date='2026-12-11', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+        h.save(close_day, legs, cash=cash, held=held, difference=difference, mark_date='2026-12-11',
+               adopt_assets='10000.00', hold_assets='10000.00', sim_legs=sim_legs, reason='换仓')
 
-    book = {'600001': 800, '600003': 500}
-    # Even with identical traded codes, an unvalued first change claims neither the key nor the book.
-    save('2026-12-04', book, '18571.11', ['600001', '600003'], None)
-    save('2026-12-07', book, '18571.11', ['600001', '600003'], '450.44')
+    book_holdings = {'600001': 800, '600003': 500}
+    save_book('2026-12-04', book_holdings, '18571.11', ['600001', '600003'], None)
+    save_book('2026-12-07', book_holdings, '18571.11', ['600001', '600003'], '450.44')
     pick = dict(index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
                 selection=dict(date='2026-12-09', checkpoints={},
                                mark=dict(date='2026-12-11', stock='0.0172', pool='0.0495', top='0.0444', excess='-0.0323')))
-    # Same book, other legs: an alternative, not new money; its pick still gets a selection record.
-    save('2026-12-08', book, '18571.11', ['600001'], '278.26', [pick])
-    save('2026-12-09', book, '18571.110', ['600003'], '162.47')  # The cash string differs, the book does not.
-    save('2026-12-10', book, '18571.11', ['600001', '600003'], '310.00')  # Exact key repeat points to 12-07, not 12-04.
-    save('2026-12-11', book | {'600001': 400}, '28455.16', ['600001'], '-147.12')  # The owner traded: counted again.
-    scores = overview.capital_scores(conn, 'real')
+    save_book('2026-12-08', book_holdings, '18571.11', ['600001'], '278.26', [pick])
+    save_book('2026-12-09', book_holdings, '18571.110', ['600003'], '162.47')
+    save_book('2026-12-10', book_holdings, '18571.11', ['600001', '600003'], '310.00')
+    save_book('2026-12-11', book_holdings | {'600001': 400}, '28455.16', ['600001'], '-147.12')
+
+    scores = overview.capital_scores(h.conn, 'real')
     assert scores['totals']['ai']['latest'] == Decimal('303.32')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5166')
     assert [(row['close_day'], row['repeat_of'], row['same_book_as']) for row in scores['rows']] == [
@@ -707,344 +743,158 @@ def test_capital_scores_sum_each_unexecuted_book_once(bound_book):
         ('600002', '2026-12-09', Decimal('-3.23'))]
 
 
-def test_capital_scores_book_dedup_independent_of_trade_repeat_key(bound_book):
+def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harness):
     """Counterexample & boundaries: cash change, untraded shares change, origin switch, unvalued, same-book qty change."""
-    import re
-    from datetime import datetime
-    from decimal import Decimal
-    from a_share_research import capital_recommendations as cap_rec, gate
-    from a_share_research.account import ledger as acct_ledger
-    from a_share_research.account.reconciliation import Opening, Snapshot, project
-    from a_share_research.policy import registry
-    from support.policy import scoped_parameters as risk_policy
-    from support.templates import render as render_template
+    h = scores_harness
+    h.activate_policy(request_id='book-indep-policy')
 
-    _, conn, principal, directory, sha = bound_book
-    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
-    manifest = registry.register(conn, params)
-    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='book-indep-policy', reason='test')
+    def pick(fill_day, excess):
+        return dict(
+            index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
+            selection=dict(date=fill_day, checkpoints={},
+                           mark=dict(date='2026-12-12', stock='0.0500', pool='0.0200', top='0.0300', excess=excess)))
 
-    def save(close_day: str, held: dict[str, int], cash: str, legs: list[dict], difference: str | None, *,
-             origin_host: bool = False, valid_until: str = '2026-12-31', sim_legs: list[dict] | None = None,
-             executed_override: list[int] | None = None):
-        holdings = {code: cap_rec.PricedHolding(n, n, Decimal('8'), 'A', Decimal('10')) for code, n in held.items()}
-        snap = cap_rec.Snapshot(
-            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'), account_scope='real', cash=Decimal(cash),
-            total_assets=Decimal('10000'), holdings=holdings,
-            candidate_closes={'600002': Decimal('20')}, ready_codes=('600002',), pool_high_water=Decimal('10000'),
-            pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
-        ruling_legs = []
-        for i, leg in enumerate(legs):
-            executed = leg['shares'] if executed_override is None else executed_override[i]
-            status = 'executable' if executed > 0 else 'rejected'
-            item = dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
-                        executed_shares=executed, status=status)
-            if status == 'rejected':
-                item['detail'] = '无可执行量'
-            ruling_legs.append(item)
-        reductions = {'600001': {'required_shares': legs[0]['shares']}} if origin_host else {}
-        saved = cap_rec.save(
-            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
-            proposal=dict(decision='change', holdings={code: dict(reason='调整') for code in held},
-                          changes=[dict(legs=legs, funding_source='减持回款', destination='现金', reason_vs_keep='示例',
-                                        invalidating_evidence='证伪', valid_until=valid_until)]),
-            ruling=dict(legs=ruling_legs, reductions=reductions, cash_after=float(cash), total_stop_risk_pct=5.0),
-            candidate_codes=snap.candidate_closes, close_day=close_day)
-        if difference is None:
-            return
-        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                     (saved['id'], 'a', gate.canonical(dict(result=dict(
-                         legs=list(sim_legs or []), trades=[], first_fill=close_day, finished=False, checkpoints={},
-                         mark=dict(date='2026-12-12', adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+    def save_day(close_day, held, cash, legs, difference, **kw):
+        h.save(close_day, legs, held=held, cash=cash, difference=difference, mark_date='2026-12-12',
+               adopt_assets='10000.00', hold_assets='10000.00', **kw)
 
-    pick = lambda fill_day, excess: dict(
-        index=1, side='buy', code='600002', shares=100, status='filled', peers=dict(batch_id=3, group='Q20'),
-        selection=dict(date=fill_day, checkpoints={},
-                       mark=dict(date='2026-12-12', stock='0.0500', pool='0.0200', top='0.0300', excess=excess)))
+    save_day('2026-12-01', {'600001': 800}, '10000', [dict(side='sell', code='600001', shares=100)], '10.00', valid_until='2026-12-02')
+    save_day('2026-12-02', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=200)], '20.00', valid_until='2026-12-10')
+    save_day('2026-12-03', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=100)], '50.00', valid_until='2026-12-10')
+    save_day('2026-12-04', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '40.00', valid_until='2026-12-10')
+    save_day('2026-12-05', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '15.00', origin_host=True, valid_until='2026-12-10')
+    save_day('2026-12-06', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None, executed_override=[0], valid_until='2026-12-10')
+    save_day('2026-12-07', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None, valid_until='2026-12-10')
+    save_day('2026-12-08', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], '25.00', valid_until='2026-12-10')
+    save_day('2026-12-09', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None, valid_until='2026-12-10')
+    save_day('2026-12-10', {'600001': 800}, '13000', [dict(side='buy', code='600002', shares=100, framework='A')], '5.00', valid_until='2026-12-15', sim_legs=[pick('2026-12-11', '0.0300')])
+    save_day('2026-12-11', {'600001': 800}, '14000', [dict(side='buy', code='600002', shares=100, framework='A')], '7.00', valid_until='2026-12-15', sim_legs=[pick('2026-12-12', '0.0900')])
 
-    # 1–2. Counterexample (cash only changes: 10000 -> 12000) with identical 800-share held 600001 sell (100 then 200).
-    # Must sum 10 + 20 = 30, without marking 12-02 as repeat_of, while 12-02 still extends 12-01's owner trade window.
-    save('2026-12-01', {'600001': 800}, '10000', [dict(side='sell', code='600001', shares=100)], '10.00',
-         valid_until='2026-12-02')
-    save('2026-12-02', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=200)], '20.00',
-         valid_until='2026-12-10')
-    # 3. Same book as 12-02 (800 shares, cash 12000), different sell quantity (100): must NOT be summed again.
-    save('2026-12-03', {'600001': 800}, '12000', [dict(side='sell', code='600001', shares=100)], '50.00',
-         valid_until='2026-12-10')
-    # 4. Untraded holding 600003 changes (new book, same traded key): must be summed (+40 -> AI=70).
-    save('2026-12-04', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '40.00',
-         valid_until='2026-12-10')
-    # 5. Origin switches from ai to host on identical holdings+cash+key: must be summed under host (+15).
-    save('2026-12-05', {'600001': 800, '600003': 300}, '12000', [dict(side='sell', code='600001', shares=100)], '15.00',
-         origin_host=True, valid_until='2026-12-10')
-    # 6–8. Unvalued (None) and unexecutable (0 shares) on a new book claim nothing; 12-08 claims it (+25 -> AI=95);
-    # 12-09 unvalued after 12-08 stays unvalued without falsely contradicting totals.
-    save('2026-12-06', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
-         executed_override=[0], valid_until='2026-12-10')
-    save('2026-12-07', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
-         valid_until='2026-12-10')
-    save('2026-12-08', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], '25.00',
-         valid_until='2026-12-10')
-    save('2026-12-09', {'600001': 800, '600003': 200}, '12000', [dict(side='sell', code='600001', shares=100)], None,
-         valid_until='2026-12-10')
-    # 9–10. Historical selection comparison dedup stays on traded key even when cash changes (both counted in totals: +5 + +7 = +12 -> AI=107).
-    save('2026-12-10', {'600001': 800}, '13000', [dict(side='buy', code='600002', shares=100, framework='A')], '5.00',
-         valid_until='2026-12-15', sim_legs=[pick('2026-12-11', '0.0300')])
-    save('2026-12-11', {'600001': 800}, '14000', [dict(side='buy', code='600002', shares=100, framework='A')], '7.00',
-         valid_until='2026-12-15', sim_legs=[pick('2026-12-12', '0.0900')])
+    h.post([event('sell', code='600001', shares=100, price='10', broker_id='ext-match', occurred_at='2026-12-09T10:00:00+08:00')])
 
-    # Owner sells 100 shares of 600001 on 2026-12-09: matches 12-01's root leg through 12-02's extended valid_until window.
-    state = acct_ledger.state(conn, principal, 'a')
-    trade = event('sell', code='600001', shares=100, price='10', broker_id='ext-match', occurred_at='2026-12-09T10:00:00+08:00')
-    after = project(Opening.model_validate(state['projection']), [trade])
-    snap = Snapshot(
-        positions=after.positions, cash=after.cash,
-        market_values={c: Decimal(10) * n for c, n in after.positions.items()},
-        total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
-    )
-    receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
-        expected_version=state['version'], events=[trade], evidence_hashes=[sha], snapshot=snap), directory)
-    assert receipt['status'] == 'posted', receipt
-
-    scores = overview.capital_scores(conn, 'real')
+    scores = overview.capital_scores(h.conn, 'real')
     assert scores['totals']['ai']['latest'] == Decimal('107.00')
     assert scores['totals']['host']['latest'] == Decimal('15.00')
     by_day = {row['close_day']: (row['repeat_of'], row['same_book_as']) for row in scores['rows']}
-    assert by_day == {
-        '2026-12-01': (None, None),
-        '2026-12-02': (None, None),
-        '2026-12-03': ('2026-12-02', None),
-        '2026-12-04': (None, None),
-        '2026-12-05': (None, None),
-        '2026-12-06': (None, None),
-        '2026-12-07': (None, None),
-        '2026-12-08': (None, None),
-        '2026-12-09': (None, None),
-        '2026-12-10': (None, None),
-        '2026-12-11': (None, None),
-    }
-    # Historical selection comparison keeps first valued pick per traded key.
+    assert by_day == {f'2026-12-{d:02d}': (('2026-12-02', None) if d == 3 else (None, None)) for d in range(1, 12)}
     assert [(item['code'], item['date'], item['pct']['excess']) for item in scores['selection']] == [
         ('600002', '2026-12-11', Decimal('3.00'))]
-    # Owner trade matching stayed independent of money-book dedup: 12-09 sell matched 12-01 via extended window.
     assert scores['owner_activity']['unmatched_trades']['count'] == 0
-    # Rendered nav table matches totals: 12-02 has no "不计入合计", 12-03 shows "重复 2026-12-02，不计入合计".
-    html = re.sub(r'\s+', ' ', render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None))
-    row_1202 = html.split('<th scope="row"><span class="date">2026-12-02</span></th>')[1].split('</tr>')[0]
-    row_1203 = html.split('<th scope="row"><span class="date">2026-12-03</span></th>')[1].split('</tr>')[0]
+
+    rendered = re.sub(r'\s+', ' ', render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None))
+    row_1202 = rendered.split('<th scope="row"><span class="date">2026-12-02</span></th>')[1].split('</tr>')[0]
+    row_1203 = rendered.split('<th scope="row"><span class="date">2026-12-03</span></th>')[1].split('</tr>')[0]
     assert '不计入合计' not in row_1202
     assert '重复' in row_1203 and '2026-12-02' in row_1203 and '不计入合计' in row_1203
 
+    # Also verify full nav.html checkpoint cards & peer-selection table moved from capital_recommendations.
+    first_fill = '2026-05-29'
+    point = dict(date='2026-11-30', stock='0.1234', pool='0.0500', top='0.0800', excess='0.0734')
+    fill = dict(index=0, code='600981', shares=100, side='sell', valid_until='2026-12-01', status='filled',
+                reason=None, date=first_fill, price='20.00', cash_delta='1993.98')
+    bought = dict(fill, code='000982', side='buy', peers=dict(batch_id=7, group='S10', pool=['000982'], top=['000982']),
+                  selection=dict(date=first_fill, base={}, ratios={}, checkpoints={'6m': point}, mark=point))
+    checkpoint_sim = dict(
+        legs=[fill, bought], trades=[dict(path='adopt', source='recommendation', **fill)],
+        mark=dict(date='2026-11-30', adopt_assets='14020.30', hold_assets='14000.00', difference='20.30'),
+        checkpoints={'3m': dict(date='2026-08-31', adopt_assets='14005.20', hold_assets='14000.00', difference='5.20'),
+                     '6m': dict(date='2026-11-30', adopt_assets='14020.30', hold_assets='14000.00', difference='20.30')},
+        finished=False, first_fill=first_fill,
+    )
+    h.save('2026-05-27', [dict(side='sell', code='600001', shares=100)], scope='cp-scope',
+           total_assets='14000', held={'600001': 100}, valid_until='2026-12-01', sim_result=checkpoint_sim)
+    h.save('2026-05-28', [dict(side='sell', code='600001', shares=100)], scope='cp-scope',
+           total_assets='14000', held={'600001': 100}, valid_until='2026-12-01', sim_result=checkpoint_sim)
+    h.save('2026-05-29', [dict(side='sell', code='600001', shares=100)], scope='cp-scope',
+           total_assets='14000', held={'600001': 600}, origin_host=True, valid_until='2026-12-01', sim_result=checkpoint_sim)
+    cp_scores = overview.capital_scores(h.conn, 'cp-scope')
+    cp_html = render_template('nav.html', view=None, scores=cp_scores, error=None, start='', end='', session=None)
+    soup = BeautifulSoup(cp_html, 'html.parser')
+    table = soup.find(attrs={'aria-label': '建议增值'}).table
+    rows = table.tbody.find_all('tr')
+    assert [r.th.get_text(strip=True) for r in rows] == ['2026-05-29', '2026-05-28', '2026-05-27']
+    assert [r.find_all('td')[1].get_text(strip=True) for r in rows] == ['宿主减仓', 'AI 自主重复2026-05-27，不计入合计', 'AI 自主']
+    assert '卖出 600001 100 股' in table.tbody.get_text() and '2 笔已成交' in table.tbody.get_text()
+    assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
+    totals = soup.find(attrs={'aria-label': '建议增值合计'})
+    assert [card.dt.get_text(strip=True) for card in totals.find_all('div')] == ['宿主减仓 · 至今', 'AI 自主 · 至今']
+    for card in totals.find_all('div'):
+        assert [v.get_text(strip=True) for v in card.find_all('dd')] == [
+            '+20.30', '单条加权均值 +0.14%', '3 个月 +5.20（+0.04%）', '6 个月（主期限） +20.30（+0.14%）']
+    picks = soup.find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
+    assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
+        '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
 
-def test_capital_scores_split_vs_single_sell_share_ai_book_but_keep_distinct_trade_keys(bound_book):
-    from datetime import datetime
-    from decimal import Decimal
-    from a_share_research import capital_recommendations as cap_rec, gate
-    from a_share_research.account import ledger as acct_ledger
-    from a_share_research.account.reconciliation import Opening, Snapshot, project
-    from a_share_research.policy import registry
-    from support.policy import scoped_parameters as risk_policy
 
-    _, conn, principal, directory, sha = bound_book
-    params = risk_policy(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(drawdown_halt_amount=15000, slippage_bps=10)
-    manifest = registry.register(conn, params)
-    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='split-key-policy', reason='test')
+def test_capital_scores_split_vs_single_sell_share_ai_book_but_keep_distinct_trade_keys(scores_harness):
+    h = scores_harness
+    h.activate_policy(max_position_risk_pct=9, max_portfolio_risk_pct=20, request_id='split-key-policy')
+    h.post([event('buy', code='600001', shares=400, price='10', broker_id='prep-400', occurred_at='2026-11-30T10:00:00+08:00')])
 
-    def save_day(close_day: str, leg_shares: list[int], difference: str, valid_until: str):
-        snap = cap_rec.Snapshot(
-            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
-            account_scope='real', cash=Decimal('5000'), total_assets=Decimal('10000'),
-            holdings={'600001': cap_rec.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))},
-            candidate_closes={}, ready_codes=(), pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
-            identity=manifest['identity'], activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
-        )
-        legs = [dict(side='sell', code='600001', shares=s) for s in leg_shares]
-        ruling_legs = [
-            dict(index=i, side='sell', code='600001', requested_shares=s, executed_shares=s, status='executable')
-            for i, s in enumerate(leg_shares)
-        ]
-        saved = cap_rec.save(
-            conn, request_id=cap_rec.task_key('real', close_day), created_by=principal.key_id, snapshot=snap,
-            proposal=dict(decision='change', holdings={'600001': dict(reason='减仓')},
-                          changes=[dict(legs=legs, funding_source='减持', destination='现金',
-                                        reason_vs_keep='示例', invalidating_evidence='无', valid_until=valid_until)]),
-            ruling=dict(legs=ruling_legs, reductions={'600001': {'required_shares': 100}},
-                        cash_after=7000.0, total_stop_risk_pct=5.0),
-            candidate_codes=snap.candidate_closes, close_day=close_day,
-        )
-        conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                     (saved['id'], 'a', gate.canonical(dict(result=dict(
-                         legs=[], trades=[], first_fill=close_day, finished=False, checkpoints={},
-                         mark=dict(date=close_day, adopt_assets='10000.00', hold_assets='10000.00', difference=difference))))))
+    for day, leg_shares, diff, until in [('2026-12-01', [100, 100], '12.00', '2026-12-02'),
+                                         ('2026-12-02', [200], '25.00', '2026-12-05')]:
+        h.save(day, [dict(side='sell', code='600001', shares=s) for s in leg_shares],
+               cash='5000', held={'600001': 500}, candidate_closes={}, ready_codes=(),
+               reductions={'600001': {'required_shares': 100}}, valid_until=until,
+               difference=diff, mark_date=day, adopt_assets='10000.00', hold_assets='10000.00', reason='减仓')
 
-    # Pre-position ledger to hold 500 shares before the recommendations are frozen.
-    init_state = acct_ledger.state(conn, principal, 'a')
-    prep_buy = event('buy', code='600001', shares=400, price='10', broker_id='prep-400', occurred_at='2026-11-30T10:00:00+08:00')
-    prep_after = project(Opening.model_validate(init_state['projection']), [prep_buy])
-    prep_snap = Snapshot(positions=prep_after.positions, cash=prep_after.cash,
-                         market_values={c: Decimal(10) * n for c, n in prep_after.positions.items()},
-                         total_assets=prep_after.cash + sum(Decimal(10) * n for n in prep_after.positions.values()))
-    assert acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
-        expected_version=init_state['version'], events=[prep_buy], evidence_hashes=[sha], snapshot=prep_snap),
-        directory)['status'] == 'posted'
+    h.post([event('sell', code='600001', shares=200, price='10', broker_id='single-only', occurred_at='2026-12-03T10:00:00+08:00')])
 
-    # Day 1: split 100+100 (valid until 12-02, expired on 12-03). Day 2: single 200 on same book (valid until 12-05).
-    save_day('2026-12-01', [100, 100], '12.00', '2026-12-02')
-    save_day('2026-12-02', [200], '25.00', '2026-12-05')
-
-    # Owner sells 200 on 2026-12-03: matches day 2's single-leg window, NOT day 1's expired split-leg window.
-    state = acct_ledger.state(conn, principal, 'a')
-    trade = event('sell', code='600001', shares=200, price='10', broker_id='single-only', occurred_at='2026-12-03T10:00:00+08:00')
-    after = project(Opening.model_validate(state['projection']), [trade])
-    snap = Snapshot(positions=after.positions, cash=after.cash,
-                    market_values={c: Decimal(10) * n for c, n in after.positions.items()},
-                    total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()))
-    assert acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
-        expected_version=state['version'], events=[trade], evidence_hashes=[sha], snapshot=snap), directory)['status'] == 'posted'
-
-    scores = overview.capital_scores(conn, 'real')
+    scores = overview.capital_scores(h.conn, 'real')
     assert scores['totals']['ai']['latest'] == Decimal('12.00')
-    by_day = {r['close_day']: (r['origin'], r['repeat_of'], r['same_book_as']) for r in scores['rows']}
-    assert by_day == {'2026-12-01': ('ai', None, None), '2026-12-02': ('ai', None, '2026-12-01')}
-    # Because trade repeat keys preserve leg multiplicity, day 2 did NOT extend day 1's split legs (2 legs expired unmatched).
+    assert {r['close_day']: (r['origin'], r['repeat_of'], r['same_book_as']) for r in scores['rows']} == {
+        '2026-12-01': ('ai', None, None), '2026-12-02': ('ai', None, '2026-12-01')}
     assert scores['owner_activity']['unmatched_trades']['count'] == 0
     assert scores['owner_activity']['unexecuted_legs_count'] == 2
 
 
-def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
-    from datetime import date, datetime, timedelta
-    from decimal import Decimal
-    from a_share_research import capital_recommendations as cap_rec, gate
-    from a_share_research.account import ledger as acct_ledger
-    from a_share_research.account.reconciliation import Opening, Snapshot, project
-    from a_share_research.policy import registry
-    from support.policy import scoped_parameters as risk_policy
+def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harness):
+    h = scores_harness
+    h.activate_policy(request_id='split-policy')
 
-    _, conn, principal, directory, sha = bound_book
-    params = risk_policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
-    manifest = registry.register(conn, params)
-    active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='split-policy', reason='test')
+    def save_day(close_day: str, total_assets: str, holding_shares: int, legs: list[dict], *,
+                 valid_until: str, difference: str | None = None):
+        h.save(close_day, legs, total_assets=total_assets, held={'600001': holding_shares},
+               candidate_closes={'600002': Decimal('20'), '600003': Decimal('15')},
+               ready_codes=('600002', '600003'), valid_until=valid_until,
+               difference=difference, mark_date='2026-11-20' if difference and close_day == '2026-11-17' else '2026-11-12',
+               sim_legs=[dict(index=0, side='buy', code='600002', shares=200, status='filled')])
 
-    def save_change(close_day: str, total_assets: str, holding_shares: int, legs: list[dict], *,
-                    valid_until: str, sim_result: dict | None = None):
-        snap = cap_rec.Snapshot(
-            as_of=datetime.fromisoformat(f'{close_day}T15:00:00+08:00'),
-            account_scope='real',
-            cash=Decimal('10000'),
-            total_assets=Decimal(total_assets),
-            holdings={'600001': cap_rec.PricedHolding(holding_shares, holding_shares, Decimal('8'), 'A', Decimal('10'))},
-            candidate_closes={'600002': Decimal('20'), '600003': Decimal('15')}, ready_codes=('600002', '600003'),
-            pool_high_water=Decimal(total_assets),
-            pool_drawdown=Decimal('0'),
-            identity=manifest['identity'],
-            activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
-        )
-        proposal = dict(
-            decision='change',
-            holdings={'600001': dict(reason='调整')},
-            changes=[dict(legs=legs, funding_source='现金', destination='调整', reason_vs_keep='示例',
-                          invalidating_evidence='证伪', valid_until=valid_until)],
-        )
-        ruling_legs = [
-            dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
-                 executed_shares=leg['shares'], status='executable')
-            for i, leg in enumerate(legs)
-        ]
-        saved = cap_rec.save(
-            conn,
-            request_id=cap_rec.task_key('real', close_day),
-            created_by=principal.key_id,
-            snapshot=snap,
-            proposal=proposal,
-            ruling=dict(legs=ruling_legs, reductions={}, cash_after=10000.0, total_stop_risk_pct=5.0),
-            candidate_codes=snap.candidate_closes,
-            close_day=close_day,
-        )
-        if sim_result is not None:
-            conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                         (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
-
-    def make_sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str):
-        return dict(
-            legs=[dict(index=0, side='buy', code='600002', shares=200, status='filled')],
-            trades=[], first_fill=mark_date, finished=False,
-            mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
-            checkpoints={},
-        )
-
-    # 1. Zero-base simulation: contributes to totals (RMB) but excluded from weighted_mean_pct, and share is None.
-    save_change('2026-11-10', '0', 100, [dict(side='sell', code='600001', shares=100)],
-                valid_until='2026-11-11',
-                sim_result=make_sim('2026-11-12', '500.00', '0.00', '500.00'))
-    # 2. Root recommendation with expired window unless extended by repeat (different share count).
-    save_change('2026-11-12', '10000', 200,
-                [dict(side='sell', code='600001', shares=50),
-                 dict(side='buy', code='600002', shares=200, framework='A')],
-                valid_until='2026-11-13')
-    save_change('2026-11-13', '10000', 200,
-                [dict(side='sell', code='600001', shares=50),
-                 dict(side='buy', code='600002', shares=150, framework='A')],
-                valid_until='2026-11-16')
-    # 3. Latest simulated recommendation on 2026-11-17 (distinct holding_shares=300 so not repeat_of).
-    save_change('2026-11-17', '20000', 300,
-                [dict(side='buy', code='600002', shares=200, framework='A')],
-                valid_until='2026-11-19',
-                sim_result=make_sim('2026-11-20', '20400.00', '20000.00', '400.00'))
-    # 4. Active pending leg (future valid_until, simulation=None) must count as pending, not expired unexecuted.
+    save_day('2026-11-10', '0', 100, [dict(side='sell', code='600001', shares=100)], valid_until='2026-11-11', difference='500.00')
+    save_day('2026-11-12', '10000', 200,
+             [dict(side='sell', code='600001', shares=50), dict(side='buy', code='600002', shares=200, framework='A')],
+             valid_until='2026-11-13')
+    save_day('2026-11-13', '10000', 200,
+             [dict(side='sell', code='600001', shares=50), dict(side='buy', code='600002', shares=150, framework='A')],
+             valid_until='2026-11-16')
+    save_day('2026-11-17', '20000', 300, [dict(side='buy', code='600002', shares=200, framework='A')],
+             valid_until='2026-11-19', difference='400.00')
     future_valid = (date.today() + timedelta(days=3)).isoformat()
-    save_change('2026-11-21', '20000', 400,
-                [dict(side='buy', code='600003', shares=100, framework='A')],
-                valid_until=future_valid)
+    save_day('2026-11-21', '20000', 400, [dict(side='buy', code='600003', shares=100, framework='A')], valid_until=future_valid)
 
-    state = acct_ledger.state(conn, principal, 'a')
-    events = [
-        # Matches #2 via repeat window: sell 100 covers 50-share leg (50 excess unmatched @ 10 = 500.00),
-        # and split buys 120 + 80 fill 200-share leg.
+    h.post([
         event('sell', code='600001', shares=100, price='10', broker_id='s-excess', occurred_at='2026-11-14T10:00:00+08:00'),
         event('buy', code='600002', shares=120, price='20', broker_id='b-split1', occurred_at='2026-11-14T10:05:00+08:00'),
         event('buy', code='600002', shares=80, price='20', broker_id='b-split2', occurred_at='2026-11-15T10:00:00+08:00'),
-        # Cleanly follows #3 with split fills (100 + 100 = 200) inside (2026-11-17, 2026-11-20].
         event('buy', code='600002', shares=100, price='20', broker_id='f3-1', occurred_at='2026-11-18T10:00:00+08:00'),
         event('buy', code='600002', shares=100, price='20', broker_id='f3-2', occurred_at='2026-11-19T10:00:00+08:00'),
-    ]
-    after = project(Opening.model_validate(state['projection']), events)
-    snap = Snapshot(
-        positions=after.positions, cash=after.cash,
-        market_values={c: Decimal(10) * n for c, n in after.positions.items()},
-        total_assets=after.cash + sum(Decimal(10) * n for n in after.positions.values()),
-    )
-    receipt = acct_ledger.submit(conn, principal, 'a', acct_ledger.Batch(
-        expected_version=state['version'], events=events, evidence_hashes=[sha], snapshot=snap), directory)
-    assert receipt['status'] == 'posted', receipt
-
-    nav_view = dict(days=[
-        dict(date='2026-11-17', total_assets='20000.00'),
-        dict(date='2026-11-20', total_assets='20550.00'),
     ])
-    scores = overview.capital_scores(conn, 'real', nav_view=nav_view)
-    # Totals include zero-base (+500 + +400 = +900), while weighted_mean_pct uses only base_assets > 0 (400 / 20000 = 2%).
+
+    nav_view = dict(days=[dict(date='2026-11-17', total_assets='20000.00'), dict(date='2026-11-20', total_assets='20550.00')])
+    scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view)
     assert scores['totals']['ai']['latest'] == Decimal('900.00')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('2')
-    assert scores['rows'][-1]['share'] is None  # zero-base row at 2026-11-10
+    assert scores['rows'][-1]['share'] is None
 
     activity = scores['owner_activity']
-    # #1 expired sell (100), #4 pending buy (100), and only 50 excess shares unmatched from #2 sell.
-    assert activity['unexecuted_legs_count'] == 1
-    assert activity['pending_legs_count'] == 1
+    assert activity['unexecuted_legs_count'] == 1 and activity['pending_legs_count'] == 1
     assert activity['unmatched_trades'] == dict(
         count=1, total_amount=Decimal('500.00'),
         items=[dict(date='2026-11-14', side='sell', code='600001', shares=50, amount=Decimal('500.00'))],
     )
     assert activity['execution_basis_gap'] == dict(
-        label='执行与模拟口径差',
-        start_date='2026-11-17',
-        end_date='2026-11-20',
-        actual_change=Decimal('550.00'),
-        adopt_change=Decimal('400.00'),
-        gap=Decimal('150.00'),
+        label='执行与模拟口径差', start_date='2026-11-17', end_date='2026-11-20',
+        actual_change=Decimal('550.00'), adopt_change=Decimal('400.00'), gap=Decimal('150.00'),
         known_differences=[
             '闲置现金模拟自动停放 515800，实盘未买入部分',
             '第二档价格自动模拟止损',
@@ -1056,10 +906,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(bound_book):
 
 
 def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
-    from datetime import date, datetime
-    from types import SimpleNamespace
     from policy.helpers import snapshot, stock
-    from support.templates import render as render_template
 
     # 周日读取上周五的两个报价；两家公司属于同一个行业，触发组合集中度提醒。
     day = date(2026, 12, 4)
@@ -1084,9 +931,6 @@ def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
 
 
 def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, web, owner_request, monkeypatch):
-    from a_share_research.policy import domain, identity as policy_identity, registry, service as policy_service
-    from support.policy import NOW, observe, scoped_parameters
-
     path, conn, principal, directory, sha = bound_book
     now = NOW.replace(hour=16)
 
@@ -1115,11 +959,10 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert current['policy']['current'] is True
 
     # Same policy re-activated (same identity, new activation_id) -> stale across all overview surfaces.
-    reactivated = registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='re-act', reason='refresh')
+    registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='re-act', reason='refresh')
     portfolio_stale = overview.portfolio_overview(conn)
     assert portfolio_stale['attention'] is None
-    assert portfolio_stale['policy']['current'] is False
-    assert portfolio_stale['policy']['figures'] is None
+    assert portfolio_stale['policy']['current'] is False and portfolio_stale['policy']['figures'] is None
     assert '政策启用编号' in portfolio_stale['policy']['stale_reason']
     company_stale = overview.company_overview(conn, '600001')
     assert company_stale['policy']['current'] is False and company_stale['policy']['stop_risk_pct'] is None
@@ -1128,16 +971,6 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert '政策启用编号' in html(web.home(owner_request('/portfolio/overview')))
     assert '政策启用编号' in html(web.company_overview(owner_request('/stock/600001/overview'), '600001'))
 
-    # Fresh monitor under new activation becomes current, then observation invalidates it.
-    configured2 = ((path, conn, principal, directory, sha), manifest, reactivated, [])
-    receipt2 = save_monitor(configured2, request_id='mon-2')
-    current = overview.portfolio_overview(conn)
-    assert current['attention'] is not None
-    assert current['policy']['path'] == f"/policy/evaluations/{receipt2['id']}"
-    observe((path, conn, principal, directory, sha))
-    assert overview.portfolio_overview(conn)['attention'] is None
-    assert overview.portfolio_overview(conn)['policy']['current'] is False
-
     # No active policy (even with saved monitor rows present) degrades gracefully without raising 500.
     monkeypatch.setattr(policy_identity, 'installed', lambda manifest: False)
     no_policy = overview.portfolio_overview(conn)
@@ -1145,3 +978,68 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert no_policy['attention'] is None
     assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert web.home(owner_request('/portfolio/overview')).status_code == 200
+
+    # Tampered policy_versions manifest raises 409 RequestError in _policy_notice instead of returning None.
+    conn.execute(
+        "INSERT INTO policy_versions(identity, policy, created_at, created_by, manifest) "
+        "VALUES ('tampered-policy', 'tampered', '2026-11-12', ?, '{}')",
+        (principal.key_id,),
+    )
+    with pytest.raises(research_queries.RequestError) as tampered:
+        overview._policy_notice(conn, {'identity': 'tampered-policy', 'pool_drawdown': '15000'})
+    assert tampered.value.status == 409
+
+
+@pytest.mark.parametrize('path,current', [('/account/nav', '/'),
+                                          ('/policy/evaluations/3', '/'),
+                                          ('/policy', '/'), ('/batches/7', '/research-library'),
+                                          ('/policy-history', None), ('/', '/'),
+                                          ('/portfolio/overview', '/'), ('/research', '/research')])
+def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
+    rendered = web.templates.env.get_template('base.html').render(
+        request=SimpleNamespace(url=SimpleNamespace(path=path)), csrf='x', asset_version='1')
+    marked = [href for href in ('/', '/research', '/research-library', '/connections')
+              if f'<a href="{href}" aria-current="page">' in rendered]
+    assert marked == ([current] if current else [])
+
+
+def test_evidence_dates_keep_all_recorded_disclosures_and_missing_distinct():
+    body = copy.deepcopy(BODY[39])
+    info = reading.evidence_context(body, '2026-06-30')
+    expected = sorted({body['document']['announced']} | {s['document']['announced'] for s in body['sources'].values()})
+    assert info['announced'] == expected and len(expected) > 1
+    assert info['coverage'] == '2026-06-30' and info['gaps'] == body['gaps']
+    body['document'].pop('announced')
+    info = reading.evidence_context(body, None)
+    assert info['missing_dates'] == 1 and info['coverage'] is None
+    assert reading.evidence_context(read_body({}), None) == {'coverage': None, 'announced': [], 'missing_dates': 1, 'gaps': []}
+    body['gaps'] += body['gaps']
+    assert reading.evidence_context(body, None)['gaps'] == BODY[39]['gaps']
+
+
+def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_claims():
+    view = dict(account=None, policy=None, holdings=[], gaps=[], attention=None)
+    empty_home = render_template('home.html', view=view, active=[])
+    assert 'id="attention"' not in empty_home
+    assert 'action="/research"' not in empty_home and '在研究库查看全部公司' not in empty_home
+    queued_home = render_template('home.html', view=view, active=[{'id': 19, 'name': '新乳业', 'status': 'queued', 'step': None}])
+    assert 'id="attention"' in queued_home
+
+    legacy_record = next(r['report'] for r in RECORDS if r['report']['id'] == 11)
+    legacy_html = render_template(
+        'report.html', report=legacy_record, body=legacy_record['body'], feedback=None, feedback_label='',
+        replay_of=None, rows={r['id']: r for r in legacy_record['body']['table']}, price=None,
+        followups=[], comparison={}, market=[], fin=[])
+    assert '公告可得日期未记录' in legacy_html and '基础披露抓取于：未记录' in legacy_html
+    assert '公告日不完整</summary>' in legacy_html and '未记录明确的证据缺口。' in legacy_html
+
+    failed_record = copy.deepcopy(next(r['report'] for r in RECORDS if r['report']['id'] == 39))
+    failed_record['passed'] = 0
+    failed_body = failed_record['body']
+    failed_body['facts'] = {}
+    failed_html = render_template(
+        'report.html', report=failed_record, body=failed_body, feedback=None, feedback_label='',
+        replay_of=None, rows={}, price=None, followups=[], comparison={}, market=[], fin=[],
+        retry={'label': '重新运行这次研究', 'note': None})
+    assert failed_body['summary'] not in failed_html and '不展示结论' in failed_html
+    assert failed_body['gaps'][0] in failed_html

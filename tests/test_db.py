@@ -101,7 +101,7 @@ def test_existing_prebaseline_versions_require_offline_cutover(tmp_path, version
         conn.execute(f'PRAGMA user_version={version}')
     before = path.read_bytes()
     for operation in (db.open, db.migrate_database):
-        with pytest.raises(RuntimeError, match='cutover_v32'):
+        with pytest.raises(RuntimeError, match='低于受支持的 v32 基线'):
             operation(path)
         assert path.read_bytes() == before
 

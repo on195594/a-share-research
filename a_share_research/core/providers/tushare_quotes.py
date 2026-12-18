@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 
 from a_share_research.core import boards
-from a_share_research.core.market_data import SOURCE_STALE, MarketDataResult
+from a_share_research.core.market_data import SOURCE_STALE
 from a_share_research.core.providers.tushare_common import (
     FrameResult, TushareProviderBase, compact_date, date_range, invalid_argument_result, parse_date, schema_failure_result,
 )
@@ -21,22 +21,6 @@ TRADE_CAL_SOURCE = "tushare.trade_cal"
 
 class TushareMarketDataProvider(TushareProviderBase):
     """Tushare Pro implementation of the market-data provider boundary."""
-
-    def fetch_close_price(self, code: str, target_date: str) -> MarketDataResult[float]:
-        """Close on or before target_date, within the preceding 10 calendar days."""
-        try:
-            target = parse_date(target_date)
-            start = target - timedelta(days=10)
-        except (ValueError, OverflowError) as exc:
-            return invalid_argument_result(DAILY_SOURCE, exc)
-        result = self._fetch_daily(code, start, target, "close_price")
-        if result.value is None:
-            return replace(result, value=None, status="failed")
-        assert not result.value.empty
-        row = result.value.iloc[-1]
-        freshness = (target - parse_date(str(row["date"]))).days
-        return replace(result, value=float(row["close"]), status="ok" if freshness == 0 else "degraded",
-                       error_code=None, error_message=None, freshness_days=freshness)
 
     def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Unadjusted daily bars; suspended days have no row."""

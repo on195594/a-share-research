@@ -195,8 +195,6 @@ def deliver(job, slot, *, stdout, deadline=None):
                     backlog_error = row['text']
                 write(row.get('text'), body=(row.get('result') or {}).get('has_body', False))
             else:
-                if (row.get('result') or {}).get('stderr'):
-                    sys.stderr.write(row['result']['stderr'])
                 try:
                     ack = _call('schedule_ack', {'run_id': run_id}, deadline)
                     if type(ack.get('run_id')) is not int or ack['run_id'] != run_id or ack.get('status') != 'acked':

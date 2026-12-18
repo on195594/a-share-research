@@ -2,8 +2,13 @@
 import hashlib
 import json
 import logging
+import os
 import sqlite3
+import subprocess
+import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -22,7 +27,7 @@ from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
 from a_share_research.tools.registry import TOOLS, visible_tools
 from support.continuation import load
-from support.mcp import MODERN, ORIGIN, RESOURCE, rpc
+from support.mcp import MODERN, ORIGIN, RESOURCE, call_tool, list_tools, rpc, tool_data, tool_error
 from support.web import legacy_web_proxy
 
 LEGACY = '2025-11-25'
@@ -386,3 +391,165 @@ def test_large_json_request_offloads_parse_to_threadpool(remote, monkeypatch):
     )
     assert big_bad.status_code == 400
     assert len(offloaded) == 2 and offloaded[1] > 64 * 1024
+
+
+def _insert_legacy_key(path):
+    with closing(db.migrate_database(path)) as conn:
+        return conn.execute(
+            "INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'research')",
+            ('legacy-lifecycle', db.now()),
+        ).lastrowid
+
+
+@pytest.fixture
+def lifecycle_db(tmp_path):
+    path = tmp_path / 'lifecycle.db'
+    with closing(db.migrate_database(path)) as conn:
+        token = api_keys.create(conn, 'structural-lifecycle')
+    return path, token
+
+
+@pytest.mark.parametrize('revoked_legacy_key', [False, True])
+def test_ready_checks_schema_without_writing_or_migrating(lifecycle_db, revoked_legacy_key, mcp_app):
+    path, _ = lifecycle_db
+    if revoked_legacy_key:
+        key_id = _insert_legacy_key(path)
+        with closing(db.migrate_database(path)) as conn:
+            assert api_keys.revoke(conn, key_id)
+    before = path.read_bytes()
+    with TestClient(mcp_app(path), base_url='http://127.0.0.1:8620') as client:
+        response = client.get('/ready')
+        assert response.status_code == 200
+        assert response.json() == dict(status='ready',
+            schema_version=db.SCHEMA_VERSION, in_flight=0, database_ready=True)
+        assert client.get('/health').json() == {'status': 'ok'}
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize('damage', [
+    'missing', 'version', 'journal-mode', 'active-research-key',
+    'account_books.account_scope', 'policy_versions',
+])
+def test_not_ready_never_creates_or_repairs_database(lifecycle_db, damage, mcp_app):
+    path, _ = lifecycle_db
+    if damage == 'missing':
+        path.unlink()
+    elif damage == 'active-research-key':
+        _insert_legacy_key(path)
+    else:
+        with closing(sqlite3.connect(path)) as conn:
+            if damage == 'version':
+                conn.execute(f'PRAGMA user_version={db.SCHEMA_VERSION - 1}')
+            elif damage == 'journal-mode':
+                assert conn.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
+            elif '.' in damage:
+                table, column = damage.split('.')
+                conn.execute(f'ALTER TABLE {table} RENAME COLUMN {column} TO missing_{column}')
+            else:
+                conn.execute(f'DROP TABLE {damage}')
+    before = path.read_bytes() if path.exists() else None
+    with TestClient(mcp_app(path), base_url='http://127.0.0.1:8620') as client:
+        response = client.get('/ready')
+        assert response.status_code == 503
+        assert response.json()['status'] == 'not-ready'
+        assert response.json()['database_ready'] is False
+        assert client.get('/health').json() == {'status': 'ok'}
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
+@pytest.mark.parametrize(('exc_factory', 'expected_code', 'check_logs'), [
+    (lambda: sqlite3.OperationalError('Injected structural failure'), 'unavailable', False),
+    (lambda: RuntimeError('Injected structural unexpected failure'), 'service_failure', True),
+])
+def test_errors_release_gate_and_capacity_slots(database, monkeypatch, caplog, mcp_app,
+                                               exc_factory, expected_code, check_logs):
+    path, tokens = database
+    token = tokens['assistant']
+    app = mcp_app(path)
+
+    def fail(ctx, name, arguments):
+        raise exc_factory()
+
+    monkeypatch.setattr(registry, 'invoke', fail)
+    with TestClient(app, base_url=ORIGIN) as client:
+        for _ in range(4 if not check_logs else 1):
+            error = tool_error(client, token, 'research_queue')
+            assert error['code'] == expected_code and 'structural' not in error['message']
+            assert app.state.gate.status()['in_flight'] == 0
+            assert client.get('/ready').json()['in_flight'] == 0
+            assert list_tools(client, token)
+        if check_logs:
+            assert any(r.name == remote_mcp.__name__ and r.exc_info for r in caplog.records)
+        else:
+            assert rpc(client, 'invalid', 'tools/list').status_code == 401
+            assert client.get('/ready').json()['in_flight'] == 0
+
+
+def test_mcp_key_has_no_http_lifecycle_control_routes(database, mcp_app):
+    path, tokens = database
+    token = tokens['assistant']
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
+        for endpoint in ('/pause', '/resume', '/drain', '/control', '/control/pause', '/control/resume'):
+            assert client.post(endpoint, json={}, headers={'Authorization': 'Bearer ' + token, 'Origin': ORIGIN}).status_code == 404
+        assert client.get('/ready').status_code == 200
+
+
+def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(database, monkeypatch, mcp_app):
+    path, tokens = database
+    token = tokens['assistant']
+    app = mcp_app(path)
+    writing, release = threading.Barrier(3), threading.Event()
+    evidence_tool = registry.TOOLS['account_evidence']
+
+    def slow_write(ctx, args):
+        writing.wait(timeout=5)
+        assert release.wait(5)
+        return evidence_tool.handler(ctx, args)
+
+    monkeypatch.setitem(registry.TOOLS, evidence_tool.name, replace(evidence_tool, handler=slow_write))
+    with TestClient(app, base_url=ORIGIN) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(call_tool, client, token, evidence_tool.name, {'content_base64': content})
+                  for content in ('YQ==', 'Yg==')]
+        try:
+            writing.wait(timeout=5)
+            assert app.state.gate.status()['in_flight'] == 2
+            arguments = {'content_base64': 'Yw=='}
+            assert rpc(client, 'invalid', 'tools/call', {'name': evidence_tool.name, 'arguments': arguments}).status_code == 401
+            assert list_tools(client, token)
+            tool_data(client, token, 'research_queue')
+            collecting = replace(registry.TOOLS['research_queue'], collects=True)
+            monkeypatch.setitem(registry.TOOLS, collecting.name, collecting)
+            for name in (evidence_tool.name, collecting.name):
+                assert tool_error(client, token, name)['code'] == 'busy'
+        finally:
+            release.set()
+        assert all(not write.result()['result'].get('isError') for write in writes)
+        assert 'active' in tool_data(client, token, collecting.name)['data']
+
+
+def test_default_web_probe_before_first_migration(tmp_path):
+    missing = tmp_path / 'missing'
+    result = subprocess.run([sys.executable, '-c', """
+from fastapi.testclient import TestClient
+from a_share_research.web import app
+with TestClient(app, base_url="http://127.0.0.1:8620") as client:
+    assert client.get("/health").status_code == 200
+    response = client.get("/ready")
+    assert response.status_code == 503 and response.json()["status"] == "not-ready"
+"""], env=os.environ | {'DATA_DIR': str(missing), 'PUBLIC_BASE_URL': 'http://localhost',
+                       'DEV_LOGIN': '1', 'SESSION_SECRET': 'local-startup-check-' * 2},
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+    assert not missing.exists()
+
+
+def test_web_startup_rejects_active_research_key(tmp_path):
+    path = tmp_path / 'app.db'
+    _insert_legacy_key(path)
+    before = path.read_bytes()
+    result = subprocess.run([sys.executable, '-c', 'import a_share_research.web'],
+                            env=os.environ | {'DATA_DIR': str(tmp_path), 'PUBLIC_BASE_URL': 'http://localhost',
+                                              'DEV_LOGIN': '1', 'SESSION_SECRET': 'local-startup-check-' * 2},
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0 and '存在未撤销的 research 凭据' in result.stderr
+    assert path.read_bytes() == before

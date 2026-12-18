@@ -12,11 +12,10 @@ import re
 from a_share_research import report as report_body
 from a_share_research import announcement_labels, companies, db, disclosure_checks, research_queries, stance, valuation
 from a_share_research.core import stock_codes
-from a_share_research.report import RESOLVED, event_context, event_evidence as event_evidence, period_of as period_of
+from a_share_research.report import RESOLVED, event_context
 from a_share_research.research_queries import (
-    RequestError, VERSION, ScanHistory, aware_shanghai as instant, blind_card_codes, card_checks as card_checks,
-    card_or_none, closing_prices as _closing_prices, company_card as company_card, event_reviews, events,
-    open_events as open_events, stored_checks,
+    RequestError, VERSION, ScanHistory, aware_shanghai as instant, blind_card_codes,
+    card_or_none, closing_prices, event_reviews, events, stored_checks,
 )
 
 log = logging.getLogger(__name__)
@@ -150,7 +149,7 @@ def scan_scope(conn, *, include_holdings: bool = True) -> list[dict]:
     with db.transaction(conn, immediate=False):
         items = _scan_companies(conn, _holding_codes(conn, include_holdings))
         if items:
-            closes = _closing_prices(conn, codes=[item['code'] for item in items])
+            closes = closing_prices(conn, codes=[item['code'] for item in items])
             for item in items:
                 item.update(closes.get(item['code'], {'last_close': None, 'last_close_date': None}))
         return items
@@ -161,11 +160,6 @@ def _submit(conn) -> int:
     if row:
         return row['id']
     return conn.execute("INSERT INTO scans(status,requested_at) VALUES ('queued',?)", (db.now(),)).lastrowid
-
-
-def submit(conn) -> int:
-    with db.transaction(conn):
-        return _submit(conn)
 
 
 def submit_request(conn, requester: str, request_id: str) -> int:

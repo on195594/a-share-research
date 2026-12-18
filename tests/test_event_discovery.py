@@ -15,7 +15,6 @@ import pytest
 from support.continuation import insert_captured_report
 from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
-from a_share_research.account import ledger
 from a_share_research.policy import registry
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -24,11 +23,14 @@ from support.valuation import BODY, RECORD
 DATA = Path(__file__).resolve().parent / "data"
 
 
+def _clear_cooldown(monkeypatch):
+    monkeypatch.setattr(event_discovery, "_next_tick", 0.0)
+    monkeypatch.setattr(event_discovery, "_last_periodic", "")
+
+
 @pytest.fixture(autouse=True)
-def _reset_cooldown():
-    event_discovery.reset_cooldown()
-    yield
-    event_discovery.reset_cooldown()
+def _reset_cooldown(monkeypatch):
+    _clear_cooldown(monkeypatch)
 
 
 @pytest.fixture
@@ -255,7 +257,7 @@ def test_periodic_budget_advances_past_unavailable_companies(conn, monkeypatch):
 
     assert batch() == codes[:60]
     assert batch()[0] == codes[60]
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     clock = iter([0, 44, 45])
     monkeypatch.setattr(event_discovery.time, "monotonic", lambda: next(clock))
     assert batch() == codes[:1]
@@ -331,9 +333,9 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
 
     # Tick 2 & 3 queue 000003 and 000002 (even if run 1 failed, it stays excluded & counts toward daily cap).
     db.update_run(conn, runs[0]["id"], status="failed")
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     assert event_discovery.tick(conn, now=now, pro=pro) is True
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     assert event_discovery.tick(conn, now=now, pro=pro) is True
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 3
 
@@ -341,7 +343,7 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     cache_db = Path(db.DATA) / "tushare_cache.db"
     if cache_db.exists():
         cache_db.unlink()
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     assert event_discovery.tick(conn, now=now, pro=pro) is False
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 3
     assert not cache_db.exists()
@@ -355,7 +357,7 @@ def test_tick_propagates_unexpected_error_to_worker_slow_lane(conn, monkeypatch)
     monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: (_ for _ in ()).throw(RuntimeError("boom")))
     with pytest.raises(RuntimeError, match="boom"):
         event_discovery.tick(conn, now=datetime.fromisoformat("2026-12-02T18:00:00+08:00"), pro=object())
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     called = []
 
     def fail(connection):
@@ -387,7 +389,7 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
             return pd.DataFrame([quote])
 
     def tick(when=at):
-        event_discovery.reset_cooldown()
+        _clear_cooldown(monkeypatch)
         return event_discovery.tick(conn, now=when, pro=Replay())
 
     # An otherwise near card with an adverse stance stays on cooldown through that report period.
@@ -607,7 +609,7 @@ def test_lookback_dedup_financial_cache_and_conditional_report_rc(conn, monkeypa
         patch.setattr(event_discovery, "fetch_cninfo_periodic", at_twenty)
         assert not event_discovery.tick(conn, pro=LookbackPro())
         assert fin_calls == []
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     ranked, used = event_discovery.discover(
         conn, "20260817", lookback_days=["20260813", "20260814", "20260815", "20260816", "20260817"],
         today_iso="2026-08-17", now=now_mon.replace(hour=16), pro=LookbackPro(),
@@ -640,7 +642,7 @@ def test_lookback_dedup_financial_cache_and_conditional_report_rc(conn, monkeypa
     assert event_discovery.tick(conn, now=now_mon, pro=LookbackPro()) is True
     submitted_row = conn.execute("SELECT request_id FROM runs WHERE code='002648'").fetchone()
     assert submitted_row["request_id"] == research_queries.request_key("event-discovery", "20260815:002648")
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     ranked_tue, _ = event_discovery.discover(
         conn, "20260817", lookback_days=["20260815", "20260816", "20260817"],
         today_iso="2026-08-18", now=datetime.fromisoformat("2026-08-18T18:00:00+08:00"), pro=LookbackPro(),
@@ -655,49 +657,6 @@ def test_fetch_cninfo_periodic_reports_truncation():
         rows, truncated = event_discovery.fetch_cninfo_periodic(
             "2026-01-25", end_iso="2026-01-26", session=session, max_pages=2)
     assert len(rows) == 2 and truncated is True
-
-
-def test_queue_ready_uses_immediate_transaction_for_run_insert(conn, tmp_path, monkeypatch):
-    fixture = DATA.parent / "policy/fixtures/monitor/research-card-stance.json"
-    card = json.loads(fixture.read_text())["card"]
-    code = card["code"]
-    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-immediate-tx"))
-    bind_empty_ledger(conn, principal, tmp_path)
-    activation, _ = registry.active_policy(conn)
-    registry.adjust(conn, {"untradable_boards": ["BSE"]}, expected_id=activation["id"], request_id="star-ok")
-    current = card["current"]
-    body = {"stance_calc": card["stance_calc"], "valuation_calc": current["valuation"]}
-    run = db.create_run(conn, code, status="done")
-    db.update_run(conn, run, finished_at=card["created_at"])
-    insert_captured_report(conn, run, code, card["name"], card["period"], True, card["verdict"], body)
-    day = datetime.fromisoformat(current["last_close_date"]).date()
-
-    class Replay:
-        def query(self, api, **params):
-            return pd.DataFrame([dict(ts_code=f"{code}.SH", trade_date=params["trade_date"], close=current["last_close"])])
-
-    statements, accounts_read = [], []
-    resolve = ledger.verified_bound_account
-
-    def spy(connection, **kwargs):
-        accounts_read.append(len(statements))
-        return resolve(connection, **kwargs)
-
-    monkeypatch.setattr(ledger, "verified_bound_account", spy)
-    conn.set_trace_callback(statements.append)
-    try:
-        assert event_discovery._queue_ready(conn, [code], day, Replay()) is True
-    finally:
-        conn.set_trace_callback(None)
-
-    deferred_idx = statements.index("BEGIN DEFERRED")
-    first_commit = statements.index("COMMIT", deferred_idx)
-    immediate_idx = statements.index("BEGIN IMMEDIATE")
-    insert_idx = next(i for i, sql in enumerate(statements) if sql.startswith("INSERT INTO runs"))
-    assert deferred_idx < first_commit < immediate_idx < insert_idx
-    scan_at, lock_at = accounts_read
-    assert deferred_idx < scan_at <= first_commit
-    assert immediate_idx < lock_at <= insert_idx
 
 
 @pytest.mark.parametrize("change", ["held", "board", "second_card"])
@@ -940,7 +899,7 @@ def test_tick_freezes_trigger_event_for_first_discovery_forecast_and_express(con
     monkeypatch.setattr(market, "client", lambda: pro)
     now = datetime.fromisoformat("2026-01-23T18:00:00+08:00")
     assert event_discovery.tick(conn, now=now, pro=pro) is True
-    event_discovery.reset_cooldown()
+    _clear_cooldown(monkeypatch)
     assert event_discovery.tick(conn, now=now, pro=pro) is True
 
     rows = conn.execute("SELECT code, request FROM runs WHERE kind='research' ORDER BY id").fetchall()

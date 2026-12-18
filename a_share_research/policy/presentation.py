@@ -42,7 +42,7 @@ def owner_view(conn, *, now=None):
             state=registry._read_state(conn)
             result.update(state)
             if state['manifest'] is not None:
-                result['manifest']={k:v for k,v in state['manifest'].items() if k not in ('files','guides')}
+                registry._current_summary(result)
                 if state['activation']['policy']!=result['manifest']['policy']:
                     raise ValueError('activation policy differs from manifest')
                 activated = datetime.fromisoformat(state['activation']['activated_at'])

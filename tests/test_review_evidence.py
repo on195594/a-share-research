@@ -13,7 +13,7 @@ from a_share_research.checking import check
 from a_share_research.workspace import evidence_files
 from a_share_research.research_mcp import VALIDATORS
 from support import memos
-from a_share_research import service, db, evidence
+from a_share_research import service, db
 from support.reports import MATERIAL, SALES, load_material, report
 from support.templates import ENV
 from support.continuation import load
@@ -100,18 +100,6 @@ def test_neighbor_and_cross_page_matches_link_actual_pages_not_claimed_page():
     assert quote_match(cite, registry) == [21, 22]
     registry["D0"]["pages"] = {20: text[:split], 22: text[split:]}
     assert quote_match(cite, registry) is None  # Never bridge an unread missing page.
-
-
-def test_quote_match_reuses_compact_page_text_without_mutating_sources():
-    registry = captured_registry()
-    cite = REVIEW["report"]["risks"][2]["cites"][-1]
-    original = json.dumps(registry, ensure_ascii=False)
-    assert quote_match(cite, registry) == [cite["page"]]
-    before = evidence._compact_page.cache_info()
-    assert quote_match(cite, registry) == [cite["page"]]
-    after = evidence._compact_page.cache_info()
-    assert after.hits > before.hits and after.misses == before.misses
-    assert json.dumps(registry, ensure_ascii=False) == original
 
 
 def test_legacy_manifest_links_pdf_without_fabricated_page_verification():
@@ -378,52 +366,3 @@ def test_unmatched_citation_errors_say_what_to_fix():
     errors = citation_errors([{"page": "5", "quote": SALES["quote"]}, {"source": "D9", "page": 1, "quote": SALES["quote"]}],
                              registry, MATERIAL.table)
     assert "整数 page" in errors[0] and "D9 未读取" in errors[1]
-
-
-# TuShare's gateway body as captured from api.waditu.com on 2026-11-18 during its outage.
-TUSHARE_502 = ("<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n<body>\r\n"
-               "<center><h1>502 Bad Gateway</h1></center>\r\n<hr><center>nginx/1.26.1</center>\r\n</body>\r\n</html>\r\n")
-
-
-def _tushare_response(status, text):
-    import httpx
-    return httpx.Response(status, content=text.encode())
-
-
-def test_tushare_http_error_names_the_status_instead_of_an_empty_frame(tmp_path, monkeypatch):
-    import httpx
-    from a_share_research import research
-    monkeypatch.setenv("TUSHARE_TOKEN", "captured-response-only")
-    monkeypatch.setenv("TUSHARE_CACHE", "0")
-    monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(502, TUSHARE_502))
-
-    conn = db.migrate_database(tmp_path / "isolated.db")
-    run = db.create_run(conn, "601600")
-    research.execute(conn, run)
-    row = conn.execute("SELECT error, identity FROM runs WHERE id=?", (run,)).fetchone()
-    assert row["error"] == "TuShare fina_indicator 返回 HTTP 502，上游暂不可用，请稍后重试"
-    assert json.loads(row["identity"])["failure"] | {} == {
-        "stage": "gather", "category": "source_input", "message": row["error"]}
-    conn.close()
-
-
-def test_checked_tushare_client_keeps_sdk_decoding(monkeypatch):
-    import httpx
-    from a_share_research.core.providers.tushare_common import checked_client
-    calls = []
-
-    def post(client, url, json, timeout):
-        calls.append((url, json, timeout))
-        body = '{"code": 0, "msg": "", "data": {"fields": ["ts_code", "end_date"], "items": [["601600.SH", "20250930"]]}}'
-        return _tushare_response(200, body)
-    pro = checked_client("captured-response-only", limiter=None)
-    monkeypatch.setattr(httpx.Client, "post", post)
-    frame = pro.fina_indicator(ts_code="601600.SH", fields="ts_code,end_date")
-    assert frame.to_dict("records") == [{"ts_code": "601600.SH", "end_date": "20250930"}]
-    url, payload, timeout = calls[0]
-    assert url == "http://api.waditu.com/dataapi/fina_indicator" and timeout == 30
-    assert payload["token"] == "captured-response-only" and payload["params"]["ts_code"] == "601600.SH"
-    rate_limited = '{"code": 40203, "msg": "抱歉，您每分钟最多访问该接口200次", "data": null}'
-    monkeypatch.setattr(httpx.Client, "post", lambda *a, **k: _tushare_response(200, rate_limited))
-    with pytest.raises(Exception, match="每分钟最多访问"):
-        pro.fina_indicator(ts_code="601600.SH")

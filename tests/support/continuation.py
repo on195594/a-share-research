@@ -4,8 +4,7 @@ from pathlib import Path
 
 from a_share_research import db, report
 
-ROOT = Path(__file__).resolve().parents[2]
-RECORDS = json.loads((ROOT / "tests/data/continuation-records.json").read_text())["records"]
+RECORDS = json.loads((Path(__file__).resolve().parents[1] / "data/continuation-records.json").read_text())["records"]
 BODY = {r["report"]["id"]: r["report"]["body"] for r in RECORDS}
 
 

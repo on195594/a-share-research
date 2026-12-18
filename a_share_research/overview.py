@@ -6,11 +6,12 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, db, reading, report, research_queries, scans
+from a_share_research import capital_recommendations, db, reading, report, research_queries
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store
+from a_share_research.account.reconciliation import money
 from a_share_research.evidence import safe_url
-from a_share_research.policy import account_view, models, registry as policies, research_cards
+from a_share_research.policy import account_view, models, registry as policies, research_cards, risk
 
 _UNSET = object()
 
@@ -49,14 +50,17 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
     raw_drawdown = snapshot.get('pool_drawdown')
     if not identity or raw_drawdown is None:
         return None
-    row = conn.execute('SELECT manifest FROM policy_versions WHERE identity=?', (identity,)).fetchone()
-    if row is None:
+    try:
+        parameters = research_queries.read_policy_version(conn, identity)['parameters']
+    except research_queries.RequestError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    if 'drawdown_halt_amount' not in parameters:
         return None
-    halt = json.loads(row['manifest']).get('parameters', {}).get('drawdown_halt_amount')
-    if halt is None:
-        return None
-    drawdown, limit = Decimal(str(raw_drawdown)), Decimal(str(halt))
-    if drawdown >= limit:
+    drawdown = money(raw_drawdown)
+    if risk.drawdown_halted(drawdown, parameters):
+        limit = money(parameters['drawdown_halt_amount'])
         return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当前政策禁止新增买入，现有持仓不强迫卖出。'
     return None
 
@@ -536,7 +540,7 @@ def _announcements(events, reviews, path):
     announcements = []
     for index, event in enumerate(events):
         review = reviews.get(event['id'])
-        unresolved = review['state'] not in scans.RESOLVED if review else event['action'] == 'no_card'
+        unresolved = review['state'] not in report.RESOLVED if review else event['action'] == 'no_card'
         if index and not unresolved:
             continue
         event_path = path
@@ -553,8 +557,8 @@ def _announcements(events, reviews, path):
 def _company(conn, code, held, position, saved, history, *, monitor_current=False, stale_reason=None):
     from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
-    events = scans.events(conn, code=code)
-    reviews = scans.event_reviews(conn, code, company_events=events, include_no_card=True)
+    events = research_queries.events(conn, code=code)
+    reviews = research_queries.event_reviews(conn, code, company_events=events, include_no_card=True)
     card = research_queries.card_or_none(conn, code, history=history, reviews=reviews)
     gaps = []
     research = None
@@ -773,7 +777,7 @@ def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) ->
         monitor, gaps = None, gaps + [str(exc)]
     if monitor is None:
         gaps.append('本次持仓周期暂无可引用的监控评估')
-    close = scans._closing_prices(conn, codes=[code]).get(code) or {'last_close': None, 'last_close_date': None}
+    close = research_queries.closing_prices(conn, codes=[code]).get(code) or {'last_close': None, 'last_close_date': None}
     try:
         asset = _latest_asset(conn, account['account_id'])
     except policies.PolicyError as exc:

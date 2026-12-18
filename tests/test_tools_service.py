@@ -1,10 +1,14 @@
 """Credential isolation and physical database access modes at the tool boundary."""
 from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 
 from a_share_research import api_keys, companies, db, reading, service
+from a_share_research.account import evidence, ledger
+from a_share_research.account.reconciliation import Opening
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
 from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
@@ -396,3 +400,51 @@ def test_research_request_independent_flag_idempotency_and_exclusivity(web, tmp_
         service.request_research(web.conn, 'direct', 'ind-q', '600519', question='自定义问题', independent=True)
     assert exc_q.value.status == 400
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 1
+
+
+@pytest.mark.parametrize(('tool', 'arguments'), [
+    ('account_events', {'after_id': -1}),
+    ('account_events', {'limit': 0}),
+    ('account_events', {'limit': 1001}),
+    ('account_events', {'limit': True}),
+    ('account_events', {'after_id': 1.0}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': -2}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'limit': 1001}),
+    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': False}),
+])
+def test_paging_arguments_are_rejected_at_the_tool_boundary(setup, tool, arguments):
+    """Ledger and cycle history paging trust their typed callers; the tool models own the bounds."""
+    _, tokens, client = setup
+    assert tool_error(client, tokens['assistant'], tool, arguments)['code'] == 'invalid_arguments'
+
+
+def test_database_failure_returns_service_failure_and_original_request_can_retry(tmp_path, bind_account, setup):
+    path, tokens, client = setup
+    token = tokens['assistant']
+    conn = db.migrate_database(path)
+    try:
+        principal = api_keys.authenticate(conn, token)
+        sha = evidence.store(tmp_path / 'account-evidence', b'Structural database rollback evidence')
+        ledger.initialize(conn, principal, 'test', Opening(positions={}, cash='100'), datetime(2026, 11, 1),
+                          tmp_path / 'account-evidence', sha, tolerance=Decimal(0))
+        bind_account(conn, 'test')
+        conn.execute("CREATE TRIGGER fail_journal BEFORE INSERT ON account_journal BEGIN SELECT RAISE(ABORT,'test'); END")
+        args = dict(account_id='test', batch=dict(expected_version=0, evidence_hashes=[sha],
+                    events=[dict(kind='deposit', cash='5', occurred_at='2026-11-11T15:00:00+08:00')],
+                    snapshot=dict(positions={}, cash='105', market_values={}, total_assets='105')))
+        snapshot = args['batch']['snapshot'] | {'positions': {'600519': 100}}
+        incomplete = args | {'batch': args['batch'] | {'snapshot': snapshot}}
+        assert tool_error(client, token, 'account_submit', incomplete) == {
+            'code': 'invalid_arguments', 'message': 'batch.snapshot.market_values: 缺 600519 市值'}
+        failed = tool_data(client, token, 'account_submit', args)['data']
+        assert failed['status'] == 'service_failure'
+        read = tool_data(client, token, 'account_receipt', {'account_id': 'test', 'receipt_id': failed['receipt_id']})
+        assert read['data'] == failed
+        assert conn.execute("SELECT count(*) FROM account_batches WHERE status='posted'").fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM account_journal').fetchone()[0] == 0
+        conn.execute('DROP TRIGGER fail_journal')
+        success = tool_data(client, token, 'account_submit', args)
+        assert success['data']['status'] == 'posted'
+        assert tool_data(client, token, 'account_submit', args) == success
+    finally:
+        conn.close()

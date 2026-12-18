@@ -16,7 +16,6 @@ from a_share_research import db, evidence, sources
 from a_share_research.material import Material, ResearchError, holdings_projection
 from a_share_research.prompts import render_prompt
 
-ROLES = ("author", "review")
 # Paths the author may create or change, relative to its workspace. Everything else is host evidence.
 AUTHOR_WRITABLE = ("notes/", "report.md", "decision.json")
 MEMO, DECISION = "report.md", "decision.json"

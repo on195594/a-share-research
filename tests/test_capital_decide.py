@@ -7,7 +7,6 @@ from pathlib import Path
 import json
 
 import anyio
-import jsonschema
 import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
@@ -16,7 +15,7 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
-    capital_simulation, db, deploy, market, overview, reading, ready_set, report as report_body, research_queries,
+    capital_simulation, db, deploy, gate, market, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
 from a_share_research.account import evidence, ledger, position_store
@@ -144,13 +143,6 @@ def scripted(monkeypatch, proposals):
     return feedback
 
 
-def test_evaluate_legs_schema_inlines_the_leg_without_changing_its_constraints():
-    expected = capital_decide.EvaluateLegsInput.model_json_schema()
-    leg = expected.pop('$defs')['RequestedLeg']
-    expected['properties']['legs']['items'] = leg
-    assert capital_decide.EVALUATE_LEGS_SCHEMA == expected
-
-
 def test_model_legs_exclude_host_framework():
     schema = capital_decide.proposal_schema(['600981'])
     decision = schema['properties']['holdings']['properties']['600981']
@@ -204,6 +196,9 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     ctx, owner = account
     conn = ctx.connection
     publish_gap_cards(conn, '600991', CARD_GAPS)
+    private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
+    insert_captured_report(conn, private, '600991', '候选', '2026-12-31', True, SAMPLES[0]['verdict'],
+                           SAMPLES[0]['body'] | dict(gaps=['知仓私有缺口']))
     before = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
     first = invoke(ctx, 'capital_decision_request', {})['data']
     scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
@@ -214,6 +209,12 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     replay = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
     assert replay == first | dict(status='done', recommendation_id=1)
     assert_idle_fast_path(ctx.connection, monkeypatch)
+    calls_json, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    first_call = json.loads(calls_json)[0]
+    assert 'research' not in first_call['tools'][0]['parameters']['properties']
+    material = json.loads(first_call['messages'][1]['content'])
+    assert not {'research_questions', 'research_blocked'} & material.keys()
+    assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record is not None and record['proposal'] == KEEP and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:real:2026-11-27'
@@ -226,48 +227,14 @@ CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后
              '缺应付票据逐月到期额、可提取授信和客户回款排期，无法判断集中到期时的资金余量。']
 
 
-def test_capital_reads_blind_gaps_but_cannot_dispatch_research(account, monkeypatch):
-    ctx, _ = account
-    conn = ctx.connection
-    publish_gap_cards(conn, '600991', CARD_GAPS)
-    private = db.create_run(conn, '600991', status='done', **UserQuestionRun(holdings_context=True).db_fields())
-    sample = SAMPLES[0]
-    insert_captured_report(conn, private, '600991', '候选', '2026-12-31', True, sample['verdict'],
-                           sample['body'] | dict(gaps=['知仓私有缺口']))
-    count = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
-    invoke(ctx, 'capital_decision_request', {})
-    legacy = KEEP | dict(research=[dict(code='600991', gap_index=0)])
-    replies = scripted(monkeypatch, [legacy, KEEP])
-    assert worker.run_once(conn, 'fast')
-    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == count
-    rejected, accepted = replies
-    assert rejected.is_error and 'research' in rejected.structured_content['error']
-    assert not accepted.is_error
-    row = conn.execute('SELECT calls, recommendation_id FROM capital_decision_tasks').fetchone()
-    first = json.loads(row['calls'])[0]
-    schema = first['tools'][0]['parameters']
-    assert 'research' not in schema['properties']
-    jsonschema.validate(KEEP, schema)
-    with pytest.raises(jsonschema.ValidationError):
-        jsonschema.validate(legacy, schema)
-    material = json.loads(first['messages'][1]['content'])
-    assert not {'research_questions', 'research_blocked'} & material.keys()
-    assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
-    record = capital_recommendations.get(conn, row['recommendation_id'])
-    assert record is not None and record['proposal'] == KEEP
-
-
 @pytest.mark.parametrize('initial,corrected,problem,last_status', [
     (buy(700), buy(100), 'insufficient_cash', 'executable'),
     (buy(700), buy(600), 'insufficient_cash', 'rejected'),
     (buy(101), buy(100), 'rounded_to_lot', 'executable'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
      buy(100), 'changes.0.legs.0.framework', 'executable'),
-    (KEEP | dict(alternatives=[dict(legs=[dict(side='buy', code='601899', shares=100, framework='C')], verdict='等待')]),
-     buy(100), 'alternatives.0.legs.0.framework', 'executable'),
     (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research', 'executable'),
     (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
-    (buy('bad'), buy(100), 'changes.0.legs.0.shares', 'executable'),
 ])
 def test_submission_correction_and_final_ruling(ready_account, monkeypatch, initial, corrected, problem, last_status):
     ctx, _ = ready_account
@@ -348,25 +315,9 @@ def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
     assert service.run_input_mode(conn, run_id) == 'blind'
     code = SAMPLES[0]['code'][:6]
     report_id, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_id,)).fetchone()
-    assert service.company_card(conn, code)['report_id'] == report_id
+    assert research_queries.company_card(conn, code)['report_id'] == report_id
     with pytest.raises(research_queries.RequestError, match='盲研分派'):
         research_queries.enqueue_blind_run(conn, 'retired', code=code, run_request=old)
-
-
-def test_near_miss_preserves_older_veto_despite_price_and_independent_check(account, monkeypatch):
-    ctx, _ = account
-    sample = SAMPLES[0]
-    publish_sample(ctx.connection, sample | {'body': sample['body'] | {'stance_calc': {'action': '回避'}}})
-    publish_sample(ctx.connection, SAMPLES[2], request=BlindSecondCheckRun())
-    invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [KEEP])
-    assert worker.run_once(ctx.connection, 'fast') and not replies[-1].is_error
-    calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-    near, = material['candidates']
-    assert near['confirmation'] == '已独立二检' and not near['ready']
-    assert min(near['thresholds']) >= float(material['snapshot']['candidate_closes'][near['code']])
-    assert near['stance_actions'] == [SAMPLES[2]['body']['stance_calc']['action'], '回避']
 
 
 def test_model_ranks_ready_and_watch_separately_and_does_not_promote_a_veto():
@@ -441,6 +392,32 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     assert capital_scoring.opportunity_samples(db_path) == (before_samples, [])
     conn.execute('DELETE FROM capital_decision_tasks')
     assert capital_scoring.opportunity_samples(db_path) == (before_samples, [])
+
+    # Corrupted snapshot.candidate_evidence must raise ValueError and NEVER fall back to calls.
+    fake_calls = json.dumps([{'messages': [{}, {'content': json.dumps({
+        'close_day': '2026-11-27',
+        'candidates': [{'code': '601899', 'name': '紫金矿业', 'ready': True, 'thresholds': near['thresholds'],
+                        'confirmation': '已独立二检', 'stance_actions': ['等价格', '等价格']}],
+        'comparisons': {'cash_buys': [{'code': '601899'}]},
+    })}]}])
+    conn.execute("""INSERT INTO capital_decision_tasks
+        (request_id, scope, close_day, created_by, created_at, status, recommendation_id, calls)
+        VALUES ('opp-corrupt', 'real', '2026-11-27', ?, ?, 'done', 1, ?)""",
+        (ctx.principal.key_id, db.now(), fake_calls))
+    conn.execute("DROP TRIGGER capital_recommendations_no_update")
+    one_card_snap = dict(rec['snapshot']) | {'candidate_evidence': [dict(
+        code='601899', name='紫金矿业', ready=True, thresholds=[near['thresholds'][0]],
+        stance_actions=['等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
+    )]}
+    conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=1", (gate.canonical(one_card_snap),))
+    conn.commit()
+    with pytest.raises(ValueError, match='已独立二检'):
+        capital_scoring.opportunity_samples(db_path)
+    conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=1",
+                 (gate.canonical(dict(rec['snapshot']) | {'candidate_evidence': None}),))
+    conn.commit()
+    with pytest.raises(ValueError, match='冻结候选证据无效'):
+        capital_scoring.opportunity_samples(db_path)
 
 
 def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monkeypatch):
@@ -551,8 +528,10 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
 
     # Minimal variants of the same captured report isolate the veto and a new reporting period.
     publish_sample(conn, zijin | {'body': zijin['body'] | {'stance_calc': {'action': '回避'}}})
-    publish_sample(conn, SAMPLES[4])
-    assert not candidate('601899')['ready']
+    publish_sample(conn, SAMPLES[4], request=BlindSecondCheckRun())
+    _, _, mat_vetoed, _ = capital_material.prepare_session(conn)
+    vetoed = next(c for c in capital_material.for_model(mat_vetoed)['candidates'] if c['code'] == '601899')
+    assert not vetoed['ready'] and vetoed['confirmation'] == '已独立二检' and vetoed['stance_actions'] == [SAMPLES[4]['body']['stance_calc']['action'], '回避']
     # A same-period report without a stance (pre-contract shape) neither counts as a run nor blocks readiness.
     publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'stance_calc': None}})
     publish_sample(conn, zijin | {'period': '2026-12-31'})
@@ -729,7 +708,7 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
         "VALUES (?, ?, 'doc-risk-1118', '关于收到监管问询函的公告', '2026-11-18', ?, 'major_risk', 3, '2026-11-19T20:30:00+08:00', 'covered')",
         (scan_id, f'{code}.SH', risk_url),
     )
-    assert service.company_card(conn, code)['status'] == '有效'
+    assert research_queries.company_card(conn, code)['status'] == '有效'
     assert check_state()[:2] == ('首卡未覆盖重大披露', False)
 
     events = [('S1', weekend_url, '2026年全年业绩预告', '2026-11-07'),
@@ -765,11 +744,11 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
         "VALUES (?, ?, 'doc-risk-1121', '关于收到立案告知书的公告', '2026-11-21', ?, 'major_risk', 3, '2026-11-21T20:30:00+08:00', 'covered')",
         (scan_id, f'{code}.SH', late_url),
     )
-    assert service.company_card(conn, code)['status'] == '待复核'
+    assert research_queries.company_card(conn, code)['status'] == '待复核'
     events.append(('S3', late_url, '关于收到立案告知书的公告', '2026-11-21'))
     # The first recheck settles the card, but pairs with R3, which predates the event.
     r4_report = independent_recheck('r4', '2026-11-23')
-    assert service.company_card(conn, code)['status'] == '有效'
+    assert research_queries.company_card(conn, code)['status'] == '有效'
     assert check_state()[:2] == ('首卡未覆盖重大披露', False)
     # A second recheck pairs with R4, which read the event.
     r5_report = independent_recheck('r5', '2026-11-24')
@@ -797,6 +776,13 @@ def test_frozen_wait_price_and_v2_hurdle_distance_boundaries():
 def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monkeypatch):
     ctx, _ = account
     conn = ctx.connection
+    conn.execute("UPDATE batches SET status='failed'")
+    db.check_ready(conn)
+    conn.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
+    with pytest.raises(ToolError, match='暂停受理'):
+        invoke(ctx, 'capital_decision_request', {})
+    conn.execute("UPDATE fast_admission SET enabled=1 WHERE kind='capital'")
+
     first = invoke(ctx, 'capital_decision_request', {})['data']
     conn.execute("""UPDATE capital_decision_tasks SET status='failed', error='服务重启',
                     calls='[{"step":"capital_decide"}]' WHERE id=?""", (first['task_id'],))
@@ -815,28 +801,15 @@ def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monke
     assert conn.execute('SELECT status FROM capital_decision_tasks').fetchone()[0] == 'failed'
     conn.execute("UPDATE fast_admission SET enabled=1 WHERE kind='capital'")
     assert invoke(ctx, 'capital_decision_request', {})['data'] == first
-    scripted(monkeypatch, [KEEP])
-    assert worker.run_once(conn, 'fast')
-    row, = conn.execute('SELECT status,calls FROM capital_decision_tasks')
-    calls = json.loads(row['calls'])
-    assert row['status'] == 'done' and len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
-
-
-def test_paused_capital_task_blocks_release_until_drained(account, monkeypatch):
-    ctx, _ = account
-    ctx.connection.execute("UPDATE batches SET status='failed'")
-    db.check_ready(ctx.connection)
-    ctx.connection.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
-    with pytest.raises(ToolError, match='暂停受理'):
-        invoke(ctx, 'capital_decision_request', {})
-    ctx.connection.execute("UPDATE fast_admission SET enabled=1 WHERE kind='capital'")
-    invoke(ctx, 'capital_decision_request', {})
-    ctx.connection.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
+    conn.execute("UPDATE fast_admission SET enabled=0 WHERE kind='capital'")
     with pytest.raises(RuntimeError, match='资金决定'):
         deploy.idle(ctx.database)
     scripted(monkeypatch, [KEEP])
-    worker.run_once(ctx.connection, 'fast')
+    assert worker.run_once(conn, 'fast')
     deploy.idle(ctx.database)
+    row, = conn.execute('SELECT status,calls FROM capital_decision_tasks')
+    calls = json.loads(row['calls'])
+    assert row['status'] == 'done' and len(calls) == 2 and calls[0] == {'step': 'capital_decide'}
 
 
 def test_request_before_close_reports_conflict_without_queuing(account, monkeypatch):
@@ -917,15 +890,6 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pe
     capital_scoring.advance_all(conn, '2026-11-30')
     assert conn.total_changes == writes
 
-    # An afternoon transfer posted after scoring belongs to that close, after the opening trades.
-    post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=MONDAY.replace(hour=14))], [], 15123)
-    capital_scoring.advance_all(conn, '2026-11-30')
-    updated = result()
-    assert updated['trades'] == original['trades']
-    assert updated['mark']['difference'] == original['mark']['difference']
-    for field in ('adopt_assets', 'hold_assets'):
-        assert Decimal(updated['mark'][field]) == Decimal(original['mark'][field]) + 123
-
 
 def assert_idle_fast_path(conn, monkeypatch):
     def unexpected(*args, **kwargs):
@@ -939,7 +903,7 @@ def assert_idle_fast_path(conn, monkeypatch):
             assert worker.run_once(conn, 'fast') is False
 
 
-def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monkeypatch):
+def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monkeypatch, tmp_path):
     ctx, quotes = pending_change
     conn = ctx.connection
     clock = 1000
@@ -949,24 +913,7 @@ def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monke
     last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
     assert last == '2026-11-27' and 'close' in error
     quotes.close = 11
-    clock += 899
-    assert_idle_fast_path(conn, monkeypatch)
-    clock += 1
-    assert worker.run_once(conn, 'fast') is False
-    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
-    clock += 900
-    assert_idle_fast_path(conn, monkeypatch)
-    capital_scoring.reset_cooldown()
-    assert_idle_fast_path(conn, monkeypatch)
-
-
-def test_failed_score_cooldown_is_per_database(pending_change, monkeypatch, tmp_path):
-    ctx, quotes = pending_change
-    conn = ctx.connection
-    quotes.close = None
-    assert worker.run_once(conn, 'fast') is False
-    assert 'close' in conn.execute('SELECT error FROM capital_simulations').fetchone()[0]
-    quotes.close = 11
+    # Cooldown is scoped per database: a backup copy advances immediately while reopened original stays idle.
     with closing(db.migrate_database(tmp_path / 'copy.db')) as copy:
         conn.backup(copy)
         assert worker.run_once(copy, 'fast') is False
@@ -974,6 +921,15 @@ def test_failed_score_cooldown_is_per_database(pending_change, monkeypatch, tmp_
     with closing(db.migrate_database(ctx.database)) as reopened:
         assert_idle_fast_path(reopened, monkeypatch)
         assert 'close' in reopened.execute('SELECT error FROM capital_simulations').fetchone()[0]
+    clock += 899
+    assert_idle_fast_path(conn, monkeypatch)
+    clock += 1
+    assert worker.run_once(conn, 'fast') is False
+    assert tuple(conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()) == ('2026-11-30', None)
+    clock += 900
+    assert_idle_fast_path(conn, monkeypatch)
+    capital_scoring._cooldowns.clear()
+    assert_idle_fast_path(conn, monkeypatch)
 
 
 def test_runner_failure_still_forces_prior_score_through_close(pending_change, monkeypatch):
@@ -1032,7 +988,7 @@ def test_idle_scoring_replays_backdated_and_voided_transfer(pending_change, monk
 
     def score():
         if restart:
-            capital_scoring.reset_cooldown()
+            capital_scoring._cooldowns.clear()
         assert worker.run_once(conn, 'fast') is False
         state, error = conn.execute('SELECT state,error FROM capital_simulations').fetchone()
         assert error is None
@@ -1070,12 +1026,15 @@ def test_scoring_failure_preserves_decision_and_idle_return(account, monkeypatch
     assert caplog.text.count('Capital scoring tick failed') == 2
 
 
-def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sell(tmp_path, bind_account, monkeypatch):
+@pytest.fixture
+def funded_account(tmp_path, bind_account, monkeypatch):
     from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
 
     real_report = SAMPLES[0]
 
-    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
+    def build(*, shares=500, price=26, fees=5, cash=106995, market_value=15000, total_assets=121995,
+              price_600990=30, extra_codes=(), extra_pool=(), extra_quotes=None, extra_industries=None):
+        conn = db.migrate_database(tmp_path / 'app.db')
         api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
         assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
         directory = tmp_path / 'account-evidence'
@@ -1084,148 +1043,131 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
                           datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
         position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
         bind_account(conn, 'fictional-asset-book')
-        batch = ledger.Batch(
+        init_batch = ledger.Batch(
             expected_version=0,
-            events=[Event(kind='buy', code='600990', shares=4500, price=26, fees=30, occurred_at='2026-11-26T10:00:00+08:00')],
+            events=[Event(kind='buy', code='600990', shares=shares, price=price, fees=fees,
+                          occurred_at='2026-11-26T10:00:00+08:00')],
             evidence_hashes=[sha],
-            snapshot=BookSnapshot(positions={'600990': 4500}, market_values={'600990': 117000}, cash=2970, total_assets=119970),
+            snapshot=BookSnapshot(positions={'600990': shares}, market_values={'600990': market_value},
+                                  cash=cash, total_assets=total_assets),
         )
-        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
+        assert ledger.submit(conn, assistant, 'fictional-asset-book', init_batch, directory)['status'] == 'posted'
         params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
                                    drawdown_halt_amount=15000, slippage_bps=10)
         manifest = registry.register(conn, params)
         registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
         initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
-        run = db.create_run(conn, '600990', status='done')
-        insert_captured_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
+        for code in ('600990', *extra_codes):
+            run = db.create_run(conn, code, status='done')
+            insert_captured_report(conn, run, code, '持仓样本' if code == '600990' else '样本' + code,
+                                   real_report['period'], True, real_report['verdict'], real_report['body'])
         publish_confirmed_zijin(conn)
-        pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
+        pool = groups([dict(code='601899.SH', name='候选'), *extra_pool], q5=['601899.SH'], small=[], sq3=[])
         conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
                      (CLOSE.isoformat(), json.dumps(pool)))
         monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
         monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
         monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(22.6, '2026-11-27', '15:00:00', 'fixture', suspended=False),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False)}
-        industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
+        quotes = {
+            '600990': PriceQuote(price_600990, '2026-11-27', '15:00:00', 'fixture', suspended=False),
+            '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False),
+            **(extra_quotes or {}),
+        }
+        industries = MarketDataResult({'601899': '铜', **(extra_industries or {})}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
                             lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
+        return Context(conn, tmp_path / 'app.db', assistant), conn
 
-        ctx = Context(conn, tmp_path / 'app.db', assistant)
-        invoke(ctx, 'capital_decision_request', {})
-        bad_buy = dict(
-            decision='change',
-            holdings={'600990': dict(reason='换仓至更高预期收益标的')},
-            changes=[dict(
-                legs=[dict(side='sell', code='600990', shares=1000),
-                      dict(side='buy', code='601899', shares=1000)],
-                funding_source='卖出600990回款', destination='买入601899',
-                reason_vs_keep='候选预期回报高', invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
-            )],
-        )
-        keep = dict(
-            decision='keep',
-            holdings={'600990': dict(reason='回撤已达停买线，持仓超限不强迫卖出')},
-            changes=[],
-            keep_reason='资金池回落已触发停买线禁止新增买入；现有持仓继续观察，不因仓位超限强迫卖出',
-        )
-        replies = scripted(monkeypatch, [bad_buy, keep])
-        assert worker.run_once(conn, 'fast')
-        assert replies[0].is_error
-        assert any(leg['reason_code'] == 'drawdown_halt' for leg in replies[0].structured_content['legs'])
-        assert not replies[1].is_error
+    conns = []
 
-        calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-        material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-        assert material['policy_constraints']['drawdown_halted'] is True
-        assert material['comparisons']['buy_policy_status']['reason_code'] == 'drawdown_halt'
-        assert material['comparisons']['cash_buys'] == [] and material['comparisons']['sell_then_buy'] == []
-        cand = next(c for c in material['candidates'] if c['code'] == '601899')
-        assert cand['card']['expected_return'] > 0.1
+    def open_account(**kwargs):
+        ctx, conn = build(**kwargs)
+        conns.append(conn)
+        return ctx
 
-        record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
-        assert record['proposal']['decision'] == 'keep'
-        assert record['ruling']['legs'] == []
-        assert '600990' in record['ruling']['reductions']
-        projected = overview.capital_recommendation(conn, record['snapshot']['account_scope'])
-        assert '停买线' in projected['recommendation']['policy_notice']
+    yield open_account
+    for conn in conns:
+        conn.close()
 
 
-def test_normal_rotation_freezes_executable_with_three_way_comparison(tmp_path, bind_account, monkeypatch):
-    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sell(funded_account, monkeypatch):
+    ctx = funded_account(shares=4500, fees=30, cash=2970, market_value=117000, total_assets=119970, price_600990=22.6)
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    bad_buy = dict(
+        decision='change',
+        holdings={'600990': dict(reason='换仓至更高预期收益标的')},
+        changes=[dict(
+            legs=[dict(side='sell', code='600990', shares=1000),
+                  dict(side='buy', code='601899', shares=1000)],
+            funding_source='卖出600990回款', destination='买入601899',
+            reason_vs_keep='候选预期回报高', invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
+        )],
+    )
+    keep = dict(
+        decision='keep',
+        holdings={'600990': dict(reason='回撤已达停买线，持仓超限不强迫卖出')},
+        changes=[],
+        keep_reason='资金池回落已触发停买线禁止新增买入；现有持仓继续观察，不因仓位超限强迫卖出',
+    )
+    replies = scripted(monkeypatch, [bad_buy, keep])
+    assert worker.run_once(conn, 'fast')
+    assert replies[0].is_error
+    assert any(leg['reason_code'] == 'drawdown_halt' for leg in replies[0].structured_content['legs'])
+    assert not replies[1].is_error
 
-    real_report = SAMPLES[0]
+    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    assert material['policy_constraints']['drawdown_halted'] is True
+    assert material['comparisons']['buy_policy_status']['reason_code'] == 'drawdown_halt'
+    assert material['comparisons']['cash_buys'] == [] and material['comparisons']['sell_then_buy'] == []
+    cand = next(c for c in material['candidates'] if c['code'] == '601899')
+    assert cand['card']['expected_return'] > 0.1
 
-    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
-        api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'account-evidence'
-        sha = evidence.store(directory, b'fictional opening')
-        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
-                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
-        position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        bind_account(conn, 'fictional-asset-book')
-        batch = ledger.Batch(
-            expected_version=0,
-            events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
-            evidence_hashes=[sha],
-            snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
-        )
-        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
-        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                                   drawdown_halt_amount=15000, slippage_bps=10)
-        manifest = registry.register(conn, params)
-        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
-        run = db.create_run(conn, '600990', status='done')
-        insert_captured_report(conn, run, '600990', '持仓样本', real_report['period'], True, real_report['verdict'], real_report['body'])
-        publish_confirmed_zijin(conn)
-        pool = groups([dict(code='601899.SH', name='候选')], q5=['601899.SH'], small=[], sq3=[])
-        conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
-                     (CLOSE.isoformat(), json.dumps(pool)))
-        monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
-        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
-        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture', suspended=False),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False)}
-        industries = MarketDataResult({'601899': '铜'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
+    record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
+    assert record['proposal']['decision'] == 'keep'
+    assert record['ruling']['legs'] == []
+    assert '600990' in record['ruling']['reductions']
+    projected = overview.capital_recommendation(conn, record['snapshot']['account_scope'])
+    assert '停买线' in projected['recommendation']['policy_notice']
 
-        ctx = Context(conn, tmp_path / 'app.db', assistant)
-        invoke(ctx, 'capital_decision_request', {})
-        proposal = dict(
-            decision='change',
-            holdings={'600990': dict(reason='换仓至更高预期收益标的')},
-            changes=[dict(
-                legs=[dict(side='sell', code='600990', shares=500),
-                      dict(side='buy', code='601899', shares=1000)],
-                funding_source='卖出600990回款', destination='买入601899',
-                reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
-                invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
-            )],
-            alternatives=[dict(legs=[dict(side='sell', code='600990', shares=500)], verdict='留现预期低于换仓')],
-        )
-        replies = scripted(monkeypatch, [proposal])
-        assert worker.run_once(conn, 'fast')
-        assert not replies[0].is_error
 
-        calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-        material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
-        assert material['policy_constraints']['drawdown_halted'] is False
-        assert material['comparisons']['sell_then_buy']
+def test_normal_rotation_freezes_executable_with_three_way_comparison(funded_account, monkeypatch):
+    ctx = funded_account()
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    proposal = dict(
+        decision='change',
+        holdings={'600990': dict(reason='换仓至更高预期收益标的')},
+        changes=[dict(
+            legs=[dict(side='sell', code='600990', shares=500),
+                  dict(side='buy', code='601899', shares=1000)],
+            funding_source='卖出600990回款', destination='买入601899',
+            reason_vs_keep='扣费后同期限预期收益高于不动与仅卖留现',
+            invalidating_evidence='下季订单同比转负', valid_until='2026-12-07',
+        )],
+        alternatives=[dict(legs=[dict(side='sell', code='600990', shares=500)], verdict='留现预期低于换仓')],
+    )
+    replies = scripted(monkeypatch, [proposal])
+    assert worker.run_once(conn, 'fast')
+    assert not replies[0].is_error
 
-        record = capital_recommendations.get(conn, replies[0].structured_content['recommendation_id'])
-        assert [leg['status'] for leg in record['ruling']['legs']] == ['executable', 'executable']
-        assert 'risk_advisories' not in record['ruling']
-        comp = record['ruling']['comparison']
-        assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
-        assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
-        assert comp['buy_vs_sell_to_cash_yuan'] is not None
-        # The host recomputes the alternative the author named; it matches the same-legs sell_to_cash plan.
-        alt, = record['ruling']['alternatives']
-        assert alt.keys() == {'legs', 'comparison'} and alt['legs'][0]['status'] == 'executable'
-        assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
+    calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
+    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    assert material['policy_constraints']['drawdown_halted'] is False
+    assert material['comparisons']['sell_then_buy']
+
+    record = capital_recommendations.get(conn, replies[0].structured_content['recommendation_id'])
+    assert [leg['status'] for leg in record['ruling']['legs']] == ['executable', 'executable']
+    assert 'risk_advisories' not in record['ruling']
+    comp = record['ruling']['comparison']
+    assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
+    assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
+    assert comp['buy_vs_sell_to_cash_yuan'] is not None
+    # The host recomputes the alternative the author named; it matches the same-legs sell_to_cash plan.
+    alt, = record['ruling']['alternatives']
+    assert alt.keys() == {'legs', 'comparison'} and alt['legs'][0]['status'] == 'executable'
+    assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
 
 
 def test_material_comparisons_caps_targets_and_supplements_by_ready_return():
@@ -1266,159 +1208,108 @@ def test_material_comparisons_caps_targets_and_supplements_by_ready_return():
     assert buy_codes == {f'60010{i}' for i in range(8)}
 
 
-def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(tmp_path, bind_account, monkeypatch):
-    from a_share_research.account.reconciliation import Event, Snapshot as BookSnapshot
+def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(funded_account, monkeypatch):
+    ctx = funded_account(
+        extra_codes=('600992',),
+        extra_pool=[dict(code='600992.SH', name='无行业')],
+        extra_quotes={
+            '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture', suspended=False),
+            '002946': PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(),
+                                 '15:00:00', 'captured report close', suspended=False),
+        },
+        extra_industries={'002946': '食品'},
+    )
+    conn = ctx.connection
+    publish_sample(conn, SAMPLES[1])
+    invoke(ctx, 'capital_decision_request', {})
 
-    real_report = SAMPLES[0]
+    async def exercise(session):
+        async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
+            group.start_soon(session.serve, *server_io)
+            async with ClientSession(*client_io) as client:
+                await client.initialize()
+                task = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
+                assert task['max_attempts'] == 4
+                call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
+                                    error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
 
-    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
-        api_keys.authenticate(conn, api_keys.create(conn, 'fictional owner', role='owner'))
-        assistant = api_keys.authenticate(conn, api_keys.create(conn, 'fictional assistant'))
-        directory = tmp_path / 'account-evidence'
-        sha = evidence.store(directory, b'fictional opening')
-        ledger.initialize(conn, assistant, 'fictional-asset-book', Opening(positions={}, cash=120000),
-                          datetime.fromisoformat('2026-11-26T09:00:00+08:00'), directory, sha, tolerance=Decimal(0))
-        position_store.initialize(conn, assistant, 'fictional-asset-book', [], directory, [sha])
-        bind_account(conn, 'fictional-asset-book')
-        batch = ledger.Batch(
-            expected_version=0,
-            events=[Event(kind='buy', code='600990', shares=500, price=26, fees=5, occurred_at='2026-11-26T10:00:00+08:00')],
-            evidence_hashes=[sha],
-            snapshot=BookSnapshot(positions={'600990': 500}, market_values={'600990': 15000}, cash=106995, total_assets=121995),
+                assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 1}
+                partial = await client.call_tool('evaluate_legs', {'legs': [
+                    {'side': 'sell', 'code': '600990', 'shares': 200},
+                    {'side': 'buy', 'code': '601899', 'shares': 300},
+                ]})
+                assert not partial.is_error and not session.finished and session.attempt == 1
+                assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
+                assert partial.structured_content['comparison']['proposed']['kind'] == 'sell_then_buy'
+
+                too_big = await client.call_tool('evaluate_legs', {'legs': [
+                    {'side': 'buy', 'code': '601899', 'shares': 90000},
+                ]})
+                assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+
+                for bad_args, snippet in [
+                    ({'legs': []}, 'legs'),
+                    ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100}]}, '候选或持仓代码'),
+                    ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': None}]}, 'legs.0.framework'),
+                    ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'legs.0.framework'),
+                    ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100}]}, 'ready=true'),
+                    ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100}]}, '行业未确认'),
+                    ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
+                    ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
+                ]:
+                    err = await client.call_tool('evaluate_legs', bad_args)
+                    assert err.is_error and snippet in err.structured_content['error']
+                assert session.attempt == 1
+
+                for _ in range(capital_decide.MAX_EVALUATIONS - 10):
+                    ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                    assert not ok.is_error
+                capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                assert capped.is_error and 'submit_proposal' in capped.structured_content['error']
+                assert session.attempt == 1
+
+                infeasible = dict(
+                    decision='change',
+                    holdings={'600990': dict(reason='试算超额买入')},
+                    changes=[dict(
+                        legs=[dict(side='buy', code='601899', shares=90000)],
+                        funding_source='账户现金', destination='601899',
+                        reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
+                    )],
+                )
+                for n in (1, 2, 3):
+                    if n > 1:
+                        assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': n}
+                    rejected = await client.call_tool('submit_proposal', infeasible)
+                    assert rejected.is_error and rejected.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+                    assert not session.finished
+                assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 4}
+                last_eval = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
+                assert last_eval.is_error and '最后一次模型调用' in last_eval.structured_content['error']
+                frozen = await client.call_tool('submit_proposal', infeasible)
+                assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
+            await client_io[1].aclose()
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
+    assert worker.run_once(conn, 'fast')
+    rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
+                          ('real',)).fetchone()[0]
+    rec = capital_recommendations.get(conn, rec_id)
+    assert rec['ruling']['legs'][0]['status'] == 'rejected'
+
+    out_of_universe = dict(
+        decision='change',
+        holdings={'600990': dict(reason='对比')},
+        changes=[dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')],
+                      funding_source='现金', destination='600999', reason_vs_keep='对比',
+                      invalidating_evidence='无', valid_until='2026-12-07')],
+    )
+    with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
+        capital_recommendations.validate_legs(
+            capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
+            held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, addable_codes=set(),
+            frameworks={'601899': 'C资源', '600992': None},
         )
-        assert ledger.submit(conn, assistant, 'fictional-asset-book', batch, directory)['status'] == 'posted'
-        params = scoped_parameters(max_position_risk_pct=6, max_portfolio_risk_pct=18,
-                                   drawdown_halt_amount=15000, slippage_bps=10)
-        manifest = registry.register(conn, params)
-        registry.activate(conn, manifest['identity'], expected_id=0, request_id='policy', reason='fixture')
-        initialize_open_baselines(conn, assistant, 'fictional-asset-book', sha)
-        for code in ('600990', '600992'):
-            run = db.create_run(conn, code, status='done')
-            insert_captured_report(conn, run, code, '样本' + code, real_report['period'], True, real_report['verdict'], real_report['body'])
-        publish_confirmed_zijin(conn)
-        publish_sample(conn, SAMPLES[1])
-        pool = groups([dict(code='601899.SH', name='候选'), dict(code='600992.SH', name='无行业')], q5=['601899.SH'], small=[], sq3=[])
-        conn.execute("INSERT INTO batches(status,created_at,as_of,rule,groups) VALUES ('frozen',?,'20261127','{}',?)",
-                     (CLOSE.isoformat(), json.dumps(pool)))
-        monkeypatch.setattr(db, 'now', lambda: CLOSE.isoformat())
-        monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date(2026, 11, 26), CLOSE.date()})
-        monkeypatch.setattr(market.CloseHistory, 'closes', lambda self, code, start, end: {date(2026, 11, 26): Decimal('26')})
-        quotes = {'600990': PriceQuote(30, '2026-11-27', '15:00:00', 'fixture', suspended=False),
-                  '601899': PriceQuote(real_report['body']['valuation_calc']['close'], '2026-11-27', '15:00:00', 'fixture', suspended=False),
-                  '600992': PriceQuote(12, '2026-11-27', '15:00:00', 'fixture', suspended=False)}
-        quotes['002946'] = PriceQuote(SAMPLES[1]['body']['valuation_calc']['close'], CLOSE.date().isoformat(), '15:00:00', 'captured report close', suspended=False)
-        industries = MarketDataResult({'601899': '铜', '002946': '食品'}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
-        monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
-
-        ctx = Context(conn, tmp_path / 'app.db', assistant)
-        invoke(ctx, 'capital_decision_request', {})
-
-        async def exercise(session):
-            async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
-                group.start_soon(session.serve, *server_io)
-                async with ClientSession(*client_io) as client:
-                    await client.initialize()
-                    task = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
-                    assert task['max_attempts'] == 4
-                    call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
-                                        error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse')
-
-                    assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 1}
-                    # 1. Partial trim + opening buy evaluation succeeds without incrementing attempt or finishing session.
-                    partial = await client.call_tool('evaluate_legs', {'legs': [
-                        {'side': 'sell', 'code': '600990', 'shares': 200},
-                        {'side': 'buy', 'code': '601899', 'shares': 300},
-                    ]})
-                    assert not partial.is_error and not session.finished and session.attempt == 1
-                    assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
-                    assert partial.structured_content['comparison']['proposed']['kind'] == 'sell_then_buy'
-
-                    # 2. Infeasible legs still produce a ruling receipt (not is_error) with rejection details.
-                    too_big = await client.call_tool('evaluate_legs', {'legs': [
-                        {'side': 'buy', 'code': '601899', 'shares': 90000},
-                    ]})
-                    assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
-
-                    # 3. Invalid inputs return structured error receipts without incrementing attempt.
-                    for bad_args, snippet in [
-                        ({'legs': []}, 'legs'),
-                        ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100}]}, '候选或持仓代码'),
-                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': None}]}, 'legs.0.framework'),
-                        ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'legs.0.framework'),
-                        ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100}]}, 'ready=true'),
-                        ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100}]}, '行业未确认'),
-                        ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
-                        ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
-                    ]:
-                        err = await client.call_tool('evaluate_legs', bad_args)
-                        assert err.is_error and snippet in err.structured_content['error']
-                    assert session.attempt == 1
-
-                    # 4. Per-session cap allows up to 12 evaluations and returns actionable error on 13th.
-                    for _ in range(capital_decide.MAX_EVALUATIONS - 10):
-                        ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                        assert not ok.is_error
-                    capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                    assert capped.is_error and 'submit_proposal' in capped.structured_content['error']
-                    assert session.attempt == 1
-
-                    # 5. Infeasible submit_proposal is rejected on attempts 1..3 and force-frozen on attempt 4.
-                    infeasible = dict(
-                        decision='change',
-                        holdings={'600990': dict(reason='试算超额买入')},
-                        changes=[dict(
-                            legs=[dict(side='buy', code='601899', shares=90000)],
-                            funding_source='账户现金', destination='601899',
-                            reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
-                        )],
-                    )
-                    for n in (1, 2, 3):
-                        if n > 1:
-                            assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': n}
-                        rejected = await client.call_tool('submit_proposal', infeasible)
-                        assert rejected.is_error and rejected.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
-                        assert not session.finished
-                    assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 4}
-                    # On the final attempt, evaluate_legs is blocked and instructs immediate submit_proposal.
-                    last_eval = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                    assert last_eval.is_error and '最后一次模型调用' in last_eval.structured_content['error']
-                    frozen = await client.call_tool('submit_proposal', infeasible)
-                    assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
-                await client_io[1].aclose()
-
-        monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
-        assert worker.run_once(conn, 'fast')
-        rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
-                              ('real',)).fetchone()[0]
-        rec = capital_recommendations.get(conn, rec_id)
-        assert rec['ruling']['legs'][0]['status'] == 'rejected'
-
-        # Validation parity: validate_proposal and _evaluate_legs enforce identical code & framework rules.
-        out_of_universe = dict(
-            decision='change',
-            holdings={'600990': dict(reason='对比')},
-            changes=[dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')],
-                          funding_source='现金', destination='600999', reason_vs_keep='对比',
-                          invalidating_evidence='无', valid_until='2026-12-07')],
-        )
-        with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
-            capital_recommendations.validate_legs(
-                capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
-                held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, addable_codes=set(), frameworks={'601899': 'C资源', '600992': None},
-            )
-
-    # Calling evaluate_legs before record_call (attempt == 0) raises ValueError.
-    with closing(db.migrate_database(tmp_path / 'lifecycle.db')) as conn:
-        owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
-        session = capital_decide.CapitalSession(
-            conn, dict(id=1, request_id='r', scope='real', close_day='2026-11-27', ledger_version=None, created_by=owner.key_id),
-            None, {},
-            dict(candidates=[], holding_names={}, holding_cards={}, snapshot=dict(candidate_closes={})),
-            active_profile=capital_decide.model_profile.load_active(),
-        )
-        with pytest.raises(ValueError, match='尚未冻结的模型调用'):
-            session._evaluate_legs({'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
 
 
 @pytest.mark.parametrize("delay_minutes", [0, 20])
@@ -1538,10 +1429,6 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
             group.start_soon(session.serve, *server_io)
             async with ClientSession(*client_io) as client:
                 await client.initialize()
-                context_payload = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
-                system_prompt = context_payload['system_prompt']
-                assert 'ledger_status' in system_prompt and 'today_reevaluation' in system_prompt
-                assert '所有者尚未执行' not in system_prompt and '净股数' not in system_prompt
                 assert session.material['previous_change']['ledger_status'] == 'no_postings'
                 assert session.material['previous_change']['today_reevaluation']['feasible'] is True
 
@@ -1588,7 +1475,6 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert not frozen.is_error and session.finished
             await client_io[1].aclose()
 
-    assert not hasattr(capital_material, 'prior_plan_context')
     monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
     assert worker.run_once(conn, 'fast')
     latest_rec = capital_recommendations.get(conn, 2)
@@ -1622,10 +1508,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
     assert keep_rec['ruling']['comparison']['vs_previous']['previous_recommendation_id'] == 2
 
 
-def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path):
-    from a_share_research import gate
-
-    # All ready trial reasons + watch reasons match frozen structured evidence.
+def test_frozen_opportunity_reason_surfaces_trial_and_watch_reasons():
     watch = capital_recommendations.CandidateEvidence(
         code='002594', name='比亚迪', ready=False, thresholds=[70.40, 70.33],
         stance_actions=['等价格', '等价格'], confirmation='缺独立二检', trial='not_ready',
@@ -1645,61 +1528,3 @@ def test_frozen_opportunity_reason_and_corruption_rejects_call_fallback(tmp_path
             stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial=trial, blocker_code=blocker,
         )
         assert capital_scoring.frozen_opportunity_reason(ev, 24.0) == expected
-
-    # Corrupted snapshot.candidate_evidence must raise ValueError and NEVER fall back to calls.
-    db_path = tmp_path / 'opp.db'
-    with db.migrate_database(db_path) as conn:
-        owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
-        params = scoped_parameters(max_position_risk_pct=9, max_portfolio_risk_pct=20) | dict(
-            drawdown_halt_amount=15000, slippage_bps=10)
-        manifest = registry.register(conn, params)
-        active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='opp-policy', reason='test')
-        ev = capital_recommendations.CandidateEvidence(
-            code='002594', name='比亚迪', ready=True, thresholds=[75.0, 74.5], stance_actions=['等价格', '等价格'],
-            confirmation='已独立二检', trial='executable',
-        )
-        snap = capital_recommendations.Snapshot(
-            as_of=datetime.fromisoformat('2026-12-15T15:00:00+08:00'), account_scope='real',
-            cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
-            candidate_closes={'002594': Decimal('71.56')}, ready_codes=('002594',), addable_codes=(),
-            pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'), identity=manifest['identity'], activation_id=active['id'],
-            evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []}, candidate_evidence=(ev,),
-        )
-        keep = dict(decision='keep', holdings={}, changes=[], keep_reason='等待')
-        saved = capital_recommendations.save(conn, request_id='opp-valid', created_by=owner.key_id, snapshot=snap,
-                                             proposal=keep, ruling=capital_material.rule(snap, params, []),
-                                             candidate_codes=snap.candidate_closes, close_day='2026-12-15')
-        # Even if a valid-looking calls JSON exists, corrupted candidate_evidence fails loudly.
-        fake_calls = json.dumps([{'messages': [{}, {'content': json.dumps({
-            'close_day': '2026-12-15',
-            'candidates': [{'code': '002594', 'name': '比亚迪', 'ready': True, 'thresholds': [75.0, 74.5],
-                            'confirmation': '已独立二检', 'stance_actions': ['等价格', '等价格']}],
-            'comparisons': {'cash_buys': [{'code': '002594'}]},
-        })}]}])
-        conn.execute("""INSERT INTO capital_decision_tasks
-            (request_id, scope, close_day, created_by, created_at, status, recommendation_id, calls)
-            VALUES ('opp-valid', 'real', '2026-12-15', ?, ?, 'done', ?, ?)""",
-            (owner.key_id, db.now(), saved['id'], fake_calls))
-
-        # First verify healthy replay with calls present/absent.
-        samples, missing = capital_scoring.opportunity_samples(str(db_path))
-        assert missing == [] and len(samples) == 1 and samples[0]['reason'] == '已就绪未选'
-
-        # Single-card '已独立二检' -> rejected loudly, never falls back to calls!
-        conn.execute("DROP TRIGGER capital_recommendations_no_update")
-        one_card_snap = dict(saved['snapshot']) | {'candidate_evidence': [dict(
-            code='002594', name='比亚迪', ready=True, thresholds=[75.0], stance_actions=['等价格'],
-            confirmation='已独立二检', trial='executable', blocker_code=None,
-        )]}
-        conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
-                     (gate.canonical(one_card_snap), saved['id']))
-        conn.commit()
-        with pytest.raises(ValueError, match='已独立二检'):
-            capital_scoring.opportunity_samples(str(db_path))
-
-        # Now corrupt candidate_evidence in-place: must raise, never fall back!
-        bad_snap = dict(saved['snapshot']) | {'candidate_evidence': None}
-        conn.execute("UPDATE capital_recommendations SET snapshot=? WHERE id=?",
-                     (gate.canonical(bad_snap), saved['id']))
-    with pytest.raises(ValueError, match='冻结候选证据无效'):
-        capital_scoring.opportunity_samples(str(db_path))

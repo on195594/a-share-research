@@ -36,8 +36,8 @@ from a_share_research.tools.remote_mcp import mcp_router
 from a_share_research.evidence import report_source_view, citation_link
 
 HERE = Path(__file__).parent
-STEPS = {"gather": "取资料", "author": "取证与撰写", "review": "独立复核",
-         "explore": "补读披露与计算", "compose": "撰写报告", "repair": "按复核意见修改"}
+STEPS = {"gather": "取资料", "author": "取证与撰写", "check": "核查引文", "review": "独立复核",
+         "resumed": "恢复运行", "explore": "补读披露与计算", "compose": "撰写报告", "repair": "按复核意见修改"}
 @dataclass(frozen=True)
 class Settings:
     base_url: str
@@ -649,7 +649,7 @@ def stock_page(request: Request, code: str, report: int | None = None):
                 if head is not None:
                     before = (next((r for r in ordered if r["passed"] and not r["replay_of"]), None)
                               if not head["passed"] else None)
-                    card = reading.card(head, full(head['id'])[1], before, checks=service.card_checks(conn, head["id"])) | {
+                    card = reading.card(head, full(head['id'])[1], before, checks=research_queries.card_checks(conn, head["id"])) | {
                         "check_failure": scan_history.checks.get((code, head["id"])),
                         "coverage": head["coverage"],
                         "created_at": head["created_at"]}

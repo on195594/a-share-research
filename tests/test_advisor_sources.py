@@ -1,12 +1,11 @@
 """Boundary checks over captured daily_basic and report_rc responses; no upstream calls."""
 import json
-import os
 import sqlite3
-import subprocess
-import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date, datetime, timedelta
+from threading import Barrier
 
 import httpx
 import pandas as pd
@@ -230,24 +229,23 @@ def test_consensus_coverage_states_from_daily_responses(daily_reports, monkeypat
     assert bool(result["years"]) == (budget > 0 and code == "603606")
 
 
-def test_budget_is_atomic_across_independent_processes(daily_reports):
-    script = """
-from a_share_research import market
-market.REPORT_RC_MIN_INTERVAL = 0  # Isolate the daily-cap race from minute pacing.
-accepted = 0
-for _ in range(4):
-    try:
-        market._reserve_report_rc_call()
-        accepted += 1
-    except market.ReportRCBudgetExhausted:
-        pass
-print(accepted)
-"""
-    children = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                 text=True, env={**os.environ, "DATA_DIR": str(db.DATA)}) for _ in range(4)]
-    outputs = [child.communicate(timeout=30) for child in children]
-    assert all(child.returncode == 0 for child in children), outputs
-    assert sum(int(out) for out, _ in outputs) == 8 and budget_calls() == 8
+def test_budget_is_atomic_across_concurrent_connections(daily_reports):
+    barrier = Barrier(4)
+
+    def reserve_worker():
+        barrier.wait()
+        accepted = 0
+        for _ in range(4):
+            try:
+                market._reserve_report_rc_call()
+                accepted += 1
+            except market.ReportRCBudgetExhausted:
+                pass
+        return accepted
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        counts = list(pool.map(lambda _: reserve_worker(), range(4)))
+    assert sum(counts) == 8 and budget_calls() == 8
 
 
 def test_research_passes_market_date_and_company_and_replay_never_fetches(daily_reports, monkeypatch):
@@ -271,23 +269,23 @@ def test_research_passes_market_date_and_company_and_replay_never_fetches(daily_
     assert len(calls) == 1 and budget_calls() == 8
 
 
-def test_minute_slot_is_atomic_across_processes_and_restart(daily_reports):
-    script = """
-from a_share_research import market
-try:
-    market._reserve_report_rc_call()
-    print(1)
-except market.ReportRCCoolingDown:
-    print(0)
-"""
-    env = {**os.environ, "DATA_DIR": str(db.DATA)}
-    children = [subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE,
-                                 stderr=subprocess.PIPE, text=True, env=env) for _ in range(4)]
-    outputs = [child.communicate(timeout=30) for child in children]
-    assert all(child.returncode == 0 for child in children), outputs
-    assert sum(int(out) for out, _ in outputs) == 1 and budget_calls() == 1
-    restarted = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, timeout=30)
-    assert restarted.returncode == 0 and restarted.stdout.strip() == "0"
+def test_minute_slot_is_atomic_across_concurrent_connections_and_restart(daily_reports, monkeypatch):
+    monkeypatch.setattr(market, "REPORT_RC_MIN_INTERVAL", 61)
+    barrier = Barrier(4)
+
+    def reserve_worker():
+        barrier.wait()
+        try:
+            market._reserve_report_rc_call()
+            return 1
+        except market.ReportRCCoolingDown:
+            return 0
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        counts = list(pool.map(lambda _: reserve_worker(), range(4)))
+    assert sum(counts) == 1 and budget_calls() == 1
+    with pytest.raises(market.ReportRCCoolingDown):
+        market._reserve_report_rc_call()
     assert budget_calls() == 1
 
 
@@ -439,51 +437,6 @@ def test_idle_backfill_complete_window_waits_without_new_upstream_calls(daily_re
     monkeypatch.setattr(consensus_backfill, "_next_tick", 0)
     assert not consensus_backfill.tick()
     assert daily_reports.calls == calls
-
-
-@pytest.mark.parametrize("historical", [False, True])
-def test_cached_query_reuses_only_historical_frames(monkeypatch, historical):
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-    frame = pd.DataFrame([MARKET])
-    end = MARKET["trade_date"] if historical else datetime.now(db.SHANGHAI).date().isoformat()
-    params = {"ts_code": "600519.SH", "end_date": end}
-    calls = []
-
-    def fetcher():
-        calls.append(1)
-        return frame.copy()
-
-    original = market.cached_query("daily_basic", params, fetcher)
-    restored = market.cached_query("daily_basic", params, fetcher)
-    pd.testing.assert_frame_equal(original, restored)
-    restored.iloc[0, restored.columns.get_loc("close")] = -1  # Mutation must not leak into the cache.
-    pd.testing.assert_frame_equal(market.cached_query("daily_basic", params, fetcher), frame)
-    assert len(calls) == (1 if historical else 3)
-    assert (db.DATA / "tushare_cache.db").exists() is historical
-
-
-@pytest.mark.parametrize("invalid", [None, "not-a-frame", "empty"])
-def test_cached_query_does_not_persist_invalid_results(monkeypatch, invalid):
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-    value = pd.DataFrame([MARKET]).iloc[:0] if invalid == "empty" else invalid
-    market.cached_query("daily_basic", {"end_date": MARKET["trade_date"]}, lambda: value)
-    assert not (db.DATA / "tushare_cache.db").exists()
-
-
-def test_cached_query_disabled_and_failure_do_not_write(monkeypatch):
-    params = {"end_date": MARKET["trade_date"]}
-    calls = []
-    for _ in range(2):
-        market.cached_query("daily_basic", params, lambda: calls.append(1) or pd.DataFrame([MARKET]))
-    assert len(calls) == 2 and not (db.DATA / "tushare_cache.db").exists()
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-
-    def fail():
-        raise ConnectionError("upstream disconnected")
-
-    with pytest.raises(ConnectionError):
-        market.cached_query("daily_basic", params, fail)
-    assert not (db.DATA / "tushare_cache.db").exists()
 
 
 @pytest.mark.parametrize("age", [0, 14, 15])

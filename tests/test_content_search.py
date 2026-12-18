@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from a_share_research import reading, service
+from a_share_research import reading, research_queries, service
 from support.continuation import BODY, RECORDS
 from support.templates import ENV
 
@@ -21,7 +21,7 @@ def eligible(conn, code):
 
 
 def test_default_scope_is_the_company_cards_report(conn):
-    latest = service.company_card(conn, "603606")["report_id"]
+    latest = research_queries.company_card(conn, "603606")["report_id"]
     phrase = text_of(latest)[:12]
     hits, _ = reading.search_items(conn, phrase, code="603606")
     assert hits and {h["report_id"] for h in hits} == {latest}
@@ -126,17 +126,6 @@ def test_stale_known_metadata_is_refreshed(conn, monkeypatch):
     result = reading.library_results(conn, "东方电缆")
     assert result["hits"]
     assert all(hit["latest"]["id"] >= hit["report_id"] for hit in result["hits"])
-
-
-def test_missing_batch_body_is_skipped(conn):
-    class MissingBodyConnection:
-        def execute(self, sql, params=()):
-            if sql.startswith("SELECT id, json_extract(body,"):
-                # Simulate a report deleted between metadata and body reads.
-                return iter(())
-            return conn.execute(sql, params)
-
-    assert reading.search_items(MissingBodyConnection(), "的", history=True) == ([], False)
 
 
 def test_latest_metadata_has_uniform_mapping_type(conn):

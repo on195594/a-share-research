@@ -38,10 +38,6 @@ class _Cooldown(NamedTuple):
 _cooldowns: dict[str | int, _Cooldown] = {}
 
 
-def reset_cooldown() -> None:
-    _cooldowns.clear()
-
-
 def _default_close_day() -> str:
     now = datetime.fromisoformat(db.now())
     day = now.date()

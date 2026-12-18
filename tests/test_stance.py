@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from support.continuation import read_body, insert_captured_report
-from a_share_research import checking, db, drafts, memo, research_mcp, reading, research, service, stance, valuation
+from a_share_research import checking, db, drafts, memo, research_mcp, reading, research, research_queries, service, stance, valuation
 from a_share_research.material import Material
 from a_share_research.sources import Document
 from support import memos
@@ -256,7 +256,7 @@ def test_service_projects_report_and_current_basis_without_writing(tmp_path, pri
                  (day, json.dumps({'closes': {code: {'last_close': close, 'last_close_date': day}}})))
     conn.execute('PRAGMA query_only=ON')
     before = conn.total_changes
-    card = service.company_card(conn, code)
+    card = research_queries.company_card(conn, code)
     assert card['valuation_calc']['flip_distance'] == stance.flip_distance(calc)
     current = card['current']['valuation']
     distance = current['flip_distance']

@@ -43,11 +43,14 @@ def snapshot(book):
     ('12:00:00', '11:30:03', True), ('11:30:01', '11:30:03', False), ('12:00:00', '11:30:06', False),
     ('15:00:00', '14:59:59', False), ('15:18:00', '15:18:09', False), ('20:00:00', '15:00:00', True),
 ])
-def test_source_stamp_not_just_quote_date(bound_book, quotes, clock, stamp, ok):
+def test_source_stamp_not_just_quote_date(quotes, clock, stamp, ok):
     quotes['today'] = None
     quotes['time'] = clock
     quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), stamp, 'fixture', suspended=False)
-    f = snapshot(bound_book)
+    opening = Opening(cash=10000, positions={'600001': 100})
+    book = facts.Book(datetime.fromisoformat(f'{PRIOR}T09:00:00+08:00'), opening, [], opening,
+                      {'600001': Decimal(10)}, f'{PRIOR}T09:00:00+08:00', False)
+    f = facts.capture(book)
     line, = f.lines
     if ok:
         assert (line.price, f.assets, line.contribution, f.gain) == (11, 11100, 100, 100)
@@ -55,6 +58,15 @@ def test_source_stamp_not_just_quote_date(bound_book, quotes, clock, stamp, ok):
         assert '11100' not in model and '10000' not in model and 'shares' not in model
     else:
         assert line.price is f.assets is f.cash_pct is line.weight_pct is f.gain is None and f.gaps
+
+
+def test_bound_book_snapshot_redacts_cash_and_shares(bound_book, quotes):
+    quotes['today'] = None
+    f = snapshot(bound_book)
+    line, = f.lines
+    assert (line.price, f.assets, line.contribution, f.gain) == (11, 11100, 100, 100)
+    model = gate.canonical(f.model_input())
+    assert '11100' not in model and '10000' not in model and 'shares' not in model
 
 
 def test_clock_skew_rechecks_whole_batch_once(quotes, monkeypatch):
