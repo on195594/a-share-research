@@ -17,7 +17,8 @@ from a_share_research.core.providers.http_common import (
 
 CNINFO = "https://www.cninfo.com.cn/new"
 PDF_BASE = "https://static.cninfo.com.cn/"
-MAX_PDF_BYTES = 64 * 1024 * 1024
+# 601899's 2025 annual report alone is 80 MB.
+MAX_PDF_BYTES = 128 * 1024 * 1024
 
 # The announcement search is an idempotent POST, so it can be retried like the GETs.
 _CLIENT = make_client(
