@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from a_share_research.workspace import evidence_files
 from a_share_research import material, sources
 from a_share_research.material import Material, financial_series, financial_table
 from a_share_research.reading import since_prior
@@ -145,12 +146,12 @@ def test_preceding_cumulative_periods_support_the_existing_calculator_and_backfi
 def test_series_survives_snapshot_but_stays_outside_model_evidence_and_renders_latest_first():
     material = deepcopy(MATERIAL)
     material.extra["gaps"] = []
-    prompt = material.prompt_block()
+    prompt = evidence_files(material)
     captured = json.loads((ROOT / "tests/data/600519-three-statements.json").read_text())
     series = financial_series(frames(captured), material.code, "2026-10-26")
     material.extra["series"] = series
     restored = load_material(json.loads(json.dumps(material.snapshot())))
-    assert restored.extra["series"] == series and restored.prompt_block() == prompt
+    assert restored.extra["series"] == series and evidence_files(restored) == prompt
     assert "series" not in load_material(MATERIAL.snapshot()).extra
     template = ENV.get_template("_series.html")
     html = template.render(body={"series": build()})
@@ -209,7 +210,7 @@ def test_indicators_survive_the_providers_null_statement_type():
     table = financial_table(frames_dict, data["market"])
     mat = Material(MATERIAL.code, MATERIAL.name, MATERIAL.doc, MATERIAL.pages,
                    MATERIAL.raw_pages, table, data["market"]["trade_date"])
-    assert "[T.roe] 加权ROE（%）：缺失" in mat.prompt_block()
+    assert "[T.roe] 加权ROE（%）：缺失" in evidence_files(mat)["tables/company.md"]
 
 
 def test_three_statement_rows_and_missing_components_from_real_disclosures():
@@ -313,10 +314,10 @@ def test_region_table_keeps_raw_rows_and_cleans_unannounced_currency_and_duplica
     # Prompt rendering and snapshot round-trip stay non-T.* and preserve raw rows.
     mat = Material(MATERIAL.code, MATERIAL.name, MATERIAL.doc, MATERIAL.pages, MATERIAL.raw_pages,
                    MATERIAL.table, MATERIAL.market_date, {'gaps': [], 'region_mix': raw_002050})
-    block = mat.prompt_block()
+    block = evidence_files(mat)["company.md"]
     assert '## 主营构成（按地区，TuShare fina_mainbz 原表' in block
     assert '国外销售（收入 133.23 亿元，成本 91.69 亿元，毛利 41.55 亿元，CNY）' in block
-    assert load_material(mat.snapshot()).prompt_block() == block
+    assert evidence_files(load_material(mat.snapshot()))["company.md"] == block
 
     # Cleaning rules on real 601899 capture with explicit minimal mutations:
     fin, regions = exposure('601899')
@@ -354,12 +355,12 @@ def test_ownership_line_is_shown_only_when_recorded():
         return Material(MATERIAL.code, MATERIAL.name, MATERIAL.doc, MATERIAL.pages, MATERIAL.raw_pages,
                         MATERIAL.table, MATERIAL.market_date, {'gaps': [], **extra})
 
-    plain = material_with().prompt_block()
+    plain = evidence_files(material_with())["company.md"]
     mat = material_with(ownership=EXPOSURE['601899']['ownership'])
-    block = mat.prompt_block()
+    block = evidence_files(mat)["company.md"]
     assert '实际控制人：福建省上杭县财政局，企业性质：地方国企' in block and '实际控制人' not in plain
     assert block.replace(block.splitlines()[1] + '\n', '', 1) == plain
-    assert load_material(mat.snapshot()).prompt_block() == block
+    assert evidence_files(load_material(mat.snapshot()))["company.md"] == block
 
 
 def test_single_quarter_rows_match_the_reading_series_and_skip_unavailable_inputs():

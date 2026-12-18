@@ -8,12 +8,15 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, service
-from a_share_research.checking import check
+from pydantic import ValidationError
+from a_share_research.research_mcp import Decision
+from a_share_research.workspace import evidence_files
+from support import memos
 from a_share_research.research import _research_context
 from a_share_research.research_tools import (
     ResearchTools, method_cards, method_catalog, research_methods, run_method_catalog,
 )
-from support.reports import MATERIAL, report
+from support.reports import MATERIAL
 
 CARDS = Path(__file__).parent / "data/method-cards"  # real card copied from the shared wiki, 2026-11-14
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
@@ -56,24 +59,21 @@ def test_only_completed_revision_replaces_the_target_method(tmp_path):
 
 
 def test_method_claims_must_have_evidence_in_this_material():
-    # These real methods cite half-year pages absent from the annual-only material.
-    result = report(methods=CAPTURED[0]["body"]["methods"])
-    problems = check(result, MATERIAL)
-    assert problems and all(p["where"].startswith("methods[") for p in problems)
-    assert check(report(methods=[]), MATERIAL) == []
+    # A historical method is never a permitted source of facts in a new decision.
+    with pytest.raises(ValidationError, match="methods"):
+        Decision.model_validate(memos.decision(MATERIAL) | {"methods": CAPTURED[0]["body"]["methods"]})
 
 
 def test_research_never_publishes_methods_from_a_reviewed_draft(tmp_path, monkeypatch):
     from a_share_research import research
-    from support.reports import SALES
 
-    method = {"text": "结合年报的变动原因说明核对销售费用。", "cites": [SALES]}
-    draft = report(methods=[method], answer=report()["business"])
     monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
 
     def reviewed(session):
-        assert session._submit(draft)["status"] == "review"
-        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
+        memos.write(session, methods=CAPTURED[0]["body"]["methods"])
+        rejection = session._submit({})
+        assert rejection["status"] == "rejected" and "methods" in rejection["problems"][0]["problem"]
+        memos.reviewed(session)
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     with closing(db.migrate_database(tmp_path / "methods.db")) as conn:
@@ -109,7 +109,8 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert tools.research_methods("低PE 正常化") == cards
     assert tools.research_methods("应收保理") == []
     assert material.extra["methods_used"] == cards
-    assert '"card": "cyclical-earnings-normalization"' in material.prompt_block()
+    assert material.snapshot()["data"]["extra"]["methods_used"] == cards
+    assert all("cyclical-earnings-normalization" not in text for text in evidence_files(material).values())
 
     # Minimal labelled variants of the real card: drafts and pages without frontmatter are not loaded.
     (tmp_path / "draft.md").write_bytes(raw.replace(b"status: stable", b"status: draft"))
@@ -188,9 +189,7 @@ def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypat
 
     def fake_run_research(session):
         captured["cards"] = [m["card"] for m in session.material.extra.get("method_catalog", []) if "card" in m]
-        draft = report()
-        assert session._submit(draft)["status"] == "review"
-        session._review({"version": 1, "issues": [], "resolutions": [], "risk_resolutions": []})
+        memos.reviewed(session)
 
     monkeypatch.setattr(research.runner_process, "run_research", fake_run_research)
     with closing(db.migrate_database(tmp_path / "app.db")) as conn:

@@ -46,7 +46,7 @@ class CapitalRecommendation(Arguments):
 class ResearchSearch(Arguments):
     q: str = Field(max_length=100)
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
-    section: Literal['risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = None
+    section: Literal['memo', 'risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = None
     history: bool = False
     whole_library: bool = Field(default=False, description='true 时不按查询中的公司名收窄，检索全库')
     page: int = Field(default=1, ge=1, le=10000)

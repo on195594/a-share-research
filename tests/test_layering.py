@@ -11,7 +11,7 @@ PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 
 RESEARCH_MODELS = {"report.py", "forecasts.py", "valuation.py", "stance.py", "agenda.py", "batches.py", "charts.py"}
 RESEARCH_CORE = {
-    "prompts.py", "material.py", "checking.py", "reviewing.py", "drafts.py", "eval_report.py",
+    "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py", "eval_report.py",
     "model_profile.py", "runner_process.py", "research_tools.py", "research_mcp.py", "research.py",
 }
 

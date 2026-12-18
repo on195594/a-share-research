@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from a_share_research import db, evidence, sources
-from a_share_research.material import Material, holdings_projection
+from a_share_research.material import Material, ResearchError, holdings_projection
 from a_share_research.prompts import render_prompt
 
 ROLES = ("author", "review")
@@ -21,6 +21,7 @@ ROLES = ("author", "review")
 AUTHOR_WRITABLE = ("notes/", "report.md", "decision.json")
 MEMO, DECISION = "report.md", "decision.json"
 SUBMISSION = "submission"
+MAX_LINES = 20
 IDENTITY = ("code", "period", "url", "sha256", "title", "announced")
 
 
@@ -28,20 +29,8 @@ def root(run_id: int) -> Path:
     return db.DATA / "workspaces" / f"run-{run_id}"
 
 
-def page_lines(text: str) -> list[str]:
-    return text.split("\n")
-
-
 def numbered(text: str) -> str:
-    return "\n".join(f"L{n}: {line.rstrip()}" for n, line in enumerate(page_lines(text), 1)) + "\n"
-
-
-def cited_lines(text: str, first: int, last: int) -> str | None:
-    """Lines first..last (1-based, inclusive) of a stored page, or None when out of range."""
-    lines = page_lines(text)
-    if not 1 <= first <= last <= len(lines):
-        return None
-    return "\n".join(lines[first - 1:last])
+    return "\n".join(f"L{n}: {line.rstrip()}" for n, line in enumerate(text.split("\n"), 1)) + "\n"
 
 
 def page_text(material: Material, source: str, page: int) -> str | None:
@@ -106,11 +95,21 @@ class Workspace:
         self.author = self.root / "author"
         self.review = self.root / "review"
 
-    def create(self, material: Material) -> None:
+    def create(self, material: Material, *, frozen_sha: str | None = None) -> None:
+        """Always regenerate host evidence. Only the checked submission may survive a restart."""
+        restored = self._submission(self.review / SUBMISSION) if frozen_sha else None
+        if restored and restored.sha256 != frozen_sha:
+            raise ResearchError("冻结稿件摘要与已提交版本不一致，请重新发起研究")
+        if self.root.exists():
+            self.remove()
         for path in (self.root, self.author, self.review, self.author / "notes"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(path, 0o700)
         self.sync(material)
+        if restored:
+            _write(self.author / MEMO, restored.memo)
+            _write(self.author / DECISION, restored.decision)
+            self.freeze()
 
     def sync(self, material: Material) -> None:
         """Rewrite both roles' evidence from the material; unchanged files are left alone."""
@@ -119,19 +118,23 @@ class Workspace:
             for rel, text in files.items():
                 _write(base / rel, text)
 
-    def freeze(self) -> Submission:
-        """Copy the author's memo and decision into the reviewer's view; later checks read only this copy."""
-        memo = _read(self.author / MEMO)
-        decision = _read(self.author / DECISION)
-        frozen = self.review / SUBMISSION
-        frozen.mkdir(mode=0o700, exist_ok=True)
-        _write(frozen / MEMO, memo)
-        _write(frozen / DECISION, decision)
+    @staticmethod
+    def _submission(base: Path) -> Submission:
+        memo, decision = _read(base / MEMO), _read(base / DECISION)
         digest = hashlib.sha256(json.dumps([memo, decision], ensure_ascii=False).encode()).hexdigest()
         return Submission(memo, decision, digest)
 
+    def freeze(self) -> Submission:
+        """Checks and the reviewer see the same immutable pair of files."""
+        submission = self._submission(self.author)
+        frozen = self.review / SUBMISSION
+        _write(frozen / MEMO, submission.memo)
+        _write(frozen / DECISION, submission.decision)
+        return submission
+
     def remove(self) -> None:
-        shutil.rmtree(self.root, ignore_errors=True)
+        if self.root.exists():
+            shutil.rmtree(self.root)
 
 
 def _read(path: Path) -> str:

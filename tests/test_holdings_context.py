@@ -10,6 +10,7 @@ import sys
 
 import pytest
 
+from a_share_research.workspace import evidence_files
 from a_share_research import api_keys, db, overview, reading, research, service
 from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
@@ -270,9 +271,9 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
                                         'total_assets': None, 'close': 41.0, 'close_date': '2026-11-25'},
             'gaps': ['本次持仓周期暂无可引用的监控评估']}
     aware.extra |= {'holdings_context': True, 'holdings_snapshot': held}
-    block = aware.prompt_block()
-    assert block.startswith(blind.prompt_block().split('\n# 程序计算依据')[0])
-    assert '知仓研究' not in blind.prompt_block() and '知仓研究' in block
+    block = evidence_files(aware)['company.md']
+    assert block.startswith(evidence_files(blind)['company.md'])
+    assert '知仓研究' not in evidence_files(blind)['company.md'] and '知仓研究' in block
     assert '海缆订单' in block and '受理时在仓' in block and '不能推定企业价值' in block
     assert 'frozen_at' not in block
     assert 'secret-account' not in block and 'revision_version' not in block
@@ -283,7 +284,7 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
     saved = json.loads(conn.execute('SELECT material FROM runs WHERE id=?', (run_id,)).fetchone()[0])
     restored = load_material(saved)
     assert saved == json.loads(json.dumps(aware.snapshot()))
-    assert restored.extra['holdings_snapshot'] == held and restored.prompt_block() == block
+    assert restored.extra['holdings_snapshot'] == held and evidence_files(restored)['company.md'] == block
 
 
 def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):
@@ -488,3 +489,33 @@ def test_holdings_snapshot_excludes_stale_monitor(ledger_monitor, monkeypatch):
     snap_after_act = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
     assert snap_after_act['monitor'] is None
     assert '本次持仓周期暂无可引用的监控评估' in snap_after_act['gaps']
+
+
+def test_submitted_holdings_memo_uses_only_accepted_snapshot_and_stays_out_of_blind_search(conn, monkeypatch):
+    from copy import deepcopy
+    from support import memos
+    from support.reports import MATERIAL
+
+    before = _latest_blind(conn, "600519")
+    run = service.submit(conn, "600519", "memo-held", holdings_context=True, question="持仓假设还成立吗？")
+    frozen = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (run,)).fetchone()[0])["holdings_snapshot"]
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
+    monkeypatch.setattr(overview, "holdings_snapshot", lambda *args, **kwargs: pytest.fail("no account reread"))
+    marker = "仅知仓可见的假设复查"
+
+    def reviewed(session):
+        assert session.material.extra["holdings_snapshot"] == frozen
+        for role in (session.workspace.author, session.workspace.review):
+            text = (role / "company.md").read_text()
+            assert "知仓研究" in text and "持仓状态未能核实" in text and "frozen_at" not in text
+        memos.reviewed(session, memos.TEXT.replace("现金流波动", marker))
+
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(conn, run)
+    report_id = conn.execute("SELECT id FROM reports WHERE run_id=? AND passed=1", (run,)).fetchone()[0]
+    view = service.report_view(conn, report_id)
+    assert view["input_mode"] == "holdings_context" and marker in view["report"]["memo"]
+    assert _latest_blind(conn, "600519") == before
+    assert not reading.search_items(conn, marker, section="memo", history=True)[0]
+    assert research._prior_report(conn, "600519", run + 1)["report_id"] == before
+    assert research._prior_report(conn, "600519", run + 1, holdings=True)["report_id"] == report_id

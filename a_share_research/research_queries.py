@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 
 from pydantic import ValidationError
 
-from a_share_research import db, report
+from a_share_research import db, evidence, report
 from a_share_research.core import stock_codes
 from a_share_research.report import CITED_SECTIONS, RESOLVED, REVIEW_LABELS, event_evidence, load_report_body
 
@@ -29,7 +29,7 @@ FORMAL_REPORT = f"{RESEARCH_ORIGINAL} AND r.passed = 1 AND u.status = 'done'"
 
 def report_fields_sql(fields: tuple[str, ...], *, column: str = "r.body") -> str:
     """Project fixed report paths in the same order load_report_body decodes them."""
-    paths = ", ".join(f"'$.{field}'" for field in fields)
+    paths = ", ".join(f"'$.{field}'" for field in ("schema_version", *fields))
     return f"json_extract({column}, {paths})"
 
 
@@ -86,13 +86,17 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
     for (raw,) in conn.execute('SELECT body FROM reports'):
         column = 'reports.body'
         try:
-            body = load_report_body(raw, only=('document', 'sources'))
+            body = load_report_body(raw, only=('document', 'sources', 'evidence_index'))
         except ValidationError as exc:
             if any(error['loc'][-1:] == ('sha256',) for error in exc.errors(include_input=False)):
                 raise ValueError(f'{column}: invalid SHA256 reference') from exc
             raise ValueError(f'{column}: expected JSON object') from exc
         except ValueError as exc:
             raise ValueError(f'{column}: expected JSON object') from exc
+        if 'evidence_index' in body:
+            for key, pages in evidence.cited_pages(body['evidence_index']).items():
+                if key not in body['sources'] or not set(pages).issubset(body['sources'][key].get('pages', [])):
+                    raise ValueError(f'{column}: missing disclosure source or pages for {key}')
         documents(body.get('document'), body['sources'], column)
     return sorted(hashes)
 
@@ -211,7 +215,7 @@ def event_reviews(conn, code: str, *, company_events=None, include_no_card=False
     if not items:
         return []
     first = min(aware_shanghai(e['announced']).date() for e in items)
-    fields = ('document', 'sources', 'open_questions', *CITED_SECTIONS, 'methods', 'valuation', 'stance')
+    fields = ('document', 'sources', 'evidence_index', 'open_questions', *CITED_SECTIONS, 'methods', 'valuation', 'stance')
     # The coarse SQL date bound includes offset timestamps; compare Shanghai dates below.
     reports = [dict(r) for r in conn.execute(
         'SELECT r.id, r.run_id, COALESCE(u.finished_at, r.created_at) AS completed_at, '
@@ -335,7 +339,7 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
 
     if not stock_codes.KEY_RE.fullmatch(code):
         raise RequestError("公司代码必须为六位数字")
-    keys = ",".join(f"'{key}'" for key in report.CARD_FIELDS)
+    keys = ",".join(f"'{key}'" for key in ('schema_version', *report.CARD_FIELDS))
     row = conn.execute(
         "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
         f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "

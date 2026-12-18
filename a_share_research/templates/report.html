@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import holdings_summary, items, cites, research_form, financial_period, followup_link, flip_sensitivity %}
+{% from "_macros.html" import holdings_summary, item, items, cites, research_form, financial_period, followup_link, flip_sensitivity %}
 {% from "_charts.html" import figure, verdict_scale, vitals as vitals_panel %}
 {% block title %}{{ report.name }} · {{ '历史记录' if run.intent == 'diagnostic' else '研究报告' }}{% endblock %}
 {% block main %}
@@ -50,8 +50,8 @@
         {% if body.stance.action == '现在分批' and body.stance.add_trigger %}{% set t = body.stance.add_trigger %}
         <p class="small stance-trigger">加仓检查点（参考，不阻止首批）：{{ t.period }} {{ rows[t.metric].label if t.metric in rows else t.metric }} {{ '≥' if t.op == '>=' else '≤' }} <span class="num">{{ t.value }}</span>{{ rows[t.metric].unit if t.metric in rows else '' }}。达到才加后续批次；未达到则复核是否减仓。</p>
         {% endif %}
-        <p class="small">{{ body.stance.text }}</p>
-        {{ cites(body.stance, rows, documents) }}
+        {% if not body.evidence_index %}<p class="small">{{ body.stance.text }}</p>
+        {{ cites(body.stance, rows, documents) }}{% endif %}
       </div>
       {% endif %}
     {% else %}
@@ -83,7 +83,8 @@
     <ul class="toc">
       <li><a href="#risks">风险与反证{% if content.risks %}<small class="num">{{ content.risks | length }}</small>{% endif %}</a></li>
       {% if body.question or content.answer %}<li><a href="#answer">{{ answer_title }}{% if content.answer %}<small class="num">{{ content.answer | length }}</small>{% endif %}</a></li>{% endif %}
-      <li><a href="#business">业务{% if content.business %}<small class="num">{{ content.business | length }}</small>{% endif %}</a></li>
+      {% if content.evidence_index %}<li><a href="#memo">研究备忘录</a></li>
+      {% else %}<li><a href="#business">业务{% if content.business %}<small class="num">{{ content.business | length }}</small>{% endif %}</a></li>{% endif %}
       <li><a href="#financial">财务与走势</a></li>
       {% if comparison and comparison.old %}<li><a href="#comparison">前后对照</a></li>{% endif %}
       {% if report.passed and body.valuation %}<li><a href="#valuation">情景测算</a></li>{% endif %}
@@ -95,6 +96,33 @@
     </ul>
   </nav>
 
+  {% if content.evidence_index %}
+  <section id="memo" tabindex="-1">
+    <h2>研究备忘录</h2>
+    {% if body.question %}<p class="question">{{ body.question }}</p>{% endif %}
+    {% if body.parent_report_id %}<p><a href="/reports/{{ body.parent_report_id }}">查看原报告</a></p>{% endif %}
+    {% for p in content.evidence_index %}
+    {% if p.heading %}<h3{% if p.section in ('risks', 'answer', 'checkpoints') %} id="{{ p.section }}"{% endif %}>{{ p.heading }}</h3>{% endif %}
+    <div id="claim-memo-{{ loop.index0 }}" tabindex="-1">
+      {% set opened = focus == 'memo:' ~ loop.index0 %}
+      {% if p.section in ('risks', 'checkpoints') %}
+      {% set n = p.ordinal %}
+      <ul class="items">{{ item(content[p.section][n], n, rows, documents, p.section, (p.section ~ ':' ~ n) if opened else focus, followup=not replay_of and not holdings_aware) }}</ul>
+      {% else %}
+      {{ p.text | analysis_markdown }}
+      {{ cites(p, rows, documents, opened) }}
+      {% endif %}
+      {% for q in body.open_questions if q.id in (p.question_ids or []) %}<p class="notice caution">复核待核 · {{ q.problem }}</p>{% endfor %}
+    </div>
+    {% endfor %}
+    {% if body.review_audit and body.review_audit.rounds %}
+    {% set last = body.review_audit.rounds[-1] %}
+    <h3>独立复核 · {{ '同意主要判断' if last.agree else '保留不同判断' }}</h3>
+    {{ last.critique | analysis_markdown }}
+    {% for q in body.open_questions if q.where == 'missing' %}<p class="notice caution">{{ q.problem }}</p>{% endfor %}
+    {% endif %}
+  </section>
+  {% else %}
   <section id="risks" class="risks" tabindex="-1">
     <h2>主要风险与反证</h2>
     {% if content.risks %}{{ items(content.risks, rows, "可列出的风险", documents, "risks", focus, followup=run.intent != 'diagnostic' and not replay_of and not holdings_aware) }}
@@ -123,6 +151,7 @@
     {{ items(content.business or [], rows, "可列出的业务事实", documents, "business", focus, limit=4) }}
   </section>
 
+  {% endif %}
   <section id="financial" tabindex="-1">
     <h2>财务与走势</h2>
     {# Market multiples give context to the figures; the header keeps the judgment, stance and counter-evidence in view. #}
@@ -153,8 +182,10 @@
     </details>
     {% endif %}
     {% endif %}
+    {% if not content.evidence_index %}
     <h3>财务要点</h3>
     {{ items(content.financial or [], rows, "可列出的财务事实", documents, "financial", focus, limit=4) }}
+    {% endif %}
 
     <details class="block" id="data" tabindex="-1">
     <summary>财务数据表 · 最新期、上年同期与最近两个年度</summary>
@@ -190,7 +221,7 @@
 
   {% if report.passed and body.valuation %}{% include "_valuation.html" %}{% endif %}
 
-  {% if content.checkpoints %}
+  {% if content.checkpoints and not content.evidence_index %}
   <section id="checkpoints" tabindex="-1">
     <h2>下期检查点</h2>
     <p class="muted">标“预测”的条目在下一期披露后由程序记分。</p>
@@ -235,7 +266,7 @@
     <ul>{% for p in body.problems %}<li>{{ p.problem }}{% if p.id %}<small> · {{ p.id }} · {{ '仍未解决' if p.status == 'unresolved' else '状态未记录' }}</small>{% endif %}{% if p.importance %}<p>与本次判断的关系：{{ p.importance }}</p>{% endif %}{% if p.evidence %}{{ cites(dict(cites=p.evidence), rows, documents) }}{% endif %}</li>{% endfor %}</ul>
     {% endif %}
     {% if source_view.error %}<p class="notice caution">{{ source_view.error }}</p>{% endif %}
-    {% for key, source in documents.items() %}<p>{{ '基础原文' if key == 'D0' else '补充原文' }}：{% if source.href %}<a href="{{ source.href }}" rel="noreferrer noopener">{{ source.document.title or key }}</a>{% else %}{{ source.document.title or key }}（未记录原文链接）{% endif %}（公告日 {{ source.document.announced or '未记录' }}），{% if source.state == 'listed' %}仅目录记录（尚未读取原文）{% elif source.read_pages %}已读取页码：{{ source.read_pages | join('、') }}{% else %}未记录已读页码{% endif %}。</p>{% endfor %}
+    {% for key, source in documents.items() %}<p>{{ '基础原文' if key == 'D0' else '补充原文' }}：{% if source.href %}<a href="{{ source.href }}" rel="noreferrer noopener">{{ source.document.title or key }}</a>{% else %}{{ source.document.title or key }}（未记录原文链接）{% endif %}（公告日 {{ source.document.announced or '未记录' }}），{% if source.state == 'listed' %}仅目录记录（尚未读取原文）{% elif source.pages_available is defined %}已下载 {{ source.pages_available | length }} 页，已读页码 {{ source.read_pages | join('、') or '无' }}，正文引用页码 {{ source.cited_pages | join('、') or '无' }}{% elif source.read_pages %}已读取页码：{{ source.read_pages | join('、') }}{% else %}未记录已读页码{% endif %}。</p>{% endfor %}
     {% if body.document %}<p class="muted small">抓取于 {{ body.document.retrieved_at or '未记录' }} · SHA-256 {{ body.document.sha256[:16] if body.document.sha256 else '未记录' }} · 模型调用 {{ body.calls }} 次</p>{% endif %}
 
     {% if body.stop_reasons %}<p>取证停止记录：{% for stop in body.stop_reasons %}{{ {'time_limit': '探索时限', 'fetch_limit': '取证次数上限', 'tool_limit': '工具次数上限', 'round_limit': '探索轮数上限', 'repeated_requests': '重复请求未增加资料'}.get(stop.reason, '已记录停止条件') }}{{ '；' if not loop.last else '。' }}{% endfor %}</p>{% endif %}

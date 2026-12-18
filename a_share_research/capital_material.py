@@ -519,7 +519,8 @@ def _summary(conn: sqlite3.Connection, card: dict[str, Any] | None, *,
              held_shares: int | None = None) -> dict[str, Any] | None:
     if card is None:
         return None
-    raw, = conn.execute("SELECT body -> '$.gaps' FROM reports WHERE id=?", (card['report_id'],)).fetchone()
+    projection = research_queries.report_fields_sql(('gaps',), column='body')
+    raw, = conn.execute(f"SELECT {projection} FROM reports WHERE id=?", (card['report_id'],)).fetchone()
     row = research_cards._row(card['code'], card)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
@@ -532,7 +533,7 @@ def _summary(conn: sqlite3.Connection, card: dict[str, Any] | None, *,
         'horizon_years': None if paused or horizon is None else round(horizon, 2),
     } | ({'note': row['note']} if paused else {}) | {
         'summary': card['summary'], 'risks': list(card['risks']),
-        'gaps': report.load_report_body(raw, fields=('gaps',))['gaps'] if raw else [],
+        'gaps': report.load_report_body(raw, fields=('gaps',)).get('gaps', []),
         'hurdle_price': stance.hurdle_price(card)}
     if row['stance_add_trigger'] is not None:
         check = research_cards.add_trigger_check_summary(card.get('checks'), card.get('check_failure'))

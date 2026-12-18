@@ -152,7 +152,7 @@ def attach_storage_pdf(source):
     path.chmod(0o600)
     run = db.create_run(conn, '601138.SH', status='done')
     db.save_report(conn, run, '601138.SH', '工业富联', '2026-09-30', True, None, {
-        'schema_version': 2,
+        'schema_version': 3,
         'code': '601138.SH',
         'name': '工业富联',
         'period': '2026-09-30',
@@ -373,6 +373,19 @@ def test_legacy_missing_pdf_hash_and_uncollected_material_are_skipped(ref_conn):
     _put_ref(ref_conn,'runs','material',None,raw=True)
     _put_ref(ref_conn,'reports','body',{'document':{'title':'legacy'},'sources':{'D1':{'document':{}}}})
     assert backup.required(ref_conn)['pdf']==[]
+
+
+@pytest.mark.parametrize("page", [None, 2])
+def test_backup_rejects_memo_references_without_a_held_page(ref_conn, page):
+    cite = {"source": "D2", "quote": "归母净利润"}
+    if page is not None:
+        cite["page"] = page
+    _put_ref(ref_conn, "reports", "body", {
+        "schema_version": 3, "sources": {"D2": {"document": {"sha256": "f"*64}, "pages": [1]}},
+        "evidence_index": [{"section": "body", "text": "已核查", "cites": [cite]}],
+    })
+    with pytest.raises(ValueError, match="页码|missing disclosure"):
+        backup.required(ref_conn)
 
 
 def test_explicit_pdf_hash_variants_cover_all_actual_document_paths(ref_conn):

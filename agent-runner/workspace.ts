@@ -82,12 +82,20 @@ export class Confinement {
 }
 
 /** pi's native file tools bound to one role's workspace; reviewers get read and grep only. */
-export function workspaceTools(pi: Pi, confinement: Confinement, { write }: { write: boolean }): AgentTool[] {
+export function workspaceTools(pi: Pi, confinement: Confinement, { write, recordRead }: {
+  write: boolean; recordRead?: (source: string, page: number) => Promise<void>;
+}): AgentTool[] {
   const { root } = confinement;
   const ca = pi.codingAgent;
   const tools = [
     ca.createReadTool(root, { operations: {
-      readFile: path => readFile(confinement.readable(path)),
+      readFile: async path => {
+        const resolved = confinement.readable(path);
+        const bytes = await readFile(resolved);
+        const match = /^disclosures\/(D\d+)\/p(\d+)\.txt$/.exec(relative(root, resolved));
+        if (match && recordRead) await recordRead(match[1], Number(match[2]));
+        return bytes;
+      },
       access: path => access(confinement.readable(path), constants.R_OK),
     } }),
     ca.createGrepTool(root, { operations: {

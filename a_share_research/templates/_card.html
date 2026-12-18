@@ -32,9 +32,9 @@
 <p class="card-note" data-disclosure-check="{{ check.ref }}"><strong{% if check.outcome in ('deviated', 'missed', 'undetermined') %} class="flag"{% endif %}>{{ {'inside': '区间内', 'deviated': '偏离', 'met': '已达到', 'missed': '未达到', 'undetermined': '未定'}[check.outcome] }}{% if check.direction %}（{{ {'above': '高于', 'below': '低于'}[check.direction] }}）{% endif %}</strong>{% if check.reason %} · {{ check.reason }}{% endif %} · 观测值 {% set low = check.observed.low %}{% set high = check.observed.high %}{% if low is none and high is none %}无可判数值{% elif low == high %}<span class="num">{{ low }}</span> {{ check.unit }}{% elif low is none %}≤ <span class="num">{{ high }}</span> {{ check.unit }}{% elif high is none %}≥ <span class="num">{{ low }}</span> {{ check.unit }}{% else %}<span class="num">[{{ low }}, {{ high }}]</span> {{ check.unit }}{% endif %} · {{ {'forecast': '业绩预告', 'express': '业绩快报', 'periodic': '定期报告'}[check.source] }} · <span class="date">公告 <time datetime="{{ check.announced }}">{{ check.announced }}</time></span></p>
 {%- endmacro %}
 
-{% macro listing(items, section, report_id, cls, checks=none) %}
+{% macro listing(items, section, c, cls, checks=none) %}
 <ol class="card-list {{ cls }}">
-{% for t in items %}{% set i = loop.index0 %}<li><a class="plain" href="/reports/{{ report_id }}?claim={{ section }}:{{ i }}#claim-{{ section }}-{{ i }}">{{ t }}</a>{% if checks and section ~ '[' ~ i ~ ']' in checks %}{{ disclosure_check(checks[section ~ '[' ~ i ~ ']']) }}{% endif %}</li>{% endfor %}
+{% for t in items %}{% set i = loop.index0 %}<li><a class="plain" href="{{ c.links.get(section ~ '[' ~ i ~ ']') or c.id | item_link(section ~ '[' ~ i ~ ']') }}">{{ t }}</a>{% if checks and section ~ '[' ~ i ~ ']' in checks %}{{ disclosure_check(checks[section ~ '[' ~ i ~ ']']) }}{% endif %}</li>{% endfor %}
 </ol>
 {% endmacro %}
 
@@ -46,7 +46,7 @@
 {% if c.boundary %}<p class="card-note"><strong class="flag">边界立场（报告时点）</strong>：报告收盘价接近期望回报门槛，同样材料重跑可能得出相反立场。</p>{% endif %}
 {% if c.open_questions %}
 <p class="card-label risk">复核未解决的问题</p>
-<ol class="card-list risk">{% for q in c.open_questions %}<li>{% if q.type == 'omission' %}<strong>遗漏</strong>：{% endif %}{{ q.problem }}</li>{% endfor %}</ol>
+<ol class="card-list risk">{% for q in c.open_questions %}<li>{% if q.type == 'omission' %}<strong>遗漏</strong>：{% endif %}{% if q.where.startswith('memo[') %}<a href="{{ c.id | item_link(q.where) }}">{{ q.problem }}</a>{% else %}{{ q.problem }}{% endif %}</li>{% endfor %}</ol>
 {% endif %}
 {% endmacro %}
 
@@ -74,8 +74,8 @@
   {% if c.risks or c.checkpoints %}
   <details class="card-fold">
     <summary><span>{% if c.risks %}<span class="risk-count">{{ c.risks | length }} 条风险与反证</span>{% endif %}{% if c.risks and c.checkpoints %} · {% endif %}{% if c.checkpoints %}{{ c.checkpoints | length }} 个检查点{% endif %}</span></summary>
-    {% if c.risks %}{{ listing(c.risks, 'risks', c.id, 'risk') }}{% endif %}
-    {% if c.checkpoints %}<p class="card-label">下期检查点</p>{{ listing(c.checkpoints, 'checkpoints', c.id, '', checks=c.checks) }}{% endif %}
+    {% if c.risks %}{{ listing(c.risks, 'risks', c, 'risk') }}{% endif %}
+    {% if c.checkpoints %}<p class="card-label">下期检查点</p>{{ listing(c.checkpoints, 'checkpoints', c, '', checks=c.checks) }}{% endif %}
   </details>
   {% endif %}
   {% else %}{{ failed(c) }}{% endif %}
@@ -108,7 +108,7 @@
 {% for ref in ('add_trigger', 'trigger') %}{% if ref in c.checks %}{% set check = c.checks[ref] %}
     <div data-disclosure-trigger="{{ ref }}"><p class="card-note">{{ '后续加仓条件' if ref == 'add_trigger' else '等待证据条件' }}：{{ check.label }} {{ check.period }} {{ check.condition }} {{ check.unit }}</p>{{ disclosure_check(check) }}</div>
     {% endif %}{% endfor %}    {{ flip_sensitivity(c.stance, 'card-note') }}
-    <p class="card-note"><a href="/reports/{{ c.id }}#stance">查看立场依据与出处</a></p>
+    <p class="card-note"><a href="{{ c.links.stance or c.id | item_link('stance') }}">查看立场依据与出处</a></p>
   </section>{% endif %}
   {% if c.dims or c.risks or c.checkpoints %}
   <details class="card-fold"{% if c.checks or c.check_failure %} open{% endif %}>
@@ -132,13 +132,13 @@
   {% if c.risks %}
   <section class="card-section">
     <h2 class="card-label risk">风险与反证 <span class="muted">{{ c.risks | length }} 条</span></h2>
-    {{ listing(c.risks, 'risks', c.id, 'risk') }}
+    {{ listing(c.risks, 'risks', c, 'risk') }}
   </section>
   {% endif %}
   {% if c.checkpoints %}
   <section class="card-section">
     <h2 class="card-label">下期检查点 <span class="muted">{{ c.checkpoints | length }} 个</span></h2>
-    {{ listing(c.checkpoints, 'checkpoints', c.id, '', checks=c.checks) }}
+    {{ listing(c.checkpoints, 'checkpoints', c, '', checks=c.checks) }}
   </section>
   {% endif %}
   </details>

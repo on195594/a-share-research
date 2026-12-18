@@ -665,9 +665,12 @@ def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, repo
     changes = conn.total_changes
     run = db.create_run(conn, report["code"])
     assert conn.total_changes - changes == 1  # No derived UPDATE for a queued run without identity.
-    body = {k: v for k, v in report["body"].items() if k not in ("material_sha256", "review_binding")}
+    body = {k: v for k, v in report["body"].items() if k not in (
+        "material_sha256", "review_binding", "business", "financial", "methods")}
+    if "sources" in body:
+        body["sources"] = {k: v | {"read_pages": v["pages"]} for k, v in body["sources"].items()}
     db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                   report["verdict"], body | {"schema_version": 2, "judgment": model_profile.judgment_identity()})
+                   report["verdict"], body | {"schema_version": 3, "judgment": model_profile.judgment_identity()})
     assert_derived(conn)
     assert conn.execute("SELECT coverage FROM reports").fetchone()[0] == "2026-06-30"
     conn.close()
@@ -681,7 +684,7 @@ def test_save_report_rolls_back_insert_if_coverage_update_fails(tmp_path):
                  " BEGIN SELECT RAISE(ABORT, 'injected coverage failure'); END")
     with pytest.raises(sqlite3.IntegrityError, match="injected coverage failure"):
         db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                       report["verdict"], report["body"] | {"schema_version": 2, "judgment": model_profile.judgment_identity()})
+                       report["verdict"], report["body"] | {"schema_version": 3, "judgment": model_profile.judgment_identity()})
     assert conn.execute("SELECT count(*) FROM reports").fetchone()[0] == 0
     conn.close()
 

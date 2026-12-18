@@ -11,7 +11,8 @@ from pydantic import ValidationError
 
 from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process, worker
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, PROFILE_SHA256
-from support.reports import MATERIAL, report
+from support import memos
+from support.reports import MATERIAL
 
 
 def _override_file() -> Path:
@@ -93,7 +94,6 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     active = model_profile.load_active()
 
     run_id = db.create_run(conn, MATERIAL.code)
-    draft = report()
 
     def gather(code):
         override.write_text("{broken json", encoding="utf-8")
@@ -104,9 +104,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     def reviewed(session):
         assert session.profile_sha256 == active.sha256
         assert session.active_profile == active
-        session.draft = draft
-        session.problems = []
-        session.draft_seq = session.reviewed_seq = 1
+        memos.reviewed(session)
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run_id)

@@ -10,9 +10,10 @@ from pathlib import Path
 from pydantic import ValidationError
 import pytest
 
-from a_share_research import db, prompts, research, research_queries, scans, service, sources
+from a_share_research import db, memo, research, research_mcp, workspace, research_queries, scans, service, sources
 from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
+from support import memos
 from support.valuation import BODY, RECORD
 from support.continuation import insert_captured_report, load
 from support.scans import AT, CapturedSources, captured_events, citing, complete_cards_at, priced, run_scan
@@ -148,7 +149,7 @@ def test_explicit_disposition_tracks_all_published_citation_locations(conn, loca
 
 def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_events():
     from a_share_research.checking import check
-    from support.reports import MATERIAL, SALES, report
+    from support.reports import MATERIAL, SALES
 
     material = deepcopy(MATERIAL)
     docs = json.loads((DATA / 'unit-scope-pages.json').read_text())['documents']
@@ -157,21 +158,22 @@ def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_event
     raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
     announcement = sources.announcement_document(raw, '600519').info()
     material.extra['catalog'] = {'D0': annual, 'D1': announcement}
-    draft = report()
+    text = memos.TEXT + "## 费用\n销售费用因广告增加。[D0 p9 L2]\n"
+    draft = memo.parse(text, memos.decision(material), material).draft
     assert check(draft, material) == []
     material.extra['events'] = [{'source': k, 'url': d['url']} for k, d in material.extra['catalog'].items()]
     d0 = {'id': 'D0', 'url': annual['url'], 'disposition': 'included'}
     d1 = {'id': 'D1', 'url': announcement['url'], 'disposition': 'unable'}
-    fixed = report(sources=[d0, d1])
+    fixed = draft | {'sources': [d0, d1]}
     assert check(fixed, material) == [] and 'sources' not in draft
     for entries in ([], [d0], [d0, d1, d1], [d0, d1 | {'id': 'D2'}],
                     [d0, d1 | {'url': d0['url']}], [d0, d1 | {'disposition': None}],
                     [d0, d1 | {'disposition': 'included'}], [d0, d1 | {'unrecognized': True}]):
-        problems = check(report(sources=entries), material)
+        problems = check(draft | {'sources': entries}, material)
         assert problems and all(p['where'].startswith('sources') for p in problems), entries
     # A fabricated citation is still checked against the pages actually acquired.
-    forged = report(sources=[d0, d1 | {'disposition': 'included'}],
-                    answer=[{'text': '变体：补充公告已核实。', 'cites': [SALES | {'source': 'D1'}]}])
+    forged = draft | {'sources': [d0, d1 | {'disposition': 'included'}],
+                      'answer': [{'text': '变体：补充公告已核实。', 'cites': [SALES | {'source': 'D1'}]}]}
     assert any(p['where'] == 'answer[0]' for p in check(forged, material))
 
 
@@ -275,8 +277,9 @@ def test_continuation_lists_events_in_catalog_with_financial_checks(conn):  # no
     assert all(m['periods']['2026-09-30'].startswith('财务表无该期数值') for m in q3)
     assert 'financial_checks' not in listed[2]
     material.extra['events'] = listed
-    events = prompts.render_prompt('events.j2')
-    assert events in prompts.output_schema(material) and '相减' in events
+    company = workspace.evidence_files(material)['company.md']
+    assert all(e['source'] in company and e['url'] in company for e in listed)
+    assert 'financial_checks' in company and 'read_disclosure' in research_mcp.author_prompt(material)['prompt']
 
 
 def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  # noqa: F811
@@ -297,10 +300,8 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  
 
 @pytest.mark.parametrize('primary,disposition', [(True, 'included'), (False, 'unable'), (False, 'immaterial')])
 def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, monkeypatch, primary, disposition):
-    from a_share_research import agenda
-    from a_share_research.checking import check
     from a_share_research.evidence import report_source_view
-    from support.reports import MATERIAL, report
+    from support.reports import MATERIAL
     connection = db.migrate_database(tmp_path / 'event-run.db')
     if disposition == 'immaterial':
         load(connection, code='600519.SH')
@@ -324,7 +325,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
     def reviewed(session):
         material = session.material
         seen['question'], seen['events'] = material.extra['question'], material.extra['events']
-        seen['prompt'] = material.prompt_block()
+        seen['prompt'] = (session.workspace.author / 'company.md').read_text()
         listed, = seen['events']
         if disposition == 'immaterial':
             # One-page fixture containing the captured announcement title.
@@ -332,24 +333,23 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
                 assert doc.url == listed['url']
                 doc.pages = doc.raw_pages = [event['title']]
             monkeypatch.setattr(sources, 'fetch', fetch)
-            read, failed = session.evidence.call('read_disclosure', {'source': listed['source'], 'count': 1}, 'author')
-            assert not failed and read['result']['pages'] == {1: event['title']}
-        entry = {'id': listed['source'], 'url': listed['url'], 'disposition': disposition}
-        draft = report(answer=report()['risks'], sources=[entry])
-        if prior := material.extra.get('prior'):
-            draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
-                                     for ref in agenda.expected_refs(prior)]
-        if primary:
-            # A quote in an unpublished method alone cannot settle the event.
-            draft['methods'] = draft['business']
-            table_claim = {'text': '本期经营现金流下降。', 'cites': [{'ref': 'T.op_cash'}]}
-            for section in ('risks', 'answer', 'business', 'financial'):
-                draft[section] = [table_claim]
-            assert [p['where'] for p in check(draft, material)] == ['sources[0]']
-            draft['business'] = draft['methods']
-        receipt = session._submit(draft)
-        assert receipt['status'] == 'review', receipt
-        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
+            result = session._call('read_disclosure', {'source': listed['source'], 'count': 1})
+            assert not result.is_error
+            page = session.workspace.author / result.structured_content['result']['workspace'] / 'p001.txt'
+            assert page.read_text().strip() == 'L1: ' + event['title']
+        entry = {'id': listed['source'], 'disposition': disposition}
+        text = memos.TEXT
+        if primary or disposition == 'immaterial':
+            # Neither notes nor a download alone can settle a pending event.
+            (session.workspace.author / 'notes' / 'private.md').write_text("销售费用变动。[D0 p9 L2]")
+            memos.write(session, sources=[entry])
+            rejected = session._submit({})
+            assert rejected['status'] == 'rejected' and [p['where'] for p in rejected['problems']] == ['sources[0]']
+            if primary:
+                text += "## 营销费用\n销售费用受广告影响。[D0 p9 L2]\n"
+            else:
+                session._call('record_read', {'source': listed['source'], 'page': 1})
+        memos.reviewed(session, text, sources=[entry])
 
     from support.reports import load_material
     monkeypatch.setattr(research, 'gather', lambda code: load_material(deepcopy(snapshot)))
@@ -367,10 +367,12 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
     recorded, = body['events']
     assert recorded['evidence']['state'] == disposition
     if primary:
-        assert recorded['evidence']['items'] == ['business[0]']
+        assert recorded['evidence']['items'] == ['memo[5]']
+        assert body['evidence_index'][5]['cites'][0]['quote'] == material.pages[9].splitlines()[1]
         assert 'methods' not in body
     source = body['sources'][listed['source']]
     assert source['disposition'] == disposition and source['document']['url'] == event['url']
+    assert source['read_pages'] == ([1] if disposition == 'immaterial' else [])
     assert source['pages'] == (sorted(material.pages) if primary else [1] if disposition == 'immaterial' else [])
     assert report_source_view(body)['error'] is None
     if primary:

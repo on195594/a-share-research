@@ -12,6 +12,7 @@ from a_share_research.material import Material
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.sources import Document
+from support import memos
 from support.reports import MATERIAL as MOUTAI
 
 PAGE = """一、主要财务数据
@@ -96,8 +97,10 @@ def test_line_citation_must_hold_the_figure_it_supports():
     # A line range that does not exist on the page, and a malformed marker, are refused by the parser.
     _, problems = parsed(memo_text(core_cite="D1 p1 L40-41"))
     assert any("没有第 40–41 行" in p["problem"] for p in problems)
-    _, problems = parsed(memo_text(core_cite="D1 p1 L15-17; D1 第一页"))
-    assert any("格式无效" in p["problem"] for p in problems)
+    for invalid in ("D1 p1 L15-17; D1 第一页", "D1 第一页; D1 p1 L15-17", "D1 第一页"):
+        _, problems = parsed(memo_text(core_cite=invalid))
+        assert any("格式无效" in p["problem"] for p in problems)
+    assert memo.parse_marks("[待核]", material()) == ("[待核]", [], [])
 
 
 def test_memo_needs_the_required_headings_and_forecast_targets():
@@ -106,6 +109,29 @@ def test_memo_needs_the_required_headings_and_forecast_targets():
     assert any("## 风险" in p["problem"] and "## 检查点" in p["problem"] for p in problems)
     _, problems = parsed(memo_text(), DECISION | {"forecasts": [DECISION["forecasts"][0] | {"checkpoint": 3}]})
     assert any("第 3 条检查点" in p["problem"] for p in problems)
+    _, problems = parsed(memo_text(), DECISION | {"forecasts": DECISION["forecasts"] * 2})
+    assert any("预测重复" in p["problem"] for p in problems)
+
+
+def test_answer_keeps_its_intro_and_checks_evidence_sentence_by_sentence(session):
+    session.material.extra["question"] = "如何验证收入？"
+    intro = "下文分项讨论。"
+    fact = "年报营业总收入为 5235.69 亿元。[T.revenue 2025-12-31]"
+    text = memo_text() + f"\n## 回答\n{intro}\n\n{fact}"
+    receipt = submit(session, text)
+    assert receipt["status"] == "classify"
+    review = session._classify_result(memos.classified(receipt))
+    assert review["status"] == "review" and any(d["sentence"] == intro for d in session.doubts)
+    assert session._review(memos.APPROVE)["status"] == "complete"
+    draft, problems, reviewed = session.finish()
+    assert reviewed and not problems
+    assert draft["evidence_index"][-2]["text"] == intro
+    assert draft["answer"][0]["cites"] == [{"ref": "T.revenue", "period": "2025-12-31"}]
+
+    # The next sentence cites the same value, but the first one has no supporting evidence.
+    receipt = submit(session, text.replace(fact, "上年收入也是 5235.69 亿元。" + fact))
+    assert receipt["status"] == "rejected"
+    assert any(p["where"] == "answer[0]" and p["problem"] == "没有出处" for p in receipt["problems"])
 
 
 def test_decision_values_may_be_restated_only_in_decision_sections():
@@ -267,15 +293,28 @@ def test_review_issue_classification_decides_blocking(session):
     assert receipt["status"] == "complete"
     report, problems, reviewed = session.finish()
     assert reviewed and not any(p["blocking"] for p in problems)
-    assert report["memo"].startswith("## 结论") and report["business"] and report["financial"] == []
+    assert report["memo"].startswith("## 结论") and report["evidence_index"] and "business" not in report and "financial" not in report
     assert session.review_audit()["classify_paths"] == ["support:classified", "issues:classified"]
+
+
+def test_partial_issue_classification_cannot_authorize_publication(session):
+    receipt = submit(session, memo_text())
+    session._classify_result(memos.classified(receipt))
+    issues = [{"text": "中性利润偏高", "evidence": ""}, {"text": "基期有误", "evidence": "[T.revenue]"}]
+    receipt = session._review(memos.APPROVE | {"issues": issues})
+    partial = memos.classified(receipt, "judgment", "basis")
+    del partial["results"][0]["answers"]["i1_category"]
+    result = session._classify_result(partial)
+    assert result["status"] == "rejected"
+    assert [p["problem"] for p in result["problems"]] == [i["text"] for i in issues]
+    assert all(p["blocking"] for p in session.finish()[1])
 
 
 def _restored(conn, monkeypatch, request):
     monkeypatch.setattr(research, "gather", lambda code: _moutai())
     monkeypatch.setattr(research, "scan_events", lambda conn, material, frozen: [])
     monkeypatch.setattr(research.workspace, "preload", lambda material: None)
-    run_id = db.create_run(conn, "600519.SH", status="queued", **request.db_fields())
+    run_id = db.create_run(conn, "600519.SH", request_id=f"frozen-{request.intent}", status="queued", **request.db_fields())
     row = conn.execute("SELECT code, company_key, intent, request, started_at, identity FROM runs WHERE id=?",
                        (run_id,)).fetchone()
     session, _ = research._restore(conn, run_id, row, research._Attempt(identity={}))
@@ -302,3 +341,196 @@ def test_blind_second_check_workspace_has_no_prior_agenda_or_question(conn, monk
         assert "## 本次问题" not in company and "待核查上下文" not in company
         assert not any("valuation_anchor" in (role / f).read_text(encoding="utf-8") for f in files)
     assert workspace.root(blind.run_id) != workspace.root(followup.run_id)
+
+
+@pytest.mark.parametrize("change", ["author", "review", "material", "request", "revision_budget", "calls", "time"])
+def test_resume_only_restores_the_frozen_same_run_with_remaining_budget(conn, monkeypatch, change):
+    from a_share_research import worker
+
+    session = _restored(conn, monkeypatch, BlindSecondCheckRun())
+    run = session.run_id
+    memos.write(session)
+    saved = (session.workspace.author / "decision.json").read_text()
+    db.log_call(conn, run, "author")
+    first = session._submit({})
+    session._classify_result(memos.classified(first))
+    verdict = session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})
+    assert session._classify_result(memos.classified(verdict, "basis"))["status"] == "rejected"
+    worker.recover(conn)
+    (session.workspace.author / "report.md").write_text("未提交改动")
+    (session.workspace.author / "decision.json").write_text("{}")
+    (session.workspace.author / "prior.json").write_text("不应存在的旧文件")
+    if change == "review":
+        (session.workspace.review / "submission" / "report.md").write_text("篡改复核副本")
+    elif change == "material":
+        conn.execute("UPDATE runs SET material=json_set(material,'$.data.market_date','1999-01-01') WHERE id=?", (run,))
+    elif change == "request":
+        db.update_run(conn, run, request=" { } ")
+    elif change == "calls":
+        for _ in range(session.active_profile.profile.limits.model_calls - 1):
+            db.log_call(conn, run, "review")
+    elif change == "revision_budget":
+        conn.execute("UPDATE runs SET material=json_set(material,'$.workspace.rejections',0) WHERE id=?", (run,))
+    elif change == "time":
+        now = research.time.time() + session.active_profile.profile.limits.run_seconds + 1
+        monkeypatch.setattr(research.time, "time", lambda: now)
+
+    def fresh_review(resumed):
+        assert change == "author" and resumed.run_id == run
+        assert resumed.effective_model_call_limit == session.active_profile.profile.limits.model_calls - 1
+        assert resumed.review_rejections == 1
+        assert (resumed.workspace.author / "report.md").read_text() == memos.TEXT
+        assert (resumed.workspace.author / "decision.json").read_text() == saved
+        assert not (resumed.workspace.author / "prior.json").exists()
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            resumed.finish()
+        receipt = resumed._submit({})
+        review = resumed._classify_result(memos.classified(receipt))
+        assert "核实口径" in review["prompt"]
+        resumed._review(memos.APPROVE)
+
+    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must use frozen material"))
+    monkeypatch.setattr(research.runner_process, "run_research", fresh_review)
+    research.execute(conn, run)
+    status, error = conn.execute("SELECT status, error FROM runs WHERE id=?", (run,)).fetchone()
+    report = conn.execute("SELECT body FROM reports WHERE run_id=?", (run,)).fetchone()
+    if change == "author":
+        assert (status, error) == ("done", None)
+        assert json.loads(report[0])["memo"] == memos.TEXT
+        assert len(json.loads(report[0])["review_audit"]["rounds"]) == 2
+    else:
+        assert status == "failed" and report is None
+        assert ("已用尽" if change in ("calls", "time") else "不一致") in error
+
+
+def test_partial_classifier_reply_keeps_uncited_and_cited_doubts(session):
+    text = memo_text().replace("## 经营", "## 经营\n该业务已经退出。")
+    receipt = submit(session, text)
+    partial = memos.classified(receipt)
+    partial["results"][0]["answers"].popitem()
+    assert session._classify_result(partial)["status"] == "review"
+    assert "该业务已经退出。" in [d["sentence"] for d in session.doubts]
+    assert len(session.doubts) == len(session.parsed.entries) + len(session.parsed.uncited)
+
+
+def test_memo_publication_and_links_through_tools_and_web(server, monkeypatch, tmp_path):
+    from bs4 import BeautifulSoup
+    from a_share_research import api_keys, reading, research_queries, service, web
+    from a_share_research.tools import Context
+    from a_share_research.tools.registry import invoke
+
+    conn, client, _ = server
+    m = material()
+    m.table.append({"id": "M.close", "label": "收盘价", "unit": "元", "values": {m.market_date: "8.50"}})
+    monkeypatch.setattr(research, "gather", lambda code: m)
+    monkeypatch.setattr(workspace, "preload", lambda material: None)
+    monkeypatch.setattr(web, "current_session", lambda request: "offline-owner")
+    run = service.submit(conn, "601728", "memo-web", question="扣非利润的口径？")
+
+    def reviewed(session):
+        session._call("record_read", {"source": "D1", "page": 1})
+        text = memo_text() + "\n## 回答\n扣非后的利润已剔除非经常性损益。[D1 p1 L15-17]\n"
+        receipt = submit(session, text)
+        assert session._classify_result(memos.classified(receipt))["status"] == "review"
+        receipt = session._review({"agree": False, "critique": "短期**销量**待核。", "issues": [
+            {"text": "扣非利润可持续性有分歧", "evidence": "[D1 p1 L16]"}]})
+        assert session._classify_result(memos.classified(receipt, "judgment"))["status"] == "complete"
+
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(conn, run)
+    report_id, raw = conn.execute("SELECT id,body FROM reports WHERE run_id=?", (run,)).fetchone()
+    body = json.loads(raw)
+    assert body["valuation_calc"] == {"not_priced": True, "close": 8.5, "as_of": m.market_date, "rule": "valuation-v1"}
+    assert body["open_questions"][0]["where"] == "memo[0]"
+    assert [i for i, p in enumerate(body["evidence_index"]) if p.get("question_ids")] == [0, 6]
+    assert body["judgment"]["contract"] == 29 and not {"business", "financial", "body"} & body.keys()
+    assert research_queries.referenced_pdfs(conn) == [ANNUAL.sha256, Q3.sha256]
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "memo-tools"))
+    ctx = Context(conn, tmp_path, principal)
+    before = conn.total_changes
+    compact = invoke(ctx, "research_report", {"report_id": report_id})["data"]
+    report = compact["report"]
+    assert report["schema_version"] == 3 and report["summary"] == body["summary"] and report["stance"] == body["stance"]
+    assert report["review"] == {"agree": False, "critique": "短期**销量**待核。"}
+    assert "memo" not in report and "evidence_index" not in report
+    assert compact["diagnostics"]["review_binding"]["completed"]
+    full = invoke(ctx, "research_report", {"report_id": report_id, "compact": False})["data"]
+    assert full["report"]["memo"] == body["memo"]
+    issue, = full["report"]["review_audit"]["issues"]
+    assert issue["category"] == "judgment" and issue["where"] == "memo[0]" and not issue["blocking"]
+    cite, = issue["cites"]
+    assert (cite["source"], cite["page"], cite["first"], cite["last"]) == ("D1", 1, 16, 16)
+    for view in (compact, full):
+        source = view["evidence"]["sources"]["D1"]
+        assert source["pages_available"] == source["read_pages"] == source["cited_pages"] == [1]
+    assert invoke(ctx, "research_card", {"code": "601728"})["data"]["open_questions"] == body["open_questions"]
+    hits = invoke(ctx, "research_search", {"q": "年报营业总收入", "section": "memo"})["data"]["items"]
+    assert len(hits) == 1 and hits[0]["location"] == "memo[5]"
+    assert hits[0]["path"] == reading.item_link(report_id, "memo[5]")
+    all_hits, more = reading.search_items(conn, "年报营业总收入")
+    assert not more and [h["location"] for h in all_hits] == ["memo[5]"]
+    assert not reading.search_items(conn, "年报营业总收入", section="business")[0]
+    page = client.get(hits[0]["path"])
+    assert page.status_code == 200
+    html = BeautifulSoup(page.text, "html.parser")
+    assert html.select_one("#claim-memo-5 details[open]") and "预测" in html.select_one("#claim-memo-5").get_text()
+    assert len(html.select("#memo #claim-memo-6")) == 1
+    assert "扣非利润可持续性有分歧" in html.select_one("#claim-memo-0").get_text()
+    assert "短期销量待核。" in html.get_text() and not html.select("#business")
+    stock = client.get("/stock/601728.SH")
+    assert stock.status_code == 200
+    for pos in (0, 2, 4, 5):
+        assert reading.item_link(report_id, f"memo[{pos}]") in stock.text
+    assert conn.total_changes == before
+
+
+def test_current_buy_publishes_host_valuation_and_stance(conn, monkeypatch):
+    from a_share_research import service, valuation
+    from support.valuation import assumptions, material as cable
+
+    m = cable()
+    m.extra["catalog"] = {"D0": m.doc.info()}
+    m.table = [r for r in m.table if not r["id"].startswith("C.")]
+    monkeypatch.setattr(research, "gather", lambda code: m)
+
+    def unavailable(*args, **kwargs):
+        raise research.sources.ReportRCUnavailable("离线未取数")
+
+    monkeypatch.setattr(research.sources, "report_rc_window", unavailable)
+    run = service.submit(conn, "603606", "memo-buy", independent=True)
+    pricing = valuation.pricing_inputs(assumptions())
+
+    def reviewed(session):
+        computed = session._call("valuation", {"valuation": pricing}).structured_content["result"]
+        row = next(r for r in computed if "现价隐含" in r["label"])
+        text = memos.TEXT.replace("利润基期待核。[T.revenue]", f"以反推利润核实预期。[{row['id']}]")
+        memos.reviewed(session, text, valuation=pricing)
+
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(conn, run)
+    card = service.company_card(conn, "603606")
+    body = service.report_view(conn, card["report_id"])["report"]
+    assert card["stance_calc"] == body["stance_calc"] == memos.decision(m)["stance"]
+    assert card["stance_calc"]["action"] == "现在分批"
+    assert card["valuation_calc"]["v2"]["support_below"] == valuation.compute(
+        body["valuation"], m.table, m.market_date)["v2"]["support_below"]
+    assert body["valuation"]["rationale"][0]["cites"][0]["ref"].startswith("C.")
+
+
+def test_failed_source_identity_is_recorded_without_overwriting_last_card(conn, monkeypatch):
+    from a_share_research import service
+
+    old = service.company_card(conn, "600519")["report_id"]
+    monkeypatch.setattr(research, "gather", lambda code: _moutai())
+    run = service.submit(conn, "600519", "bad-source", independent=True)
+
+    def bad_source(session):
+        session.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
+        memos.write(session)
+        assert session._submit({})["status"] == "failed"
+
+    monkeypatch.setattr(research.runner_process, "run_research", bad_source)
+    research.execute(conn, run)
+    failed = conn.execute("SELECT passed, body FROM reports WHERE run_id=?", (run,)).fetchone()
+    assert not failed["passed"] and json.loads(failed["body"])["failure"]["category"] == "source_input"
+    assert service.company_card(conn, "600519")["report_id"] == old

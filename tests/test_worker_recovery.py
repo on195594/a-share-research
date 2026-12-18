@@ -57,21 +57,19 @@ def test_worker_rejects_invalid_blind_request_before_gathering(conn, monkeypatch
 
 
 def test_internal_valuation_error_fails_instead_of_publishing_empty_prices(conn, monkeypatch):
-    from support.reports import report
+    from support import memos
 
     run_id = db.create_run(conn, MATERIAL.code)
     monkeypatch.setattr(research, 'gather', lambda code: deepcopy(MATERIAL))
+    broken = Mock(side_effect=TypeError('not-for-output'))
 
     def reviewed(session):
-        session.draft = report()
-        session.draft_seq = session.reviewed_seq = 1
-
-    def broken(*args, **kwargs):
-        raise TypeError('not-for-output')
+        memos.reviewed(session)
+        monkeypatch.setattr(research.valuation, 'compute', broken)
 
     monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
-    monkeypatch.setattr(research.valuation, 'compute', broken)
     research.execute(conn, run_id)
+    assert broken.called
     failed = row(conn, run_id)
     assert failed['status'] == 'failed' and 'not-for-output' not in failed['error'] + failed['identity']
     assert json.loads(failed['identity'])['failure']['category'] == 'pipeline_error'

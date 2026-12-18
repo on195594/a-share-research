@@ -21,6 +21,7 @@ class PromptMaterial(Protocol):
 _PROMPTS = Path(__file__).with_name("prompts")
 _ENV = Environment(loader=FileSystemLoader(_PROMPTS), undefined=StrictUndefined,
                    autoescape=False, keep_trailing_newline=True)
+_ENV.policies["json.dumps_kwargs"] = {"sort_keys": True, "ensure_ascii": False}
 _ENV.globals.update(hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE,
                     verdicts=report.VERDICTS)
 
@@ -43,7 +44,3 @@ def schema_facts(material: PromptMaterial) -> dict:
     base = forecasts.base_period(material.table)
     facts.update(years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None)
     return facts
-
-
-def output_schema(material: PromptMaterial) -> str:
-    return render_prompt("output_schema.j2", **schema_facts(material))

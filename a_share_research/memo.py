@@ -10,9 +10,8 @@ from dataclasses import dataclass, field
 
 from a_share_research import evidence
 from a_share_research.material import Material
-from a_share_research.workspace import cited_lines, page_text
+from a_share_research.workspace import MAX_LINES, page_text
 
-REQUIRED = ("结论", "立场", "估值", "风险", "检查点")
 ANSWER = "回答"
 BRACKET = re.compile(r"\[([^\[\]\n]{1,300})\]")
 LINE_CITE = re.compile(r"(D\d+)\s*p(\d+)\s*L(\d+)(?:\s*[-–~]\s*L?(\d+))?")
@@ -20,7 +19,6 @@ REF_CITE = re.compile(r"((?:[TMCX]|P\d{6})\.[^\s;；,，]+)(?:\s+([^\s;；,，]+
 HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
 LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.、)])\s+")
 SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]*")
-MAX_LINES = 20
 
 
 @dataclass
@@ -45,7 +43,7 @@ def parse_marks(raw: str, material: Material) -> tuple[str, list[dict], list[str
 
     def replace(match: re.Match) -> str:
         parts = [p.strip() for p in re.split(r"[;；]", match[1]) if p.strip()]
-        if not parts or not _is_marker(parts[0]):
+        if not any(re.match(r"D\d+|(?:[TMCX]|P\d{6})\.", part) for part in parts):
             return match[0]
         for part in parts:
             if m := LINE_CITE.fullmatch(part):
@@ -64,10 +62,6 @@ def parse_marks(raw: str, material: Material) -> tuple[str, list[dict], list[str
     return re.sub(r"[ \t]{2,}", " ", text).strip(), cites, errors
 
 
-def _is_marker(part: str) -> bool:
-    return bool(LINE_CITE.fullmatch(part) or REF_CITE.fullmatch(part))
-
-
 def _line_cite(m: re.Match, material: Material) -> tuple[dict | None, str | None]:
     source, page, first = m[1], int(m[2]), int(m[3])
     last = int(m[4] or first)
@@ -77,12 +71,12 @@ def _line_cite(m: re.Match, material: Material) -> tuple[dict | None, str | None
         return None, f"{label}：{source} 第 {page} 页不在工作区原文中"
     if last - first + 1 > MAX_LINES:
         return None, f"{label}：一次最多引 {MAX_LINES} 行，请只引支撑该句的行"
-    quote = cited_lines(text, first, last)
+    quote = evidence.cited_lines(text, first, last)
     if quote is None:
         return None, f"{label}：{source} 第 {page} 页没有第 {first}–{last} 行"
     if len(re.sub(r"\s+", "", quote)) < evidence.MIN_QUOTE:
         return None, f"{label}：所引行不足 {evidence.MIN_QUOTE} 字，请连同写明指标名称的行一起引用"
-    return {"source": source, "page": page, "quote": quote}, None
+    return {"source": source, "page": page, "first": first, "last": last, "quote": quote}, None
 
 
 def _sections(memo: str) -> tuple[str, list[tuple[str, str]]]:
@@ -167,63 +161,72 @@ class MemoParser:
         text, cites, _ = parse_marks(raw, self.material)
         return Entry(where, text, raw, cites)
 
-    def claims(self, section: str, raws: list[str], *, items: bool = False) -> list[dict]:
-        """Checked entries of one section; `where` is the entry's index in the published list."""
-        out = []
-        for raw in raws:
-            where = f"{section}[{len(out)}]"
-            if entry := (self.item(where, raw) if items else self.entry(where, raw)):
-                out.append({"text": entry.text, "cites": entry.cites})
-        return out
-
 
 def parse(memo: str, decision: dict, material: Material) -> Parsed:
-    """Canonical report for checking.check, plus the entries to classify. Structural gaps are problems."""
+    """Resolve the frozen text in document order. Each paragraph has one stable memo[n] location."""
     parser = MemoParser(material)
-    question = bool(material.extra.get("question"))
-    names = REQUIRED + ((ANSWER,) if question else ())
+    names = {"结论": "summary", "立场": "stance", "估值": "valuation", "风险": "risks", "检查点": "checkpoints"}
+    if material.extra.get("question"):
+        names[ANSWER] = "answer"
     head, sections = _sections(memo)
-    found: dict[str, str] = {}
-    body_raw = [head] if head.strip() else []
-    for title, text in sections:
-        name = _required_name(title, names)
-        if name and name not in found:
-            found[name] = text
-        else:
-            body_raw.append(text)
-    missing = [n for n in names if n not in found]
+    index: list[dict] = []
+    claims: dict[str, list[dict]] = {"body": [], "answer": []}
+    groups: dict[str, list[dict]] = {}
+    for title, text in [("", head), *sections]:
+        name = _required_name(title, tuple(names))
+        section = names[name] if name and names[name] not in groups else "body"
+        group = groups.setdefault(section, [])
+        paragraphs = _items(text) if section in ("risks", "checkpoints") else _paragraphs(text)
+        for i, raw in enumerate(paragraphs):
+            if section in ("body", "summary", "answer"):
+                # Keep prose in the paragraph index. Each factual sentence must stand on its own evidence.
+                key = "answer" if section == "answer" else "body"
+                for sentence in _sentences(raw):
+                    if entry := parser.entry(f"{key}[{len(claims[key])}]", sentence):
+                        claims[key].append({"text": entry.text, "cites": entry.cites})
+                clean, cites, _ = parse_marks(raw, material)
+            else:
+                where = section if section in ("stance", "valuation") else f"{section}[{i}]"
+                entry = parser.item(where, raw)
+                clean, cites = entry.text, entry.cites
+            item = {"text": clean, "cites": cites}
+            group.append(item)
+            paragraph = {"section": section, **item}
+            if title and not i:
+                paragraph["heading"] = title
+            if section in ("risks", "checkpoints"):
+                paragraph["ordinal"] = i
+            index.append(paragraph)
+    missing = [name for name, key in names.items() if key not in groups]
     if missing:
         parser.problems.append({"where": "memo", "problem": f"report.md 缺少二级标题：{'、'.join('## ' + n for n in missing)}"})
-    conclusion = _paragraphs(found.get("结论", ""))
-    summary_text = parse_marks(conclusion[0], material)[0] if conclusion else ""
-    body = parser.claims("body", [s for p in (conclusion + body_raw) for s in _sentences(p)])
-    risks = parser.claims("risks", _items(found.get("风险", "")), items=True)
-    checkpoints = []
-    for i, raw in enumerate(_items(found.get("检查点", ""))):
-        entry = parser.item(f"checkpoints[{i}]", raw)
-        checkpoints.append({"text": entry.text, "cites": entry.cites})
+
+    def whole(section: str) -> dict:
+        items = groups.get(section, [])
+        return {"text": "\n\n".join(item["text"] for item in items), "cites": [c for item in items for c in item["cites"]]}
+
+    checkpoints = groups.get("checkpoints", [])
     for forecast in decision.get("forecasts") or []:
-        index = forecast["checkpoint"] - 1
-        if not 0 <= index < len(checkpoints):
+        target = forecast["checkpoint"] - 1
+        if not 0 <= target < len(checkpoints):
             parser.problems.append({"where": "decision.forecasts", "problem": f"forecasts 指向第 {forecast['checkpoint']} 条检查点，但 ## 检查点 只有 {len(checkpoints)} 条"})
             continue
-        checkpoints[index]["forecast"] = {k: v for k, v in forecast.items() if k != "checkpoint"}
-    draft: dict = {"verdict": decision["verdict"], "summary": summary_text, "gaps": decision.get("gaps") or [],
-                   "risks": risks, "body": body, "checkpoints": checkpoints}
-    valuation_text = found.get("估值", "")
+        if "forecast" in checkpoints[target]:
+            parser.problems.append({"where": "decision.forecasts", "problem": f"第 {target + 1} 条检查点的预测重复"})
+            continue
+        checkpoints[target]["forecast"] = {k: v for k, v in forecast.items() if k != "checkpoint"}
+    conclusion = groups.get("summary")
+    draft: dict = {"verdict": decision["verdict"], "summary": conclusion[0]["text"] if conclusion else "",
+                   "memo": memo, "evidence_index": index, "gaps": decision.get("gaps", []),
+                   "risks": groups.get("risks", []), "body": claims["body"], "checkpoints": checkpoints,
+                   "stance": decision["stance"] | whole("stance")}
     priced = decision["valuation"]
     if "not_priced" in priced:
-        entry = parser.item("valuation", valuation_text.strip())
-        draft["valuation"] = {"not_priced": {"text": entry.text, "cites": entry.cites}, "next_evidence": priced["next_evidence"]}
+        draft["valuation"] = priced | {"not_priced": whole("valuation")}
     else:
-        draft["valuation"] = priced | {"rationale": parser.claims("valuation.rationale", _sentences(valuation_text))}
-    stance_raw = found.get("立场", "").strip()
-    entry = parser.item("stance", stance_raw)
-    draft["stance"] = {"action": decision["stance"]["action"], "text": entry.text, "cites": entry.cites}
-    if "add_trigger" in decision["stance"]:
-        draft["stance"]["add_trigger"] = decision["stance"]["add_trigger"]
-    if question:
-        draft["answer"] = parser.claims("answer", _sentences(found.get(ANSWER, "")))
+        draft["valuation"] = priced | {"rationale": groups.get("valuation", [])}
+    if ANSWER in names:
+        draft["answer"] = claims["answer"]
     if "prior_status" in decision:
         draft["prior_status"] = []
         for i, item in enumerate(decision["prior_status"]):
@@ -239,6 +242,18 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
         draft["sources"] = [{"id": s["id"], "url": (registry.get(s["id"]) or {}).get("document", {}).get("url", ""),
                              "disposition": s["disposition"]} for s in decision["sources"]]
     return Parsed(draft, parser.entries, parser.uncited, parser.problems)
+
+
+def issue_locations(index: list[dict], cites: list[dict]) -> list[int]:
+    """Locate review evidence by overlapping lines or a shared row and period, never by prose."""
+    def overlaps(left: dict, right: dict) -> bool:
+        if "ref" in left or "ref" in right:
+            return left.get("ref") == right.get("ref") and (
+                not left.get("period") or not right.get("period") or left["period"] == right["period"])
+        return (left["source"] == right["source"] and left["page"] == right["page"]
+                and left["first"] <= right["last"] and right["first"] <= left["last"])
+
+    return [i for i, item in enumerate(index) if any(overlaps(c, r) for c in item["cites"] for r in cites)]
 
 
 def evidence_text(cites: list[dict], material: Material) -> str:

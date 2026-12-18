@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from a_share_research.workspace import evidence_files
 from a_share_research.material import Material, ResearchError
 from a_share_research.checking import check
 from a_share_research.sources import Document
@@ -18,8 +19,8 @@ def test_number_missing_from_cited_source_is_flagged():
 
 
 def test_quote_not_in_cited_page_is_flagged():
-    bad = report(business=[{"text": "公司加大了渠道投入。", "cites": [{"page": 9, "quote": "本期大幅增加渠道建设投入和经销商返利"}]}])
-    assert [p["where"] for p in check(bad, MATERIAL)] == ["business[0]"]
+    bad = report(body=[{"text": "公司加大了渠道投入。", "cites": [{"page": 9, "quote": "本期大幅增加渠道建设投入和经销商返利"}]}])
+    assert [p["where"] for p in check(bad, MATERIAL)] == ["body[0]"]
 
 
 def test_immaterial_requires_read_pages_but_unable_can_cover_an_unread_source():
@@ -37,11 +38,11 @@ def test_immaterial_requires_read_pages_but_unable_can_cover_an_unread_source():
 
 
 def test_years_and_months_are_not_checked_as_figures():
-    ok = report(business=[{"text": "截至2025-12-31，600519在2025年12月销售费用增加主要因为广告宣传。", "cites": [SALES]}])
+    ok = report(body=[{"text": "截至2025-12-31，600519在2025年12月销售费用增加主要因为广告宣传。", "cites": [SALES]}])
     assert check(ok, MATERIAL) == []
     # A code is skipped as an identifier, never accepted as a figure at some scale (600519 × 1e-4 ≈ 60.05).
-    bad = report(business=[{"text": "600519销售费用率约60.05%。", "cites": [SALES]}])
-    assert [p["where"] for p in check(bad, MATERIAL)] == ["business[0]"]
+    bad = report(body=[{"text": "600519销售费用率约60.05%。", "cites": [SALES]}])
+    assert [p["where"] for p in check(bad, MATERIAL)] == ["body[0]"]
 
 
 def test_cited_calculation_supports_its_verified_inputs_and_input_periods():
@@ -51,7 +52,7 @@ def test_cited_calculation_supports_its_verified_inputs_and_input_periods():
                      {"ref": "T.op_cash", "period": "2025-12-31"},
                      {"ref": "T.op_cash", "period": "2024-12-31"})
     material.table.append(calc)
-    ok = report(financial=[{"text": f"经营现金流由924.64亿元变为615.22亿元，差额为{calc['values']['result']}亿元。",
+    ok = report(body=[{"text": f"经营现金流由924.64亿元变为615.22亿元，差额为{calc['values']['result']}亿元。",
                             "cites": [{"ref": "C.1", "period": "2025-12-31"}]}])
     assert check(ok, material) == []
 
@@ -65,7 +66,7 @@ def test_snapshot_preserves_prompt_and_checks():
     snapshot = json.loads(json.dumps(MATERIAL.snapshot(), ensure_ascii=False))
     assert set(snapshot) == {"version", "data"}
     restored = load_material(snapshot)
-    assert restored.prompt_block() == MATERIAL.prompt_block()
+    assert evidence_files(restored) == evidence_files(MATERIAL)
     assert restored.raw_pages == MATERIAL.raw_pages
     # Check unit conversion and wrapped quotes on both original and restored material.
     assert check(report(), restored) == check(report(), MATERIAL) == []
@@ -85,29 +86,30 @@ def test_material_prompt_preserves_captured_base_disclosure_identity(include_sup
     material = Material(doc.code, doc.name, doc, {}, {}, body["table"], body["market_date"],
                         {"sources": supplements} if include_supplements else {})
     before = material.snapshot()
-    prompt = material.prompt_block()
+    prompt = evidence_files(material)["disclosures/index.md"]
     identity = material.source_registry()["D0"]
     assert identity["document"] == body["document"] and identity["read_pages"] == []
-    assert json.dumps(body["document"], ensure_ascii=False) in prompt
+    assert all(value in prompt for value in ("D0", doc.title, doc.announced, doc.code))
+    assert doc.url not in prompt and doc.sha256 not in prompt
     assert doc.url and doc.sha256 and doc.announced
     if include_supplements:
         for key, value in supplements.items():
             assert material.source_registry()[key]["document"] == value["document"]
-            assert json.dumps(value["document"], ensure_ascii=False) in prompt
+            assert key in prompt and value["document"]["title"] in prompt
     assert material.snapshot() == before
     restored = load_material(json.loads(json.dumps(before)))
-    assert restored.prompt_block() == prompt and restored.snapshot() == before and "sha256" not in before
+    assert evidence_files(restored)["disclosures/index.md"] == prompt and restored.snapshot() == before and "sha256" not in before
 
 
 def test_material_prompt_keeps_unknown_url_and_actual_read_pages():
     # Normal Moutai excerpt fixture has no captured URL; exposing metadata must not invent one.
-    prompt = MATERIAL.prompt_block()
+    prompt = evidence_files(MATERIAL)
     identity = MATERIAL.source_registry()["D0"]
     assert identity["document"] == MATERIAL.doc.info()
     assert identity["document"]["url"] == ""
     assert identity["read_pages"] == sorted(MATERIAL.pages)
     for page, text in MATERIAL.pages.items():
-        assert json.dumps(text, ensure_ascii=False) in prompt
+        assert prompt[f"disclosures/D0/p{page:03}.txt"].splitlines() == [f"L{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
     assert check(report(), MATERIAL) == []
 
 
@@ -225,14 +227,14 @@ def split_material() -> Material:
 def test_table_amounts_split_across_lines_are_rejoined_from_the_quoted_page():
     # Captured run 60: "24,213,317." and "52" sit on different lines in both extractions.
     cite = {"page": SPLIT["page"], "quote": SPLIT["quote"]}
-    draft = report(financial=[{"text": "存货跌价准备合计24,213,317.52元，年初28,798,226.34元。", "cites": [cite]}])
+    draft = report(body=[{"text": "存货跌价准备合计24,213,317.52元，年初28,798,226.34元。", "cites": [cite]}])
     assert check(draft, split_material()) == []
     # Mutation: a near-miss amount, or a quote without the decimal half, is not supported.
-    bad = report(financial=[{"text": "存货跌价准备合计24,213,317.53元。", "cites": [cite]}])
-    assert [p["where"] for p in check(bad, split_material())] == ["financial[0]"]
+    bad = report(body=[{"text": "存货跌价准备合计24,213,317.53元。", "cites": [cite]}])
+    assert [p["where"] for p in check(bad, split_material())] == ["body[0]"]
     first_line = {"page": SPLIT["page"], "quote": SPLIT["quote"].split("\n")[0]}
-    bad = report(financial=[{"text": "存货跌价准备合计24,213,317.52元。", "cites": [first_line]}])
-    assert [p["where"] for p in check(bad, split_material())] == ["financial[0]"]
+    bad = report(body=[{"text": "存货跌价准备合计24,213,317.52元。", "cites": [first_line]}])
+    assert [p["where"] for p in check(bad, split_material())] == ["body[0]"]
 
 
 def test_run154_split_amounts_and_yuan_scaling():
@@ -252,7 +254,7 @@ def test_all_captured_split_shapes():
     for sample in DATA['samples']:
         cite = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail']}
         text = '金额' + sample['head'] + sample['tail'] + '元。'
-        assert check(report(financial=[{'text': text, 'cites': [cite]}]), material()) == []
+        assert check(report(body=[{'text': text, 'cites': [cite]}]), material()) == []
 
 
 def test_split_amount_mutations_are_rejected():
@@ -260,7 +262,7 @@ def test_split_amount_mutations_are_rejected():
     from a_share_research.evidence import rejoined_numbers
     from support.split_numbers import mutations, material
     for cite, value in mutations():
-        problems = check(report(financial=[{'text': f'金额{value}元。', 'cites': [cite]}]), material())
+        problems = check(report(body=[{'text': f'金额{value}元。', 'cites': [cite]}]), material())
         assert problems, (cite, value)
         assert Decimal(value) not in rejoined_numbers(cite, material().source_registry())
 
@@ -269,7 +271,7 @@ def test_negative_split_amounts_are_supported():
     from support.split_numbers import DATA, material
     for sample in DATA['negative']:
         cite = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail']}
-        assert check(report(financial=[{'text': f"金额{sample['head']}{sample['tail']}元。", 'cites': [cite]}]), material()) == []
+        assert check(report(body=[{'text': f"金额{sample['head']}{sample['tail']}元。", 'cites': [cite]}]), material()) == []
 
 
 def test_note_number_above_an_amount_is_not_part_of_it():
@@ -277,8 +279,8 @@ def test_note_number_above_an_amount_is_not_part_of_it():
     from support.split_numbers import DATA, material
     sample = DATA['no_comma_head']
     cite = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail']}
-    bad = report(financial=[{'text': f"金额{float(sample['value']):,.2f}元。", 'cites': [cite]}])
-    assert [p['where'] for p in check(bad, material())] == ['financial[0]']
+    bad = report(body=[{'text': f"金额{float(sample['value']):,.2f}元。", 'cites': [cite]}])
+    assert [p['where'] for p in check(bad, material())] == ['body[0]']
 
 
 def _anchored_case(*, same_period_no_events=True, intent="continuation", prior_urls=()):
@@ -320,8 +322,8 @@ def _anchored_case(*, same_period_no_events=True, intent="continuation", prior_u
         "verdict": "需要谨慎",
         "summary": f"需要谨慎：归母净利润{profit_val}亿元。",
         "risks": [{"text": "盈利承压。", "cites": [{"ref": "T.net_profit"}]}],
-        "business": [{"text": "业务保持稳定。", "cites": [{"ref": "T.revenue"}]}],
-        "financial": [{"text": f"归母净利润{profit_val}亿元。", "cites": [{"ref": "T.net_profit"}]}],
+        "body": [{"text": "业务保持稳定。", "cites": [{"ref": "T.revenue"}]},
+                 {"text": f"归母净利润{profit_val}亿元。", "cites": [{"ref": "T.net_profit"}]}],
         "checkpoints": [{
             "text": f"下期归母净利润若低于{profit_val}亿元需关注。",
             "cites": [{"ref": "T.net_profit"}],
@@ -531,7 +533,7 @@ def test_sign_and_non_compound_currency_unit_consistency():
         ("每股收益68.5元/股。", [{"ref": "C.99"}]),
         ("营业总收入1,720.54亿元（即172,054,000,000元）。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
     ):
-        assert check(report(financial=[{"text": text, "cites": cites}]), mat) == [], text
+        assert check(report(body=[{"text": text, "cites": cites}]), mat) == [], text
 
     # Explicit forged variants: sign flips and currency unit mismatches must be rejected.
     for bad_text, cites in (
@@ -545,18 +547,20 @@ def test_sign_and_non_compound_currency_unit_consistency():
         ("营业总收入1720.54万元。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
         ("营业总收入17.21亿元。", [{"ref": "T.revenue", "period": "2025-12-31"}]),
     ):
-        problems = check(report(financial=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
-        assert [p["where"] for p in problems] == ["financial[0]"], (bad_text, problems)
+        problems = check(report(body=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
+        assert [p["where"] for p in problems] == ["body[0]"], (bad_text, problems)
 
-    # Synthetic forged variant: negative explicit-assumption result cited in an anaphora sentence lacking assumption marks.
+    # The cited assumption still supports the exact amount without a marker in the second sentence.
     assumed = calculate(mat.table, "假设现金流减半", "multiply",
                         {"ref": calc["id"], "period": "result"},
                         {"assumption": "情景折半测算", "value": "0.5", "unit": "倍"})
     mat.table.append(assumed)
     unmarked_anaphora = "假设明年经营环境显著恶化导致利润大幅下滑。其变动规模达154.71亿元。"
-    problems = check(report(financial=[{"text": unmarked_anaphora, "cites": [{"ref": assumed["id"], "period": "result"}]}]),
+    problems = check(report(body=[{"text": unmarked_anaphora, "cites": [{"ref": assumed["id"], "period": "result"}]}]),
                      deepcopy(mat))
-    assert any(p["where"] == "financial[0]" and "只来自显式假设的测算" in p["problem"] for p in problems), problems
+    assert problems == []
+    altered = unmarked_anaphora.replace("154.71", "154.72")
+    assert [p["where"] for p in check(report(body=[{"text": altered, "cites": [{"ref": assumed["id"]}]}]), mat)] == ["body[0]"]
 
 
 def test_sign_follows_candidate_across_currency_units_and_written_directions():
@@ -582,7 +586,7 @@ def test_sign_follows_candidate_across_currency_units_and_written_directions():
         ("上半年经营现金净流出1.57亿元。", ocf_h1),
         ("一季度归母净利润为-24,000,000元。", np_q1),
     ):
-        assert check(report(financial=[{"text": text, "cites": cites}]), deepcopy(mat)) == [], text
+        assert check(report(body=[{"text": text, "cites": cites}]), deepcopy(mat)) == [], text
 
     for bad_text, cites in (
         # Synthetic forged variant: -0.24亿元 loss restated in 元 as a profit (explicit and implicit sign).
@@ -591,36 +595,25 @@ def test_sign_follows_candidate_across_currency_units_and_written_directions():
         # Synthetic forged variant: the outflow restated as an inflow.
         ("上半年经营现金净流入1.57亿元。", ocf_h1),
     ):
-        problems = check(report(financial=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
-        assert [p["where"] for p in problems] == ["financial[0]"], (bad_text, problems)
+        problems = check(report(body=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
+        assert [p["where"] for p in problems] == ["body[0]"], (bad_text, problems)
 
 
 @pytest.mark.parametrize("mutation", ["row", "period", "unread", "quote"])
-def test_check_rejects_fabricated_rebuttal_citations_using_body_citation_rules(mutation):
-    data = Path(__file__).parent / "data"
-    records = json.loads((data / "continuation-records.json").read_text())["records"]
-    body = next(r["report"]["body"] for r in records if r["report"]["id"] == 37)
-    review = json.loads((data / "603606-review.json").read_text())
-    item = body["risks"][0]
-    material = Material(body["code"], body["name"], Document(**body["document"]), {}, {},
-                        body["table"], body["market_date"])
-    cite = next(c for r in review["report"]["risks"] for c in r["cites"]
-                if c.get("source") == "D1" and "quote" in c)
-    material.extra["sources"] = {"D1": {"document": body["sources"]["D1"]["document"],
-                                        "pages": {cite["page"]: cite["quote"]}}}
-    table_cite = {"ref": "T.inventory", "period": "2025-12-31"}
-    note = {"id": "issue-1", "reason": review["problems"][0]["problem"], "evidence": [table_cite, cite]}
-    good = body | {"repair_rebuttals": [note]}
-    assert not any(p["where"].startswith("repair_rebuttals") for p in check(good, material))
-    bad_cite = {
-        "row": table_cite | {"ref": "T.missing"},
-        "period": table_cite | {"period": body["market_date"]},
-        "unread": cite | {"source": "D9"},
-        "quote": cite | {"quote": item["text"]},
-    }[mutation]
-    bad = body | {"repair_rebuttals": [note | {"evidence": [bad_cite]}]}
-    problems = [p for p in check(bad, material) if p["where"] == "repair_rebuttals[0]"]
-    body_check = body | {"risks": [{"text": item["text"], "cites": [bad_cite]}]}
-    body_errors = [p["problem"] for p in check(body_check, material) if p["where"] == "risks[0]"]
-    assert problems and all(p["type"] == "citation_calculation" for p in problems)
-    assert [p["problem"] for p in problems] == body_errors
+def test_check_rejects_fabricated_rebuttal_citations_using_body_citation_rules(mutation, conn):
+    from a_share_research import db, research_mcp
+    from support import memos
+
+    session = research_mcp.ResearchSession(conn, db.create_run(conn, MATERIAL.code), deepcopy(MATERIAL))
+    memos.write(session)
+    bad = {"row": "[T.missing]", "period": "[T.op_cash 1900-01-01]",
+           "unread": "[D9 p9 L2]", "quote": "[D0 p9 L99]"}[mutation]
+    response = {"issue": "R1.1", "reply": f"已核实。{bad}"}
+    receipt = session._submit({"responses": [response]})
+    assert receipt["status"] == "rejected" and [p["where"] for p in receipt["problems"]] == ["responses[0]"]
+    memos.write(session, memos.TEXT.replace("[T.revenue]", bad))
+    body = session._submit({})
+    assert body["status"] == "rejected" and receipt["problems"][0]["problem"] in [p["problem"] for p in body["problems"]]
+    memos.write(session)
+    response["reply"] = "已核实。[D0 p9 L2; T.op_cash 2025-12-31]"
+    assert session._submit({"responses": [response]})["status"] == "classify"

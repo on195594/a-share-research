@@ -3,7 +3,7 @@
 <details class="peer-snapshots" id="peer-snapshots" tabindex="-1">
   <summary>已存同行快照对照 · {{ peer_snapshots|length }} 家同行（{{ peer_snapshots | map(attribute='name') | join('、') }}）</summary>
   <p class="notice caution small">历史版本未经重新核对。<a href="?evidence=1#evidence">查看本报告记录的缺口</a>。</p>
-  <p class="small">仅列本报告原研究范围中已查询的同行快照，请结合<a href="{{ '#answer' if body.question else '#financial' }}">{{ '原研究问题与回答' if body.question else '原报告正文' }}</a>阅读。</p>
+  <p class="small">仅列本报告原研究范围中已查询的同行快照，请结合<a href="{{ '#answer' if body.question else ('#memo' if body.evidence_index else '#financial') }}">{{ '原研究问题与回答' if body.question else '原报告正文' }}</a>阅读。</p>
   {% for peer in peer_snapshots %}
   <h3>{{ peer.subject_name }}与{{ peer.name }}</h3>
   {% if peer.period and peer.rows %}<p class="small">对照期：{{ financial_period(peer.period) }} · 累计口径沿用生成时契约。取所选指标中已存的最近共同期间，各对公司可能不同期。</p>

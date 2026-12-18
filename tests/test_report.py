@@ -75,7 +75,7 @@ def test_top_level_and_required_core_are_checked():
 
 
 def test_current_report_requires_judgment():
-    body = report.load_report_body(json.dumps(BODIES[0][1]))['stored'] | {'schema_version': 2}
+    body = report.load_report_body(json.dumps(BODIES[0][1]))['stored'] | {'schema_version': 3}
     with pytest.raises(ValidationError, match='judgment'):
         report.validate(body)
     current = model_profile.judgment_identity()
@@ -97,7 +97,7 @@ def test_loading_retains_unknown_historical_metadata():
                         'completed': True, 'pending_issue_ids': []}),
 ])
 def test_historical_fields_are_readable_but_rejected_in_current_reports(field, value):
-    current = {'schema_version': 2, 'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31',
+    current = {'schema_version': 3, 'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31',
                'judgment': model_profile.judgment_identity()}
     report.validate(current)
     historical = current | {field: value}
@@ -140,7 +140,7 @@ def test_invalid_frozen_fields_are_rejected_on_write_and_read(tmp_path, bad, fie
     from a_share_research import db
 
     # Change one type at a time. Direct writes must enforce the publication contract too.
-    core = {'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31', 'schema_version': 2,
+    core = {'code': '600519.SH', 'name': '贵州茅台', 'period': '2025-12-31', 'schema_version': 3,
             'judgment': model_profile.judgment_identity()}
     conn = db.migrate_database(tmp_path / 'app.db')
     run = db.create_run(conn, core['code'])
@@ -153,7 +153,7 @@ def test_invalid_frozen_fields_are_rejected_on_write_and_read(tmp_path, bad, fie
     with pytest.raises(ValidationError, match=field):
         report.load_report_body(json.dumps(bad))
     with pytest.raises(ValidationError, match=field):
-        report.load_report_body(json.dumps([*bad.values(), None]), fields=(*bad, 'summary'))
+        report.load_report_body(json.dumps([3, *bad.values(), None]), fields=(*bad, 'summary'))
 
 
 def test_unversioned_excerpt_is_readable_but_cannot_be_published(tmp_path):
@@ -180,7 +180,7 @@ def test_current_report_allows_omitting_material_replay_and_review_binding(tmp_p
     from a_share_research import db
 
     current = {
-        'schema_version': 2,
+        'schema_version': 3,
         'code': '600519.SH',
         'name': '贵州茅台',
         'period': '2025-12-31',
@@ -188,8 +188,8 @@ def test_current_report_allows_omitting_material_replay_and_review_binding(tmp_p
         'verdict': '值得继续研究',
         'summary': '经营现金流与利润匹配。',
         'risks': [],
-        'business': [],
-        'financial': [],
+        'memo': '## 结论\n经营现金流与利润匹配。',
+        'evidence_index': [{'section': 'summary', 'text': '经营现金流与利润匹配。', 'cites': []}],
         'gaps': [],
         'announcement_searches': [],
         'methods_used': [],

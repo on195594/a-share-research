@@ -53,7 +53,7 @@ MARKET = [
     ("dv_ttm", "股息率TTM", "%", 1),
     ("total_mv", "总市值", "亿元", 1e4),  # TuShare reports 万元
 ]
-# M.pb and M.dv_ttm carry a basis_meta the program recomputes from table rows; material_block.j2 words it.
+# M.pb and M.dv_ttm carry a basis_meta the program recomputes from table rows; market_basis.j2 words it.
 # TuShare PB equals close / fina_indicator BPS or market cap / parent equity of one period at 4 decimals
 # (42 of 42 companies on 2026-11-27; 34 match both, 7 only per share, 300475 only in aggregate).
 PB_MATCH = Decimal("0.001")
@@ -104,24 +104,19 @@ class Material:
         return evidence.source_registry(self.doc.info(), self.pages, self.raw_pages,
                                         self.extra.get("sources"), self.extra.get("catalog"))
 
-    def prompt_block(self, *, include_methods: bool = True) -> str:
-        base_table = [r for r in self.table if not r["id"].startswith("C.")]
-        pending = None
-        if self.extra:
-            keys = ("question", "context", "methods_used", "gaps") if include_methods else ("question", "context", "gaps")
-            pending = {k: self.extra.get(k) for k in keys}
-            for key in ("prior", "events"):
-                if self.extra.get(key):
-                    pending[key] = self.extra[key]
-        return render_prompt(
-            "material_block.j2", name=self.name, code=self.code, market_date=self.market_date, table=base_table,
-            ownership=self.extra.get("ownership"),
-            region_mix=self.extra.get("region_mix"),
-            holdings_snapshot=holdings_projection(self.extra.get("holdings_snapshot")),
-            sources=json.dumps(evidence.projection(self.source_registry()), ensure_ascii=False),
-            pending=json.dumps(pending, ensure_ascii=False) if pending is not None else None,
-            calculations=json.dumps([r for r in self.table if r["id"].startswith("C.")], ensure_ascii=False),
-        )
+    @classmethod
+    def from_snapshot(cls, snapshot: dict) -> "Material":
+        """Restore the held evidence. JSON object keys are strings, document page numbers are integers."""
+        if snapshot.get("version") not in (1, 2):
+            raise ResearchError("不支持的材料快照版本")
+        data = snapshot["data"]
+        for item in (data, *data.get("extra", {}).get("sources", {}).values()):
+            for key in ("pages", "raw_pages"):
+                if key in item:
+                    item[key] = {int(n): text for n, text in item[key].items()}
+        return cls(code=data["code"], name=data["name"], doc=Document(**data["doc"]),
+                   pages=data["pages"], raw_pages=data["raw_pages"], table=data["table"],
+                   market_date=data["market_date"], extra=data.get("extra", {}))
 
 
 def holdings_projection(snapshot: dict | None) -> dict | None:

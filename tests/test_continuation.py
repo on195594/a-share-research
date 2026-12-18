@@ -13,9 +13,9 @@ import pytest
 from markupsafe import escape
 
 from a_share_research import db, reading
-from a_share_research.research import _prior_report, _research_context, _verified_facts, prior_question
+from a_share_research.research import _prior_report, _research_context, prior_question
 from a_share_research.reading import since_prior
-from support.reports import report
+from support import memos
 from support.continuation import read_body, BODY, RECORDS, load
 from support.templates import render
 
@@ -113,12 +113,6 @@ def test_report_empty_risks_and_missing_summary_keep_unknown_explicit():
     assert '未记录明确的证据缺口。' in html
     assert '研究判断：</span><strong>需要谨慎</strong>' in html
     assert '<section id="answer"' in html
-
-
-def test_checkpoint_finding_keeps_other_reviewed_facts_but_never_the_checkpoints():
-    facts = _verified_facts(report(), [{"where": "checkpoints[0]", "problem": "阈值无出处"}], reviewed=True)
-    assert facts["risks"] and facts["business"] and facts["financial"]
-    assert "checkpoints" not in facts
 
 
 def test_since_prior_separates_backfilled_comparison_periods_from_new_disclosures():
@@ -302,7 +296,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(c
 def test_run_intent_controls_default_question_and_explicit_continuation_parent(
         tmp_path, monkeypatch, intent, request_args, expected_prior, question_added):
     from copy import deepcopy
-    from a_share_research import agenda, checking, prompts, research, service
+    from a_share_research import checking, prompts, research, service
     from a_share_research.report import BatchScreenRun
     from support.reports import MATERIAL, SALES
 
@@ -319,15 +313,7 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     material.extra['catalog'] = {'D0': material.doc.info()}
     monkeypatch.setattr(research, 'gather', lambda code: material)
 
-    def reviewed(session):
-        draft = report(answer=report()['risks'])
-        if prior := session.material.extra.get('prior'):
-            draft['prior_status'] = [{'ref': ref, 'text': '缺少后续披露。', 'status': '无法判断', 'cites': []}
-                                     for ref in agenda.expected_refs(prior)]
-        assert session._submit(draft)['status'] == 'review'
-        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
-
-    monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
+    monkeypatch.setattr(research.runner_process, 'run_research', memos.reviewed)
     research.execute(conn, run)
     row = conn.execute('SELECT intent, status, body FROM runs JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
     assert row['status'] == 'done'
@@ -392,12 +378,9 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     def reviewed(session):
         extra = session.material.extra
         seen["extra"] = deepcopy(extra)
-        seen["prompt"] = session.material.prompt_block()
+        seen["prompt"] = (session.workspace.author / "company.md").read_text()
         event, = extra["events"]
-        draft = report(answer=report()["risks"], sources=[{"id": event["source"], "url": event["url"], "disposition": "unable"}])
-        receipt = session._submit(draft)
-        assert receipt["status"] == "review", receipt
-        session._review(dict(version=1, issues=[], resolutions=[], risk_resolutions=[]))
+        memos.reviewed(session, sources=[{"id": event["source"], "disposition": "unable"}])
 
     from support.reports import load_material
     monkeypatch.setattr(research, "gather", lambda code: load_material(deepcopy(snapshot)))

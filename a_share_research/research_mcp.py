@@ -20,7 +20,7 @@ from a_share_research import agenda, db, forecasts, memo, report, stance, valuat
 from a_share_research.checking import check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.drafts import program_valuation
-from a_share_research.evidence import EvidenceError
+from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import render_prompt, schema_facts
@@ -190,6 +190,8 @@ CONTROL_TOOLS = [
         "issues 只列会改变行动、估值、预测或事实准确性的问题，每项 text 写问题，evidence 写支撑批评的引用标记（无则留空）。")),
     types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
                description="runner-only：交回决策模型结果；仅供 runner 使用。"),
+    _tool("record_read", "runner-only：记录作者已打开的披露页。", {
+        "source": {"type": "string", "pattern": "^D[0-9]+$"}, "page": {"type": "integer", "minimum": 1}}),
     record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
@@ -210,12 +212,6 @@ def _receipt(value, *, error=False):
         structured_content=value, is_error=error)
 
 
-def _prompts(stage: str, **facts) -> dict[str, str]:
-    """Separate cacheable stage instructions from run-specific user inputs."""
-    return {"system_prompt": render_prompt(f"{stage}_system.j2"),
-            "prompt": render_prompt(f"{stage}.j2", **facts)}
-
-
 def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | None:
     if model_calls is None or run_seconds is None:
         return None
@@ -224,18 +220,21 @@ def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | Non
 
 
 def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None) -> dict[str, str]:
-    latest = max(material.extra["catalog"].items(), key=lambda item: item[1].get("period", ""), default=None)
+    latest = max(material.extra.get("catalog", {}).items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
-    return _prompts("author", latest=latest if latest and latest[1].get("period", "") > material.doc.period else None,
-                    cards=cards, budget=_budget_view(model_calls, run_seconds), **schema_facts(material))
+    if latest and latest[1].get("period", "") <= material.doc.period:
+        latest = None
+    return {"system_prompt": render_prompt("author_system.j2"),
+            "prompt": render_prompt("author.j2", latest=latest, cards=cards,
+                                    budget=_budget_view(model_calls, run_seconds), **schema_facts(material))}
 
 
 def review_prompt(material: Material, submission: Submission, *, valuation: str, doubts: list[dict],
                   previous: list[dict] | None = None, responses: list[dict] | None = None) -> dict[str, str]:
     """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
-    stage = "review" if previous is None else "review_followup"
+    template = "review.j2" if previous is None else "review_followup.j2"
     return {"system_prompt": render_prompt("review_system.j2"),
-            "prompt": render_prompt(f"{stage}.j2", memo=submission.memo, decision=submission.decision,
+            "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
                                     program_valuation=valuation, doubts=doubts, previous=previous or [],
                                     responses=responses or [],
                                     searches=material.extra.get("announcement_searches") or [])}
@@ -291,16 +290,14 @@ def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
         for chunk in (list(questions)[i:i + CLASSIFY_BATCH] for i in range(0, len(questions), CLASSIFY_BATCH))]
 
 
-def _answers(results: list[dict]) -> tuple[dict[str, dict] | None, list[str]]:
-    """Merged answers, or None when any request failed (the caller then takes the conservative path)."""
-    merged: dict[str, dict] = {}
-    errors = []
+def _answers(results: list[dict]) -> dict[str, dict] | None:
+    """A failed batch invalidates the entire classification."""
+    merged = {}
     for result in results:
         if result["stop_reason"] != "stop" or not isinstance(result["answers"], dict):
-            errors.append(result.get("error") or result["stop_reason"])
-        else:
-            merged |= result["answers"]
-    return (None if errors else merged), errors
+            return None
+        merged |= result["answers"]
+    return merged
 
 
 def _public(problems: list[dict]) -> list[dict]:
@@ -317,7 +314,8 @@ class ResearchSession:
 
     def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, *,
                  effective_model_call_limit: int | None = None,
-                 deadline: float | None = None, active_profile: ActiveProfile | None = None):
+                 deadline: float | None = None, active_profile: ActiveProfile | None = None,
+                 resume: dict | None = None):
         self.conn, self.run_id, self.material = conn, run_id, material
         self.active_profile = load_active() if active_profile is None else active_profile
         self.effective_model_call_limit = effective_model_call_limit
@@ -325,7 +323,7 @@ class ResearchSession:
         self.profile_sha256 = self.active_profile.sha256
         self.evidence = EvidenceSession(conn, run_id, material)
         self.workspace = Workspace(run_id)
-        self.workspace.create(material)
+        self.workspace.create(material, frozen_sha=resume['binding']['draft_sha256'] if resume else None)
         self.stage = "author"
         self.submission: Submission | None = None
         self.draft: dict | None = None
@@ -344,7 +342,19 @@ class ResearchSession:
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._review_calls = 0
+        if resume:
+            # Preserve the revision budget and history, never reuse an interrupted verdict.
+            self.draft_seq = resume["binding"]["draft_seq"]
+            self.review_rounds = resume["rounds"]
+            self.review_rejections = resume["rejections"]
+            self.classify_paths = resume["classify_paths"]
+            self.blocking = resume["blocking"]
         self._server = self._build_server()
+
+    def _checkpoint(self) -> None:
+        if self.deadline is not None:
+            self.evidence.flush(manifest=self.review_audit() | {
+                "blocking": self.blocking, "expires": time.time() + self.deadline - time.monotonic()})
 
     def _stage(self, stage: str) -> None:
         self.evidence.flush()
@@ -369,11 +379,14 @@ class ResearchSession:
                 for p in problems]
 
     def _submit(self, args: dict) -> dict:
-        if self.stage != "author":
-            raise ValueError("复核进行中，不能提交")
+        if self._pending is not None or self.stage != "author" and not (self.stage == "review" and self._reviewed()):
+            raise ValueError("核验或复核进行中，不能提交")
+        if self.stage == "review":
+            self._stage("author")
         self.submission = submission = self.workspace.freeze()
         self.draft_seq += 1
         self.reviewed_seq = self.reviewed_sha256 = None
+        self._checkpoint()
         self.responses = [dict(r) for r in args.get("responses") or []]
         self.parsed = None
         try:
@@ -382,9 +395,19 @@ class ResearchSession:
             self.draft = {}
             problems = [{"where": "decision.json", "problem": validation_message(exc.errors())}]
         else:
-            self.parsed = memo.parse(submission.memo, decision, self.material)
+            try:
+                self.parsed = memo.parse(submission.memo, decision, self.material)
+            except EvidenceError as exc:
+                self.draft = {}
+                self.problems = [{"type": "source_input", "where": "sources", "problem": str(exc)}]
+                self._stage("check")
+                return {"status": "failed", "problems": _public(self.problems)}
             self.draft = self.parsed.draft
             problems = self.parsed.problems + check(self.draft, self.material)
+            for i, response in enumerate(self.responses):
+                _, errors = self._review_citations(response["reply"])
+                problems.extend({"where": f"responses[{i}]", "type": "citation_calculation", "problem": error}
+                                for error in errors)
         if problems:
             self.problems = self._excerpts(problems)
             if any(p.get("type") == "source_input" for p in problems):
@@ -401,11 +424,14 @@ class ResearchSession:
         return {"status": "classify", "requests": _support_questions(cited, uncited, self.material)}
 
     def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
-        if answers is None:
-            # The classifier only routes. Without it, every cited sentence goes to the reviewer as a doubt.
+        keys = {*cited, *uncited, *(f"{k}_fact" for k in cited)}
+        if answers is None or not all(
+                isinstance(a := answers.get(k), dict) and type(a.get("probability")) in (int, float)
+                and 0 <= a["probability"] <= 1 for k in keys):
+            # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
             return self._start_review([{"where": e.where, "sentence": e.text, "reason": "决策模型不可用，未核验引文支持",
-                                        "evidence": memo.evidence_text(e.cites, self.material)} for e in cited.values()])
+                                        "evidence": memo.evidence_text(e.cites, self.material)} for e in (*self.parsed.entries, *uncited.values())])
         self.classify_paths.append("support:classified")
         rejected, doubts = [], []
         for key, entry in cited.items():
@@ -432,19 +458,22 @@ class ResearchSession:
         self.doubts = doubts
         self._stage("review")
         self._review_calls = 0
-        previous = None
-        if self.blocking is not None:
-            previous = self.blocking
         prompts = review_prompt(self.material, self.submission, valuation=program_valuation(self.draft, self.material),
-                                doubts=doubts, previous=previous, responses=self.responses)
+                                doubts=doubts, previous=self.blocking, responses=self.responses)
         return {"status": "review", **prompts}
+
+    def _review_citations(self, text: str) -> tuple[list[dict], list[str]]:
+        _, cites, errors = memo.parse_marks(text, self.material)
+        return cites, errors + citation_errors(cites, self.material.source_registry(), self.material.table)
 
     def _review(self, args: dict) -> dict:
         if self.stage != "review" or self.submission is None or self.reviewed_seq is not None or self._pending:
             raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
         issues = []
         for i, issue in enumerate(args["issues"]):
-            _, cites, errors = memo.parse_marks(issue["evidence"], self.material)
+            cites, errors = self._review_citations(issue["evidence"])
+            if issue["evidence"].strip() and not cites and not errors:
+                errors.append("请使用有效引用标记或留空")
             if errors:
                 raise ReviewFormatError(f"issues[{i}].evidence：" + "；".join(errors))
             issues.append({"id": f"R{len(self.review_rounds) + 1}.{i + 1}", "text": issue["text"],
@@ -460,6 +489,10 @@ class ResearchSession:
             [{"text": i["text"], "evidence": i["evidence_text"]} for i in issues], self.submission.memo)}
 
     def _issue_result(self, issues: list[dict], answers) -> dict:
+        if answers is not None and not all(
+                isinstance(a := answers.get(f"i{i}_category"), dict) and isinstance(a.get("choice"), str)
+                and a["choice"] in ISSUE_CATEGORIES for i in range(len(issues))):
+            answers = None
         self.classify_paths.append("issues:error_all_blocking" if answers is None else "issues:classified")
         for i, issue in enumerate(issues):
             if answers is None:
@@ -472,21 +505,28 @@ class ResearchSession:
     def _settle_review(self, issues: list[dict]) -> dict:
         self.reviewed_seq, self.reviewed_sha256 = self.draft_seq, self.submission.sha256
         blocking = [i for i in issues if i["blocking"]]
-        # Non-blocking issues ship as named gaps (drafts.open_questions) instead of costing another round.
+        index = self.draft["evidence_index"]
+        for issue in issues:
+            positions = memo.issue_locations(index, issue["cites"])
+            issue["where"] = f"memo[{positions[0]}]" if positions else "missing"
+            if not issue["blocking"]:
+                for pos in positions:
+                    index[pos].setdefault("question_ids", []).append(issue["id"])
         self.problems = [{"id": i["id"], "type": "omission" if i.get("category") in ("omission", "gap") else "question",
-                          "where": "missing", "problem": i["text"], "blocking": False}
+                          "where": i["where"], "problem": i["text"], "blocking": False}
                          for i in issues if not i["blocking"]]
         self.blocking = blocking
         if not blocking:
             return {"status": "complete", "problems": []}
         public = [{"id": i["id"], "category": i.get("category"), "problem": i["text"], "evidence": i["evidence"]}
                   for i in blocking]
-        held = [{"id": i["id"], "type": "claim", "where": "review", "problem": i["text"], "blocking": True} for i in blocking]
-        if self.review_rejections >= MAX_REVIEW_REJECTIONS:
-            self.problems = held + self.problems
-            return {"status": "failed", "problems": public}
-        self.review_rejections += 1
+        held = [{"id": i["id"], "type": "claim", "where": i["where"], "problem": i["text"], "blocking": True} for i in blocking]
         self.problems = held + self.problems
+        self.review_rejections += 1
+        self._checkpoint()
+        if self.review_rejections > MAX_REVIEW_REJECTIONS:
+            self._stage("failed")
+            return {"status": "failed", "problems": public}
         self._stage("author")
         return {"status": "rejected", "stage": "review", "problems": public,
                 "critique": self.review_rounds[-1]["critique"]}
@@ -501,13 +541,19 @@ class ResearchSession:
                 db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
                             error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
                             identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": kind})
-        answers, _ = _answers(args["results"])
+        answers = _answers(args["results"])
         if kind == "support":
             return self._support_result(*payload, answers)
         return self._issue_result(payload, answers)
 
+    def _reviewed(self) -> bool:
+        return (self.submission is not None and self.reviewed_seq == self.draft_seq
+                and self.reviewed_sha256 == self.submission.sha256)
+
     def review_audit(self) -> dict:
-        return {"version": "memo-p0", "rounds": self.review_rounds, "classify_paths": self.classify_paths,
+        binding = {"draft_seq": self.draft_seq, "draft_sha256": self.submission.sha256,
+                   "completed": self._reviewed()} if self.submission else None
+        return {"version": "memo", "binding": binding, "rounds": self.review_rounds, "classify_paths": self.classify_paths,
                 "rejections": self.review_rejections}
 
     def _record_call(self, args):
@@ -533,14 +579,11 @@ class ResearchSession:
         missing = "研究未提交稿件或终稿缺少独立复核"
         if self.submission is None or self.draft is None:
             raise ValueError(missing)
-        reviewed = self.reviewed_seq == self.draft_seq and self.reviewed_sha256 == self.submission.sha256
+        reviewed = self._reviewed()
         if not reviewed and not problems:
             raise ValueError(missing)
-        db.save_material(self.conn, self.run_id, self.material.snapshot())
-        # The memo's prose entries are the published business list; the memo itself ships alongside.
-        report = {k: v for k, v in self.draft.items() if k != "body"} | {
-            "business": self.draft.get("body", []), "financial": [], "memo": self.submission.memo}
-        return report, problems, reviewed
+        self.evidence.flush()
+        return self.draft, problems, reviewed
 
     def _evidence_call(self, name: str, args: dict) -> types.CallToolResult:
         value, failed = self.evidence.call(name, args, self.stage)
@@ -554,6 +597,16 @@ class ResearchSession:
         return _receipt(value, error=failed)
 
     def _call(self, name, args):
+        if name == "record_read":
+            key, page = args["source"], args["page"]
+            if self.stage != "author" or page not in self.material.source_registry()[key]["read_pages"]:
+                raise ValueError("披露页不在作者工作区")
+            pages = self.material.extra.setdefault("read_pages", {}).setdefault(key, [])
+            if page not in pages:
+                pages.append(page)
+                pages.sort()
+                self.evidence._dirty = True
+            return _receipt({"ok": True})
         if name == "record_call":
             return _receipt(self._record_call(args))
         if name == "classify_result":
@@ -562,6 +615,9 @@ class ResearchSession:
             return _receipt(self._review(args))
         if name == "submit":
             return _receipt(self._submit(args))
+        if (self._pending or self.stage not in STAGE_TOOLS or name not in STAGE_TOOLS[self.stage]["evidence"]
+                or self.stage == "review" and self._reviewed()):
+            return _receipt({"error": "本阶段不允许调用该工具"}, error=True)
         return self._evidence_call(name, args)
 
     async def _abort(self, category, exc) -> NoReturn:

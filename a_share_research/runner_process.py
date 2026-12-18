@@ -14,7 +14,7 @@ from pathlib import Path
 
 import anyio
 
-from a_share_research import db, model_profile
+from a_share_research import db, model_profile, workspace
 from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
 from a_share_research.research_mcp import ResearchSession, serve_stdio
 
@@ -272,7 +272,7 @@ SESSION_RETENTION_SECONDS = 30 * 86400
 
 
 def _sessions_dir() -> Path:
-    """Transcripts are diagnostic only: each research start prunes those untouched for 30 days."""
+    """Prune transcripts and expired workspaces at the same research start."""
     sessions = (db.DATA / "sessions").resolve()
     sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
     sessions.chmod(0o700)
@@ -280,6 +280,13 @@ def _sessions_dir() -> Path:
     for transcript in sessions.glob("run-*.jsonl"):
         if transcript.stat().st_mtime < cutoff:
             transcript.unlink(missing_ok=True)
+    for path in (db.DATA / "workspaces").glob("run-*"):
+        suffix = path.name.removeprefix("run-")
+        if not suffix.isdecimal() or path.is_symlink() or not path.is_dir():
+            continue
+        saved = workspace.Workspace(int(suffix))
+        if saved.root == path and path.stat().st_mtime < cutoff:
+            saved.remove()
     return sessions
 
 

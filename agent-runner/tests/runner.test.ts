@@ -45,7 +45,7 @@ const models = await resolveModels(pi, runtime, profile);
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const controls = ["submit", "review_submit", "classify_result", "record_call"];
+const controls = ["submit", "review_submit", "classify_result", "record_call", "record_read"];
 const evidence = ["calculate", "macro", "peers"];
 const fileTools = ["edit", "grep", "read", "write"];
 const authorWritable = ["notes/", "report.md", "decision.json"];
@@ -313,7 +313,8 @@ test("file tools stay inside each role's workspace and a batch closes after subm
   const read = (path: string): Call => ({ name: "read", args: { path } });
   const w = worker([
     [write("notes/plan.md", "先查三季报"), write("report.md", "v1"), read("../review/submission/report.md"),
-      write("company.md", "改证据"), "submit", write("report.md", "late"), "peers"],
+      write("company.md", "改证据"), "submit", write("report.md", "late"), "peers",
+      { name: "edit", args: { path: "report.md", edits: [{ oldText: "v1", newText: "late" }] } }, "submit"],
     ["submit"],
     [read("../author/notes/plan.md"), read("company.md"), "review_submit"],
     ["review_submit"],
@@ -332,7 +333,8 @@ test("file tools stay inside each role's workspace and a batch closes after subm
     .map(m => m.role === "toolResult" ? [m.toolName, m.isError, JSON.stringify(m.content)] : null);
   const author = results(w.requests[1]);
   assert.deepEqual(author.map(r => r && r.slice(0, 2)), [
-    ["write", false], ["write", false], ["read", true], ["write", true], ["submit", false], ["write", true], ["peers", true]]);
+    ["write", false], ["write", false], ["read", true], ["write", true], ["submit", false], ["write", true], ["peers", true],
+    ["edit", true], ["submit", true]]);
   assert.match(author[2]![2] as string, /不在工作区内/);
   assert.match(author[3]![2] as string, /只能写/);
   assert.match(author[5]![2] as string, /该次提交已处理/);
@@ -344,6 +346,25 @@ test("file tools stay inside each role's workspace and a batch closes after subm
   assert.deepEqual(w.requests[2].tools, fullReview);
   assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
     ["submit", "submit", "review_submit", "review_submit", "closed"]);
+});
+
+test("only opening a disclosure as author records a page, and final rejection ends the run", async () => {
+  const read = { name: "read", args: { path: "disclosures/D2/p003.txt" } };
+  const reads: JsonObject[] = [];
+  const w = worker([[read, "submit"], [read, "review_submit", "review_submit"]], (name, args) => {
+    if (name === "record_read") {
+      reads.push(args);
+      return { ok: true };
+    }
+    return name === "submit" ? review : { status: "failed", problems: [{ category: "basis" }] };
+  }, { memory: true });
+  for (const base of [w.workspace.author, w.workspace.review]) {
+    await mkdir(join(base, "disclosures/D2"), { recursive: true });
+    await writeFile(join(base, read.args.path), "L1: fact");
+  }
+  assert.deepEqual(await w.run(), { status: "failed" });
+  assert.deepEqual(reads, [{ source: "D2", page: 3 }]);
+  assert.equal(w.events.filter(e => e === "review_submit").length, 1);
 });
 
 test("workspace confinement refuses escapes, links and writes outside the writable list", async () => {
@@ -1250,7 +1271,7 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           assert.ok((await stat(join(context.workspace.review, "company.md"))).isFile());
           const plain = ["valuation"];
           // record_call and classify_result are runner plumbing; the model never sees them.
-          const modelTools = declared.filter(tool => !["record_call", "classify_result"].includes(tool.name));
+          const modelTools = declared.filter(tool => !["record_call", "classify_result", "record_read"].includes(tool.name));
           const strict = strictOf(modelTools.map(tool => ({
             name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
             ...researchSampling(tool.inputSchema),

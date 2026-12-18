@@ -24,8 +24,9 @@ def material(key, *read):
                     {"sources": {"D1": {"document": doc.info(), "pages": pages, "raw_pages": {}}}})
 
 
-def operand(page, quote, value, unit):
-    return {"source": "D1", "page": page, "quote": quote, "value": value, "unit": unit}
+def operand(page, line, value, unit, end_line=None):
+    return {"source": "D1", "page": page, "line": line, "value": value, "unit": unit,
+            **({"end_line": end_line} if end_line else {})}
 
 
 def compute(held, side):
@@ -33,8 +34,8 @@ def compute(held, side):
 
 
 # 东方电缆半年报第186页：万元表在上，元表在下。
-PAY = operand(186, "关键管理人员报酬                                    509.55", "509.55", "万元")
-PAYABLE = operand(186, "777,932.67         728,679.98", "777,932.67", "元")
+PAY = operand(186, 36, "509.55", "万元")
+PAYABLE = operand(186, 50, "777,932.67", "元")
 
 
 def test_two_tables_on_one_page_keep_their_own_units():
@@ -47,7 +48,7 @@ def test_two_tables_on_one_page_keep_their_own_units():
 
 
 # 宁德时代三季报：第5页声明千元，合并资产负债表续到第7页，无续表字样。
-DEBT = operand(7, "短期借款                             39,897,579", "39,897,579", "千元")
+DEBT = operand(7, 30, "39,897,579", "千元")
 
 
 def test_continuation_inherits_the_unit_only_through_read_pages():
@@ -70,7 +71,7 @@ def test_unread_page_breaks_the_chain_with_the_pages_to_read(read, missing, coun
 
 
 # 比亚迪半年报：第28页元表之后，第29页开启“六、投资状况分析”。
-INVESTED = operand(29, "22,391,316,000.00       21,781,418,000.00", "22,391,316,000.00", "元")
+INVESTED = operand(29, 10, "22,391,316,000.00", "元")
 
 
 def test_new_section_ends_the_previous_tables_unit():
@@ -86,8 +87,7 @@ def test_new_section_ends_the_previous_tables_unit():
 
 def test_quote_may_carry_its_own_declaration():
     held = material("catl_q3", 5)
-    quoted = operand(5, "单位：千元……货币资金                                                369,813,786",
-                     "369,813,786", "千元")
+    quoted = operand(5, 62, "369,813,786", "千元", end_line=67)
     assert compute(held, quoted)["unit"] == "千元"
     with pytest.raises(ValueError, match="页面声明单位为 千元"):
         compute(held, quoted | {"unit": "万元"})
@@ -120,10 +120,10 @@ def test_read_disclosure_returns_hints_beside_untouched_text():
     assert compute(held, DEBT)["unit"] == "千元"
 
 
-@pytest.mark.parametrize("prefix", ["单位：万元 币种：人民币", "关键管理人员报酬 509.55"])
+@pytest.mark.parametrize("prefix", [34, 36])
 def test_elided_tables_bind_unit_to_selected_value(prefix):
     held = material("orient_half", 186)
-    side = PAYABLE | {"quote": prefix + "……" + PAYABLE["quote"]}
+    side = PAYABLE | {"line": prefix, "end_line": PAYABLE["line"]}
     assert compute(held, side)["unit"] == "元"
     with pytest.raises(ValueError, match="页面声明单位为 元"):
         compute(held, side | {"unit": "万元"})
@@ -154,14 +154,14 @@ def test_inline_unit_on_another_occurrence_cannot_override_local_table():
     # Same-number variant: make the upper table's unit explicit next to its value,
     # and repeat the number in the lower table, whose declaration is 元.
     pages["186"] = pages["186"].replace("509.55", "509.55万元").replace("777,932.67", "509.55")
-    side = PAY | {"quote": "关键管理人员报酬 509.55万元……509.55 728,679.98"}
+    side = PAY | {"end_line": PAYABLE["line"]}
     with pytest.raises(ValueError, match="页面声明单位为 元"):
         compute(held, side)
 
 
 def test_moutai_dividend_unit_on_the_next_line():
     held = material("moutai_annual", 9)
-    side = operand(9, "2025 年度累计派发现金红利 650.33\n亿元", "650.33", "亿元")
+    side = operand(9, 25, "650.33", "亿元", end_line=26)
     assert compute(held, side)["unit"] == "亿元"
     with pytest.raises(ValueError, match="紧邻单位为 亿元"):
         compute(held, side | {"unit": "万元"})
@@ -176,10 +176,10 @@ def test_moutai_personnel_table_stops_currency_but_keeps_its_own_percentage():
     held = material("moutai_annual", 12)
     # Cross-fixture variant: a real currency default must not turn this personnel table into money.
     held.extra["sources"]["D1"]["pages"]["1"] = "除有特别说明外，均以人民币千元为单位"
-    for quote, value in [("公司研发人员的数量 806", "806"), ("学历结构人数……博士研究生 88", "88")]:
+    for line, end, value in [(27, 27, "806"), (30, 31, "88")]:
         with pytest.raises(ValueError, match="未见单位 千元"):
-            compute(held, operand(12, quote, value, "千元"))
-    ratio = operand(12, "研发人员数量占公司总人数的比例（%） 2.30", "2.30", "%")
+            compute(held, operand(12, line, value, "千元", end_line=end))
+    ratio = operand(12, 28, "2.30", "%")
     assert compute(held, ratio)["unit"] == "%"
     with pytest.raises(ValueError, match="单位"):
         compute(held, ratio | {"unit": "元"})
@@ -189,10 +189,10 @@ def test_percentages_belong_to_the_selected_column():
     byd = material("byd_half", 28, 29)
     with pytest.raises(ValueError, match="单位"):
         compute(byd, INVESTED | {"unit": "%"})
-    change = operand(29, "21,781,418,000.00                2.80%", "2.80", "％")
+    change = operand(29, 10, "2.80", "％")
     assert compute(byd, change)["unit"] == "%"
     moutai = material("moutai_annual", 9)
-    side = operand(9, "销售费用 7,253,499,600.68 5,639,300,059.49 28.62", "28.62", "%")
+    side = operand(9, 34, "28.62", "%")
     assert compute(moutai, side)["unit"] == "%"
     with pytest.raises(ValueError, match="单位"):
         compute(moutai, side | {"value": "5,639,300,059.49"})
@@ -204,7 +204,7 @@ def test_same_amount_with_opposite_signs_uses_its_own_table(negative):
     pages = held.extra["sources"]["D1"]["pages"]
     # Repeat the monetary magnitude with opposite sign in the lower 元 table.
     pages["186"] = pages["186"].replace("777,932.67", negative)
-    side = PAY | {"quote": f"关键管理人员报酬 509.55……{negative} 728,679.98"}
+    side = PAY | {"end_line": PAYABLE["line"]}
     assert compute(held, side)["unit"] == "万元"
     assert compute(held, side | {"value": "-509.55", "unit": "元"})["unit"] == "元"
     with pytest.raises(ValueError, match="声明单位为 元"):
@@ -228,8 +228,8 @@ def test_multiple_units_on_one_header_line_need_a_matching_column():
 
 
 # 比亚迪半年报：第81页“除有特别说明外，均以人民币千元为单位表示”；第167页“八、研发支出”表无单位声明（运行 229 被误拒）。
-RD_CAPITALIZED = operand(167, "资本化研发支出                                        5,553,806", "5,553,806", "千元")
-WRITE_OFF_THRESHOLD = operand(81, "单项核销金额占应收款项坏账准备总额的10%以上且金额大于3亿", "3", "亿元")
+RD_CAPITALIZED = operand(167, 20, "5,553,806", "千元")
+WRITE_OFF_THRESHOLD = operand(81, 24, "3", "亿元")
 
 
 @pytest.mark.parametrize("unit", ["亿元", "亿"])
@@ -251,7 +251,7 @@ def test_explicit_billion_amount_overrides_the_document_default(unit):
 def test_wrapped_billion_threshold_uses_its_amount_label():
     # The 10% on the preceding line is a different number from the 10 亿 threshold.
     held = material("byd_half", 81)
-    side = operand(81, "以上且金额\n大于10亿", "10", "亿元")
+    side = operand(81, 51, "10", "亿元")
     assert compute(held, side)["unit"] == "亿元"
     with pytest.raises(ValueError, match="紧邻单位为 亿元，不能按 千元 输入"):
         compute(held, side | {"unit": "千元"})
@@ -261,12 +261,12 @@ def test_billion_shares_never_use_the_currency_shorthand():
     held = material("byd_half", 81)
     pages = held.extra["sources"]["D1"]["pages"]
     # Minimal non-monetary suffix variant, keeping the same default and local prefix.
-    quote = WRITE_OFF_THRESHOLD["quote"]
+    quote = "单项核销金额占应收款项坏账准备总额的10%以上且金额大于3亿"
     pages["81"] = pages["81"].replace(quote, quote + "股")
     for unit in ("亿元", "亿", "千元"):
         with pytest.raises(ValueError, match="紧邻单位为 亿股"):
-            compute(held, WRITE_OFF_THRESHOLD | {"unit": unit})  # even if the quote omits 股
-    assert compute(held, WRITE_OFF_THRESHOLD | {"quote": quote + "股", "unit": "亿股"})["unit"] == "亿股"
+            compute(held, WRITE_OFF_THRESHOLD | {"unit": unit})
+    assert compute(held, WRITE_OFF_THRESHOLD | {"unit": "亿股"})["unit"] == "亿股"
 
 
 def test_document_default_unit_applies_where_no_table_declaration_reaches():
@@ -294,7 +294,7 @@ def test_table_declaration_overrides_the_document_default():
     # Default-statement variant placed above the page's own 元 table.
     pages["186"] = "除有特别说明外，均以人民币千元为单位表示。\n" + pages["186"]
     with pytest.raises(ValueError, match="页面声明单位为 元"):
-        compute(held, PAYABLE | {"unit": "千元"})
+        compute(held, PAYABLE | {"line": PAYABLE["line"] + 1, "unit": "千元"})
 
 
 def test_read_disclosure_stores_the_default_page_and_returns_only_its_line():
@@ -314,3 +314,15 @@ def test_read_disclosure_stores_the_default_page_and_returns_only_its_line():
     assert compute(held, RD_CAPITALIZED)["unit"] == "千元"
     # Once held, the default page is not attached again.
     assert "unit_pages" not in tools.run("read_disclosure", {"source": "D1", "page": 166, "count": 2})
+
+
+def test_identical_lines_under_different_units_use_only_the_selected_table():
+    held = material("orient_half", 186)
+    held.extra["sources"]["D1"]["pages"]["186"] = (
+        "单位：万元\n应付账款 777,932.67\n单位：元\n应付账款 777,932.67")
+    first = operand(186, 2, "777932.67", "万元")
+    second = first | {"line": 4, "unit": "元"}
+    assert compute(held, first)["unit"] == "万元"
+    assert compute(held, second)["unit"] == "元"
+    with pytest.raises(ValueError, match="声明单位为 元"):
+        compute(held, first | {"line": 4})

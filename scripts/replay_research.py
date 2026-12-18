@@ -43,7 +43,7 @@ def accepted(snapshot: dict) -> tuple[Material, list[dict]]:
     data = deepcopy(snapshot["data"])
     extra = data["extra"]
     tools = extra.pop("tools", [])
-    for key in ("announcement_searches", "methods_used"):
+    for key in ("announcement_searches", "methods_used", "read_pages"):
         extra.pop(key, None)
     added = {row["id"] for t in tools if not t["error"] and t["tool"] in TABLE_TOOLS for row in _rows(t["tool"], t["result"])}
     table = [row for row in data["table"] if row["id"] not in added and not row["id"].startswith("C.")]

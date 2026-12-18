@@ -199,7 +199,7 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
 
 def evidence_context(body: report_body.Report, coverage: str | None) -> dict:
     """Keep report dates separate. A partial source set is never an evidence cutoff."""
-    documents = [body.get('document')] + [s['document'] for s in body['sources'].values()]
+    documents = [body.get('document')] + [s['document'] for k, s in body['sources'].items() if k != 'D0']
     dates = set()
     missing = 0
     for document in documents:
@@ -262,11 +262,30 @@ def search_reports(conn, query: str, page: int = 1, *, page_size: int = PAGE_SIZ
     return rows[:page_size], len(rows) > page_size
 
 
-SEARCH_SECTIONS = {'risks': '风险与反证', 'checkpoints': '下期检查点', 'answer': '问题回答', 'business': '业务',
+SEARCH_SECTIONS = {'memo': '研究备忘录', 'risks': '风险与反证', 'checkpoints': '下期检查点', 'answer': '问题回答', 'business': '业务',
                    'financial': '财务', 'stance': '研究立场', 'prior_status': '旧议程状态'}
 SEARCH_MAX_TERMS = 5
 SEARCH_MAX_LENGTH = 100
 SEARCH_REPORT_BATCH_SIZE = 8
+
+
+def _search_entries(body: report_body.Report, section: str | None):
+    if "evidence_index" in body:
+        for i, paragraph in enumerate(body["evidence_index"]):
+            if section in (None, "memo", paragraph["section"]):
+                yield f"memo[{i}]", (paragraph.get("heading", "") + "\n" + paragraph["text"]).strip()
+        names = ("prior_status",)
+    else:
+        names = tuple(name for name in SEARCH_SECTIONS if name != "memo")
+    for name in names:
+        value = body.get(name)
+        if not value or section not in (None, name):
+            continue
+        if name == "stance":
+            yield name, value["text"]
+        else:
+            for i, item in enumerate(value):
+                yield f"{name}[{i}]", item["text"]
 
 
 def search_items(conn, query: str, *, code: str | None = None, section: str | None = None, history: bool = False,
@@ -286,7 +305,7 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
         raise research_queries.RequestError("章节仅限：" + "、".join(SEARCH_SECTIONS))
     # Select lightweight metadata first: extracting JSON before sorting/fetchall would parse every
     # candidate even when the first few reports already fill the requested page.
-    fields = tuple(SEARCH_SECTIONS)
+    fields = ('evidence_index', *(key for key in SEARCH_SECTIONS if key != 'memo'))
     rows = conn.execute(f"""
         SELECT id, code, name, created_at, coverage FROM (
             SELECT r.id, r.code, r.name, r.created_at, r.coverage,
@@ -304,16 +323,11 @@ def search_items(conn, query: str, *, code: str | None = None, section: str | No
             body = bodies.get(row['id'])
             if body is None:
                 continue
-            for name in fields:
-                value = body.get(name)
-                if not value or section not in (None, name):
-                    continue
-                entries = [(name, value['text'])] if name == 'stance' else [(f"{name}[{i}]", item['text']) for i, item in enumerate(value)]
-                for location, text in entries:
-                    if all(term in text.casefold() for term in terms):
-                        matched.append({'report_id': row['id'], 'code': row['code'], 'name': row['name'],
-                                        'created_at': row['created_at'], 'period': row['coverage'],
-                                        'location': location, 'text': text})
+            for location, text in _search_entries(body, section):
+                if all(term in text.casefold() for term in terms):
+                    matched.append({'report_id': row['id'], 'code': row['code'], 'name': row['name'],
+                                    'created_at': row['created_at'], 'period': row['coverage'],
+                                    'location': location, 'text': text})
             if len(matched) > start + page_size:
                 return matched[start:start + page_size], True
     return matched[start:], False
@@ -325,6 +339,17 @@ def item_link(report_id: int, location: str) -> str:
     if not match:
         return f"/reports/{report_id}#{location}"
     return f"/reports/{report_id}?claim={match[1]}:{match[2]}#claim-{match[1]}-{match[2]}"
+
+
+def _memo_links(report_id: int, body: report_body.Report) -> dict[str, str]:
+    links = {}
+    for i, paragraph in enumerate(body.get('evidence_index', [])):
+        name = paragraph['section']
+        link = item_link(report_id, f'memo[{i}]')
+        links.setdefault(name, link)
+        if "ordinal" in paragraph:
+            links[f'{name}[{paragraph["ordinal"]}]'] = link
+    return links
 
 
 def search_scope(conn, query: str) -> tuple | None:
@@ -373,7 +398,8 @@ def prior_agenda(conn, body: report_body.Report) -> list[dict]:
     if not entries:
         return []
     report_id = body['prior']['report_id'] if body['prior'] else None
-    previous = _report_fields(conn, [report_id], ('risks', 'checkpoints')).get(report_id)
+    previous = _report_fields(conn, [report_id], ('risks', 'checkpoints', 'evidence_index')).get(report_id)
+    links = _memo_links(report_id, previous) if previous else {}
     resolved = []
     for entry in entries:
         name, index = entry['ref'][:-1].split('[')
@@ -381,7 +407,7 @@ def prior_agenda(conn, body: report_body.Report) -> list[dict]:
         found = items[int(index)] if int(index) < len(items) else None
         resolved.append(entry | {'previous': found['text'] if found else None,
                                  'previous_label': f"{'旧风险' if name == 'risks' else '旧检查点'}第 {int(index) + 1} 条",
-                                 'previous_url': item_link(report_id, entry['ref'])})
+                                 'previous_url': links.get(entry['ref']) or item_link(report_id, entry['ref'])})
     return resolved
 
 
@@ -393,7 +419,7 @@ def recent_report(conn, code: str):
 
 CARD_BODY_FIELDS = (
     'summary', 'risks', 'checkpoints', 'table', 'market_date', 'valuation_calc',
-    'open_questions', 'stance', 'stance_calc', 'prior', 'prior_status',
+    'open_questions', 'stance', 'stance_calc', 'prior', 'prior_status', 'evidence_index',
 )
 
 
@@ -570,7 +596,7 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
             'verdict': verdict, 'bucket': bucket, 'summary': summary,
             'consensus': calc.get('consensus') if calc else None,
             'risks': texts('risks'), 'checkpoints': texts('checkpoints'), 'dims': dims,
-            'checks': check_views,
+            'checks': check_views, 'links': _memo_links(report['id'], body) if passed else {},
             'open_questions': body['open_questions'] if passed else [],
             'boundary': stances.on_boundary(calc) if passed else None,
             'flip_distance': stances.flip_distance(calc) if passed else None,
@@ -745,14 +771,15 @@ def followups(conn, code: str, report_id: int):
 def api_run(conn, run_id: int):
     row = conn.execute(
         "SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
-        " r.id AS report_id, r.body -> '$.gaps' AS gaps, json_extract(u.material, '$.data.extra.gaps') AS fallback"
+        f" r.id AS report_id, {research_queries.report_fields_sql(('gaps',))} AS gaps,"
+        " json_extract(u.material, '$.data.extra.gaps') AS fallback"
         " FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
     if row is None:
         return None
     result = dict(row)
     fallback = result.pop('fallback')
-    result['gaps'] = (report_body.load_report_body(result['gaps'], fields=('gaps',))['gaps']
-                      if result['gaps'] else json.loads(fallback or "[]"))
+    saved = report_body.load_report_body(result['gaps'], fields=('gaps',)) if result['gaps'] else {}
+    result['gaps'] = saved['gaps'] if 'gaps' in saved else json.loads(fallback or "[]")
     return result
 
 
