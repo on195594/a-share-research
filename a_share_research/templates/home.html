@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% from "_card.html" import summary_card %}
 {% macro plan_figures(p, shared) %}
 {% if p.comparable and p.horizon_years %}
 <dl class="card-keys plan-keys">
@@ -199,17 +198,4 @@
 </section>
 {% endif %}
 </div>
-
-{% if companies %}
-{% set worth = companies | selectattr("bucket", "equalto", "值得继续研究") | list %}
-<section class="shortlist-section" aria-labelledby="companies">
-  <div class="shortlist-head">
-    <h2 id="companies" tabindex="-1">值得继续研究 <span class="small muted">{{ worth | length }} 家</span></h2>
-    <a class="small" href="/research-library">在研究库查看全部公司与历史判断</a>
-  </div>
-  {% if worth %}
-  <div class="cards">{% for c in worth %}{{ summary_card(c, from_batch=c.from_batch, group='值得继续研究') }}{% endfor %}</div>
-  {% else %}<p class="muted">目前没有列为「值得继续研究」的公司。</p>{% endif %}
-</section>
-{% endif %}
 {% endblock %}

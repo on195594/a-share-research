@@ -406,7 +406,7 @@ def _report_fields(conn, ids, fields: tuple[str, ...]) -> dict[int, report_body.
 
 
 def report_cards(conn, reports: list) -> list[dict]:
-    """Compact home-page cards."""
+    """Project report summaries for the research shortlist and coverage reminders."""
     if not reports:
         return []
     bodies = _report_fields(conn, [report['id'] for report in reports], CARD_BODY_FIELDS)

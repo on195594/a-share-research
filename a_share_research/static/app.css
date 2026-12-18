@@ -1258,6 +1258,14 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
 /* ---------- Responsive workbench ---------- */
 @media (min-width: 960px) {
   .page-wide { --column: var(--shell-width); }
+  .page-wide .research-sheet .search {
+    display: grid;
+    grid-template-columns: 1fr 2fr;
+    column-gap: 24px;
+  }
+  .research-sheet label[for="question"] { grid-area: 1 / 2; }
+  .page-wide .research-sheet textarea { grid-area: 2 / 2 / 4; margin: 0; }
+  .research-sheet .search .btn { place-self: end start; }
   .home-top:not(.single) { grid-template-columns: minmax(0, 1.9fr) minmax(334px, 1fr); }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cards .card { display: flex; flex-direction: column; }

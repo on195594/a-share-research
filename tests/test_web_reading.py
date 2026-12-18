@@ -228,40 +228,32 @@ def test_candidate_matrix_links_flags_to_details():
     assert f'href="#cand-{flagged["code"]}"' in html and '60日跌超30%' in html
 
 
-def test_home_cards_only_the_shortlist_and_states_stale_coverage_once(tmp_path):
-    from a_share_research import db, reading
-    from support.continuation import load
-    from support.templates import render
-    conn = db.migrate_database(tmp_path / 'home.db')
-    try:
-        load(conn)
-        reports = reading.latest_reports(conn)
-        cards = reading.report_cards(conn, reports)
-    finally:
-        conn.close()
+def test_research_shortlist_moves_with_the_form_and_home_keeps_coverage_reminders(web, owner_request, monkeypatch):
+    from a_share_research import companies
+
+    # Change one verdict in the isolated captured set so only this company qualifies.
+    web.conn.execute("UPDATE reports SET verdict='值得继续研究' WHERE id=39")
+    monkeypatch.setattr(companies, 'due_report', lambda today: ('2026-09-30', '2026 年三季报'))
+    home = web.home(owner_request('/')).body.decode()
+    assert '值得继续研究' not in home and 'id="card-' not in home
+    assert home.count('未覆盖 2026 年三季报') == 1 and 'id="attention"' in home
+
+    response = web.new_research(owner_request('/research'))
+    cards = response.context['companies']
     assert len(cards) > 1
-    # Marked variants: the captured set shares one bucket, so give the home page one of each kind.
-    cards = [cards[0] | {'bucket': '值得继续研究'}] + [c | {'bucket': '需要谨慎'} for c in cards[1:]]
-    due = ('2026-09-30', '2026 年三季报')
-    stale = [c for c in cards if c['coverage'] < due[0]]
-    assert stale
-    html = render('home.html', companies=cards, stale=stale, due=due, active=[])
-    assert re.findall(r'id="card-([^"]+)"', html) == [cards[0]['code']]
+    chosen = next(c for c in cards if c['id'] == 39)
+    html = response.body.decode()
+    assert html.index('开始研究') < html.index('值得继续研究')
+    assert re.findall(r'id="card-([^"]+)"', html) == [chosen['code']]
     assert 'href="/research-library">在研究库查看全部公司与历史判断' in html
-    assert html.count('未覆盖 2026 年三季报') == 1 and f'{len(stale)} 家公司的研究资料未覆盖' in html
-    assert 'id="attention"' in html
-
-
-def test_home_excludes_failed_reports_from_cards(web):
-    response = web.home_page(page_request('/'), 'owner')
-    assert response.context['companies']
+    assert 'href="/reports/39">阅读报告' in html and 'id="attention"' not in html
 
     web.conn.execute("UPDATE reports SET passed=0 WHERE id=39")
-    response = web.home_page(page_request('/'), 'owner')
-    failed = next(c for c in response.context['companies'] if c['id'] == 39)
-    assert f'id="card-{failed["code"]}"' not in response.body.decode()
+    html = web.new_research(owner_request('/research')).body.decode()
+    assert 'id="card-' not in html and '目前没有列为' in html
     web.conn.execute("DELETE FROM reports")
-    assert web.home_page(page_request('/'), 'owner').context['companies'] == []
+    html = web.new_research(owner_request('/research')).body.decode()
+    assert '开始研究' in html and '值得继续研究' not in html
 
 
 def test_contextual_followup_preserves_risk_identity_and_escapes_source():
