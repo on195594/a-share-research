@@ -19,7 +19,6 @@ from a_share_research.policy.portfolio_scenario import Leg
 from support.policy import scoped_parameters as policy
 from support.batches import groups
 from support.mcp import tool_data
-from support.web import page_request
 
 
 PARAMETERS = policy(max_position_risk_pct=6, max_portfolio_risk_pct=18) | dict(drawdown_halt_amount=15000, slippage_bps=10)
@@ -284,7 +283,7 @@ def test_old_snapshot_compares_each_posting_at_its_recorded_precision(bound_snap
 
 
 @pytest.mark.parametrize('proposed', ['exit', 'keep'])
-def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapshot, web, mcp_http, proposed):
+def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapshot, web, owner_request, mcp_http, proposed):
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
     proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
@@ -295,7 +294,7 @@ def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapsh
         proposal['changes'][0]['legs'].append(dict(side='buy', code='600981', shares=400))
     saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
     rec = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
-    page = web.home_page(page_request('/'), 'owner')
+    page = web.home(owner_request('/'))
     assert page.context['recommendation'] == rec
     holding = next(h for h in rec['holdings'] if h['code'] == '600981')
     assert (holding['proposed_action'], holding['action']) == (proposed, 'keep')
@@ -306,7 +305,7 @@ def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapsh
     assert text.count('裁决后维持，原提案理由：') == 1  # No trading legs for 000980.
 
 
-def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, mcp_http, tmp_path, monkeypatch):
+def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, web, owner_request, mcp_http, tmp_path, monkeypatch):
     conn, creator, snapshot, token, sha = bound_snapshot
     proposal = rotation()
     proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
@@ -337,10 +336,10 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert first['expired'] and not second['expired'] and 'detail' not in second['legs'][0]
     assert [h['code'] for h in rec['holdings']] == ['600981', '000980']
 
-    response = web.home_page(page_request('/'), 'owner')
+    response = web.home(owner_request('/'))
     assert response.context['recommendation'] == rec
     html = BeautifulSoup(response.body, 'html.parser')
-    panel = html.find('h1', string='资金决定').parent
+    panel = html.find('h2', string='资金决定').parent
     text = panel.get_text(' ', strip=True)
     assert '买入 丙公司 10000 股（已拒绝）' in text
     assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
@@ -364,7 +363,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert 'risk_advisories' not in read['recommendation']
 
     api_keys.enable_web_proxy(conn)
-    proxy_panel = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent
+    proxy_panel = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent
     assert proxy_panel.find('form', action='/capital/decision') is None
 
     later_snapshot = replace(snapshot, as_of=datetime.fromisoformat('2026-11-30T15:00:00+08:00'))
@@ -383,7 +382,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert deposit_read['recommendation']['trade_notice'] == '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
 
 
-def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, mcp_http):
+def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, owner_request, mcp_http):
     from a_share_research import capital_material
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
@@ -415,9 +414,9 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     assert 'risk_advisories' not in read['recommendation']
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == read
 
-    response = web.home_page(page_request('/'), 'owner')
+    response = web.home(owner_request('/'))
     html = BeautifulSoup(response.body, 'html.parser')
-    panel = html.find('h1', string='资金决定').parent
+    panel = html.find('h2', string='资金决定').parent
     text = panel.get_text(' ', strip=True)
     assert [p.find('p').get_text(' ', strip=True) for p in panel.find_all('div', class_='plan')] == [
         '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股', '卖出 乙公司 100 股']
@@ -434,7 +433,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     for detail in panel.find_all('details'):
         detail.decompose()
     visible = panel.get_text(' ', strip=True)
-    assert '裁决后现金' in visible and '组合止损风险' in visible and '推翻证据' in visible
+    assert '裁决后现金' in visible and '裁决后组合止损风险' in visible and '推翻证据' in visible
     assert '维持 1 只' in text and '测算口径与未知项' in text
 
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
@@ -452,7 +451,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     notice = halted_read['recommendation']['policy_notice']
     assert notice is not None and '停买线' in notice and '禁止新增买入' in notice and '不强迫卖出' in notice
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == halted_read
-    halted_text = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent.get_text(' ', strip=True)
+    halted_text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent.get_text(' ', strip=True)
     assert notice in halted_text and '维持现状' in halted_text
     # A keep shows the alternatives the author weighed but not the per-holding reasons or the ruled cash line.
     assert '比较过而未采纳的方案 · 1 个' in halted_text and '未采纳 · 留现预期少于持有' in halted_text
@@ -460,21 +459,21 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     assert '继续观察' not in halted_text and '裁决后现金' not in halted_text and '测算口径与未知项' in halted_text
 
 
-def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web):
+def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web, owner_request):
     conn, creator, snapshot, _, _ = bound_snapshot
-    assert '尚未生成' in web.home_page(page_request('/'), 'owner').body.decode()
+    assert '尚未生成' in web.home(owner_request('/')).body.decode()
     def task(scope, day, status, error):
         conn.execute("""INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,calls,error)
                         VALUES (?,?,?,?,?,?,'[]',?)""", (ledger.task_key(scope, day), scope, day, creator, db.now(), status, error))
 
     task(snapshot.account_scope, '2026-11-27', 'failed', '收盘价缺失')
     task(snapshot.account_scope + ':secondary', '2026-11-30', 'failed', '其他账户的失败')
-    response = web.home_page(page_request('/'), 'owner')
+    response = web.home(owner_request('/'))
     assert '收盘价缺失' in response.body.decode() and '其他账户的失败' not in response.body.decode()
     keep = dict(decision='keep', changes=[], keep_reason='等待订单数据披露',
                 holdings={code: dict(reason='逐股维持理由') for code in snapshot.holdings})
     save_for_close(conn, creator, snapshot, '2026-11-26', keep)
-    response = web.home_page(page_request('/'), 'owner')
+    response = web.home(owner_request('/'))
     html = response.body.decode()
     assert '维持现状' in html and keep['keep_reason'] in html and '逐股维持理由' not in html
     assert response.context['task'] == dict(status='failed', error='收盘价缺失', close_day='2026-11-27')
@@ -511,7 +510,7 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
                      (saved['id'], gate.canonical(dict(result=result))))
     data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
     assert data['simulation'] == result | {'error': None}
-    assert '建议增值' not in web.home_page(page_request('/'), 'owner').body.decode()
+    assert '建议增值' not in web.home(owner_request('/')).body.decode()
     page = asyncio.run(web.account_nav(owner_request('/account/nav')))
     soup = BeautifulSoup(page.body, 'html.parser')
     table = soup.find(attrs={'aria-label': '建议增值'}).table
@@ -541,7 +540,7 @@ def test_new_recommendations_reject_retired_research_field(account, research):
     assert _latest(conn, snapshot.account_scope) is None
 
 
-def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_snapshot, web, mcp_http):
+def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_snapshot, web, owner_request, mcp_http):
     # Close days 2026-12-07 to 12-11: the book did not change while each day trimmed different holdings.
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
@@ -560,7 +559,7 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
         net_shares={'000982': 100, '600981': -100}, valid_until='2026-12-01',
         changes=[dict(code='000980', name='乙公司', previous=0, current=-100),
                  dict(code='600981', name='甲公司', previous=-100, current=-200)])
-    text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    text = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home(owner_request('/')).body.decode()))
     assert '相对 2026-11-25 的建议（持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动）： 乙公司：不动 → 卖出 100 股' in text
     assert '上次未执行' not in text and '尚未执行' not in text
     assert '甲公司：卖出 100 股 → 卖出 200 股' in text
@@ -569,7 +568,7 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     save_for_close(conn, creator, snapshot, '2026-11-27', trimmed)
     again = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous']
     assert again['same_book'] and again['changes'] == []
-    page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home(owner_request('/')).body.decode()))
     assert '与 2026-11-26 的建议净股数相同；持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动。' in page
     # Same-close reruns still compare against the earlier close day rather than the superseded same-day record.
     ledger.save(conn, request_id=ledger.task_key(snapshot.account_scope, '2026-11-27', version=1),
@@ -582,12 +581,12 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     keep = dict(decision='keep', changes=[], keep_reason='等待下一期订单验证',
                 holdings={code: dict(reason='维持观察') for code in snapshot.holdings})
     save_for_close(conn, creator, snapshot, '2026-11-28', keep)
-    withdrawn = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home_page(page_request('/'), 'owner').body.decode()))
+    withdrawn = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', web.home(owner_request('/')).body.decode()))
     assert '相对 2026-11-27 的建议（持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动）： 丙公司：买入 100 股 → 不动' in withdrawn
     assert '甲公司：卖出 100 股 → 不动' in withdrawn
     save_for_close(conn, creator, snapshot, '2026-11-29', trimmed)
     assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous'] is None
-    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+    assert 'versus-previous' not in web.home(owner_request('/')).body.decode()
 
     rejected = rotation()
     rejected['holdings']['000980'] = dict(reason='订单仍按期交付')
@@ -595,17 +594,17 @@ def test_home_and_mcp_compare_a_change_with_the_unexecuted_one_before_it(bound_s
     save_for_close(conn, creator, snapshot, '2026-11-30', rejected)
     save_for_close(conn, creator, snapshot, '2026-12-01', keep)
     assert overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']['versus_previous'] is None
-    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+    assert 'versus-previous' not in web.home(owner_request('/')).body.decode()
 
     moved = replace(snapshot, cash=snapshot.cash + 1)
     save_for_close(conn, creator, moved, '2026-12-02', trimmed)
     save_for_close(conn, creator, replace(moved, cash=moved.cash + 1), '2026-12-03', trimmed)
     latest = overview.capital_recommendation(conn, snapshot.account_scope)['recommendation']
     assert latest['versus_previous'] is None
-    assert 'versus-previous' not in web.home_page(page_request('/'), 'owner').body.decode()
+    assert 'versus-previous' not in web.home(owner_request('/')).body.decode()
 
 
-def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_legacy_compat(bound_snapshot, web, mcp_http):
+def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_legacy_compat(bound_snapshot, web, owner_request, mcp_http):
     from support.continuation import insert_captured_report
     from a_share_research import research_queries
     from a_share_research.policy import research_cards
@@ -674,7 +673,7 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     breakeven = rec['comparison']['proposed']['benchmark_breakeven_annual_return']
     assert breakeven is not None and breakeven > 0
 
-    text = BeautifulSoup(web.home_page(page_request('/'), 'owner').body, 'html.parser').find('h1', string='资金决定').parent.get_text(' ', strip=True)
+    text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent.get_text(' ', strip=True)
     assert '检查点参考 · 冻结检查点：2026-12-31 经营现金流 ≥ 200 亿元（已披露未达标' in text
     assert '按政策定仓指南，检查点不阻止首批开仓' in text
     assert f'基准盈亏平衡年化 {breakeven * 100:+.2f}%' in text and '515800 低于此值本方案预期跑赢维持' in text
@@ -691,7 +690,7 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     opening = updated['recommendation']['changes'][0]['legs'][-1]
     assert opening['add_trigger_reference'] == open_cand['add_trigger_reference']
     assert opening['latest_check']['status'] == 'met'
-    assert '后续披露 · 2027-03-01 · 已披露达标' in web.home_page(page_request('/'), 'owner').body.decode()
+    assert '后续披露 · 2027-03-01 · 已披露达标' in web.home(owner_request('/')).body.decode()
 
     # Pre-feature receipts have neither frozen references nor the benchmark comparison.
     legacy_ruled = ruled | {'legs': [{k: v for k, v in leg.items() if k != 'add_trigger_reference'}
@@ -710,7 +709,7 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     assert tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': legacy_id})['data'] == legacy_read
     assert 'benchmark_breakeven_annual_return' not in legacy_read['recommendation']['comparison']['proposed']
     assert all('add_trigger_reference' not in leg for leg in legacy_read['recommendation']['changes'][0]['legs'])
-    legacy_html = web.home_page(page_request('/'), 'owner').body.decode()
+    legacy_html = web.home(owner_request('/')).body.decode()
     assert '基准盈亏平衡年化' not in legacy_html and '检查点参考' not in legacy_html
 
 
@@ -1011,7 +1010,7 @@ def test_candidate_evidence_freezing_and_invariant_validation(account):
         ledger.validate_candidate_evidence([halted], **(base_frozen | {'ruling_legs': buy_leg}))
 
 
-def test_postings_since_interval_isolates_future_voids_and_previous_change_ledger_status(bound_snapshot, web, tmp_path):
+def test_postings_since_interval_isolates_future_voids_and_previous_change_ledger_status(bound_snapshot, web, owner_request, tmp_path):
     conn, creator, snapshot, token, sha = bound_snapshot
     assistant = api_keys.authenticate(conn, token)
     snap_wm1 = replace(snapshot, posted_batch_id=0)
@@ -1023,7 +1022,7 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
                           '2026-11-26', proposal)
     hist_before = overview.capital_recommendation(conn, snapshot.account_scope, rec2['id'])['recommendation']
     assert hist_before['versus_previous']['ledger_status'] == 'no_postings'
-    assert '期间账本无新入账或冲销，上次尚未入账执行' in web.home_page(page_request('/'), 'owner').body.decode()
+    assert '期间账本无新入账或冲销，上次尚未入账执行' in web.home(owner_request('/')).body.decode()
 
     # Deposit batch posted AFTER rec2, then later voided -> historical page rec2 must stay 'no_postings',
     # while bounded postings_since retains effective trades as of the upper watermark without leaking future voids.
@@ -1039,7 +1038,7 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
     rec3 = save_for_close(conn, creator, snap_wm2, '2026-11-27', proposal)
     rec3_view = overview.capital_recommendation(conn, snapshot.account_scope, rec3['id'])['recommendation']
     assert rec3_view['versus_previous']['ledger_status'] == 'postings_recorded'
-    latest_html = web.home_page(page_request('/'), 'owner').body.decode()
+    latest_html = web.home(owner_request('/')).body.decode()
     assert '持仓与现金相同，但期间账本有新入账或冲销' in latest_html
     assert '上次未执行' not in latest_html and '尚未入账执行' not in latest_html
 

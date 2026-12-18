@@ -321,7 +321,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_and_freeze(ledg
     assert account_view.active_activation(conn)['id'] == active2['id']
     assert account_view.current_monitor(conn)['id'] == mon['id']
     assert overview.current_attention(conn, mon) is not None
-    assert overview.portfolio_alerts(conn) is not None
+    assert overview.portfolio_overview(conn)['attention'] is not None
     assert overview.company_overview(conn, '600001')['policy']['current'] is True
     assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor']['evaluation_id'] == mon['id']
 
@@ -330,7 +330,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_and_freeze(ledg
     assert account_view.active_activation(conn) is None
     assert account_view.current_monitor(conn) is None
     assert overview.current_attention(conn, mon) is None
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.company_overview(conn, '600001')['policy']['current'] is False
     assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor'] is None
     with pytest.raises(registry.PolicyError, match='不在生效期'):

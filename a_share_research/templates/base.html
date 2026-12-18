@@ -20,7 +20,7 @@
     {% set path = request.url.path if request is defined else '' %}
     {# First matching section wins. #}
     {% set sections = [
-      ('/portfolio/overview', '我的组合', ('/portfolio', '/account', '/policy')),
+      ('/', '首页', ('/', '/portfolio', '/account', '/policy')),
       ('/research', '新研究', ('/research',)),
       ('/research-library', '研究库', ('/research-library', '/batches')),
       ('/connections', '设置', ('/connections',)),

@@ -255,8 +255,11 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         task = tool_data(client, token, TOOL, args)['data']
         assert task['status'] == 'queued'
         assert tool_error(client, token, TOOL, args | {'task_id': 1})['code'] == 'invalid_arguments'
-        for url in ('/portfolio/overview', task['path']):
+        assert task['path'] == f"/?analysis={task['task_id']}#analysis"
+        legacy = f"/portfolio/overview?analysis={task['task_id']}#analysis"
+        for url in ('/', '/portfolio/overview', task['path'], legacy):
             page = client.get(url)
+            assert 'id="decision-title"' in page.text
             assert page.status_code == 200 and '排队中' in page.text and 'data-refresh=' in page.text
         # Save only the portfolio role via the real form, then change it again after the worker finishes.
         form = BeautifulSoup(client.get('/connections').text, 'html.parser').select_one('form[action="/connections/models"]')
@@ -281,7 +284,8 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         assert not section.select('script, img, a') and 'data-refresh=' not in page.text
         assert 'independent-test' in section.text and '+100.00' in section.text
         assert section.select_one('details[open] article') and not section.select_one('details[open] table')
-        overview = BeautifulSoup(client.get('/portfolio/overview').text, 'html.parser')
+        assert BeautifulSoup(client.get(legacy).text, 'html.parser').select_one('#analysis details[open] article')
+        overview = BeautifulSoup(client.get('/').text, 'html.parser')
         assert overview.select_one('#analysis details:not([open]) article')
         assert overview.select_one('#analysis details:not([open]) table')
         assert 'analysis' not in client.get('/portfolio/overview?format=json').json()
@@ -416,7 +420,7 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     assert ledger.submit(conn, actor, 'a', request, directory)['status'] == 'posted'
     assert analysis.request(conn, actor, request_id='missing')['stale']
     api_keys.enable_web_proxy(conn)
-    page = web.portfolio_overview(owner_request('/portfolio/overview'))
+    page = web.home(owner_request('/portfolio/overview'))
     section = BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
     alert = section.select_one('[role=alert]')
     assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details')

@@ -13,7 +13,6 @@ from a_share_research.account import ledger
 from a_share_research.research_mcp import _receipt, _tool, record_call_tool
 
 log = logging.getLogger(__name__)
-PAGE = '/portfolio/overview'
 STAGE = 'portfolio'
 MAX_EVIDENCE_READS = 12
 AUDIT = record_call_tool([STAGE])
@@ -39,7 +38,7 @@ def _view(row, account, version):
         match json.loads(row['calls']):
             case [*_, {'identity': {'actual': {'model': str(name)}}}]:
                 model = name
-    return dict(task_id=row['id'], status=row['status'], model=model, path=f"{PAGE}?analysis={row['id']}#analysis",
+    return dict(task_id=row['id'], status=row['status'], model=model, path=f"/?analysis={row['id']}#analysis",
                 created_at=row['created_at'], completed_at=row['completed_at'], stale=row['ledger_version'] != version,
                 error=row['error'], facts=facts, body=row['body'] if facts else None)
 

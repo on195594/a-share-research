@@ -651,18 +651,6 @@ def _overview(conn, code=None, *, history=None):
                     gaps=account_gaps, holdings=holdings)
 
 
-def portfolio_alerts(conn):
-    """The latest evaluation's alerts for the home page; None when none still describe the ledger and active policy."""
-    try:
-        saved = account_view.current_monitor(conn)
-    except policies.PolicyError:
-        return None
-    if saved is None:
-        return None
-    return attention(saved) | {'path': f"/policy/evaluations/{saved['id']}", 'as_of': saved['result']['as_of'],
-                               'figures': account_figures(saved['result']['account'])}
-
-
 def current_attention(conn, saved, *, watermarks=_UNSET, activation=_UNSET):
     """Alerts of an evaluation that still matches the ledger and active policy."""
     if saved is None:

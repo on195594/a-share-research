@@ -290,7 +290,7 @@ def test_freeze_reprices_after_concurrent_purchase(account, tmp_path, monkeypatc
     before = ['600991', '600992', '600993', '600994']
     assert batches == [before, before + ['600995']]
     assert (frozen.holdings['600995'].shares, frozen.cash, frozen.total_assets) == (100, 15673, 21923)
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert frozen.evidence_refs['monitor_evaluation_ids'] == []
     assert capital_material._monitor(conn, frozen.evidence_refs['monitor_evaluation_ids']) is None
     assert overview.monitor_detail(conn, 1)['id'] == 1
@@ -1065,8 +1065,10 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     # Initially receipt 1 matches watermarks and active policy.
     frozen0 = capital_snapshot.freeze(conn)
     assert frozen0.evidence_refs['monitor_evaluation_ids'] == [1]
-    assert overview.portfolio_alerts(conn)['path'] == '/policy/evaluations/1'
-    assert overview.portfolio_overview(conn)['policy']['current'] is True
+    current = overview.portfolio_overview(conn)
+    assert current['attention'] is not None
+    assert current['policy']['path'] == '/policy/evaluations/1'
+    assert current['policy']['current'] is True
 
     # Dividend check watermark advance ONLY must NOT invalidate monitor.
     cycle_id, = conn.execute(
@@ -1076,8 +1078,10 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     cycle_store.advance_dividend_watermark(conn, 'fixture', cycle_id, '2026-12-01',
                                            expected_version=None, actor_key_id=owner.key_id)
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == [1]
-    assert overview.portfolio_alerts(conn)['path'] == '/policy/evaluations/1'
-    assert overview.portfolio_overview(conn)['policy']['current'] is True
+    current = overview.portfolio_overview(conn)
+    assert current['attention'] is not None
+    assert current['policy']['path'] == '/policy/evaluations/1'
+    assert current['policy']['current'] is True
 
     # 1. Re-activating the SAME policy (same identity, new activation_id) invalidates monitor everywhere without fallback.
     active = registry._current(conn)
@@ -1089,7 +1093,6 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     assert material1['monitor'] is None
     assert material1['position_references']['portfolio_risk_pct'] > 0
     assert '600991' in material1['position_references']['reference_reductions']
-    assert overview.portfolio_alerts(conn) is None
     assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.portfolio_overview(conn)['policy']['current'] is False
     assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
@@ -1111,7 +1114,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
                        analysis_request((conn, owner, directory, sha), [open_alert()], version=current_rev['version']),
                        actor_key_id=owner.key_id)
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
 
     # Save fresh monitor #3, then 3. Observation watermark change invalidates it.
@@ -1121,7 +1124,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
                    ledger.Observation(observed_at='2026-12-01T17:30:00+08:00', total_assets='21925'),
                    directory, sha)
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.company_overview(conn, '600991')['policy']['current'] is False
     assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
 

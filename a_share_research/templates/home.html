@@ -1,183 +1,79 @@
 {% extends "base.html" %}
-{% macro plan_figures(p, shared) %}
-{% if p.comparable and p.horizon_years %}
-<dl class="card-keys plan-keys">
-  <div><dt>扣费后预期</dt><dd class="num">{{ p.expected_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
-  <div><dt>保守情景</dt><dd class="num">{% if p.conservative_net_diff_yuan is not none %}{{ p.conservative_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
-  <div><dt>±3pp 漂移</dt><dd class="num">±{{ p.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
-  <div><dt>已知成本</dt><dd class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
-</dl>
-<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}{% if p.benchmark_breakeven_annual_return is defined and p.benchmark_breakeven_annual_return is not none %} · 基准盈亏平衡年化 <span class="num">{{ (p.benchmark_breakeven_annual_return * 100) | decimal_format('+.2f') }}%</span>（515800 低于此值本方案预期跑赢维持）{% endif %}</p>
-{% elif p.comparable %}
-<p class="small muted">无可执行交易，预期差额 0.00 元。</p>
-{% else %}
-<p class="small muted">部分标的缺有效估值，扣费后预期差额未知 · {{ plan_cash(p) }} · 已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元</p>
-{% endif %}
-{% set own = p.unknowns | reject('in', shared) | list %}
-{% if own %}<ul class="list small muted plan-notes">{% for item in own %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
-{% endmacro %}
-{% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
-{% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
-{% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
+{% from "_overview.html" import policy_link %}
 {% block title %}首页 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-wide"{% endblock %}
+{% macro fmt(value, spec, suffix='') %}{{ value|decimal_format(spec) ~ suffix if value is defined and value is not none else '—' }}{% endmacro %}
+{% macro yuan(value) %}{% if value is defined and value is not none %}{{ fmt(value, ',.0f') }}<small>元</small>{% else %}未记录{% endif %}{% endmacro %}
 {% block main %}
-{% if alerts %}
-{% set f = alerts.figures %}
-<section class="home-portfolio" aria-labelledby="portfolio-title">
-  <div class="portfolio-band">
-    <div>
-      <h2 id="portfolio-title"><a href="/portfolio/overview">我的组合 <span aria-hidden="true">↗</span></a></h2>
-      <p class="small">评估于 {{ alerts.as_of|shanghai_minute }}</p>
-    </div>
-    {% if f.total_assets is not none %}
-    <dl class="portfolio-figures">
-      <div><dt>总资产</dt><dd>{{ f.total_assets|decimal_format(',.0f') }}<small>元</small></dd></div>
-      <div><dt>现金余额</dt><dd>{% if f.cash is not none %}{{ f.cash|decimal_format(',.0f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
-      <div><dt>现金占比</dt><dd>{% if f.cash_pct is not none %}{{ f.cash_pct|decimal_format('.1f') }}<small>%</small>{% else %}未知{% endif %}</dd></div>
-      <div><dt>止损风险</dt><dd>{% if f.stop_risk_pct is not none %}{{ f.stop_risk_pct|decimal_format('.1f') }}<small>%</small>{% else %}未知{% endif %}</dd></div>
-    </dl>
-    {% else %}<p>本次评估缺少总资产估值。</p>{% endif %}
-  </div>
-  {% if alerts.urgent or alerts.review %}
-  <div class="home-alerts">
-    <h3>组合提醒 <span class="num">{{ alerts.urgent|length + alerts.review|length }} 项</span></h3>
-    <ul>
-      {% for item in alerts.urgent %}<li class="flag">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
-      {% for item in alerts.review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
-    </ul>
-    <a href="{{ alerts.path }}">监控评估</a>
-  </div>
-  {% endif %}
+{% set account = view.account %}
+{% set policy = view.policy %}
+{% set f = policy.figures if policy and policy.current else none %}
+<header class="portfolio-head">
+  <h1>我的组合</h1>
+  <nav class="portfolio-actions" aria-label="账户操作">
+    <a href="#portfolio-holdings">持仓明细</a>
+    {% if analysis_request %}<a href="#analysis">AI 持仓分析</a>{% endif %}
+    <a href="/account/nav">账户收益</a>
+    <a href="/policy">投资政策</a>
+  </nav>
+</header>
+{% if f and f.total_assets is not none %}
+<section class="portfolio-band" id="portfolio-assets" aria-label="当前组合资产">
+  <dl class="portfolio-figures">
+    <div><dt>总资产</dt><dd>{{ yuan(f.total_assets) }}</dd>
+      {% if f.priced_at %}<small>行情 {{ f.priced_at|shanghai_minute }}</small>{% endif %}</div>
+    <div><dt>股票市值</dt><dd>{{ yuan(f.stock_value) }}</dd>
+      {% if f.stock_pct is defined and f.stock_pct is not none %}<small>仓位 {{ fmt(f.stock_pct, '.1f', '%') }}</small>{% endif %}</div>
+    <div><dt>现金余额</dt><dd>{{ yuan(f.cash) }}</dd>
+      {% if f.cash_pct is not none %}<small>现金占比 {{ fmt(f.cash_pct, '.1f', '%') }}</small>{% endif %}</div>
+    <div><dt>组合止损风险</dt><dd>{% if f.stop_risk_pct is not none %}{{ fmt(f.stop_risk_pct, '.1f') }}<small>%</small>{% else %}未测算{% endif %}</dd>
+      {% set risk_amount = fmt(f.stop_risk, ',.0f', ' 元') if f.stop_risk is defined and f.stop_risk is not none %}
+      {% set risk_limit = '上限 ' ~ f.stop_risk_limit_pct ~ '%' if f.stop_risk_limit_pct is not none %}
+      <small>{{ [risk_amount, risk_limit]|select|join(' · ') }}</small>
+      {% if f.stop_risk_pct is not none and f.stop_risk_limit_pct is not none and f.stop_risk_pct|float > f.stop_risk_limit_pct|float %}<strong>已超上限</strong>{% endif %}</div>
+  </dl>
 </section>
-{% endif %}
+{% elif f %}<p class="notice caution">本次评估缺少总资产估值。</p>{% endif %}
 
-<div class="home-top{% if not (active or stale) %} single{% endif %}">
-<section class="decision-sheet" aria-labelledby="decision-title">
-  <h1 id="decision-title">资金决定</h1>
-  {% if recommendation %}
-  <p class="card-meta"><span class="date">{% if task %}上次建议 · {% endif %}{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
-  {% endif %}
-  {% if not alerts %}
-  <p class="monitor-gap small">暂无适用于当前组合的监控评估。<a href="/portfolio/overview">查看组合</a></p>
-  {% endif %}
-  {% if task %}
-  <p class="{{ 'notice caution' if task.status == 'failed' else 'hint' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
-  {% endif %}
-  {% if recommendation %}
-    {% if recommendation.trade_notice %}
-    <p class="notice caution">{{ recommendation.trade_notice }}</p>
-    {% endif %}
-    {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
-    {% if recommendation.decision == 'keep' %}
-    <h2 class="keep-title">维持现状</h2>
-    <p>{{ recommendation.keep_reason }}</p>
-    {% else %}
-    {% for change in recommendation.changes %}
-    <div class="capital-change">
-      <p class="validity small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
-      {% for leg in change.legs %}
-      <h2{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h2>
-      {% if leg.status != 'executable' %}<p class="flag">{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
-      {% if leg.add_trigger_reference is defined %}
-      {% set ref = leg.add_trigger_reference %}
-      <p class="small muted">建议时检查点参考 · {{ ref.note }}{% if ref.first_tranche_shares is defined %} 按止损预算，首批参考 {{ ref.first_tranche_shares }} 股。{% endif %}</p>
-      {% if leg.latest_check is defined %}<p class="small">后续披露 · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</p>{% endif %}
-      {% endif %}
-      {% endfor %}
-      <dl class="change-reasons">
-        <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
-        <div><dt>调整理由</dt><dd>{{ change.reason_vs_keep }}</dd></div>
-        <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
-      </dl>
-    </div>
-    {% endfor %}
-    <dl class="decision-summary">
-      <div><dt>裁决后现金</dt><dd>{{ recommendation.cash_after | decimal_format(',.2f') }}<small>元</small></dd></div>
-      <div><dt>组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
-    </dl>
-    {% endif %}
-    {% set prev = recommendation.versus_previous %}
-    {% if prev %}
-    <div class="versus-previous small">
-      {% set ledger_note = '期间账本无新入账或冲销，上次尚未入账执行' if prev.ledger_status == 'no_postings' else '持仓与现金相同，但期间账本有新入账或冲销' if prev.ledger_status == 'postings_recorded' else '持仓与现金相同，但缺少完整账本水位记录，无法确认期间变动' %}
-      {% if not prev.changes %}
-      <p>与 <span class="date">{{ prev.close_day }}</span> 的建议净股数相同；{{ ledger_note }}。</p>
-      {% else %}
-      <p>相对 <span class="date">{{ prev.close_day }}</span> 的建议（{{ ledger_note }}）：</p>
-      <ul class="list">{% for item in prev.changes %}<li>{{ item.name or item.code }}：{{ net_trade(item.previous) }} → {{ net_trade(item.current) }}</li>{% endfor %}</ul>
-      {% endif %}
-    </div>
-    {% endif %}
-    {% set cmp = recommendation.comparison %}
-    {% if cmp %}
-    <details class="card-fold decision-plans">
-      <summary>方案对照 · 本建议与维持{% if cmp.sell_to_cash %}、仅卖留现{% endif %}{% if cmp.vs_previous %}、上次建议{% endif %}</summary>
-      <p class="small muted">{{ plan_basis() }}</p>
-      <div class="{{ 'plan-compare' if cmp.sell_to_cash else '' }}">
-      <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
-      {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash, recommendation.unknowns) }}</div>{% endif %}
-      </div>
-      {% if cmp.vs_previous %}
-      {% set vp = cmp.vs_previous %}
-      <div class="plan plan-vs-previous">
-        <p><strong>相对上次变动建议（{% if vp.previous_recommendation_id is defined %}#{{ vp.previous_recommendation_id }} · {% endif %}<span class="date">{{ vp.previous_close_day }}</span>）同口径重估</strong>{% if vp.adjudication_status is defined and vp.adjudication_status == 'adjusted' %} · <span class="flag">按裁决后可执行组合比较</span>{% elif vp.adjudication_status is defined and vp.adjudication_status == 'rejected' %} · <span class="flag">本次申请已全部拒绝</span>{% endif %}</p>
-        {% if vp.comparable %}
-        <dl class="card-keys plan-keys">
-          <div><dt>扣费预期差</dt><dd class="num">{{ vp.expected_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
-          <div><dt>保守预期差</dt><dd class="num">{% if vp.conservative_net_diff_yuan is not none %}{{ vp.conservative_net_diff_yuan | decimal_format('+,.2f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
-          <div><dt>±3pp 漂移</dt><dd class="num">±{{ vp.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
-          <div><dt>已知成本差</dt><dd class="num">{{ vp.known_cost_diff_yuan | decimal_format('+,.2f') }}<small>元</small></dd></div>
-        </dl>
-        {% if vp.horizon_years is not none %}<p class="small muted">同期限 <span class="num">{{ vp.horizon_years | decimal_format('.2f') }}</span> 年 · 本方案 <span class="num">{{ vp.current_expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元 · 上次今日重估 <span class="num">{{ vp.previous_today_expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元</p>{% endif %}
-        {% if vp.notes %}<ul class="list small muted plan-notes">{% for item in vp.notes %}<li>{{ item }}</li>{% endfor %}</ul>{% endif %}
-        {% else %}
-        <p class="small muted">不可同口径对比：{{ vp.reason }}</p>
-        {% endif %}
-      </div>
-      {% endif %}
-    </details>
-    {% endif %}
-    {% if recommendation.alternatives %}
-    <details class="card-fold decision-alternatives">
-      <summary>比较过而未采纳的方案 · {{ recommendation.alternatives | length }} 个</summary>
-      <p class="small muted">{{ plan_basis() }}</p>
-      {% for alt in recommendation.alternatives %}
-      <div class="plan">
-        <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% endfor %}</strong></p>
-        {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
-        {{ plan_figures(alt.plan, recommendation.unknowns) }}
-        {% if alt.vs_previous is defined %}
-        <p class="small muted">{% if alt.vs_previous.comparable %}相对上次 <span class="date">{{ alt.vs_previous.previous_close_day }}</span>：预期差 <span class="num">{{ alt.vs_previous.expected_net_diff_yuan | decimal_format('+,.2f') }}</span> 元（{% if alt.vs_previous.horizon_years is not none %}同期限 <span class="num">{{ alt.vs_previous.horizon_years | decimal_format('.2f') }}</span> 年{% else %}无股票期限{% endif %}）{% else %}相对上次 <span class="date">{{ alt.vs_previous.previous_close_day }}</span> 不可比：{{ alt.vs_previous.reason }}{% endif %}</p>
-        {% endif %}
-        <p class="plan-verdict"><strong>未采纳</strong> · {{ alt.verdict }}</p>
-      </div>
-      {% endfor %}
-    </details>
-    {% endif %}
-    {% if recommendation.decision != 'keep' %}
-    {% set kept = recommendation.holdings | selectattr('action', 'equalto', 'keep') | list %}
-    {% if kept %}
-    {% set requested_codes = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}
-    <details class="card-fold">
-      <summary>维持 {{ kept | length }} 只</summary>
-      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {% if holding.proposed_action is defined and holding.code in requested_codes %}裁决后维持，原提案理由：{% endif %}{{ holding.reason }}</li>{% endfor %}</ul>
-    </details>
-    {% endif %}
-    {% endif %}
-    {% if recommendation.unknowns %}
-    <details class="card-fold">
-      <summary>测算口径与未知项</summary>
-      <ul class="list small muted">{% for item in recommendation.unknowns %}<li>{{ item }}</li>{% endfor %}</ul>
-    </details>
-    {% endif %}
-  {% elif not task %}
-  <p class="muted">收盘建议尚未生成。</p>
-  {% endif %}
+<div class="home-top">
+<div class="home-rail">
+{% set receipt = account.latest_receipt if account else none %}
+{% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
+{% set alerts = view.attention %}
+{% set urgent = alerts.urgent if alerts else [] %}
+{% set review = alerts.review if alerts else [] %}
+{% set ns = namespace(held=0) %}
+{% for company in view.holdings or [] %}{% set ns.held = ns.held + company.gaps|length + company.announcements|selectattr('unresolved')|list|length %}{% endfor %}
+{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent|length + review|length + ns.held %}
+<section class="portfolio-todo{% if urgent or unposted %} urgent{% endif %}" aria-labelledby="portfolio-todo">
+<h2 id="portfolio-todo">待处理{% if todo_count %} <span class="count">{{ todo_count }}</span>{% endif %}</h2>
+{% if policy %}<div class="monitor-link small muted">{{ policy_link(policy) }}</div>{% endif %}
+{% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
+{% if todo_count %}
+<ul class="todo-list">
+  {% if unposted %}<li class="todo-urgent"><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
+    <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
+  {% for item in urgent %}<li class="todo-urgent">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
+  {% for item in review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% for company in view.holdings or [] %}{% set who = company.name or company.code %}
+    {% for gap in company.gaps %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · {{ gap }}</li>{% endfor %}
+    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}</li>{% endfor %}
+  {% endfor %}
+</ul>
+{% elif alerts %}<p class="muted">暂无待处理事项</p>
+{% endif %}
+{% if alerts and alerts.watch %}
+<details class="watch-list">
+  <summary>观察中 · {{ alerts.watch|length }} 项</summary>
+  <ul class="todo-list small muted">{% for item in alerts.watch %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
 </section>
+
 {% if active or stale %}
-<section class="home-rail" aria-labelledby="attention">
-  <h2 id="attention" tabindex="-1">待处理事项</h2>
+<section class="research-tasks" aria-labelledby="attention">
+  <h2 id="attention" tabindex="-1">研究任务</h2>
 {% if active %}
 <div class="active-runs">
   <ul class="list" aria-label="进行中与近期未完成任务">
@@ -198,4 +94,42 @@
 </section>
 {% endif %}
 </div>
+{% include "_capital_decision.html" %}
+</div>
+
+{# One row per holding, largest first; research, thesis and announcements live on the company overview. #}
+<section class="holding-sheet" aria-labelledby="portfolio-holdings">
+<h2 id="portfolio-holdings" tabindex="-1">持仓 {% if view.holdings is not none %}<span class="small muted">{{ view.holdings|length }} 家</span>{% endif %}</h2>
+{% if view.holdings %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="ledger-table holdings-table" id="holdings">
+  <thead><tr><th scope="col">证券</th><th scope="col" class="num">现价<small>成本</small></th><th scope="col" class="num">市值<small>仓位</small></th>
+    <th scope="col" class="num">浮动盈亏<small>较成本</small></th><th scope="col" class="num">止损风险<small>占总资产</small></th></tr></thead>
+  <tbody>
+  {% for company in view.holdings %}
+    {% set p = company.policy if company.policy and company.policy.current else none %}
+    {% set position = company.position %}
+    <tr><th scope="row"><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>
+      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></th>
+      <td data-label="现价 / 成本" class="num">{{ fmt(p.price, '.2f') }}
+        <small>{{ fmt(position.cost_price, '.2f') }}</small></td>
+      <td data-label="市值 / 仓位" class="num">{{ fmt(p.market_value, ',.0f') }}
+        <small>{{ fmt(p.weight_pct, '.1f', '%') }}</small></td>
+      {% set tone = '' if not p or p.gain is not defined or p.gain is none or p.gain|float == 0 else ('pos' if p.gain|float > 0 else 'flag') %}
+      {% set sign = '+' if tone == 'pos' else '' %}
+      <td data-label="浮动盈亏 / 较成本" class="num {{ tone }}">{{ fmt(p.gain, sign ~ ',.0f') }}
+        <small>{{ fmt(p.gain_pct, sign ~ '.1f', '%') }}</small></td>
+      <td data-label="止损风险占比" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% elif view.holdings is not none %}<p class="muted">当前空仓。</p>
+{% endif %}
+{% if account %}<p class="small muted table-note">账本最近记录 {{ account.source_updated_at|shanghai_minute }}
+  {%- if account.last_receipt %} · 最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a>{% endif %}
+  {% if view.holdings %} · 成本为账本移动平均，浮动盈亏未扣卖出费用{% endif %}</p>
+{% else %}<p class="small"><a href="/policy#policy-source">核对账户来源</a></p>{% endif %}
+</section>
+
+{% if analysis_request %}{% include "_portfolio_analysis.html" %}
+{% elif analysis_error %}<p id="analysis" class="flag">{{ analysis_error }}</p>{% endif %}
 {% endblock %}

@@ -261,7 +261,8 @@ def _overview():
 
 
 @pages.get("/portfolio/overview")
-def portfolio_overview(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
+@pages.get("/")
+def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
     def report(conn, view):
         from a_share_research import portfolio_analysis
         from a_share_research.account import LedgerError
@@ -283,7 +284,15 @@ def portfolio_overview(request: Request, analysis: Annotated[int | None, Query(g
         data = report(conn, view)
         return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
 
-    return _owner_read(request, "overview.html", _overview().portfolio_overview, extra=report, json_extra=json_report)
+    overview = _overview()
+
+    def dashboard(conn, view):
+        capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
+        due = company_data.due_report(datetime.now(db.SHANGHAI).date())
+        stale = [c for c in _own_cards(conn) if c["coverage"] and c["coverage"] < due[0]]
+        return dict(**capital, **report(conn, view), stale=stale, due=due, active=reading.active_runs(conn))
+
+    return _owner_read(request, "home.html", overview.portfolio_overview, extra=dashboard, json_extra=json_report)
 
 
 @pages.post("/portfolio/analysis")
@@ -432,24 +441,6 @@ def _unresearched(q: str) -> list[dict]:
 
 def _own_cards(conn):
     return reading.report_cards(conn, [report for report in reading.latest_reports(conn) if report["own"]])
-
-
-def home_page(request: Request, session: str) -> HTMLResponse:
-    conn = _page_conn(request)
-    overview = _overview()
-    with db.transaction(conn, immediate=False):
-        capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
-        alerts = overview.portfolio_alerts(conn)
-    due = company_data.due_report(datetime.now(db.SHANGHAI).date())
-    return render(request, "home.html", session, **capital, alerts=alerts,
-                  stale=[c for c in _own_cards(conn) if c["coverage"] and c["coverage"] < due[0]], due=due,
-                  active=reading.active_runs(conn))
-
-
-@pages.get("/")
-def home(request: Request):
-    session = current_session(request)
-    return home_page(request, session) if session else login_required()
 
 
 def _research_page(request: Request, session: str, request_id: str, status: int = 200, **context):

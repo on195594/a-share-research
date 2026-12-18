@@ -22,10 +22,11 @@ def test_evidence_dates_keep_all_recorded_disclosures_and_missing_distinct():
 
 
 def test_home_and_legacy_report_distinguish_unknown_from_no_saved_request():
-    html = render('home.html', companies=[], active=[], batch=None)
+    view = dict(account=None, policy=None, holdings=[], gaps=[], attention=None)
+    html = render('home.html', view=view, active=[])
     assert 'id="attention"' not in html  # nothing to handle: the block is hidden, not an empty sentence
     assert 'action="/research"' not in html and '在研究库查看全部公司' not in html
-    html = render('home.html', companies=[], batch=None, active=[{'id': 19, 'name': '新乳业', 'status': 'queued', 'step': None}])
+    html = render('home.html', view=view, active=[{'id': 19, 'name': '新乳业', 'status': 'queued', 'step': None}])
     assert 'id="attention"' in html
     record = next(r['report'] for r in RECORDS if r['report']['id'] == 11)
     html = render('report.html', report=record, body=record['body'], feedback=None, feedback_label='', replay_of=None,

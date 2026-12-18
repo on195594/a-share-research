@@ -357,7 +357,7 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
                                      cookies=owner_request('/account/nav').cookies) as browser:
             page = (await browser.get('/account/nav')).text
             assert '开户以来' in page and '2026-11-12 至' in page and '逐日净值' in page
-            assert '<a href="/portfolio/overview" aria-current="page">我的组合</a>' in page
+            assert '<a href="/" aria-current="page">首页</a>' in page
             custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
             assert '指定区间' in custom and '2026-11-17 至 2026-11-20' in custom
             failed = (await browser.get('/account/nav', params={'end': '2026-11-01'})).text
@@ -370,15 +370,16 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
     asyncio.run(visit())
 
 
-@pytest.mark.parametrize('path,current', [('/account/nav', '/portfolio/overview'),
-                                          ('/policy/evaluations/3', '/portfolio/overview'),
-                                          ('/policy', '/portfolio/overview'), ('/batches/7', '/research-library'),
-                                          ('/policy-history', None), ('/', None)])
+@pytest.mark.parametrize('path,current', [('/account/nav', '/'),
+                                          ('/policy/evaluations/3', '/'),
+                                          ('/policy', '/'), ('/batches/7', '/research-library'),
+                                          ('/policy-history', None), ('/', '/'),
+                                          ('/portfolio/overview', '/'), ('/research', '/research')])
 def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
     from types import SimpleNamespace
     html = web.templates.env.get_template('base.html').render(
         request=SimpleNamespace(url=SimpleNamespace(path=path)), csrf='x', asset_version='1')
-    marked = [href for href in ('/portfolio/overview', '/research-library', '/policy', '/connections')
+    marked = [href for href in ('/', '/research', '/research-library', '/connections')
               if f'<a href="{href}" aria-current="page">' in html]
     assert marked == ([current] if current else [])
 

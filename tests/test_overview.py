@@ -119,7 +119,7 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     assert current['held'] and current['position']['shares'] == 100
     assert portfolio['policy']['id'] == receipt['id'] and portfolio['policy']['account_version'] == 0
     assert portfolio['account']['version'] == 2
-    assert '评估基于账户版本 0，账本已更新到版本 2' in html(web.portfolio_overview(owner_request('/portfolio/overview')))
+    assert '评估基于账户版本 0，账本已更新到版本 2' in html(web.home(owner_request('/portfolio/overview')))
     assert not any('NAV' in gap for gap in portfolio['gaps'])
     assert overview.monitor_detail(conn, receipt['id']) == receipt
     assert overview.receipt_detail(conn, portfolio['account']['last_receipt']['id']) == posted
@@ -283,11 +283,11 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     # MCP readers get the same wording the pages show, not just the raw codes.
     assert latest['status_text'] == '对账冲突' and view['attention'].keys() == {'urgent', 'review', 'watch'}
     assert view['policy']['status_text'] == models.monitor_status(models.MonitorSnapshot.model_validate(evaluation['result']))
-    # The home page shows the same alerts while the evaluation matches the ledger.
-    assert overview.portfolio_alerts(conn)['path'] == evaluation_path
+    assert view['policy']['path'] == evaluation_path
 
     for endpoint, path, args, data in (
-        (web.portfolio_overview, portfolio_path, (), view),
+        (web.home, '/', (), view),
+        (web.home, portfolio_path, (), view),
         (web.company_overview, company_path, (code,), invoke(ctx, 'research_company_overview', {'code': code})['data']),
         (web.monitor_detail, evaluation_path, (evaluation['id'],), evaluation),
         (web.receipt_detail, receipt_path, (posted['receipt_id'],), posted),
@@ -296,9 +296,13 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
         assert anonymous.status_code == 303 and anonymous.headers['location'] == '/login'
         response = endpoint(owner_request(path, accept='application/json'), *args)
         assert response.media_type == 'application/json' and json.loads(response.body) == data
-    assert web.portfolio_overview(owner_request(portfolio_path, accept='application/json, */*')).media_type == 'application/json'
+    assert web.home(owner_request(portfolio_path, accept='application/json, */*')).media_type == 'application/json'
 
-    portfolio = html(web.portfolio_overview(owner_request(portfolio_path)))
+    portfolio = html(web.home(owner_request('/')))
+    for dashboard in (portfolio, html(web.home(owner_request(portfolio_path)))):
+        for anchor in ('decision-title', 'portfolio-todo', 'portfolio-holdings'):
+            assert dashboard.count(f'id="{anchor}"') == 1
+        assert 'href="/portfolio/overview"' not in dashboard
     company = html(web.company_overview(owner_request(company_path), code))
     # Each holding row opens the company overview, where the thesis and settled items live.
     assert f'href="{company_path}"' in portfolio
@@ -333,13 +337,13 @@ def test_trade_receipt_shows_changes_and_retires_alerts_of_the_older_evaluation(
     assert submit(book, batch(book, [], shares=100, cash='10000'))['status'] == 'posted'
     save_monitor(configured)
     ctx = Context(conn, database, principal)
-    assert overview.portfolio_alerts(conn) is not None
+    assert overview.portfolio_overview(conn)['attention'] is not None
     assert invoke(ctx, 'account_portfolio_overview', {})['data']['attention'] is not None
     bought = submit(book, batch(book, [event(shares=100, price='12', broker_id='second-buy',
                                              occurred_at='2026-11-03T10:00:00+08:00')], cash='8800'))
     assert bought['status'] == 'posted', bought
     # A snapshot-only receipt keeps version 0, which the evaluation priced; after the trade its alerts no longer describe the holdings, on any surface.
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert invoke(ctx, 'account_portfolio_overview', {})['data']['attention'] is None
     page = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', html(web.receipt_detail(
         owner_request(f"/account/receipts/{bought['receipt_id']}"), bought['receipt_id']))))
@@ -396,9 +400,8 @@ def test_overview_reads_the_ledger_projection_and_detects_a_stale_cost_book(ledg
 
 def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Shape of evaluations 1054 and 1433: a stop line hit, holding-level reviews and an L3 condition only under watch.
-    # The portfolio page, the home page and MCP read one grouping, so the watch item must not count as to-do.
+    # The dashboard shares its grouping with MCP. Watch items are outside the to-do count.
     from support.templates import ENV as TEMPLATE_ENV, render as render_template
-    # Alert grouping is tested against persisted snapshots above. Here the same rendered lines feed all three pages.
     stop_signal = dict(reason_code='price_stop_1', code='000963', price='24.02', stop_price='24.824')
     alerts = {'urgent': [dict(who='华东医药', text='现价跌破第一档止损（低于止损线 3.2%）')],
               'review': [dict(who='紫金矿业', text='L3 持仓论点待核实')],
@@ -410,12 +413,12 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
                          held | {'code': '601899', 'name': '紫金矿业', 'policy': policy | {'stop_risk_pct': None}}],
             'policy': policy, 'attention': alerts, 'account': None, 'gaps': []}
-    page = re.sub(r'\s+', ' ', unescape(render_template('overview.html', view=view, session=None)))
+    page = re.sub(r'\s+', ' ', unescape(render_template('home.html', view=view, session=None)))
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
     holdings = page.index('>持仓 <span class="small muted">2 家')
     assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
-    assert '待处理 <span class="count">2</span>' in page and holdings > page.index('观察中：东方电缆') > page.index('紫金矿业 · ')
+    assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业 · ')
     # A ledger newer than the evaluation: current holdings no longer match it, so its alerts and stale metrics are hidden.
     ledger = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
               'latest_receipt': None, 'last_receipt': None}
@@ -426,7 +429,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     }
     stale_view = view | {'account': ledger, 'policy': stale_policy, 'attention': None,
                          'holdings': [view['holdings'][0], stale_company]}
-    newer = render_template('overview.html', view=stale_view, session=None)
+    newer = render_template('home.html', view=stale_view, session=None)
     assert '500 股' in newer and '账本已更新到版本 6' in newer
     for leak in ('华东医药 · ', '现价跌破第一档止损（低于止损线 3.2%）', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
         assert leak not in newer
@@ -445,7 +448,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
                                                                       'stop_risk_pct': 4.56, 'escalations': [stop_signal]}}
     switched_view = view | {'account': ledger | {'version': 5}, 'policy': policy_switched,
                             'attention': None, 'holdings': [switched_company]}
-    switched_html = render_template('overview.html', view=switched_view, session=None)
+    switched_html = render_template('home.html', view=switched_view, session=None)
     assert '评估基于政策启用编号 1，当前已切换至编号 2' in switched_html
     for leak in ('98,425', '占 <span class="num">25.0%</span>', '+12.3%', '4.56%'):
         assert leak not in switched_html
@@ -472,7 +475,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     assert '总览有待核对项' not in stale_link
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
-    unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('overview.html', session=None, view=view | {
+    unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('home.html', session=None, view=view | {
         'account': ledger | {'version': 5, 'latest_receipt': refused,
                              'last_receipt': {'id': 8, 'created_at': '2026-12-01T11:48:40+08:00', 'path': '/account/receipts/8'}}})))
     assert unposted.index('待处理 3 ') < unposted.index('对账回执 #9 缺少材料，未入账') < unposted.index('华东医药 · ')
@@ -480,7 +483,8 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
                                            'stop_risk_pct': 14.0898, 'stop_risk_limit_pct': 18, 'priced_at': None}}
     view['attention'] = {'urgent': [], 'review': [], 'watch': []}
     view['holdings'] = view['holdings'][:1]
-    calm = re.sub(r'\s+', ' ', render_template('overview.html', view=view, session=None))
+    calm = re.sub(r'\s+', ' ', render_template('home.html', view=view, session=None))
+    calm = re.sub(r'<[^>]+>', '', calm)
     assert '暂无待处理事项' in calm
     assert '98,425' in calm and '12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
@@ -1097,21 +1101,21 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     portfolio_empty = overview.portfolio_overview(conn)
     assert portfolio_empty['policy'] is None and portfolio_empty['attention'] is None
     assert '暂无绑定账户的已保存监控评估' in portfolio_empty['gaps']
-    assert overview.portfolio_alerts(conn) is None
     assert overview.company_overview(conn, '600001')['policy'] is None
     assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
-    assert web.portfolio_overview(owner_request('/portfolio/overview')).status_code == 200
+    assert web.home(owner_request('/portfolio/overview')).status_code == 200
 
     manifest = registry.register(conn, scoped_parameters())
     active = registry.activate(conn, manifest['identity'], expected_id=0, request_id='init-policy', reason='test')
     configured = ((path, conn, principal, directory, sha), manifest, active, [])
     receipt = save_monitor(configured, request_id='mon-1')
-    assert overview.portfolio_alerts(conn)['path'] == f"/policy/evaluations/{receipt['id']}"
-    assert overview.portfolio_overview(conn)['policy']['current'] is True
+    current = overview.portfolio_overview(conn)
+    assert current['attention'] is not None
+    assert current['policy']['path'] == f"/policy/evaluations/{receipt['id']}"
+    assert current['policy']['current'] is True
 
     # Same policy re-activated (same identity, new activation_id) -> stale across all overview surfaces.
     reactivated = registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='re-act', reason='refresh')
-    assert overview.portfolio_alerts(conn) is None
     portfolio_stale = overview.portfolio_overview(conn)
     assert portfolio_stale['attention'] is None
     assert portfolio_stale['policy']['current'] is False
@@ -1121,15 +1125,17 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert company_stale['policy']['current'] is False and company_stale['policy']['stop_risk_pct'] is None
     assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert overview.monitor_detail(conn, receipt['id'])['id'] == receipt['id']
-    assert '政策启用编号' in html(web.portfolio_overview(owner_request('/portfolio/overview')))
+    assert '政策启用编号' in html(web.home(owner_request('/portfolio/overview')))
     assert '政策启用编号' in html(web.company_overview(owner_request('/stock/600001/overview'), '600001'))
 
     # Fresh monitor under new activation becomes current, then observation invalidates it.
     configured2 = ((path, conn, principal, directory, sha), manifest, reactivated, [])
     receipt2 = save_monitor(configured2, request_id='mon-2')
-    assert overview.portfolio_alerts(conn)['path'] == f"/policy/evaluations/{receipt2['id']}"
+    current = overview.portfolio_overview(conn)
+    assert current['attention'] is not None
+    assert current['policy']['path'] == f"/policy/evaluations/{receipt2['id']}"
     observe((path, conn, principal, directory, sha))
-    assert overview.portfolio_alerts(conn) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.portfolio_overview(conn)['policy']['current'] is False
 
     # No active policy (even with saved monitor rows present) degrades gracefully without raising 500.
@@ -1137,6 +1143,5 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     no_policy = overview.portfolio_overview(conn)
     assert no_policy['policy']['current'] is False and '尚未启用有效政策' in no_policy['policy']['stale_reason']
     assert no_policy['attention'] is None
-    assert overview.portfolio_alerts(conn) is None
     assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
-    assert web.portfolio_overview(owner_request('/portfolio/overview')).status_code == 200
+    assert web.home(owner_request('/portfolio/overview')).status_code == 200
