@@ -373,6 +373,7 @@ class ReportFields(TypedDict, total=False):
     replay_of: int | None  # Optional legacy replay source task; omitted on new reports.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
+    memo: str  # Model: the frozen research memo the checked entries were parsed from.
     business: list[Item]  # Model: business analysis entries.
     financial: list[Item]  # Model: financial analysis entries.
     valuation: Valuation  # Model: valuation assumptions or reason for not pricing.
@@ -447,7 +448,7 @@ class CurrentReport(_StoredFields):
 PUBLISHED_REQUIRED_FIELDS = ('verdict', 'summary', 'risks', 'business', 'financial')
 PUBLISHED_FIELDS = (
     *PUBLISHED_REQUIRED_FIELDS,
-    'checkpoints', 'valuation', 'stance', 'prior_status',
+    'checkpoints', 'valuation', 'stance', 'prior_status', 'memo',
 )
 COMPACT_FIELDS = (
     'verdict', 'summary', 'valuation', 'valuation_calc', 'stance', 'stance_calc',

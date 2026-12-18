@@ -17,8 +17,8 @@ from a_share_research import (
 from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research.prompts import render_prompt
+from a_share_research import workspace
 from a_share_research.research_mcp import ResearchSession
-from a_share_research.reviewing import ReviewLedger
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
 from a_share_research.drafts import _verified_facts, open_questions, published
 from a_share_research.checking import SECTIONS
@@ -352,7 +352,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     deadline = time.monotonic() + active.profile.limits.run_seconds
     attempt.identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256) | {
-        "replay_of": None}
+        "replay_of": attempt.identity.get("replay_of")}
     started_at = run["started_at"] or db.now()
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                   identity=json.dumps(attempt.identity))
@@ -387,10 +387,13 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
             anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
+    with runner_process.time_left(deadline):
+        workspace.preload(material)
     db.update_run(conn, run_id, code=material.code, name=material.name)
     db.save_material(conn, run_id, material.snapshot())
-    recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0]
-    session = ResearchSession(conn, run_id, material, ReviewLedger(), deadline=deadline,
+    # Classifier calls route checks; they do not spend the research model budget.
+    recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=? AND step != 'classify'", (run_id,)).fetchone()[0]
+    session = ResearchSession(conn, run_id, material, deadline=deadline,
                               effective_model_call_limit=max(0, active.profile.limits.model_calls - recorded),
                               active_profile=active)
     return session, parent_id
@@ -408,7 +411,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         "document": material.doc.info(),
         "pages": sorted(material.pages), "table": material.table, "market_date": material.market_date,
         "calls": conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0],
-        "review_audit": session.ledger.snapshot(),
+        "review_audit": session.review_audit(),
         "question": material.extra.get("question", ""), "parent_report_id": parent_id,
         "sources": {k: {"document": v["document"], "pages": sorted(map(int, v["pages"]))}
                     for k, v in material.extra.get("sources", {}).items()},
@@ -505,7 +508,7 @@ def _record_failure(conn, run_id: int, attempt: _Attempt, exc: Exception) -> Non
         failure = session.failure
     identity["failure"] = failure
     if session is not None:
-        identity["review_audit"] = session.ledger.snapshot()
+        identity["review_audit"] = session.review_audit()
     with db.transaction(conn):
         db.update_run(conn, run_id, status="failed", finished_at=db.now(), error=failure["message"],
                       identity=json.dumps(identity, ensure_ascii=False))

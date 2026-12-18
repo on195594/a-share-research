@@ -1,34 +1,32 @@
-"""Run-local MCP tools over the worker's evidence, draft and review ledger."""
+"""Run-local MCP tools over the worker's workspace, evidence session, frozen submission and review."""
 import io
 import json
 import logging
 import sqlite3
 import time
 from collections.abc import Callable
-from copy import deepcopy
 from typing import Annotated, Any, BinaryIO, Literal, NoReturn
 
 import anyio
-import jsonpatch
 from jsonschema import Draft202012Validator
-from jsonschema.exceptions import ValidationError, best_match
+from jsonschema.exceptions import best_match
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, Field, PositiveInt, create_model
+from pydantic import BaseModel, Field, PositiveInt, ValidationError, create_model
 
-from a_share_research import agenda, db, forecasts, report, stance, valuation
+from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
 from a_share_research.checking import check
-from a_share_research.core.json_schema import strict_tool_schema
+from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.drafts import program_valuation
-from a_share_research.evidence import EvidenceError, projection
+from a_share_research.evidence import EvidenceError
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import render_prompt, schema_facts
-from a_share_research.report import SourceDoc
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
-from a_share_research.reviewing import ReviewFormatError, ReviewLedger, public_issues
+from a_share_research.reviewing import ReviewFormatError
+from a_share_research.workspace import AUTHOR_WRITABLE, Submission, Workspace, load_document
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
@@ -69,32 +67,6 @@ class Input(BaseModel, extra="forbid", strict=True):
 Text = Annotated[str, Field(min_length=1)]
 
 
-def _exclusive(schema: dict) -> None:
-    # These closed object shapes are disjoint. Advertise oneOf so pi retains host-validated plain calls.
-    schema["oneOf"] = schema.pop("anyOf")
-
-
-class Quote(Input):
-    source: Text
-    page: PositiveInt
-    quote: Text
-    source_code: Text | None = None
-    source_period: Text | None = None
-
-
-class TableRef(Input):
-    ref: Text
-    period: Text | None = None
-
-
-type Cite = Annotated[Quote | TableRef, Field(json_schema_extra=_exclusive)]
-
-
-class Claim(Input):
-    text: Text
-    cites: list[Cite]
-
-
 class Scenario(Input):
     profit: list[float] = Field(min_length=3, max_length=3)
     exit_pe: float = Field(gt=0, le=valuation.MAX_EXIT_PE)
@@ -109,15 +81,11 @@ class Priced(Input):
     years: list[int] = Field(min_length=3, max_length=3)
     scenarios: Scenarios
     payout_pct: float = Field(ge=0, le=100)
-    rationale: list[Claim] = Field(min_length=1)
 
 
-class Unpriced(Input):
-    not_priced: Claim
+class NotPriced(Input):
+    not_priced: Literal[True]
     next_evidence: Text
-
-
-type Valuation = Annotated[Priced | Unpriced, Field(json_schema_extra=_exclusive)]
 
 
 class Trigger(Input):
@@ -127,12 +95,13 @@ class Trigger(Input):
     value: float
 
 
-class Stance(Claim):
+class StanceValues(Input):
     action: Literal[*stance.ACTIONS]
     add_trigger: Trigger | None = None
 
 
 class Forecast(Input):
+    checkpoint: PositiveInt
     metric: Text
     period: Text
     low: float
@@ -140,144 +109,99 @@ class Forecast(Input):
     confidence: Literal[*forecasts.CONFIDENCE]
 
 
-class Checkpoint(Claim):
-    forecast: Forecast | None = None
-
-
 class PriorStatus(Input):
     ref: Text
     status: Literal[*agenda.RISK_STATUSES, *agenda.CHECKPOINT_STATUSES]
     text: Text
-    cites: list[Cite] | None = None
 
 
-class DraftInput(Input):
-    verdict: Literal[*report.VERDICTS]
-    summary: Text
-    gaps: list[str]
-    valuation: Valuation | None = None
-    stance: Stance | None = None
-    sources: list[SourceDoc] | None = None
-    risks: list[Claim]
-    business: list[Claim]
-    financial: list[Claim]
-    checkpoints: list[Checkpoint] | None = None
-    answer: list[Claim] | None = None
-    methods: list[Claim] | None = None
-    prior_status: list[PriorStatus] | None = None
-
-
-class Rebuttal(Input):
+class Disposition(Input):
     id: Text
-    reason: Text
-    evidence: list[Cite] = Field(min_length=1)
+    disposition: Literal["included", "immaterial", "unable"]
 
 
-class DraftSubmission(Input):
-    draft: DraftInput
-    rebuttals: list[Rebuttal] | None = None
+class Decision(Input):
+    """decision.json: the machine values only; every sentence lives in report.md."""
+    verdict: Literal[*report.VERDICTS]
+    valuation: Priced | NotPriced
+    stance: StanceValues
+    forecasts: list[Forecast] = []
+    prior_status: list[PriorStatus] | None = None
+    sources: list[Disposition] | None = None
+    gaps: list[str] = []
 
 
-class PatchEdit(Input):
-    op: Literal["add", "remove", "replace"]
-    path: Text
-    value: Any = Field(default=None, json_schema_extra=lambda s: s.pop("default", None))
+class Response(Input):
+    issue: Text
+    reply: Text
 
 
-class DraftRevision(Input):
-    edits: list[PatchEdit]
-    rebuttals: list[Rebuttal] | None = None
+class SubmitInput(Input):
+    responses: list[Response] | None = None
 
 
 class ReviewIssue(Input):
-    type: Literal["omission", "claim", "question"]
-    where: Text
-    problem: Text
-    importance: Text
-    changes_conclusion: bool
-    evidence: list[Cite]
+    text: Text
+    evidence: str
 
 
-class Resolution(Input):
-    id: Text
-    reason: Text
-    targets: list[Text] | None = None
-    evidence: list[Cite] | None = None
-    status: Literal["resolved", "unresolved", "dismissed"]
-
-
-class RiskResolution(Input):
-    id: Text
-    reason: Text
-    targets: list[Text] | None = None
-    evidence: list[Cite]
-    status: Literal["retained", "merged", "dismissed"]
-
-
-class ReviewDecisionInput(Input):
-    version: Literal[1]
+class ReviewInput(Input):
+    agree: bool
+    critique: Text
     issues: list[ReviewIssue]
-    resolutions: list[Resolution]
-    risk_resolutions: list[RiskResolution]
 
 
-SUBMISSION_SCHEMA = strict_tool_schema(DraftSubmission, omit_optional_nulls=True)
-REVISION_SCHEMA = strict_tool_schema(DraftRevision, omit_optional_nulls=True)
-DRAFT_SCHEMA = SUBMISSION_SCHEMA["properties"]["draft"]
-REVIEW_SCHEMA = strict_tool_schema(ReviewDecisionInput, omit_optional_nulls=True)
-CLAIM_ITEM_SCHEMA = DRAFT_SCHEMA["properties"]["risks"]["items"]
-CITE_SCHEMA = CLAIM_ITEM_SCHEMA["properties"]["cites"]["items"]
-VALUATION_SCHEMA = DRAFT_SCHEMA["properties"]["valuation"]
-STANCE_SCHEMA = DRAFT_SCHEMA["properties"]["stance"]
+CLASSIFIER = {"provider": "openai", "model": "gpt-6-luna"}
+# Support probabilities from the classifier (5.8): below REJECT_BELOW a direct fact goes back to the author,
+# from PASS_AT it passes, anything between (or any comparison/derived sentence) goes to the reviewer as a doubt.
+REJECT_BELOW, PASS_AT = 0.1, 0.7
+NEEDS_CITE_AT = MAJOR_AT = 0.5
+CLASSIFY_BATCH = 16
+# Review rejections the author may answer; the next blocking review ends the run as failed.
+MAX_REVIEW_REJECTIONS = 2
+ISSUE_CATEGORIES = {
+    "fact": "事实错误：与所引原文、表格或计算不符，或数字错",
+    "basis": "口径错误：指标、主体、期间或单位用错",
+    "calculation": "计算或推算错误",
+    "omission": "重大遗漏或前后矛盾",
+    "judgment": "对未来利润、概率、合理倍数等前瞻判断的分歧，双方各有依据",
+    "gap": "一般缺口或补充建议",
+}
+BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
+
+SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True)
+REVIEW_SCHEMA = strict_tool_schema(ReviewInput, omit_optional_nulls=True)
+CLASSIFY_RESULT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["results"],
+    "properties": {"results": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["answers", "stop_reason", "usage", "seconds", "identity"],
+        "properties": {"answers": {"type": ["object", "null"]}, "stop_reason": {"type": "string"},
+                       "error": {"type": ["string", "null"]}, "usage": {"type": ["object", "null"]},
+                       "seconds": {"type": "number", "minimum": 0}, "identity": {"type": "object"}}}}},
+}
 
 CONTROL_TOOLS = [
-    types.Tool(name="submit_draft",
-               description="提交完整研究稿及可选 rebuttals，由程序无条件执行机械核查；通过后触发独立复核。",
-               input_schema=SUBMISSION_SCHEMA),
-    types.Tool(name="revise_draft",
-               description="按 RFC 6902 JSON Patch 修改上一份提交稿（只用于修改上一份提交稿；edits 仅支持 add/remove/replace，path 是 JSON Pointer，例如 /risks/2/cites/0，数组末尾追加用 /-）；应用补丁后走与 submit_draft 相同的结构校验、机械核查与独立复核，可选附 rebuttals。",
-               input_schema=REVISION_SCHEMA),
-    types.Tool(name="review_decide", description="提交本轮完整复核决议。", input_schema=REVIEW_SCHEMA),
+    types.Tool(name="submit", input_schema=SUBMIT_SCHEMA, description=(
+        "冻结工作区中的 report.md 与 decision.json 并提交：程序解析引用、执行机械核查与引文支持核验，通过后交独立复核。"
+        "被复核退回后修订再提交时，可用 responses 按问题编号逐条回应（采纳或附出处反驳）。")),
+    types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=(
+        "提交本轮复核：agree 表示是否同意稿件的主要判断，critique 写复核意见（markdown），"
+        "issues 只列会改变行动、估值、预测或事实准确性的问题，每项 text 写问题，evidence 写支撑批评的引用标记（无则留空）。")),
+    types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
+               description="runner-only：交回决策模型结果；仅供 runner 使用。"),
     record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
-    "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit_draft", "revise": "revise_draft"},
-    "review": {"evidence": [], "submit": "review_decide"},
+    "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit"},
+    "review": {"evidence": ["calculate"], "submit": "review_submit"},
 }
 VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS}
-_ONE_OF_HINTS = (
-    (CITE_SCHEMA, "原文引文须含 source、page、quote，表格引文须含 ref（可选 period），二者不可混用且不可为 null"),
-    (VALUATION_SCHEMA, "三情景须含 basis、years、scenarios、payout_pct、rationale 五项，或只含 not_priced 与 next_evidence，二者不可混用且不可为 null"),
-)
-
-
-def _one_of_detail(problem: ValidationError) -> ValidationError | None:
-    # A foreign key rules out that branch's advice about missing fields.
-    excluded = {e.schema_path[0] for e in problem.context
-                if not e.path and e.validator == "additionalProperties"}
-    candidates = [e for e in problem.context if e.schema_path[0] not in excluded]
-    unambiguous = len({e.schema_path[0] for e in candidates}) == 1
-    return max((e for e in candidates if e.path or unambiguous), key=lambda e: len(e.path), default=None)
 
 
 def _schema_error(validator: Draft202012Validator, args: dict) -> str | None:
     problem = best_match(validator.iter_errors(args))
-    if problem is None:
-        return None
-    # best_match can descend into a branch even when the payload mixes incompatible shapes.
-    while problem.parent is not None and problem.parent.validator == "oneOf":
-        problem = problem.parent
-    guidance = ""
-    while problem.validator == "oneOf":
-        hint = next(hint for schema, hint in _ONE_OF_HINTS if schema == problem.schema)
-        if not isinstance(problem.instance, dict):
-            return f"{problem.json_path}: 须为对象。{hint}"
-        detail = _one_of_detail(problem)
-        if detail is None:
-            return f"{problem.json_path}: {hint}"
-        problem = detail
-        guidance = f"。{hint}"
-    return f"{problem.json_path}: {problem.message}{guidance}"
+    return None if problem is None else f"{problem.json_path}: {problem.message}"
 
 
 def _receipt(value, *, error=False):
@@ -288,7 +212,8 @@ def _receipt(value, *, error=False):
 
 def _prompts(stage: str, **facts) -> dict[str, str]:
     """Separate cacheable stage instructions from run-specific user inputs."""
-    return {"system_prompt": render_prompt(f"{stage}_system.j2"), "prompt": render_prompt(f"{stage}.j2", **facts)}
+    return {"system_prompt": render_prompt(f"{stage}_system.j2", max_lines=memo.MAX_LINES),
+            "prompt": render_prompt(f"{stage}.j2", **facts)}
 
 
 def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | None:
@@ -298,53 +223,92 @@ def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | Non
     return {"model_calls": model_calls, "run_duration": duration}
 
 
-def author_prompt(material: Material, *, material_block: str,
-                  model_calls: int | None = None, run_seconds: int | None = None) -> dict[str, str]:
+def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None) -> dict[str, str]:
     latest = max(material.extra["catalog"].items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     return _prompts("author", latest=latest if latest and latest[1].get("period", "") > material.doc.period else None,
-                    cards=cards, budget=_budget_view(model_calls, run_seconds),
-                    material_block=material_block, **schema_facts(material))
+                    cards=cards, budget=_budget_view(model_calls, run_seconds), **schema_facts(material))
 
 
-def review_prompt(material: Material, report: dict, review_request: dict, *,
-                  material_block: str, valuation: str) -> dict[str, str]:
-    return _prompts("review", review_request=json.dumps(review_request, ensure_ascii=False),
-                    report=json.dumps(report, ensure_ascii=False, indent=1),
-                    program_valuation=valuation, material_block=material_block,
-                    # Only the reviewer judges absence claims; the author already saw each tool result.
-                    searches=material.extra.get("announcement_searches") or [])
+def review_prompt(material: Material, submission: Submission, *, valuation: str, doubts: list[dict],
+                  previous: list[dict] | None = None, responses: list[dict] | None = None) -> dict[str, str]:
+    """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
+    stage = "review" if previous is None else "review_followup"
+    return {"system_prompt": render_prompt("review_system.j2", max_lines=memo.MAX_LINES),
+            "prompt": render_prompt(f"{stage}.j2", memo=submission.memo, decision=submission.decision,
+                                    program_valuation=valuation, doubts=doubts, previous=previous or [],
+                                    responses=responses or [],
+                                    searches=material.extra.get("announcement_searches") or [])}
 
 
-def review_followup_prompt(report: dict, review_request: dict, *, valuation: str, sources: dict,
-                           rows: list[dict], searches: list[dict]) -> dict[str, str]:
-    """A later round in the same reviewer session: only what changed since the reviewer last saw the material."""
-    return {"system_prompt": render_prompt("review_system.j2"),
-            "prompt": render_prompt("review_followup.j2", review_request=json.dumps(review_request, ensure_ascii=False),
-                                    report=json.dumps(report, ensure_ascii=False, indent=1),
-                                    program_valuation=valuation, searches=searches,
-                                    sources=json.dumps(sources, ensure_ascii=False) if sources else "",
-                                    rows=json.dumps(rows, ensure_ascii=False) if rows else "")}
+def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
+    """Classifier requests of at most CLASSIFY_BATCH questions, each with only its own state keys."""
+    keys = list(questions)
+    return [{"model": CLASSIFIER, "context": {
+        "state": {name: {k: v for k, v in part.items() if k in chunk} for name, part in state.items()},
+        "questions": {k: questions[k] for k in chunk}}}
+        for chunk in (keys[i:i + CLASSIFY_BATCH] for i in range(0, len(keys), CLASSIFY_BATCH))]
 
 
-def _review_basis(material: Material) -> dict:
-    return {"sources": projection(material.source_registry()),
-            "rows": {r["id"]: json.dumps(r, ensure_ascii=False, sort_keys=True) for r in material.table},
-            "searches": len(material.extra.get("announcement_searches") or [])}
+def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.Entry], material: Material) -> list[dict]:
+    questions = {k: {"type": "bool", "instructions": (
+        f"判断报告句子 claims.{k} 是否被 evidence.{k} 完全支持：指标、主体、期间（本报告期/单季与年初至报告期末累计要区分）、"
+        "数值、单位与变动方向都必须一致；括号表示负数；单位换算（元与亿元等）与四舍五入不算不一致；句中的比较或简单推算若可由所给数字直接得出也算支持。"),
+        "criteria": {"true": "所给证据完全支持该句", "false": "证据不支持、只部分支持或与之矛盾"}} for k in entries}
+    # Only a stated fact goes back to the author on low support; a cited judgment goes to the reviewer.
+    questions |= {f"{k}_fact": _fact_question(f"statements.{k}_fact") for k in entries}
+    questions |= {k: _fact_question(f"sentences.{k}") for k in uncited}
+    return _batches(questions, {
+        "claims": {k: e.text for k, e in entries.items()},
+        "evidence": {k: memo.evidence_text(e.cites, material) for k, e in entries.items()},
+        "statements": {f"{k}_fact": e.text for k, e in entries.items()},
+        "sentences": {k: e.text for k, e in uncited.items()}})
 
 
-def _material_delta(before: dict, after: dict, searches: list[dict]) -> dict:
-    """Sources with newly read pages (only those pages), new or changed table rows, and new searches."""
-    sources = {}
-    for key, source in after["sources"].items():
-        old = before["sources"].get(key)
-        if old == source:
-            continue
-        if old:
-            source = source | {"pages": {p: text for p, text in source["pages"].items() if old["pages"].get(p) != text}}
-        sources[key] = source
-    rows = [json.loads(row) for key, row in after["rows"].items() if before["rows"].get(key) != row]
-    return {"sources": sources, "rows": rows, "searches": searches[before["searches"]:]}
+def support_route(entry: memo.Entry, support: float, fact: float) -> str:
+    """pass, doubt (to the reviewer) or reject (back to the author): only an unsupported stated fact goes back."""
+    if support >= PASS_AT:
+        return "pass"
+    if support < REJECT_BELOW and memo.is_direct(entry) and fact >= NEEDS_CITE_AT:
+        return "reject"
+    return "doubt"
+
+
+def _fact_question(path: str) -> dict:
+    return {"type": "bool", "instructions": (
+        f"判断报告句子 {path} 是否陈述了需要出处的具体事实（已发生的经营、财务、公告或行业事实），而不是推断、观点、计划表述或常识。"),
+        "criteria": {"true": "是需要出处的具体事实断言", "false": "是推断、观点或无需出处的表述"}}
+
+
+def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
+    questions: dict[str, dict] = {}
+    for i, _ in enumerate(issues):
+        questions[f"i{i}_category"] = {"type": "choice", "criteria": ISSUE_CATEGORIES, "instructions": (
+            f"复核员对研究报告提出了问题 issues.i{i}（含其证据）。按问题实质归入一类。")}
+        questions[f"i{i}_major"] = {"type": "bool", "instructions": (
+            f"若问题 issues.i{i} 成立，它是否足以改变报告的投资立场、三情景估值或检查点预测（而不只是补充说明）？"),
+            "criteria": {"true": "足以改变立场、估值或预测", "false": "不改变这些决定"}}
+    # Each request carries the whole memo: the category depends on what the report actually says.
+    return [{"model": CLASSIFIER, "context": {"state": {"report": memo_text, "issues": {
+        k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},
+        "questions": {k: questions[k] for k in chunk}}}
+        for chunk in (list(questions)[i:i + CLASSIFY_BATCH] for i in range(0, len(questions), CLASSIFY_BATCH))]
+
+
+def _answers(results: list[dict]) -> tuple[dict[str, dict] | None, list[str]]:
+    """Merged answers, or None when any request failed (the caller then takes the conservative path)."""
+    merged: dict[str, dict] = {}
+    errors = []
+    for result in results:
+        if result["stop_reason"] != "stop" or not isinstance(result["answers"], dict):
+            errors.append(result.get("error") or result["stop_reason"])
+        else:
+            merged |= result["answers"]
+    return (None if errors else merged), errors
+
+
+def _public(problems: list[dict]) -> list[dict]:
+    return [{k: v for k, v in p.items() if k in ("id", "where", "problem", "excerpt", "category", "evidence")} for p in problems]
 
 
 def _valuation_summary(draft: dict, material: Material) -> dict | None:
@@ -353,36 +317,38 @@ def _valuation_summary(draft: dict, material: Material) -> dict | None:
 
 
 class ResearchSession:
-    """One worker run over its evidence session, draft gate and review ledger."""
+    """One worker run over its workspace, evidence session, frozen submission and review."""
 
-    def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, ledger: ReviewLedger, *,
+    def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, *,
                  effective_model_call_limit: int | None = None,
                  deadline: float | None = None, active_profile: ActiveProfile | None = None):
-        self.conn, self.run_id, self.material, self.ledger = conn, run_id, material, ledger
+        self.conn, self.run_id, self.material = conn, run_id, material
         self.active_profile = load_active() if active_profile is None else active_profile
         self.effective_model_call_limit = effective_model_call_limit
         self.deadline = deadline
         self.profile_sha256 = self.active_profile.sha256
         self.evidence = EvidenceSession(conn, run_id, material)
+        self.workspace = Workspace(run_id)
+        self.workspace.create(material)
         self.stage = "author"
+        self.submission: Submission | None = None
         self.draft: dict | None = None
-        self._raw_draft: dict | None = None
+        self.parsed: memo.Parsed | None = None
         self.draft_seq = 0
         self.reviewed_seq: int | None = None
+        self.reviewed_sha256: str | None = None
         self.problems: list[dict] = []
+        self.responses: list[dict] = []
+        self.doubts: list[dict] = []
+        self.blocking: list[dict] | None = None  # the last review's blocking issues, once a review ran
+        self.review_rounds: list[dict] = []
+        self.review_rejections = 0
+        self.classify_paths: list[str] = []
+        self._pending: tuple[str, Any] | None = None
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._review_calls = 0
-        self._material_blocks: dict[bool, str] = {}
-        self._reviewed_material: dict | None = None
         self._server = self._build_server()
-
-    def material_block(self, *, include_methods: bool = True):
-        # Evidence tools can change tables, sources, methods and gaps; traces alone
-        # are not part of the prompt. Invalidate after each tool execution.
-        if include_methods not in self._material_blocks:
-            self._material_blocks[include_methods] = self.material.prompt_block(include_methods=include_methods)
-        return self._material_blocks[include_methods]
 
     def _stage(self, stage: str) -> None:
         self.evidence.flush()
@@ -390,93 +356,165 @@ class ResearchSession:
         db.update_run(self.conn, self.run_id, step=stage)
 
     def _context(self):
-        block = self.material_block()
         limits = self.active_profile.profile.limits
         calls = limits.model_calls if self.effective_model_call_limit is None else min(
             self.effective_model_call_limit, limits.model_calls)
-        return {"run_id": self.run_id, "material_block": block, "question": self.material.extra.get("question", ""),
-                **author_prompt(self.material, material_block=block, model_calls=calls, run_seconds=limits.run_seconds),
+        return {"run_id": self.run_id, "question": self.material.extra.get("question", ""),
+                **author_prompt(self.material, model_calls=calls, run_seconds=limits.run_seconds),
+                "workspace": {"author": str(self.workspace.author), "review": str(self.workspace.review),
+                              "author_writable": list(AUTHOR_WRITABLE)},
                 "profile_sha256": self.profile_sha256, "stage_tools": STAGE_TOOLS,
                 "effective_model_call_limit": self.effective_model_call_limit,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)) if self.deadline is not None else None}
 
-    def _check_submission(self, draft: dict, rebuttals: list[dict] | None) -> tuple[dict, list[dict], dict | None]:
-        candidate = dict(draft)
-        candidate.pop("repair_rebuttals", None)
-        rebuttal_problems: list[dict] = []
-        if rebuttals:
-            pending_ids = {p["id"] for p in self.ledger.pending() if p.get("id")}
-            seen: set[str] = set()
-            for i, note in enumerate(rebuttals):
-                if note["id"] not in pending_ids or note["id"] in seen or not note["reason"].strip():
-                    rebuttal_problems.append({
-                        "where": f"rebuttals[{i}]",
-                        "type": "rebuttal",
-                        "problem": f"rebuttals[{i}] 须含唯一的未解决问题 id、非空 reason、非空出处对象数组 evidence；不能自行指定解决状态",
-                    })
-                else:
-                    seen.add(note["id"])
-            candidate["repair_rebuttals"] = list(rebuttals)
-        problems = rebuttal_problems + check(candidate, self.material)
-        return candidate, problems, _valuation_summary(candidate, self.material)
+    def _excerpts(self, problems: list[dict]) -> list[dict]:
+        raws = {e.where: e.raw for e in self.parsed.entries} if self.parsed else {}
+        return [p | ({"excerpt": raws[p["where"]][:160]} if "excerpt" not in p and p.get("where") in raws else {})
+                for p in problems]
 
-    def _submit(self, draft: dict, rebuttals: list[dict] | None = None) -> dict:
-        raw = deepcopy(draft)
-        candidate, problems, summary = self._check_submission(draft, rebuttals)
-        self._raw_draft = raw
-        self.draft = candidate
+    def _submit(self, args: dict) -> dict:
+        if self.stage != "author":
+            raise ValueError("复核进行中，不能提交")
+        self.submission = submission = self.workspace.freeze()
         self.draft_seq += 1
-        self.reviewed_seq = None
+        self.reviewed_seq = self.reviewed_sha256 = None
+        self.responses = [dict(r) for r in args.get("responses") or []]
+        self.parsed = None
+        try:
+            decision = Decision.model_validate_json(submission.decision or "null").model_dump(exclude_none=True)
+        except ValidationError as exc:
+            self.draft = {}
+            problems = [{"where": "decision.json", "problem": validation_message(exc.errors())}]
+        else:
+            self.parsed = memo.parse(submission.memo, decision, self.material)
+            self.draft = self.parsed.draft
+            problems = self.parsed.problems + check(self.draft, self.material)
         if problems:
-            self.problems = problems + self.ledger.pending()
-            if any(p.get("type") == "source_input" for p in self.problems):
+            self.problems = self._excerpts(problems)
+            if any(p.get("type") == "source_input" for p in problems):
                 self._stage("check")
-                return {"status": "failed", "problems": public_issues(self.problems)}
-            return {"status": "rejected", "stage": "check", "problems": public_issues(self.problems),
-                    "pending_issues": public_issues(self.ledger.pending()), "program_valuation": summary}
+                return {"status": "failed", "problems": _public(self.problems)}
+            return {"status": "rejected", "stage": "check", "problems": _public(self.problems),
+                    "program_valuation": _valuation_summary(self.draft, self.material)}
         self.problems = []
+        cited = {f"c{i}": e for i, e in enumerate(e for e in self.parsed.entries if e.cites)}
+        uncited = {f"u{i}": e for i, e in enumerate(self.parsed.uncited)}
+        if not cited and not uncited:
+            return self._start_review([])
+        self._pending = ("support", (cited, uncited))
+        return {"status": "classify", "requests": _support_questions(cited, uncited, self.material)}
+
+    def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
+        if answers is None:
+            # The classifier only routes. Without it, every cited sentence goes to the reviewer as a doubt.
+            self.classify_paths.append("support:error_all_doubtful")
+            return self._start_review([{"where": e.where, "sentence": e.text, "reason": "决策模型不可用，未核验引文支持",
+                                        "evidence": memo.evidence_text(e.cites, self.material)} for e in cited.values()])
+        self.classify_paths.append("support:classified")
+        rejected, doubts = [], []
+        for key, entry in cited.items():
+            p = answers[key]["probability"]
+            routed = support_route(entry, p, answers[f"{key}_fact"]["probability"])
+            if routed == "pass":
+                continue
+            if routed == "reject":
+                rejected.append({"where": entry.where, "excerpt": entry.raw[:160], "problem": (
+                    f"决策模型判断所引内容不支持这句话（支持概率 {p:.2f}）：核对指标、主体、期间、数值与方向是否与所引行一致，"
+                    "改引正确的行或改写这句话")})
+            else:
+                doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p, 2),
+                               "evidence": memo.evidence_text(entry.cites, self.material),
+                               "reason": f"{'判断、比较、推算或假设句，' if p < REJECT_BELOW else ''}决策模型给出的引文支持概率 {p:.2f}"})
+        doubts += [{"where": e.where, "sentence": e.text, "reason": "未注出处的事实句", "evidence": ""}
+                   for key, e in uncited.items() if answers[key]["probability"] >= NEEDS_CITE_AT]
+        if rejected:
+            self.problems = rejected
+            return {"status": "rejected", "stage": "support", "problems": _public(rejected)}
+        return self._start_review(doubts)
+
+    def _start_review(self, doubts: list[dict]) -> dict:
+        self.doubts = doubts
         self._stage("review")
         self._review_calls = 0
-        request = self.ledger.request(candidate)
-        valuation_text = program_valuation(candidate, self.material)
-        before, self._reviewed_material = self._reviewed_material, _review_basis(self.material)
-        if before is None:
-            prompts = review_prompt(self.material, candidate, request, valuation=valuation_text,
-                                    material_block=self.material_block(include_methods=False))
-        else:
-            prompts = review_followup_prompt(candidate, request, valuation=valuation_text, **_material_delta(
-                before, self._reviewed_material, self.material.extra.get("announcement_searches") or []))
+        previous = None
+        if self.blocking is not None:
+            previous = self.blocking
+        prompts = review_prompt(self.material, self.submission, valuation=program_valuation(self.draft, self.material),
+                                doubts=doubts, previous=previous, responses=self.responses)
         return {"status": "review", **prompts}
 
-    def _revise(self, args: dict) -> types.CallToolResult:
-        if self._raw_draft is None:
-            return _receipt({"error": "还没有可修改的上一份提交稿，请先调用 submit_draft 提交完整稿件。"}, error=True)
-        edits = args["edits"]
-        candidate = deepcopy(self._raw_draft)
-        for i, edit in enumerate(edits):
-            try:
-                candidate = jsonpatch.JsonPatch([edit]).apply(candidate, in_place=True)
-            except (jsonpatch.JsonPatchException, jsonpatch.JsonPointerException) as exc:
-                # The library message can quote the whole draft; keep only the failing pointer.
-                detail = str(exc).split(" not found in ", 1)[0]
-                return _receipt({"error": f"edits[{i}] ({edit['op']} {edit['path']}): {detail}"}, error=True)
-        submission = {"draft": candidate} | ({"rebuttals": args["rebuttals"]} if "rebuttals" in args else {})
-        if message := _schema_error(VALIDATORS["submit_draft"], submission):
-            return _receipt({"error": f"补丁应用后草稿结构无效：{message}"}, error=True)
-        return _receipt(self._submit(candidate, args.get("rebuttals")))
-
     def _review(self, args: dict) -> dict:
-        if self.stage != "review" or self.draft is None or self.reviewed_seq is not None:
+        if self.stage != "review" or self.submission is None or self.reviewed_seq is not None or self._pending:
             raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
-        self.problems = self.ledger.accept(args, self.draft, self.material.source_registry(), self.material.table)
-        self.reviewed_seq = self.draft_seq
+        issues = []
+        for i, issue in enumerate(args["issues"]):
+            _, cites, _, errors = memo.parse_marks(issue["evidence"], self.material)
+            if errors:
+                raise ReviewFormatError(f"issues[{i}].evidence：" + "；".join(errors))
+            issues.append({"id": f"R{len(self.review_rounds) + 1}.{i + 1}", "text": issue["text"],
+                           "evidence": issue["evidence"], "cites": cites,
+                           "evidence_text": memo.evidence_text(cites, self.material)})
+        round_ = {"draft_seq": self.draft_seq, "draft_sha256": self.submission.sha256, "agree": args["agree"],
+                  "critique": args["critique"], "issues": issues, "doubts": self.doubts}
+        self.review_rounds.append(round_)
+        if not issues:
+            return self._settle_review([])
+        self._pending = ("issues", issues)
+        return {"status": "classify", "requests": _issue_questions(
+            [{"text": i["text"], "evidence": i["evidence_text"]} for i in issues], self.submission.memo)}
+
+    def _issue_result(self, issues: list[dict], answers) -> dict:
+        self.classify_paths.append("issues:error_all_blocking" if answers is None else "issues:classified")
+        for i, issue in enumerate(issues):
+            if answers is None:
+                issue["blocking"] = True
+                continue
+            category = answers[f"i{i}_category"]["choice"]
+            major = answers[f"i{i}_major"]["probability"]
+            issue |= {"category": category, "major": round(major, 2),
+                      "blocking": category in BLOCKING_CATEGORIES or (category != "judgment" and major >= MAJOR_AT)}
+        return self._settle_review(issues)
+
+    def _settle_review(self, issues: list[dict]) -> dict:
+        self.reviewed_seq, self.reviewed_sha256 = self.draft_seq, self.submission.sha256
+        blocking = [i for i in issues if i["blocking"]]
         # Non-blocking issues ship as named gaps (drafts.open_questions) instead of costing another round.
-        if self.ledger.blocking():
-            self.ledger.protect_risks(self.draft)
-            self._stage("author")
-            return {"status": "rejected", "stage": "review", "problems": public_issues(self.problems),
-                    "program_valuation": _valuation_summary(self.draft, self.material)}
-        return {"status": "complete", "problems": []}
+        self.problems = [{"id": i["id"], "type": "omission" if i.get("category") in ("omission", "gap") else "question",
+                          "where": "missing", "problem": i["text"], "blocking": False}
+                         for i in issues if not i["blocking"]]
+        self.blocking = blocking
+        if not blocking:
+            return {"status": "complete", "problems": []}
+        public = [{"id": i["id"], "category": i.get("category"), "problem": i["text"], "evidence": i["evidence"]}
+                  for i in blocking]
+        held = [{"id": i["id"], "type": "claim", "where": "review", "problem": i["text"], "blocking": True} for i in blocking]
+        if self.review_rejections >= MAX_REVIEW_REJECTIONS:
+            self.problems = held + self.problems
+            return {"status": "failed", "problems": public}
+        self.review_rejections += 1
+        self.problems = held + self.problems
+        self._stage("author")
+        return {"status": "rejected", "stage": "review", "problems": public,
+                "critique": self.review_rounds[-1]["critique"]}
+
+    def _classify_result(self, args: dict) -> dict:
+        if self._pending is None:
+            raise ValueError("没有等待决策模型结果的步骤")
+        kind, payload = self._pending
+        self._pending = None
+        with db.transaction(self.conn):
+            for result in args["results"]:
+                db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
+                            error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
+                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": kind})
+        answers, _ = _answers(args["results"])
+        if kind == "support":
+            return self._support_result(*payload, answers)
+        return self._issue_result(payload, answers)
+
+    def review_audit(self) -> dict:
+        return {"version": "memo-p0", "rounds": self.review_rounds, "classify_paths": self.classify_paths,
+                "rejections": self.review_rejections}
 
     def _record_call(self, args):
         step = args["step"]
@@ -492,36 +530,45 @@ class ResearchSession:
         return {"call_id": call_id}
 
     def finish(self) -> tuple[dict, list[dict], bool]:
-        """Require the final draft to match the latest accepted review sequence."""
+        """Return the frozen draft only with a review of that exact submission, or with its problems."""
         if self.failure:
             raise RuntimeError(self.failure["message"])
         problems = self.problems
         if self.reviewed_seq is None and not problems and self.stage == "review" and self._review_calls > 0:
-            # Pi may reject tool arguments locally, before review_decide reaches the worker.
-            problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
+            problems = [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
         missing = "研究未提交稿件或终稿缺少独立复核"
-        if self.draft is None:
+        if self.submission is None or self.draft is None:
             raise ValueError(missing)
-        reviewed = self.draft_seq > 0 and self.reviewed_seq == self.draft_seq
+        reviewed = self.reviewed_seq == self.draft_seq and self.reviewed_sha256 == self.submission.sha256
         if not reviewed and not problems:
             raise ValueError(missing)
         db.save_material(self.conn, self.run_id, self.material.snapshot())
-        return self.draft, problems, reviewed
+        # The memo's prose entries are the published business list; the memo itself ships alongside.
+        report = {k: v for k, v in self.draft.items() if k != "body"} | {
+            "business": self.draft.get("body", []), "financial": [], "memo": self.submission.memo}
+        return report, problems, reviewed
+
+    def _evidence_call(self, name: str, args: dict) -> types.CallToolResult:
+        value, failed = self.evidence.call(name, args, self.stage)
+        if name == "read_disclosure" and not failed:
+            # A document read on demand joins the workspace whole, like the preloaded ones.
+            load_document(self.material, args["source"], self.evidence.toolkit.documents[args["source"]])
+            value["result"] = {k: v for k, v in value["result"].items() if k not in ("pages", "unit_hints")} | {
+                "workspace": f"disclosures/{args['source']}/"}
+            self.evidence._dirty = True
+        self.workspace.sync(self.material)
+        return _receipt(value, error=failed)
 
     def _call(self, name, args):
         if name == "record_call":
             return _receipt(self._record_call(args))
-        if name == "review_decide":
+        if name == "classify_result":
+            return _receipt(self._classify_result(args))
+        if name == "review_submit":
             return _receipt(self._review(args))
-        if name == "revise_draft":
-            return self._revise(args)
-        if name == "submit_draft":
-            return _receipt(self._submit(args["draft"], args.get("rebuttals")))
-        try:
-            value, failed = self.evidence.call(name, args, self.stage)
-            return _receipt(value, error=failed)
-        finally:
-            self._material_blocks.clear()
+        if name == "submit":
+            return _receipt(self._submit(args))
+        return self._evidence_call(name, args)
 
     async def _abort(self, category, exc) -> NoReturn:
         self.failure = {"category": category, "stage": self.stage, "message": str(exc)}
@@ -544,15 +591,15 @@ class ResearchSession:
                 raise MCPError(types.INVALID_PARAMS, f"工具 {name} 不可用；请用 tools/list 查询本次工具集")
             try:
                 if name in VALIDATORS and (message := _schema_error(VALIDATORS[name], args)):
-                    if name == "record_call":
-                        raise ValueError("调用审计字段无效：" + message.partition(": ")[0])
-                    if name == "review_decide":
+                    if name in ("record_call", "classify_result"):
+                        raise ValueError("runner 字段无效：" + message.partition(": ")[0])
+                    if name == "review_submit":
                         raise ReviewFormatError(message)
                     return _receipt({"error": message}, error=True)
                 return self._call(name, args)
             except ReviewFormatError as exc:
                 if self.stage == "review" and self.reviewed_seq is None:
-                    self.problems = self.ledger.pending() + [{"where": "review", "type": "review_format", "problem": str(exc)}]
+                    self.problems = [{"where": "review", "type": "review_format", "problem": str(exc)}]
                 return _receipt({"error": str(exc)}, error=True)
             except EvidenceError as exc:
                 await self._abort("source_input", exc)

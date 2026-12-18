@@ -87,7 +87,7 @@ def draft():
 def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
     for tool in research_mcp.CONTROL_TOOLS:
         Draft202012Validator.check_schema(tool.input_schema)
-        if tool.name != "record_call":
+        if tool.name not in ("record_call", "classify_result"):  # runner plumbing, never shown to the model
             assert '"null"' not in json.dumps(tool.input_schema)
 
 

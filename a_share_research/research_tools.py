@@ -18,6 +18,7 @@ from a_share_research import conditions, db, evidence, market, research_queries,
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
+from a_share_research import workspace
 from a_share_research.material import financial_table
 from a_share_research.prompts import render_prompt
 
@@ -32,7 +33,7 @@ class _OperandArgs(_StrictArgs):
     period: str | None = None
     source: str | None = None
     page: int | None = Field(default=None, ge=1)
-    quote: str | None = None
+    line: int | None = Field(default=None, ge=1)
     value: str | float | None = None
     unit: str | None = None
     label: str | None = None
@@ -112,7 +113,7 @@ TOOLS = [
     _tool("read_disclosure", "从已列出的文档读取原文。query 支持空格分隔多关键词同页匹配，返回匹配页号及最多 count 页原文（结合 page 可跳过目录或向后翻页）；不传 query 则从 page 起连续读 count 页（最多5页）。unit_hints 按页给出本页单位声明 declared，以及从连续已读前序页承接到页首的 carried（来源页 from_page）；续表计算前须先连续读到写明单位的表头页。", _ReadDisclosureArgs),
     _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _DisclosuresArgs),
     _tool("valuation", "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观各自的年化和累计回报（后者不是概率加权结果，也不是最坏情景），以及现价隐含第三年利润（表内最高年利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。", _ValuationArgs, compute=True),
-    _tool("calculate", "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或已读披露原数 {source, page, quote, value, unit, period(可选), label(可选)}；原数含正负号、小数位必须匹配引文，会计括号表示负数。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。", _CalculateArgs, compute=True),
+    _tool("calculate", "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或工作区原文行 {source, page, line, unit, value(该行有多个数字时必填，含正负号、小数位须与原文一致，会计括号表示负数), period(可选), label(可选)}，line 是页文件的 L 行号。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。", _CalculateArgs, compute=True),
 ]
 
 CURRENCY_UNITS = {
@@ -430,7 +431,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
             raise valuations.CalculationError("假设输入仅用 {assumption: 非空说明, value: 有限数字, unit: 单位}，不得混入事实出处")
         return {"assumption": side["assumption"].strip(), "label": side["assumption"].strip(),
                 "value": str(valuations.finite_number(side["value"])), "unit": side["unit"].strip(), "period": "假设"}
-    if set(clean) <= {"ref", "period"} and "ref" in clean and not (set(side) - {"ref", "period", "source", "page", "quote", "value", "unit", "label"}):
+    if set(clean) <= {"ref", "period"} and "ref" in clean and not (set(side) - {"ref", "period", "source", "page", "line", "value", "unit", "label"}):
         if clean["ref"] not in rows:
             raise valuations.CalculationError(f"表中没有 {clean['ref']}；可引用 financials 返回的行或此前计算得到的 C.n")
         row = rows[clean["ref"]]
@@ -447,10 +448,12 @@ def _operand(side: dict, rows: dict, material) -> dict:
         if assumptions := row.get("calculation", {}).get("assumptions"):
             result["assumptions"] = deepcopy(assumptions)
         return result
-    if {"page", "quote", "value", "unit"} <= set(clean) and not clean.get("ref"):
-        registry = material.source_registry() if material is not None else None
-        if registry is None or not evidence.quote_match(side, registry):
-            raise valuations.CalculationError("计算输入的原文引文在已读取页面中找不到")
+    if {"page", "line", "unit"} <= set(clean) and not clean.get("ref"):
+        side = _line_operand(side, material)
+        registry = material.source_registry()
+        if not evidence.quote_match(side, registry):
+            raise valuations.CalculationError(f"{side['source']} 第 {side['page']} 页第 {side['line']} 行不足 {evidence.MIN_QUOTE} 字，无法定位；"
+                                              "请改用写明指标名称与数值的行")
         raw = str(side["value"]).replace(",", "").replace("−", "-").strip()
         try:
             num = Decimal(raw)
@@ -468,10 +471,26 @@ def _operand(side: dict, rows: dict, material) -> dict:
         unit = "亿元" if unit == "亿" else unit.replace("％", "%")
         _check_unit(unit, side, registry, num)
         loc = f"{source}第{page}页"
-        return {"source": source, "page": page, "quote": side["quote"],
+        return {"source": source, "page": page, "line": side["line"], "quote": side["quote"],
                 "period": str(side.get("period") or loc), "label": str(side.get("label") or loc),
                 "value": str(num), "unit": unit}
-    raise valuations.CalculationError("计算输入须为 {ref, period} 或带原文出处的 {source, page, quote, value, unit}")
+    raise valuations.CalculationError("计算输入须为 {ref, period} 或原文行 {source, page, line, unit, value(该行有多个数字时必填)}")
+
+
+def _line_operand(side: dict, material) -> dict:
+    """A source-line operand as the quote operand the checks already verify; the host reads the line."""
+    source = str(side.get("source") or "D0")
+    text = workspace.page_text(material, source, side["page"]) if material is not None else None
+    quote = workspace.cited_lines(text, side["line"], side["line"]) if text is not None else None
+    if quote is None:
+        raise valuations.CalculationError(f"工作区原文中没有 {source} 第 {side['page']} 页第 {side['line']} 行")
+    side = side | {"source": source, "quote": quote}
+    if side.get("value") in (None, ""):
+        figures = set(evidence.signed_numbers(quote))
+        if len(figures) != 1:
+            raise valuations.CalculationError(f"{source} 第 {side['page']} 页第 {side['line']} 行有 {len(figures)} 个数字，请用 value 写明取哪个原数")
+        side["value"] = str(figures.pop())
+    return side
 
 
 def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *,

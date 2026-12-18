@@ -13,7 +13,7 @@ from a_share_research.evidence import CheckedFigure, SupportCandidate, normalize
 from a_share_research.material import Material
 from a_share_research.report import SourceDoc, VERDICTS, citing_items
 
-SECTIONS = {"risks": "主要风险与反证", "business": "业务", "financial": "财务"}
+SECTIONS = {"risks": "主要风险与反证", "business": "业务", "financial": "财务"}  # published report sections
 REF_IN_TEXT = re.compile(r"(?<![A-Za-z])(?:[TM]\.[a-z_]+|C\.\d+|P\d{6}\.[TM]\.[a-z_]+|X\.(?:forecast|express)\.\d{6})")
 
 
@@ -96,6 +96,19 @@ def _row_values(row: dict, period: str | None = None) -> list[SupportCandidate]:
     return [SupportCandidate(float(value), unit, assumed)
             for field in ("values", "exact_values") for key, value in row.get(field, {}).items()
             if not period or period == key or row["id"].startswith("C.")]
+
+
+def _own_pricing(pricing: dict | None) -> list[SupportCandidate]:
+    if not pricing:
+        return []
+    numbers = [(pricing.get("payout_pct"), None)]
+    for scenario in (pricing.get("scenarios") or {}).values():
+        if isinstance(scenario, dict):
+            profits = scenario.get("profit") if isinstance(scenario.get("profit"), list) else []
+            numbers += [(p, "亿元") for p in profits]
+            numbers += [(scenario.get(k), None) for k in ("exit_pe", "probability")]
+    return [SupportCandidate(float(n), unit and normalize_currency_unit(unit), False) for n, unit in numbers
+            if isinstance(n, (int, float)) and not isinstance(n, bool)]
 
 
 def _candidate_entries(cites: list[dict], rows: dict[str, dict], registry: dict) -> list[SupportCandidate]:
@@ -341,11 +354,14 @@ def check(report: dict, material: Material) -> list[dict]:
         problems.append({"where": "summary", "problem": "summary 中不要写出处编号"})
     summary_rows = {}
     summary_candidates = []
-    sections = [*SECTIONS]
+    # Memo drafts carry free prose as "body" instead of the business/financial lists (removed in P1).
+    sections = ["risks"] if "body" in report else [*SECTIONS]
     if material.extra.get("question") or report.get("answer"):
         sections.append("answer")
     if "methods" in report:
         sections.append("methods")
+    if "body" in report:
+        sections.append("body")
     sections.append("checkpoints")
     if problem := forecasts.count_problem(report.get("checkpoints")):
         problems.append({"where": "checkpoints", "problem": problem})
@@ -375,8 +391,8 @@ def check(report: dict, material: Material) -> list[dict]:
         item_sections.append(("stance.text", [stance]))
     pricing = valuation.pricing_inputs(value)
     for section, items in item_sections:
-        whole = section.split(".")[0] if "." in section else None  # one-object fields: valuation, stance
-        if items is None or (not items and section != "methods"):
+        whole = section.split(".")[0] if section in ("valuation.not_priced", "stance.text") else None  # one-object fields
+        if items is None or (not items and section not in ("methods", "body")):
             problems.append({"where": whole or section, "problem": f"{section} 该段缺失或为空"})
             continue
         for i, item in enumerate(items):
@@ -402,6 +418,9 @@ def check(report: dict, material: Material) -> list[dict]:
                                  "请按最终 valuation 重新调用 valuation 工具并引用新行"})
                 continue
             candidates = _candidate_entries(cites, linked, registry)
+            if section == "valuation.rationale":
+                # The rationale may restate its own validated scenario parameters without a source.
+                candidates += _own_pricing(pricing)
             scrubbed = _scrub_text(item["text"], material, linked)
             problems += _figure_problems(scrubbed, candidates, where, checkpoint=section == "checkpoints")
             summary_rows.update(linked)

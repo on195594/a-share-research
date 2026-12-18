@@ -171,12 +171,17 @@ def test_comparison_does_not_change_valuation_inputs():
 def test_contract_reuses_citation_and_number_checks_and_requires_years():
     draft = report(valuation=assumptions())
     mat = material()
-    assert not [p for p in checking.check(draft, mat) if p['where'] == 'valuation']
+    assert not [p for p in checking.check(draft, mat) if p['where'].startswith('valuation')]
+    # The rationale may restate its own scenario parameters; any other figure still needs a source.
+    neutral = draft['valuation']['scenarios']['中性']
+    own = f"中性情景2028年利润{neutral['profit'][2]:.2f}亿元、退出{neutral['exit_pe']:g}倍、概率{neutral['probability']}%。"
+    draft['valuation']['rationale'][0]['text'] = own
+    assert not [p for p in checking.check(draft, mat) if p['where'].startswith('valuation')]
     draft['valuation']['rationale'][0]['text'] = '基期归母净利润为9999.99亿元。'
     errors = checking.check(draft, mat)
-    assert any(p['where'] == 'valuation' and '9999.99' in p['problem'] for p in errors)
+    assert any(p['where'] == 'valuation.rationale[0]' and '9999.99' in p['problem'] for p in errors)
     draft['valuation']['rationale'][0]['cites'][0]['period'] = '2022-12-31'
-    assert any(p['type'] == 'citation_calculation' for p in checking.check(draft, mat) if p['where'] == 'valuation')
+    assert any(p['type'] == 'citation_calculation' for p in checking.check(draft, mat) if p['where'].startswith('valuation'))
     wrong = assumptions()
     wrong['years'] = [2025, 2026, 2027]
     assert any('[2026, 2027, 2028]' in p for p in valuation.problems(wrong, mat.table))
@@ -186,7 +191,7 @@ def test_contract_reuses_citation_and_number_checks_and_requires_years():
     assert valuation.problems(assumptions(), mat.table) == []  # exit_pe need not be monotone
     draft = report(valuation=assumptions())
     draft['valuation']['rationale'] = []
-    assert {p['where'] for p in checking.check(draft, MATERIAL)} == {'valuation'}
+    assert {p['where'] for p in checking.check(draft, MATERIAL)} == {'valuation', 'valuation.rationale'}
 
 
 @pytest.mark.parametrize('field,value', [('payout_pct', -1), ('payout_pct', 101), ('payout_pct', True),

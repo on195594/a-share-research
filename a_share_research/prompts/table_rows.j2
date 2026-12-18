@@ -1,0 +1,1 @@
+{% for row in table %}[{{ row.id }}] {{ row.label }}（{{ row.unit }}）：{{ row["values"].items() | map("join", " ") | join("；") or "缺失" }}{% if "note" in row %}（{{ row.note }}）{% endif %}{% if "basis_meta" in row %}{% include "market_basis.j2" %}{% endif %}{{ "\n" if not loop.last }}{% endfor %}

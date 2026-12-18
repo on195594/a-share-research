@@ -173,6 +173,16 @@ def fetch(doc: Document) -> Document:
     return doc
 
 
+def load(doc: Document) -> Document:
+    """Page texts from the stored PDF when its hash is known and the copy is intact, else fetch it."""
+    pdf = DATA / "pdf" / f"{doc.sha256}.pdf"
+    if doc.sha256 and pdf.exists() and hashlib.sha256(pdf.read_bytes()).hexdigest() == doc.sha256:
+        doc.pages = _pages(pdf, doc.sha256, "-layout")
+        doc.raw_pages = _pages(pdf, doc.sha256, "-raw")
+        return doc
+    return fetch(doc)
+
+
 def store_pdf(directory: Path, payload: bytes, sha: str) -> Path:
     """Keep the downloaded bytes at <sha>.pdf; a stored copy that no longer matches is replaced."""
     pdf = directory / f"{sha}.pdf"

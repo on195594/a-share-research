@@ -7,6 +7,8 @@ import type { SessionRecorder } from "./calls.ts";
 import { RunnerError, safeInt } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import type { Models, Pi, ResolvedRole } from "./runtime.ts";
+import { Confinement, FILE_TOOLS, workspaceTools } from "./workspace.ts";
+import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 
 const WRAP_UP_CALLS = 4;
 const WRAP_UP_MS = 180_000;
@@ -16,9 +18,10 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
   const name = s.str({ minLength: 1 });
   return s.obj({
     stage_tools: s.obj({
-      author: s.obj({ evidence: s.arr(name), submit: name, revise: name }),
+      author: s.obj({ evidence: s.arr(name), submit: name }),
       review: s.obj({ evidence: s.arr(name), submit: name }),
     }),
+    workspace: s.obj({ author: name, review: name, author_writable: s.arr(name) }),
     run_id: s.lit(runId), effective_model_call_limit: safeInt(s),
     remaining_ms: s.num(), profile_sha256: s.lit(profileSha256),
     system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }),
@@ -31,6 +34,10 @@ type ReviewOutcome =
   | { status: "budget_exhausted" | "failed" };
 
 export type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
+
+/** The model runtime's classifier entry points; classifier calls route checks and do not spend the model budget. */
+export type Classifier = Pick<CodingAgent.ModelRuntime, "getModelOfType" | "classify">;
+type ClassifyRequest = { model: { provider: string; model: string }; context: { state: JsonObject; questions: JsonObject } };
 
 // pi's strict conversion closes an object that declares no properties to {}, and Codex rejects the request outright.
 // Other schemas prefer strict sampling; the submission tools' oneOf unions fall back to plain calls that the host checks.
@@ -54,7 +61,8 @@ function terminalResult(payload: JsonObject): AgentToolResult {
 }
 
 export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
-                                  runId: number, sessionDir: string, shutdownSignal?: AbortSignal): Promise<RunOutcome> {
+                                  classifier: Classifier, runId: number, sessionDir: string,
+                                  shutdownSignal?: AbortSignal): Promise<RunOutcome> {
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
@@ -107,7 +115,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     const byName = new Map((await client.listTools()).map(tool => [tool.name, tool]));
     const { author, review } = start.stage_tools;
     const evidenceSet = new Set(author.evidence);
-    const submitSet = new Set([author.submit, author.revise]);
+    const authorFiles = new Confinement(start.workspace.author, start.workspace.author_writable);
+    const reviewFiles = new Confinement(start.workspace.review);
 
     function makeTool(name: string, label: string,
                       execute: (args: Record<string, unknown>, signal?: AbortSignal) => Promise<AgentToolResult>): AgentTool {
@@ -127,6 +136,42 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         content: pi.mcp.toLlmContent(reply), structuredContent: data, isError: reply.isError, details: null,
       };
       return { reply, data, result };
+    }
+
+    async function classify(request: ClassifyRequest, signal?: AbortSignal): Promise<JsonObject> {
+      const started = performance.now();
+      const identity = { provider: request.model.provider, model: request.model.model };
+      const failed = (error: string) => ({
+        answers: null, stop_reason: "error", error, usage: null, seconds: (performance.now() - started) / 1000, identity,
+      });
+      const model = classifier.getModelOfType("classifier", request.model.provider, request.model.model);
+      if (!model) return failed("classifier model not in catalog");
+      try {
+        const timeout = AbortSignal.timeout(limits.model_call_seconds * 1000);
+        const result = await classifier.classify(model, request.context as never, {
+          signal: AbortSignal.any([runAbort, timeout, ...(signal ? [signal] : [])]),
+        });
+        return {
+          answers: result.stopReason === "stop" ? result.answers as unknown as JsonObject : null,
+          stop_reason: result.stopReason, error: result.stopReason === "stop" ? null : "classifier did not finish",
+          usage: (result.usage ?? null) as JsonObject | null, seconds: (performance.now() - started) / 1000, identity,
+        };
+      } catch {
+        return failed("classifier request failed");
+      }
+    }
+
+    // A worker receipt may ask for classifier answers before it decides; the runner only does the I/O.
+    async function callAndSettle(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
+      let current = await callWorker(name, args, signal);
+      while (!current.reply.isError && current.data?.status === "classify") {
+        const requests = current.data.requests as unknown as ClassifyRequest[];
+        if (!Array.isArray(requests) || !requests.length) throw new RunnerError(1, "Invalid worker control receipt");
+        const results = await Promise.all(requests.map(request => classify(request, signal)));
+        current = await callWorker("classify_result", { results }, signal);
+        if (current.reply.isError) throw new RunnerError(1, "classify_result failed");
+      }
+      return current;
     }
 
     function streamCall(step: "author" | "review", role: ResolvedRole,
@@ -178,17 +223,25 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
 
     function reviewer(systemPrompt: string): InstanceType<Pi["core"]["Agent"]> {
       if (reviewAgent) return reviewAgent;
-      const reviewTools = [makeTool(review.submit, "review", async (args, signal) => {
+      const reviewEvidence = review.evidence.map(name => makeTool(name, "review", async (args, signal) => {
         try {
-          const { reply, data, result } = await callWorker(review.submit, args, signal);
+          return (await callWorker(name, args, signal)).result;
+        } catch (error) {
+          return handleToolError(error, failReview, () => { reviewSealed = true; });
+        }
+      }));
+      const reviewTools = [...workspaceTools(pi, reviewFiles, { write: false }), ...reviewEvidence,
+        makeTool(review.submit, "review", async (args, signal) => {
+        try {
+          const { reply, data, result } = await callAndSettle(review.submit, args, signal);
           // ReviewFormatError or schema error stays in the reviewer session for self-correction.
           if (reply.isError) return result;
-          if (!data || (data.status !== "complete" && data.status !== "rejected")) {
+          if (!data || (data.status !== "complete" && data.status !== "rejected" && data.status !== "failed")) {
             throw new RunnerError(1, "Invalid worker control receipt");
           }
           reviewSealed = true;
-          reviewOutcome = data.status === "complete"
-            ? { status: "complete", result }
+          reviewOutcome = data.status === "complete" ? { status: "complete", result }
+            : data.status === "failed" ? { status: "failed" }
             : { status: "rejected", problems: data.problems ?? [], result };
           return { ...result, terminate: true };
         } catch (error) {
@@ -201,14 +254,18 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         },
         sessionId: sessionId(systemPrompt, reviewTools.map(pi.ai.toToolDeclaration)),
         toolExecution: "sequential",
-        async beforeToolCall() {
+        async beforeToolCall({ toolCall }) {
           if (reviewSealed || reviewTried) {
             return { block: true, reason: "该次复核决议已处理，本批后续调用已关闭。", terminate: reviewSealed };
           }
-          reviewTried = true;
+          if (FILE_TOOLS.has(toolCall.name)) {
+            const refused = reviewFiles.check(toolCall.name, toolCall.arguments as Record<string, unknown>);
+            if (refused) return { block: true, reason: refused };
+          }
+          if (toolCall.name === review.submit) reviewTried = true;
           return undefined;
         },
-        finishTurn({ message }) {
+        finishTurn({ toolResults, message }) {
           reviewTried = false;
           if (reviewSealed || message.stopReason === "error" || message.stopReason === "aborted") {
             return { action: "end" };
@@ -216,8 +273,9 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           // An audited review turn with no valid decision lets the worker classify review_format.
           canReturnDraft = true;
           if (budgetOut()) return { action: "end" };
+          if (toolResults.length) return { action: "continue" };
           agent.steer({
-            role: "user", content: `请用 ${review.submit} 提交完整、有效的本轮决议。`, timestamp: Date.now(),
+            role: "user", content: `请用 ${review.submit} 提交本轮复核。`, timestamp: Date.now(),
           });
           return { action: "continue" };
         },
@@ -270,10 +328,10 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       authorAgent.abort();
     };
 
-    const authorTools = [...author.evidence, author.submit, author.revise].map(name =>
+    const authorTools = [...workspaceTools(pi, authorFiles, { write: true }), ...[...author.evidence, author.submit].map(name =>
       makeTool(name, "author", async (args, signal) => {
         try {
-          const { reply, data, result } = await callWorker(name, args, signal);
+          const { reply, data, result } = await callAndSettle(name, args, signal);
           if (evidenceSet.has(name) || reply.isError) return result;
           if (!data) throw new RunnerError(1, "Missing worker control receipt");
           if (data.status === "failed") {
@@ -318,7 +376,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         } catch (error) {
           return handleToolError(error, failAuthor, () => { sealed = true; });
         }
-      }));
+      }))];
 
     let authorRecorder!: SessionRecorder;
     const authorAgent = new pi.core.Agent({
@@ -332,7 +390,11 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         if (sealed || triedSubmission) {
           return { block: true, reason: "该次提交已处理，本批后续调用已关闭。", terminate: sealed };
         }
-        if (submitSet.has(toolCall.name)) triedSubmission = true;
+        if (FILE_TOOLS.has(toolCall.name)) {
+          const refused = authorFiles.check(toolCall.name, toolCall.arguments as Record<string, unknown>);
+          if (refused) return { block: true, reason: refused };
+        }
+        if (toolCall.name === author.submit) triedSubmission = true;
         return undefined;
       },
       prepareNextTurnWithContext() {
@@ -345,7 +407,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         return {
           messages: [{
             role: "user",
-            content: `预算提醒：剩余模型调用 ${callsLeft} 次、剩余时长约 ${Math.ceil(leftMs / 1000)} 秒，请尽快收口并用 ${author.submit} 提交完整草稿。`,
+            content: `预算提醒：剩余模型调用 ${callsLeft} 次、剩余时长约 ${Math.ceil(leftMs / 1000)} 秒，请尽快收口并用 ${author.submit} 提交 report.md 与 decision.json。`,
             timestamp: Date.now(),
           }],
         };

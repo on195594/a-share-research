@@ -1,9 +1,29 @@
-{% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
-{% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}）。结合问题优先读取其财务数据、业务变化和重大风险，自主决定阅读顺序与深度；目录不算已读证据，未能读取须记录缺口，不用年报叙事冒充当期解释。
-{% endif %}{% if events %}逐条对齐 events 与来源目录，保留原公告编号和链接供 sources[i].disposition 使用。
-{% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}（含取证、撰写、独立复核及退稿修正）。
-{% endif %}# 本次输出格式
-{% include "output_schema.j2" %}
-
-# 起始材料
-{{ material_block }}
+{% set next_period = next_period or "下一期" -%}
+{% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。分析涉及周期正常化、现金转化、ROIC、竞争优势持续期、债务与困境、现价隐含预期或政策敞口时，用 research_methods 检索作为分析视角，事实仍引用本公司原文。
+{% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），已载入 disclosures/{{ latest[0] }}/。优先读其财务数据、业务变化与重大风险，不用年报叙事冒充当期解释。
+{% endif %}{% if question %}本次问题见 company.md，report.md 须有 ## 回答 小节直接回答。
+{% endif %}{% if events %}company.md 列出待核查公告事件：标题命中只说明需要调查。先用 read_disclosure 载入原文再判断；纳入判断的在正文引用该公告的行。
+{% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}（含取证、撰写、独立复核及修订）。
+{% endif %}
+# decision.json 结构
+{
+  "verdict": "{{ verdicts | join(' | ') }}",
+  "valuation": {"basis": "net_profit 或 core_profit", "years": {{ years }}, "scenarios": {"保守": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "中性": {…}, "乐观": {…}}, "payout_pct": 派息率},
+  "stance": {"action": "现在分批 | 等价格 | 回避"},
+  "forecasts": [{"checkpoint": 1, "metric": "T.* 行标识", "period": "{{ next_period }}", "low": 数字, "high": 数字, "confidence": 60 | 75 | 90}],
+  "gaps": ["仍缺的证据或无法回答的部分"]{% if prior %},
+  "prior_status": [{"ref": "risks[0]", "status": "状态", "text": "本期状态说明，事实句带引用标记"}]{% endif %}{% if events %},
+  "sources": [{"id": "公告编号 Dn", "disposition": "included | immaterial | unable"}]{% endif %}
+}
+- valuation：最新年报后三年 {{ years }} 的三情景，利润单位亿元，basis 为归母净利润 net_profit 或扣非归母净利润 core_profit；exit_pe 对应第三年利润（>0 且 ≤{{ max_exit_pe }}），第三年利润保守 ≤ 中性 ≤ 乐观，倍数按各情景竞争优势持续期与周期位置匹配；probability 为 5–90 的真实主观概率、合计 100；payout_pct 取 0–100。先用 valuation 工具测算最终情景，## 估值 小节引用它返回的现价隐含利润 C.n。仅当持续亏损、依赖一次性损益、周期极值缺正常化锚点或股本分红口径待核实时，改填 {"not_priced": true, "next_evidence": "最有价值的下一项证据"}。
+- stance.action：现在分批＝当前风险回报支持开始分批建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": ">= 或 <=", "value": 数字} 作后续批次参考；等价格＝已三情景定价且现价高于程序按期望年化 {{ hurdle_pct }}% 算出的门槛价；回避＝缺乏持有依据。立场独立于 verdict。
+- forecasts：至少 2 条检查点附预测（检查点不足 2 条则全部附），checkpoint 是 ## 检查点 列表的序号（从 1 起）；针对下一期定期报告（{{ next_period }}，同单位同累计口径）选最能检验核心判断的收入、利润率、利润或经营现金流行，给出真实判断的闭区间，按能见度如实标定把握。
+{%- if prior %}
+- prior_status：按 prior.json 中 risks、checkpoints 的下标（从 0 起）逐条恰好判定一次。risks 状态：已发生、仍存在、已缓解、已证伪、无法判断；checkpoints 状态：已触发、未触发、未到期、无法判断。有本期证据就在 text 中带引用标记作明确判定；只有“无法判断”（写明所缺证据）与“未到期”可不带出处且不写数字。结论依据本次新证据独立形成。
+{%- if prior_anchored %}
+- prior.json 的 valuation_anchor 已计入上述旧议程。无新依据时维持已定价状态与 basis，中性第三年利润与退出倍数相对锚点在 ±8% 内、门槛价在 ±5% 内；上次研究日之后的新披露{% if not prior_pure %}或基线报告未读过的原始出处{% endif %}足以改变盈利或估值假设时，在 ## 估值 引用该证据即可完整重估。
+{%- endif %}
+{%- endif %}
+{%- if events %}
+- sources：逐条对应待核查公告。included 须在正文引用该公告的行；immaterial 表示核实后影响轻微；unable 表示资料不足，并在 gaps 中说明缺什么。
+{%- endif %}

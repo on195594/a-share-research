@@ -20,7 +20,6 @@ from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
 from a_share_research.report import UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
-from a_share_research.reviewing import ReviewLedger
 from a_share_research.sources import Document
 
 
@@ -39,7 +38,7 @@ async def main():
         if sys.argv[1] == "research":
             material = _load_fixture(Path("tests/data/600519-frozen-run-7.json.gz"))
             run = db.create_run(conn, material.code, status="running", **UserQuestionRun().db_fields())
-            session = ResearchSession(conn, run, material, ReviewLedger(),
+            session = ResearchSession(conn, run, material,
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
         elif sys.argv[1] == "portfolio":
             from a_share_research.account import ledger, position_store, evidence
@@ -79,8 +78,7 @@ async def main():
         if isinstance(session, ResearchSession):
             assert session.last_error_kind == "incomplete:length"
             assert session.stage == "author"
-            assert session.draft is None
-            assert session._raw_draft is None
+            assert session.draft_seq == 1 and session.reviewed_seq is None
             rows = conn.execute("SELECT step, usage, seconds, identity FROM calls").fetchall()
             assert len(rows) == 1
             row = rows[0]
