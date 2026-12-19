@@ -52,6 +52,8 @@ def redact_error(exc: Exception) -> str:
 FINANCIAL_APIS = {"fina_indicator", "income", "cashflow", "fina_audit", "balancesheet"}
 HISTORICAL_APIS = {"daily", "daily_basic", "adj_factor", "fund_daily", "fund_adj", "etf_limit", "index_daily",
                    "stk_limit", "suspend_d", "trade_cal", "report_rc"}
+# One security's closes are published once after the session, so a response holding today's row is complete.
+DAILY_CLOSE_APIS = {"daily", "fund_daily", "index_daily"}
 CONDITION_APIS = {"index_member_all", "fut_basic", "fut_mapping", "fut_daily", "cn_pmi", "cn_m", "sf_month",
                   "shibor", "shibor_lpr", "cn_cpi", "cn_ppi", "us_tycr", "fx_daily"}
 _condition_last_call = 0.0
@@ -73,18 +75,34 @@ def _tushare_cache_key(api: str, params: dict, *, checked_window=False) -> str |
     if api in CONDITION_APIS or (checked_window and api in FINANCIAL_APIS
                                  and params.get("end_date") == today.strftime("%Y%m%d")):
         # A dated snapshot also covers catalogs and monthly publication/revision lag.
-        day = today.isoformat()
-        key["snapshot_day"] = day
-        digest = hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        return f"snapshot:{day}:{digest}"
+        return _snapshot_key(key, today)
     bound = params.get("trade_date") or params.get("end_date")
     try:
-        historical = bool(bound) and date.fromisoformat(str(bound)) < today
+        last = date.fromisoformat(str(bound)) if bound else None
     except ValueError:
         return None
+    # A whole-market request may return a partly published day, so only single securities qualify.
+    if last == today and api in DAILY_CLOSE_APIS and params.get("ts_code"):
+        return _snapshot_key(key, today)
+    # Sessions up to today are already fixed in the exchange calendar.
+    historical = last is not None and (last < today or (last == today and api == "trade_cal"))
     if not historical or api not in FINANCIAL_APIS | HISTORICAL_APIS:
         return None
     return hashlib.sha256(json.dumps(key, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _snapshot_key(key: dict, today: date) -> str:
+    day = today.isoformat()
+    digest = hashlib.sha256(json.dumps(key | {"snapshot_day": day}, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    return f"snapshot:{day}:{digest}"
+
+
+def _awaits_close(api: str, key: str, frame: Any) -> bool:
+    """Today's bar is not published yet (or the stock is halted), so the next read must ask again."""
+    if api not in DAILY_CLOSE_APIS or not key.startswith("snapshot:") or not isinstance(frame, pd.DataFrame):
+        return False
+    today = datetime.now(SHANGHAI).strftime("%Y%m%d")
+    return "trade_date" not in frame or not frame["trade_date"].astype(str).eq(today).any()
 
 
 def cached_response(api: str, params: dict) -> pd.DataFrame | None:
@@ -300,7 +318,7 @@ def query(pro, api: str, *, accept_cached: Callable[[pd.DataFrame], bool] | None
         before_fetch()
     frame = fetcher() if fetcher is not None else _upstream_query(pro, api, params)
     result = normalize(frame) if normalize is not None else frame
-    if key is None or (normalize is not None and result.status != "ok"):
+    if key is None or (normalize is not None and result.status != "ok") or _awaits_close(api, key, frame):
         return result
     # Only report_rc caches empty historical days, with a bounded retry TTL.
     if isinstance(frame, pd.DataFrame) and (not frame.empty or api == "report_rc"):

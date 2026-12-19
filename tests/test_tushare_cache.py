@@ -294,3 +294,35 @@ def test_snapshot_pruning_drops_stale_days_and_keeps_historical_keys(monkeypatch
     assert day1_key not in keys
     assert day2_key in keys
     assert hist_key in keys
+
+
+def test_todays_close_is_reused_only_once_published(pro, monkeypatch):
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 18, 16, 0, tzinfo=db.SHANGHAI)
+
+    class Upstream:
+        def __init__(self):
+            self.calls, self.days = [], ["20261217"]
+
+        def query(self, api, **params):
+            self.calls.append(api)
+            return pd.DataFrame([{"trade_date": day, "close": 10.0} for day in self.days])
+
+    monkeypatch.setattr(market, "datetime", FakeDateTime)
+    upstream = Upstream()
+    window = dict(ts_code="000963.SZ", start_date="20261217", end_date="20261218")
+    for _ in range(2):  # Today's bar is still missing: keep asking.
+        market.query(upstream, "daily", **window)
+    assert len(upstream.calls) == 2
+    upstream.days.append("20261218")
+    for _ in range(3):
+        assert list(market.query(upstream, "daily", **window)["trade_date"]) == upstream.days
+    assert len(upstream.calls) == 3
+    for _ in range(2):  # A whole-market day can be partly published, so it is never reused today.
+        market.query(upstream, "daily", trade_date="20261218")
+    assert len(upstream.calls) == 5
+    for _ in range(2):  # The exchange calendar up to today is fixed.
+        market.query(upstream, "trade_cal", exchange="SSE", start_date="20261217", end_date="20261218")
+    assert len(upstream.calls) == 6

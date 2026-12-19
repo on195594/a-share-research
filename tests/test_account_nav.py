@@ -195,8 +195,18 @@ def test_missing_benchmark_close_is_visible_and_cuts_the_series(book, missing, c
 
 
 def test_closed_weekend_is_not_a_missing_benchmark_close(book):
-    result = daily(book, today=date(2026, 11, 22))
+    ends = []
+
+    def window(closes):
+        return lambda start, end: ends.append(end) or {d: v for d, v in closes.items() if start <= d <= end}
+
+    result = nav.daily(book['conn'], book['principal'], 'a', today=date(2026, 11, 22), fetch_index=window(INDEX),
+                       fetch_trading_days=lambda s, e: {d for d in INDEX if s <= d <= e},
+                       fetch_closes=lambda code, s, e: window(CLOSES[code])(s, e),
+                       fetch_suspended=lambda code, s, e: set())
     assert result['as_of'] == '2026-11-20' and result['gaps'] == []
+    # Asking through the last session, not today, keeps every request answerable from the cache.
+    assert set(ends) == {date(2026, 11, 20)}
 
 
 def test_expected_close_day_uses_shanghai_close_not_midnight():

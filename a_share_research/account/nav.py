@@ -195,7 +195,8 @@ def daily(conn, principal, account_id: str, *, today: date,
     first_day = opened_at.astimezone(db.SHANGHAI).date()
     trading_days = fetch_trading_days(first_day, today) if first_day <= today else set()
     stamps = _closing_stamps(opened_at, trading_days)
-    index = fetch_index(stamps[0][0], today)
+    last_close = stamps[-1][0]
+    index = fetch_index(stamps[0][0], last_close)
     gaps = []
     missing_index = next((day for day, _ in stamps if day not in index), None)
     if missing_index is not None:
@@ -206,7 +207,7 @@ def daily(conn, principal, account_id: str, *, today: date,
         gaps.append(f'{message}，净值最晚截至此前一个交易日')
 
     holdings = _closing_positions(stamps, opening, events)
-    values = _valuations(holdings, first_day, today, fetch_closes, fetch_suspended, gaps)
+    values = _valuations(holdings, first_day, last_close, fetch_closes, fetch_suspended, gaps)
     days = [account_nav.Day(**point.model_dump(), benchmark=index[point.date]) for point in values]
     first_funded = _first_funded(days)
     label_since_start = '开户以来'
