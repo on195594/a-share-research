@@ -499,7 +499,7 @@ def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_moni
     monkeypatch.setattr(service, '_collect', collect)
     monitor = service.evaluate_monitor(conn, principal, path, 'monitor', active['id'])
     source = monitor['capture_context']['source']
-    alerts = overview.current_attention(conn, monitor)
+    alerts = overview.portfolio_overview(conn)['attention']
     assert any(alerts.values())
     assert source['analysis_versions'] == {'legacy:1': 0}
     for version in (1, 2):
@@ -512,14 +512,14 @@ def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_moni
         assert repeat['result']['dividends']['checked_through'] == {}
         assert cycle_store.current(conn, 'a', 'legacy:1') == latest
         assert service.watermarks(conn) == source
-        assert overview.current_attention(conn, monitor) == alerts
+        assert overview.portfolio_overview(conn)['attention'] == alerts
         now += timedelta(days=1)
     sized = service.position_size(conn, principal, path, 'size', active['id'], monitor_evaluation_id=monitor['id'],
                                   proposal=dict(code='600002', price=10, framework='A'))
     assert sized['result']['status'] == 'ready'
     cycle_store.update(conn, 'a', 'legacy:1', request(book[1:], [open_alert()], version=2), actor_key_id=principal.key_id)
     assert service.watermarks(conn)['analysis_versions'] == {'legacy:1': 3}
-    assert overview.current_attention(conn, monitor) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
 
 
 @pytest.mark.parametrize('continuous', [False, True])
@@ -678,7 +678,7 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
                                   monitor_evaluation_id=mon1['id'], proposal=dict(code='600002', price=10, framework='A'))
 
     assert account_view.current_monitor(conn)['id'] == mon1['id']
-    assert overview.current_attention(conn, mon1) is not None
+    assert overview.portfolio_overview(conn)['attention'] is not None
 
     for idx, non_monitor in enumerate((brief, hcheck, sized)):
         with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
@@ -692,7 +692,7 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
 
     observe(book)
     assert account_view.current_monitor(conn) is None
-    assert overview.current_attention(conn, mon1) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     mon2 = service.evaluate_monitor(conn, principal, path, 'mon-2', active['id'])
     assert account_view.current_monitor(conn)['id'] == mon2['id']
     with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
@@ -702,7 +702,7 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
     act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
                              request_id='reactivate', reason='same-identity')
     assert account_view.current_monitor(conn) is None
-    assert overview.current_attention(conn, mon2) is None
+    assert overview.portfolio_overview(conn)['attention'] is None
     with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
         service.portfolio_scenario(conn, principal, path, 'stale-after-reactivate', act2['id'],
                                    monitor_evaluation_id=mon2['id'], proposal=dict(sales={'600001': 50}, fees='5'))
@@ -757,7 +757,6 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     mon = service.evaluate_monitor(conn, principal, path, 'mon-exp', active2['id'])
     assert account_view.active_activation(conn)['id'] == active2['id']
     assert account_view.current_monitor(conn)['id'] == mon['id']
-    assert overview.current_attention(conn, mon) is not None
     assert overview.portfolio_overview(conn)['attention'] is not None
     assert overview.company_overview(conn, '600001')['policy']['current'] is True
     assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor']['evaluation_id'] == mon['id']
@@ -766,7 +765,6 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     clock[0] = (now + timedelta(hours=2)).isoformat()
     assert account_view.active_activation(conn) is None
     assert account_view.current_monitor(conn) is None
-    assert overview.current_attention(conn, mon) is None
     assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.company_overview(conn, '600001')['policy']['current'] is False
     assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor'] is None

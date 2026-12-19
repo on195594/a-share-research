@@ -1375,10 +1375,8 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     assert prev_blk['original_day']['comparable'] is False and prev_blk['original_day']['expected_net_diff_yuan'] is None
     assert prev_blk['today_reevaluation']['feasible'] is True and prev_blk['today_reevaluation']['plan']['comparable'] is True
 
-    ev_600996 = next(e for e in mat_today['evidence_changes'] if e['code'] == '600996')
-    assert ev_600996['close_changed'] is True and ev_600996['previous_close'] == 12.0 and ev_600996['current_close'] == 11.5
-    assert ev_600996['report_changed'] is False and ev_600996['threshold_changed'] is False
-    assert ev_600996['disclosure_status'] == 'no_recorded_events'
+    # The same card at a price that moves the estimate by under 3pp is not new evidence.
+    assert [item.id for item in snap_today.citable_evidence] == ['R1']
 
     # Identical legs via rule(..., previous=prior_ctx) must give vs_previous == 0.0 across all diff fields.
     cards_all = dict(mat_today['holding_cards']) | {c['code']: c['card'] for c in mat_today['candidates']}
@@ -1431,10 +1429,9 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     monkeypatch.setattr(db, 'now', lambda: '2026-12-01T18:00:00+08:00')
     _publish_blind_fixture(conn, '600996', close=12.0, support=12.5, horizon=3.0,
                            created_at=datetime.fromisoformat('2026-12-01T18:00:00+08:00'), paired=True)
-    _, _, mat_card_changed, _ = capital_material.prepare_session(conn)
-    ev_card = next(e for e in mat_card_changed['evidence_changes'] if e['code'] == '600996')
-    assert ev_card['close_changed'] is False and ev_card['report_changed'] is True and ev_card['threshold_changed'] is True
-    assert ev_card['previous_thresholds'] == [13.0, 13.0] and ev_card['current_thresholds'] == [12.5, 12.5]
+    snap_rerun, _, mat_rerun, _ = capital_material.prepare_session(conn)
+    assert next(c for c in mat_rerun['candidates'] if c['code'] == '600996')['thresholds'] == [12.5, 12.5]
+    assert [item.id for item in snap_rerun.citable_evidence] == ['R1']
 
     # Missing today's valid valuation -> vs_previous returns comparable=False instead of fabricating a diff.
     broken_cards = cards_all | {'600996': dict(card_status='待复核', note='触发公告核查', expected_return=None, horizon_years=None)}
@@ -1443,7 +1440,7 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     assert incomparable['comparison']['vs_previous']['comparable'] is False
     assert '600996' in incomparable['comparison']['vs_previous']['reason']
 
-    # None threshold slots ([11.0, None]), scan coverage cutoff ('unknown'), and unified cutoff during fetch_monitor_price_quotes.
+    # A lapsed threshold loses the opening qualification, then one cutoff covers fetch_monitor_price_quotes.
     day_d2 = datetime.fromisoformat('2026-12-02T15:00:00+08:00')
     day_d3 = datetime.fromisoformat('2026-12-03T15:00:00+08:00')
     env['set_day'](day_d2, set(DAYS) | {date(2026, 12, 2)})
@@ -1467,24 +1464,14 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
              invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
     ], close_day='2026-12-02', cards=mat_d2['holding_cards'] | cand_cards)
 
-    # Scan on day_d3 covers ONLY 600999 (not 600991 or 600996) -> disclosure_status stays 'unknown'.
-    conn.execute(
-        "INSERT INTO scans(status,requested_at,started_at,finished_at,summary) VALUES ('done',?,?,?,?)",
-        (day_d2.isoformat(), '2026-12-03T10:00:00+08:00', '2026-12-03T10:05:00+08:00',
-         json.dumps({'announcements_succeeded': ['600999'], 'failures': []})),
-    )
     env['set_day'](day_d3)
-    _, _, mat_d3, prior_d3 = capital_material.prepare_session(conn)
+    snap_d3, _, mat_d3, prior_d3 = capital_material.prepare_session(conn)
     assert prior_d3 is not None and prior_d3.feasible is False
     assert mat_d3['previous_change']['today_reevaluation']['feasible'] is False
     assert any(b['reason_code'] == 'ineligible' and b['code'] == '600996'
                for b in mat_d3['previous_change']['today_reevaluation']['blockers'])
-    ev_d3_996 = next(e for e in mat_d3['evidence_changes'] if e['code'] == '600996')
-    ev_d3_991 = next(e for e in mat_d3['evidence_changes'] if e['code'] == '600991')
-    assert (ev_d3_996['previous_thresholds'], ev_d3_996['current_thresholds'],
-            ev_d3_996['threshold_changed'], ev_d3_996['disclosure_status']) == ([11.0, 11.5], [11.0, None], True, 'unknown')
-    assert (ev_d3_991['previous_thresholds'], ev_d3_991['threshold_changed'], ev_d3_991['disclosure_status']) == (
-        None, None, 'unknown')
+    assert [(item.code, item.text) for item in snap_d3.citable_evidence if item.id.startswith('E')] == [
+        ('600996', '开仓资格由就绪转为未就绪')]
 
     # Unified cutoff: report and scan_event arriving during fetch_monitor_price_quotes advance snapshot.as_of together.
     clock_now = [day_d3]
@@ -1505,10 +1492,8 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
 
     monkeypatch.setattr(db, 'now', lambda: clock_now[0].isoformat())
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes_publish_during_fetch)
-    snap_cut, _, mat_cut, _ = capital_material.prepare_session(conn)
+    snap_cut, _, _, _ = capital_material.prepare_session(conn)
     assert snap_cut.as_of == datetime.fromisoformat('2026-12-03T15:02:00+08:00')
-    ev_cut = next(e for e in mat_cut['evidence_changes'] if e['code'] == '600996')
-    assert ev_cut['report_changed'] is True and ev_cut['disclosure_status'] == 'changed'
     assert any(item.code == '600996' and '重大合同' in item.text for item in snap_cut.citable_evidence)
 
 
@@ -1672,10 +1657,9 @@ def test_evidence_from_legacy_keep_unknown_fields_and_same_card_price_move(accou
     _publish_blind_fixture(conn, '600996', close=12, support=13, horizon=3, created_at=earlier, paired=True)
     env['set_day'](AS_OF.replace(day=2))
     env['quote_prices']['600991'] = 10.01
-    today, _, material, _ = capital_material.prepare_session(conn)
-    candidate = next(c for c in material['evidence_changes'] if c['code'] == '600996')
-    assert candidate['qualification_now'] and candidate['qualification_before'] is None
-    assert candidate['report_changed'] is None and not any(e.id.startswith('E') for e in today.citable_evidence)
+    today, _, _, _ = capital_material.prepare_session(conn)
+    # The old record kept neither qualifications nor candidate reports, so today's are not known to be new.
+    assert '600996' in today.ready_codes and not any(e.id.startswith('E') for e in today.citable_evidence)
     # A card published before the baseline but missing from its list, as after a failed scan, is not a new report.
     dump = capital_recommendations.SNAPSHOT.dump_python(snap, mode='json', exclude={'review_items', 'citable_evidence', 'previous_decision'})
     dump['evidence_refs']['candidate_report_ids'] = dump['evidence_refs']['report_ids'][:1]
@@ -1683,9 +1667,8 @@ def test_evidence_from_legacy_keep_unknown_fields_and_same_card_price_move(accou
         (request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
         SELECT 'newer-keep', close_day, created_at, created_by, ?, proposal, ruling
         FROM capital_recommendations WHERE id=?""", (gate.canonical(dump), saved_id))
-    again, _, material, _ = capital_material.prepare_session(conn)
-    candidate = next(c for c in material['evidence_changes'] if c['code'] == '600996')
-    assert candidate['report_changed'] and not candidate['new_report']
+    again, _, _, _ = capital_material.prepare_session(conn)
+    assert not set(again.evidence_refs['candidate_report_ids']) <= set(dump['evidence_refs']['candidate_report_ids'])
     assert not any('新正式报告' in e.text for e in again.citable_evidence)
     env['quote_prices']['600991'] = 8
     moved, _, _, _ = capital_material.prepare_session(conn)

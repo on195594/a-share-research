@@ -853,10 +853,6 @@ def candidate_evidence(
     return tuple(evidence)
 
 
-def _normalize_thresholds(values: Sequence[float | None]) -> list[float | None]:
-    return [None if v is None else float(v) for v in values]
-
-
 def _prior_report_index(conn: sqlite3.Connection, ids: Sequence[int] | None) -> dict[str, list[int]] | None:
     if ids is None:
         return None
@@ -877,61 +873,6 @@ def _prior_report_index(conn: sqlite3.Connection, ids: Sequence[int] | None) -> 
     return dict(by_code)
 
 
-def _thresholds_from_bodies(
-    report_ids: Sequence[int],
-    bodies_by_id: Mapping[int, report.Report],
-    day: date,
-    *,
-    held: bool,
-) -> list[float | None]:
-    thresholds: list[float | None] = []
-    for rid in report_ids:
-        body = bodies_by_id[rid]
-        if body['stance_calc'] is None:
-            thresholds.append(None)
-            continue
-        if held and (body['stance_calc'] or {}).get('action') not in ('等价格', '现在分批'):
-            thresholds.append(None)
-            continue
-        value = stance.card_threshold(dict(body), day)
-        thresholds.append(None if value is None else float(value))
-    return thresholds
-
-
-def _scan_covered_codes(
-    scan_rows: Sequence[Mapping[str, Any]],
-    target_codes: set[str],
-    prior_as_of: datetime,
-    current_as_of: datetime,
-) -> set[str]:
-    """Codes covered by a done scan in (prior_as_of, current_as_of] with no subsequent failure/gap up to current_as_of."""
-    covered: set[str] = set()
-    if not target_codes:
-        return covered
-    for row in scan_rows:
-        if row['status'] not in ('done', 'failed') or not row.get('finished_at'):
-            continue
-        finished = research_queries.aware_shanghai(row['finished_at'])
-        if finished > current_as_of:
-            continue
-        summary = row.get('summary') or {}
-        issues = (
-            {f['code'] for f in (summary.get('failures') or ()) if f.get('stage') == 'announcements' and f.get('code')}
-            | {f['code'] for f in (summary.get('check_failures') or ()) if f.get('code')}
-            | {g['code'] for g in (summary.get('coverage_gaps') or ()) if g.get('code')}
-        ) & target_codes
-        covered.difference_update(issues)
-        if row['status'] == 'done' and row.get('started_at'):
-            started = research_queries.aware_shanghai(row['started_at'])
-            if prior_as_of < started <= finished <= current_as_of:
-                if 'announcements_succeeded' in summary:
-                    succeeded = set(summary['announcements_succeeded'])
-                else:
-                    succeeded = {item['code'] for item in (summary.get('scope') or ()) if item.get('code')}
-                covered |= (succeeded & target_codes) - issues
-    return covered
-
-
 def _return_effect(before: tuple[report.Report, Decimal], now: tuple[report.Report, Decimal],
                    close_day: date) -> dict[str, float] | None:
     """The expected annual return each card gives at its own close, on one day so elapsed time is not a change."""
@@ -949,9 +890,7 @@ def _prior_evidence_changes(
     prior_legs: Sequence[capital_recommendations.ExecutableLeg],
     *,
     held: Mapping[str, dict[str, Any] | None],
-    candidates: Sequence[dict[str, Any]],
     current_report_ids_by_code: Mapping[str, list[int]],
-    scan_rows: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
     subjects = snapshot.holdings.keys() | set(snapshot.ready_codes) | {leg.code for leg in prior_legs}
     compared_codes = sorted(subjects - {BENCHMARK})
@@ -960,37 +899,23 @@ def _prior_evidence_changes(
     prior_holdings = prior_snapshot.get('holdings') or {}
     prior_closes = prior_snapshot.get('candidate_closes') or {}
     prior_refs = prior_snapshot.get('evidence_refs') or {}
-    prior_evidence_by_code = {
-        item['code']: item for item in (prior_snapshot.get('candidate_evidence') or ())
-        if isinstance(item, Mapping) and 'code' in item
-    }
     prior_as_of = research_queries.aware_shanghai(prior_snapshot['as_of'])
     current_as_of = research_queries.aware_shanghai(snapshot.as_of.isoformat())
-    cand_by_code = {item['code']: item for item in candidates}
 
     holding_index = _prior_report_index(conn, prior_refs.get('report_ids'))
     candidate_index = _prior_report_index(conn, prior_refs.get('candidate_report_ids'))
-    prior_addable = set(prior_snapshot.get('addable_codes') or ())
-    prior_ready = set(prior_snapshot.get('ready_codes') or ())
 
     needed_report_ids: set[int] = set()
     for code in compared_codes:
-        was_held = code in prior_holdings
-        index = holding_index if was_held else candidate_index
-        if index is None:
-            continue
-        code_ids = index.get(code)
-        if not code_ids:
-            continue
-        needed_report_ids.update((code_ids[0], *current_report_ids_by_code[code][:1]))
-        if (was_held and code in prior_addable) or (not was_held and code not in prior_evidence_by_code and code in prior_ready):
-            needed_report_ids.update(code_ids)
+        index = holding_index if code in prior_holdings else candidate_index
+        if index and (code_ids := index.get(code)):
+            needed_report_ids.update((code_ids[0], *current_report_ids_by_code[code][:1]))
 
     report_bodies_by_id: dict[int, report.Report] = {}
     if needed_report_ids:
         sorted_ids = sorted(needed_report_ids)
         placeholders = ','.join('?' for _ in sorted_ids)
-        fields = ('verdict', 'stance_calc', 'valuation_calc')
+        fields = ('verdict', 'valuation_calc')
         fields_sql = research_queries.report_fields_sql(fields, column='body')
         report_bodies_by_id = {
             int(r['id']): report.load_report_body(r['body'], fields=fields)
@@ -1024,32 +949,16 @@ def _prior_evidence_changes(
             checks_by_code[row['company_key']].append(dict(kind=row['kind'], metric=row['metric'],
                                                           outcome=row['outcome'], announced=row['announced']))
 
-    need_coverage_codes = {code for code in compared_codes if not events_by_code[code] and not checks_by_code[code]}
-    scan_covered = _scan_covered_codes(scan_rows, need_coverage_codes, prior_as_of, current_as_of)
-
     changes: list[dict[str, Any]] = []
     for code in compared_codes:
         was_held = code in prior_holdings
         now_held = code in snapshot.holdings
         prev_close = valuation.finite_number(prior_holdings[code].get('close') if was_held else prior_closes.get(code))
         cur_close = snapshot.holdings[code].close if now_held else snapshot.candidate_closes.get(code)
-        close_changed = (prev_close != cur_close) if (prev_close is not None and cur_close is not None) else None
-        close_change_pct = (
-            float(round((cur_close / prev_close - 1) * 100, 2))
-            if (prev_close is not None and cur_close is not None and prev_close > 0)
-            else None
-        )
 
         index = holding_index if was_held else candidate_index
         current_ids = current_report_ids_by_code[code]
-        if index is None:
-            previous_report_ids: list[int] | None = None
-            report_changed: bool | None = None
-        else:
-            previous_report_ids = list(index.get(code, ()))
-            # A holding freezes one card and a candidate may freeze two, so a role change compares only the latest.
-            compared = 1 if was_held != now_held else None
-            report_changed = previous_report_ids[:compared] != current_ids[:compared]
+        previous_report_ids = None if index is None else index.get(code, [])
 
         return_effect = verdict_change = None
         if previous_report_ids and current_ids and (not now_held or (held.get(code) or {}).get('card_status') == '有效'):
@@ -1059,77 +968,27 @@ def _prior_evidence_changes(
             if prev_close is not None and cur_close is not None:
                 return_effect = _return_effect((old, prev_close), (new, cur_close), snapshot.close_day)
 
-        previous_thresholds: list[float | None] | None
-        current_thresholds: list[float | None] | None
         if was_held:
             qualification_before = (code in prior_snapshot['addable_codes']) if 'addable_codes' in prior_snapshot else None
-            qualification_now: bool | None = code in snapshot.addable_codes if now_held else None
-            if code in prior_addable and previous_report_ids and all(rid in report_bodies_by_id for rid in previous_report_ids):
-                previous_thresholds = _thresholds_from_bodies(
-                    previous_report_ids, report_bodies_by_id, prior_as_of.date(), held=True,
-                )
-            else:
-                previous_thresholds = None
-            held_summary = held.get(code)
-            current_thresholds = (
-                [None if held_summary.get('add_threshold') is None else float(held_summary['add_threshold'])]
-                if held_summary is not None else None
-            )
+            qualification_now = code in snapshot.addable_codes if now_held else None
         else:
             qualification_before = (code in prior_snapshot['ready_codes']) if 'ready_codes' in prior_snapshot else None
             qualification_now = code in snapshot.ready_codes if not now_held else None
-            if prior_evidence_by_code.get(code, {}).get('thresholds') is not None:
-                previous_thresholds = _normalize_thresholds(prior_evidence_by_code[code]['thresholds'])
-            elif code in prior_ready and previous_report_ids and all(rid in report_bodies_by_id for rid in previous_report_ids):
-                previous_thresholds = _thresholds_from_bodies(
-                    previous_report_ids, report_bodies_by_id, prior_as_of.date(), held=False,
-                )
-            else:
-                previous_thresholds = None
-            current_thresholds = (
-                _normalize_thresholds(cand_by_code[code]['thresholds']) if code in cand_by_code else None
-            )
-
-        threshold_changed: bool | None
-        if previous_thresholds is None or current_thresholds is None:
-            threshold_changed = None
-        else:
-            threshold_changed = (
-                [None if v is None else round(v, 4) for v in previous_thresholds]
-                != [None if v is None else round(v, 4) for v in current_thresholds]
-            )
-
-        new_events = events_by_code[code]
-        new_checks = checks_by_code[code]
-        disclosure_status: Literal['changed', 'no_recorded_events', 'unknown']
-        if new_events or new_checks:
-            disclosure_status = 'changed'
-        elif code in scan_covered:
-            disclosure_status = 'no_recorded_events'
-        else:
-            disclosure_status = 'unknown'
 
         changes.append(dict(
             code=code,
             role='holding' if was_held else 'candidate',
             previous_close=None if prev_close is None else float(prev_close),
             current_close=None if cur_close is None else float(cur_close),
-            close_changed=close_changed,
-            close_change_pct=close_change_pct,
             previous_report_ids=previous_report_ids,
             current_report_ids=current_ids,
             return_effect=return_effect,
             verdict_change=verdict_change,
-            report_changed=report_changed,
             new_report=bool(current_ids and current_ids[0] in published_since),
-            previous_thresholds=previous_thresholds,
-            current_thresholds=current_thresholds,
-            threshold_changed=threshold_changed,
             qualification_before=qualification_before,
             qualification_now=qualification_now,
-            disclosure_status=disclosure_status,
-            new_scan_events=new_events,
-            new_disclosure_checks=new_checks,
+            new_scan_events=events_by_code[code],
+            new_disclosure_checks=checks_by_code[code],
         ))
     return changes
 
@@ -1405,8 +1264,8 @@ def prepare_session(
                     extra_card = research_queries.card_or_none(conn, prev_leg.code, history=history)
                     current_report_ids_by_code[prev_leg.code] = [extra_card['report_id']] if extra_card is not None else []
             changes = _prior_evidence_changes(
-                conn, snapshot, prior_snapshot, found_previous['legs'], held=held, candidates=candidates,
-                current_report_ids_by_code=current_report_ids_by_code, scan_rows=history.rows,
+                conn, snapshot, prior_snapshot, found_previous['legs'], held=held,
+                current_report_ids_by_code=current_report_ids_by_code,
             )
         snapshot = replace(snapshot, citable_evidence=_citable_evidence(snapshot, prior_snapshot, changes))
         public = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
@@ -1436,8 +1295,6 @@ def prepare_session(
                         holding_cards=held, monitor=_monitor(snapshot.monitor),
                         candidates=candidates,
                         comparisons=comparisons)
-        if prior_snapshot is not None:
-            material['evidence_changes'] = changes
         if previous_change_payload is not None:
             material['previous_change'] = previous_change_payload
         return snapshot, parameters, material, prior_context

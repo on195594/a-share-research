@@ -385,7 +385,7 @@ def test_company_bookmarks_and_json_negotiation(server):
     assert 'Accept' in moved.headers['vary']
     data = client.get(path + '?format=json')
     assert data.status_code == 200 and data.json()['code'] == '600002'
-    assert data.json()['path'] == path and data.json()['evidence_path'] == path + '#evidence-600002'
+    assert data.json()['path'] == '/stock/600002' and data.json()['evidence_path'] == '/stock/600002#evidence-600002'
     assert client.get(path, headers={'Accept': 'application/json'}).json() == data.json()
     assert client.get('/stock/abc/overview?format=json').status_code == 422
     assert client.get('/stock/abc').status_code == 404
@@ -683,8 +683,8 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         return capture
 
     monkeypatch.setattr(policy_service, '_collect', collect)
-    item = cap_rec.ReviewItem('R1', '600001', stop, '冻结时止损说明的文字不同', ('600001', stop))
-    unmatched = cap_rec.ReviewItem('R2', '600001', 'daily_drop', '冻结时跌幅提醒', ('600001', 'daily_drop'))
+    item = cap_rec.ReviewItem('R1', '600001', stop, '冻结时止损说明的文字不同', ('600001', stop), True)
+    unmatched = cap_rec.ReviewItem('R2', '600001', 'daily_drop', '冻结时跌幅提醒', ('600001', 'daily_drop'), False)
     response = '核对了持仓风险，维持仓位。订单仍在增长'
     review_items = (unmatched,) if scenario == 'after_decision' else (item, unmatched)
     responses = {'R2': '已核对当日跌幅'} | ({'R1': response} if item in review_items else {})

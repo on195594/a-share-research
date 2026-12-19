@@ -398,7 +398,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert '买入 丙公司 10000 股（已拒绝）' in text
     assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
     assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
-    assert '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算' in text
+    assert '快照后已入账 1 笔成交，本建议未计入，下次资金决定按最新账本计算' in text
     assert panel.find('form', action='/capital/decision') is None
     assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
     history = panel.find('summary', string='当时的建议').parent
@@ -436,7 +436,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
                       total_assets=14101)), tmp_path)
     assert deposit['status'] == 'posted'
     deposit_read = overview.capital_recommendation(conn, snapshot.account_scope)
-    assert deposit_read['recommendation']['trade_notice'] == '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
+    assert deposit_read['recommendation']['trade_notice'] == '快照后账本有新入账变动，本建议未计入，下次资金决定按最新账本计算'
     assert deposit_read['recommendation']['applicability']['status'] == 'ledger_changed'
 
 

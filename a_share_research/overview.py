@@ -13,8 +13,6 @@ from a_share_research.account.reconciliation import money
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, models, registry as policies, research_cards, risk
 
-_UNSET = object()
-
 
 def bound_scope(conn: sqlite3.Connection) -> str | None:
     row = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
@@ -144,9 +142,9 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
                                if previous['net_shares'].get(code, 0) != current.get(code, 0)]
     ledger_updated, count = capital_recommendations.postings_since(conn, row['account_id'], snapshot)
     if count:
-        trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，可按最新账本重算'
+        trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，下次资金决定按最新账本计算'
     elif ledger_updated:
-        trade_notice = '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
+        trade_notice = '快照后账本有新入账变动，本建议未计入，下次资金决定按最新账本计算'
     else:
         trade_notice = None
     if ledger_updated:
@@ -680,7 +678,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
     card = research_queries.card_or_none(conn, code, history=history, reviews=reviews)
     gaps = []
     research = None
-    path = f'/stock/{code}' if card else f'/stock/{code}/overview'
+    path = f'/stock/{code}'
     if card:
         decision = reading.stance_decision(card['stance'], card['stance_calc'], card['valuation_calc'])
         research = {k: card[k] for k in ('report_id', 'period', 'completed_at', 'verdict', 'status', 'summary')}
@@ -713,7 +711,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
     if held and policy is None and not benchmark:
         gaps.append('本次持仓周期暂无可引用的监控评估')
     return dict(code=code, name=card['name'] if card else (position or {}).get('name'), path=path,
-                evidence_path=f'/stock/{code}/overview#evidence-{code}',
+                evidence_path=f'{path}#evidence-{code}',
                 held=held, position=position, research=research, holdings_research=holdings_research,
                 announcements=_announcements(events, reviews, path, decision_at=decision_at),
                 policy=policy, gaps=gaps)
@@ -834,19 +832,6 @@ def _decision_attention(saved, recommendation, decision_at):
                 alerts[group].append(row)
     remaining = [item | review_note(item) for key, item in items.items() if key not in matched]
     return alerts, remaining
-
-
-def current_attention(conn, saved, *, watermarks=_UNSET, activation=_UNSET):
-    """Alerts of an evaluation that still matches the ledger and active policy."""
-    if saved is None:
-        return None
-    if watermarks is _UNSET:
-        watermarks = account_view.account_watermarks(conn)
-    if activation is _UNSET:
-        activation = account_view.active_activation(conn)
-    if account_view.is_current_monitor(saved, watermarks=watermarks, activation=activation):
-        return attention(saved)
-    return None
 
 
 def attention(saved):

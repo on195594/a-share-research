@@ -1424,7 +1424,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert posted['status'] == 'posted'
     initialize_open_baselines(conn, ctx.principal, 'fictional-asset-book', sha)
     view_before = overview.capital_recommendation(conn, 'real')
-    assert view_before['recommendation']['trade_notice'] == '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算'
+    assert view_before['recommendation']['trade_notice'] == '快照后已入账 1 笔成交，本建议未计入，下次资金决定按最新账本计算'
 
     rerun = invoke(ctx, 'capital_decision_request', {})['data']
     assert rerun['task_id'] > first['task_id'] and rerun['status'] == 'queued'

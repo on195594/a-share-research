@@ -33,7 +33,7 @@ class ReviewItem:
     reason_code: str
     text: str
     dedup_key: tuple[str | int | None, ...]
-    citable: Annotated[bool | None, Field(exclude_if=lambda v: v is None)] = None
+    citable: bool
 
 
 @dataclass(frozen=True)
