@@ -104,10 +104,10 @@ def effective_policy(
     return activation, manifest
 
 
-def active_activation(conn: sqlite3.Connection, *, now: datetime | None = None) -> dict[str, Any] | None:
+def active_activation(conn: sqlite3.Connection) -> dict[str, Any] | None:
     """Return the active, installed, in-window policy activation pointer, or None when unavailable/expired."""
     try:
-        activation, _ = effective_policy(conn, now=now)
+        activation, _ = effective_policy(conn)
     except registry.PolicyError:
         return None
     return activation

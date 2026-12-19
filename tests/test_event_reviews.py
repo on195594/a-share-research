@@ -177,7 +177,7 @@ def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_event
     assert any(p['where'] == 'answer[0]' for p in check(forged, material))
 
 
-def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # noqa: F811
+def test_event_found_during_active_research_waits_then_is_frozen_once(conn):
     complete_cards_at(conn)
     priced(conn)
     active = service.submit(conn, '603606', 'manual-in-flight')
@@ -202,7 +202,7 @@ def test_event_found_during_active_research_waits_then_is_frozen_once(conn):  # 
     assert third['summary']['queued_runs'] == []
 
 
-def test_retry_keeps_frozen_events_and_moves_their_run(conn):  # noqa: F811
+def test_retry_keeps_frozen_events_and_moves_their_run(conn):
     complete_cards_at(conn)
     priced(conn)
     first = run_scan(conn)
@@ -219,7 +219,7 @@ def test_retry_keeps_frozen_events_and_moves_their_run(conn):  # noqa: F811
     assert run_scan(conn, at='2026-10-31T18:00:00+08:00')['summary']['queued_runs'] == []
 
 
-def test_old_payloads_keep_their_idempotency_key(conn):  # noqa: F811
+def test_old_payloads_keep_their_idempotency_key(conn):
     old = service.submit(conn, '603606', 'scan-legacy')
     payload = '{"feedback": null, "parent_report_id": null, "question": ""}'
     conn.execute("UPDATE runs SET request=? WHERE id=?", (payload, old))
@@ -256,7 +256,7 @@ def _material():
                     table=deepcopy(BODY['table']), market_date=BODY['market_date'], extra={'catalog': {'D0': doc.info()}})
 
 
-def test_continuation_lists_events_in_catalog_with_financial_checks(conn):  # noqa: F811
+def test_continuation_lists_events_in_catalog_with_financial_checks(conn):
     material = _material()
     half = BODY['sources']['D1']['document']
     events = [{'id': 1, 'code': '603606', 'title': half['title'], 'announced': half['announced'], 'url': half['url'],
@@ -282,7 +282,7 @@ def test_continuation_lists_events_in_catalog_with_financial_checks(conn):  # no
     assert 'financial_checks' in company and 'read_disclosure' in research_mcp.author_prompt(material)['prompt']
 
 
-def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):  # noqa: F811
+def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):
     complete_cards_at(conn)
     priced(conn)
     source = CapturedSources([i for i in CapturedSources().items if i['code'] == '603606' and i.get('period') == '2026-09-30'])

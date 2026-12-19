@@ -45,12 +45,11 @@ def seeded(**overrides):
     return baseline(**(fields | overrides))
 
 
-def facts(shares=100, *, code=CODE, policy=None, events=(), distributions=None, analysis=None, seed_reference_cost=None):
+def facts(shares=100, *, code=CODE, policy=None, events=(), distributions=None, analysis=None):
     cycle = Cycle(cycle_id='cycle-' + code, code=code, name=code, shares=shares,
                   cost_price='10', buy_date=date(2026, 6, 10))
     return engine.CycleFacts(cycle=cycle, analysis=analysis or CycleAnalysisState(policy_baseline=policy),
-                             events=list(events), position_distributions=distributions or {},
-                             seed_reference_cost=seed_reference_cost)
+                             events=list(events), position_distributions=distributions or {})
 
 
 def step(key, kind, before, *, day='2026-08-06', cost='10', code=CODE, **event):
@@ -182,8 +181,9 @@ def test_benchmark_reference_uses_opening_price_or_verified_seed_and_tracks_dist
                                    before_cost=row['before_cost'])
                  for (key, trade), row in zip(trades, economic['events'], strict=True)]
         cycle, = economic['cycles']
+        policy = baseline(seed_reference_cost='1.106') if seeds else None
         sleeve = engine.CycleFacts(cycle=cycle, events=steps, position_distributions=distributions or {},
-                                   seed_reference_cost=D('1.106') if seeds else None)
+                                   analysis=CycleAnalysisState(policy_baseline=policy))
         return engine.cycle_risk_basis(sleeve)
 
     assert project().reference_cost == D('1.106')
@@ -201,8 +201,6 @@ def test_benchmark_is_never_seeded_from_fee_inclusive_cost():
     assert engine.cycle_risk_basis(facts(16000, code=domain.BENCHMARK, events=[add])).reference_cost is None
     policy = baseline(seed_reference_cost='1.106')
     assert engine.cycle_risk_basis(facts(10000, code=domain.BENCHMARK, policy=policy)).reference_cost == D('1.106')
-    with pytest.raises(ValidationError, match='期初参考成本与周期政策基线冲突'):
-        facts(10000, code=domain.BENCHMARK, policy=policy, seed_reference_cost='1.1065')
 
 
 def test_missing_baseline_and_benchmark_keep_ledger_value_in_denominator():
@@ -455,7 +453,7 @@ def test_read_snapshot_rejects_internally_consistent_substituted_basis(changed):
         engine.read_snapshot(forged.model_dump(mode='json'), capture)
 
 
-def test_frozen_capture_accepts_retired_market_result_fields_only():
+def test_frozen_capture_accepts_retired_fields_only():
     holding = facts(analysis=reviewed())
     industry = engine.MarketDataResult({CODE: '银行'}, 'ok', 'tushare.stock_basic', NOW.isoformat(), freshness_days=0)
     wire = engine.Capture(risk_policy=POLICY, account_scope='paper', ledger_cash=9000, cycles=[holding], now=NOW,
@@ -466,6 +464,11 @@ def test_frozen_capture_accepts_retired_market_result_fields_only():
     assert engine.Capture.model_validate(legacy).industry_result == industry
     with pytest.raises(ValidationError):
         engine.Capture.model_validate(wire | {'industry_result': wire['industry_result'] | {'unexpected': 1}})
+    # Production receipts up to 2026-12-18 carry this key on every cycle, always null.
+    seeded = [wire['cycles'][0] | {'seed_reference_cost': None}]
+    assert engine.Capture.model_validate(wire | {'cycles': seeded}).cycles == [holding]
+    with pytest.raises(ValidationError, match='seed_reference_cost'):
+        engine.Capture.model_validate(wire | {'cycles': [seeded[0] | {'seed_reference_cost': '1.1'}]})
 
 
 @pytest.mark.parametrize(('tier', 'price', 'stop', 'expected'), [

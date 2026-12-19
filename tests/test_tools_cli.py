@@ -115,7 +115,7 @@ def test_busy_and_unauthorized_have_distinct_recovery(asgi, tmp_path, capsys):
     assert len(requests) == 2
 
 
-def test_only_verified_stale_activation_receives_exit_20(asgi, policy_setup, tmp_path, capsys):  # noqa: F811
+def test_only_verified_stale_activation_receives_exit_20(asgi, policy_setup, tmp_path, capsys):
     token, _, _ = asgi
     config = private_config(tmp_path, token=token)
     _, conn, _, manifest, previous, _, captured = policy_setup
@@ -132,7 +132,7 @@ def test_only_verified_stale_activation_receives_exit_20(asgi, policy_setup, tmp
     assert not captured
 
 
-def test_cli_reads_large_monitor_receipt(asgi, policy_setup, tmp_path, capsys):  # noqa: F811
+def test_cli_reads_large_monitor_receipt(asgi, policy_setup, tmp_path, capsys):
     token, _, _ = asgi
     _, conn, _, _, activation, bundle, _ = policy_setup
     sample = Path(__file__).parent / 'policy/fixtures/monitor/research-card-stance.json'

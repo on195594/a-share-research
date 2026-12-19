@@ -59,7 +59,7 @@ def test_card_text_is_never_truncated():
     report = RECORDS[39]
     card = reading.card(report, read_body(report['body'])) | {'coverage': '2026-06-30', 'created_at': report['created_at']}
     full = str(CARD.full_card(card, ('2026-09-30', '2026 年三季报')))
-    escaped = lambda t: str(ENV.from_string('{{ t }}').render(t=t))  # noqa: E731
+    escaped = lambda t: str(ENV.from_string('{{ t }}').render(t=t))
     assert all(escaped(t) in full for t in card['risks'] + card['checkpoints'])
     assert 'claim=risks:1#claim-risks-1' in full
     assert '资料未覆盖 2026 年三季报' in full

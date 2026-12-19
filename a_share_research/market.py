@@ -261,9 +261,9 @@ class CloseHistory:
     def closes(self, code: str, start: date, end: date) -> Closes:
         return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
 
-    def closes_through(self, code: str, end: date, *, lookback: timedelta = timedelta(days=400)) -> Closes:
+    def closes_through(self, code: str, end: date) -> Closes:
         """Fetch unadjusted daily closes through `end`, falling back to full history when recent bars are empty."""
-        for start in (end - lookback, date(1990, 12, 1)):
+        for start in (end - timedelta(days=400), date(1990, 12, 1)):
             if closes := self.closes(code, start, end):
                 return closes
         return {}

@@ -171,12 +171,12 @@ def read_policy_state(conn: sqlite3.Connection, *, error_cls=RequestError) -> di
     return dict(activation=activation, manifest=manifest, installed=identity.installed(manifest))
 
 
-def read_active_policy(conn: sqlite3.Connection, *, error_cls=RequestError) -> tuple[dict, dict]:
-    state = read_policy_state(conn, error_cls=error_cls)
+def read_active_policy(conn: sqlite3.Connection) -> tuple[dict, dict]:
+    state = read_policy_state(conn)
     if state['activation'] is None:
-        raise error_cls('生效政策尚未启用，请先读取当前指针', 409)
+        raise RequestError('生效政策尚未启用，请先读取当前指针', 409)
     if not state['installed']:
-        raise error_cls('当前生效政策的身份版本与运行版本不一致，须重新登记并启用', 409)
+        raise RequestError('当前生效政策的身份版本与运行版本不一致，须重新登记并启用', 409)
     return state['activation'], state['manifest']
 
 
@@ -201,14 +201,9 @@ def validate_effective_manifest(
     return manifest
 
 
-def read_effective_policy(
-    conn: sqlite3.Connection,
-    *,
-    now: datetime | None = None,
-    error_cls=RequestError,
-) -> tuple[dict, dict]:
-    activation, manifest = read_active_policy(conn, error_cls=error_cls)
-    validate_effective_manifest(manifest, now=now, error_cls=error_cls)
+def read_effective_policy(conn: sqlite3.Connection) -> tuple[dict, dict]:
+    activation, manifest = read_active_policy(conn)
+    validate_effective_manifest(manifest)
     return activation, manifest
 
 

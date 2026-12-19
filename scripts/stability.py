@@ -48,10 +48,10 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from a_share_research import report as report_body  # noqa: E402
-from a_share_research import research_queries  # noqa: E402
-from a_share_research.material import holdings_projection  # noqa: E402
-from a_share_research.core import stock_codes  # noqa: E402
+from a_share_research import report as report_body
+from a_share_research import research_queries
+from a_share_research.material import holdings_projection
+from a_share_research.core import stock_codes
 
 DATABASE = Path('/home/lin/a-share-research-data/app.db')
 NATURAL_SINCE = '2026-11-01'

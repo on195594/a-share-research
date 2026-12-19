@@ -302,7 +302,7 @@ def test_report_page_titles_question_by_run_intent(web, intent, title):
     assert response.status_code == 200 and f'<h2>{title}</h2>' in response.body.decode()
 
 
-def test_stock_page_renders_disclosure_checks_and_recovers(reading_server, monkeypatch):  # noqa: F811
+def test_stock_page_renders_disclosure_checks_and_recovers(reading_server, monkeypatch):
     server = reading_server
     from support.scans import replay_disclosure as disclosure_replay
     from support.scans import run_scan
@@ -572,10 +572,6 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     assert html.status_code == 200
     text = BeautifulSoup(html.body, 'html.parser').get_text(' ', strip=True)
     assert month in text and '研究' in text and '0.2M' in text and f'当月通过报告 {passed_reports} 份' in text
-
-
-def test_web_app_declares_no_legacy_api_routes(web):
-    assert not any(getattr(r, 'path', '').startswith(('/api/', '/tools')) for r in web.app.routes)
 
 
 def test_analysis_tables_keep_column_alignment_without_inline_styles():

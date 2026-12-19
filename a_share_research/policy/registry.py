@@ -213,9 +213,9 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
         return _activate_in_tx(conn, target['identity'], expected_id=expected_id, request_id=request_id,
                                reason=reason, activated_by=activated_by, stamp=stamp), diff
 
-def load_guides(directory: Path | None = None) -> dict[str, str]:
+def load_guides() -> dict[str, str]:
     """Load policy guides directly from disk while rejecting symlinks and path traversal."""
-    base = ROOT / identity.GUIDE if directory is None else directory
+    base = ROOT / identity.GUIDE
     if not base.exists() or base.is_symlink() or not base.is_dir():
         raise PolicyError('无法读取政策指南目录', 503)
     resolved_base = base.resolve()

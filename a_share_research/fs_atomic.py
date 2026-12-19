@@ -46,11 +46,11 @@ def write_bytes_atomic(path: Path, payload: bytes, *, mode: int = 0o600) -> None
 
 
 @contextmanager
-def file_lock(path: Path, *, blocking: bool = True, mode: int = 0o600) -> Generator[None]:
+def file_lock(path: Path, *, blocking: bool = True) -> Generator[None]:
     """Acquire an exclusive advisory flock without following a symlink at the lock path."""
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, mode)
+    fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "r+b") as stream:
         operation = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(stream.fileno(), operation)

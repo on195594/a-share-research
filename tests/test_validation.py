@@ -181,9 +181,9 @@ def test_summary_counts_beat_and_left_tail_per_group():
 
 # ---------- V1: checkpoint forecasts ----------
 
-from a_share_research import forecasts  # noqa: E402
-from a_share_research.checking import check  # noqa: E402
-from tests.support.reports import MATERIAL, report  # noqa: E402
+from a_share_research import forecasts
+from a_share_research.checking import check
+from tests.support.reports import MATERIAL, report
 
 TABLE = DATA["forecast_table"]  # T.* rows of production report 49 (东方电缆, through 2026-09-30)
 

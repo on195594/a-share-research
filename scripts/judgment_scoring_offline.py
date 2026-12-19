@@ -33,7 +33,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from a_share_research import (  # noqa: E402
+from a_share_research import (
     agenda,
     batches,
     capital_scoring,
@@ -44,11 +44,11 @@ from a_share_research import (  # noqa: E402
     stance as stances,
     valuation,
 )
-from a_share_research.core import stock_codes  # noqa: E402
-from a_share_research.core.market_data import compact_date, months_after, positive_finite  # noqa: E402
-from a_share_research.db import SHANGHAI  # noqa: E402
-from a_share_research.report import RunIntent  # noqa: E402
-from a_share_research.research_queries import HOLDINGS_AWARE, report_fields_sql  # noqa: E402
+from a_share_research.core import stock_codes
+from a_share_research.core.market_data import compact_date, months_after, positive_finite
+from a_share_research.db import SHANGHAI
+from a_share_research.report import RunIntent
+from a_share_research.research_queries import HOLDINGS_AWARE, report_fields_sql
 
 log = logging.getLogger(__name__)
 

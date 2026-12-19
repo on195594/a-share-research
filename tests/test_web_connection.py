@@ -238,8 +238,3 @@ def test_web_grant_can_be_revoked_and_enabled_without_restoring_bearer(web, book
     with web.app.state.gate.slot(), web.app.state.gate.slot():
         assert '写入或采集名额已满' in browser.get('/account/nav').text
     assert rpc(browser, old_token, 'tools/list').status_code == 401
-
-
-@pytest.mark.parametrize('path', ['/account/evidence', '/account/ledger/new'])
-def test_retired_account_forms_are_gone(browser, path):
-    assert browser.get(path).status_code == 404

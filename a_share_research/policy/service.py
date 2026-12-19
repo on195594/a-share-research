@@ -65,7 +65,7 @@ def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
                                                expected_version=request.expected_version, actor_key_id=principal.key_id)
 
 
-def cycle_facts(conn, account_id: str, *, seed_reference_cost: Money | None = None) -> list[engine.CycleFacts]:
+def cycle_facts(conn, account_id: str) -> list[engine.CycleFacts]:
     """Join each replay step to its active financial event and optional per-share distribution."""
     row = conn.execute('SELECT cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     if row is None or row[0] is None:
@@ -90,10 +90,8 @@ def cycle_facts(conn, account_id: str, *, seed_reference_cost: Money | None = No
         cid = cycle.cycle_id
         record = analyses.get(cid)
         steps = by_cycle[cid]
-        seeded_sleeve = cycle.code == domain.BENCHMARK and (not steps or steps[0].before_shares != 0)
         facts.append(engine.CycleFacts(cycle=cycle, analysis=record['snapshot'] if record else {},
-                                       events=steps, position_distributions=distributions[cid],
-                                       seed_reference_cost=seed_reference_cost if seeded_sleeve else None))
+                                       events=steps, position_distributions=distributions[cid]))
     return facts
 
 

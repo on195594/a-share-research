@@ -626,7 +626,7 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
     conn.close()
 
 
-def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(web, bound_book, tmp_path,  # noqa: F811
+def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(web, bound_book, tmp_path,
                                                                                 mcp_app):
     from support.mcp import tool_data
 
@@ -968,7 +968,7 @@ def test_mechanical_batch_adds_no_scan_origins(scan_db):
     assert scans.weekly(scan_db)['scan_scope'] == []
 
 
-def test_bound_holding_and_card_scan_sources_merge(bound_book):  # noqa: F811
+def test_bound_holding_and_card_scan_sources_merge(bound_book):
     path, conn, principal, _, _ = bound_book
     ctx = Context(conn, path, principal)
     code = '600001'  # The existing bound-ledger fixture.
@@ -987,7 +987,7 @@ def test_bound_holding_and_card_scan_sources_merge(bound_book):  # noqa: F811
     assert weekly['scan_scope'] == [dict(code=code, origin='card', origins=item['origins'])]
 
 
-def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):  # noqa: F811
+def test_unverifiable_holding_scope_keeps_scanning_blind_cards(bound_book):
     _, conn, *_ = bound_book
     # A cost book that no longer matches its journal replay leaves the holding scope unverified.
     conn.execute("UPDATE account_books SET cost_projection=json_set(cost_projection,'$.cycles[0].cost_price','999')")

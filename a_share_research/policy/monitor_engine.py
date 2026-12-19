@@ -36,21 +36,12 @@ class CycleEvent(Value):
 class CycleFacts(Value):
     cycle: Cycle
     analysis: CycleAnalysisState = Field(default_factory=CycleAnalysisState)
-    # For a seeded 515800 without analysis history, cutover must preserve the policy
-    # opening's holdings.reference_cost by cycle_id for the service to supply here.
-    seed_reference_cost: Annotated[Money, Field(gt=0)] | None = None
     events: list[CycleEvent] = Field(default_factory=list)
     # Explicit per-share ex-dividend amounts, keyed by business_id (never inferred from tax-net cash).
     position_distributions: dict[Text, Annotated[Money, Field(ge=0)]] = Field(default_factory=dict)
 
     @model_validator(mode='after')
     def consistent_steps(self):
-        if self.seed_reference_cost is not None:
-            if self.cycle.code != BENCHMARK:
-                raise ValueError('股票期初参考成本须取自周期政策基线')
-            baseline = self.analysis.policy_baseline
-            if baseline and baseline.seed_reference_cost not in (None, self.seed_reference_cost):
-                raise ValueError('基准仓期初参考成本与周期政策基线冲突')
         keys = set()
         prior = None
         for step in self.events:
@@ -89,7 +80,7 @@ def cycle_risk_basis(facts: CycleFacts) -> CycleRiskBasis:
 def _cycle_risk_basis(facts: CycleFacts) -> CycleRiskBasis:
     cycle, baseline = facts.cycle, facts.analysis.policy_baseline
     benchmark = cycle.code == BENCHMARK
-    reference = facts.seed_reference_cost or (baseline.seed_reference_cost if baseline else None)
+    reference = baseline.seed_reference_cost if baseline else None
     opens_here = bool(facts.events) and facts.events[0].before_shares == 0 and facts.events[0].event.kind == 'buy'
     if benchmark:
         if not opens_here and reference is None:
@@ -634,6 +625,14 @@ RETIRED_RESULT_FIELDS = frozenset({'fallback_source', 'fallback_reason', 'adjust
                                    'request_fingerprint', 'row_count'})
 
 
+def drop_retired_cycle_seed(value):
+    """Captures saved before 2026-12-20 carry an always-null cycle seed; a real value would still be rejected."""
+    if not isinstance(value, list):
+        return value
+    return [{k: v for k, v in item.items() if k != 'seed_reference_cost' or v is not None} if isinstance(item, dict) else item
+            for item in value]
+
+
 def drop_retired_result_fields(value):
     if isinstance(value, Mapping):
         return {k: v for k, v in value.items() if k not in RETIRED_RESULT_FIELDS}
@@ -644,7 +643,7 @@ class Capture(Value):
     risk_policy: dict
     account_scope: str
     ledger_cash: Money
-    cycles: list[CycleFacts]
+    cycles: Annotated[list[CycleFacts], BeforeValidator(drop_retired_cycle_seed)]
     now: datetime
     quote_day: date
     quotes: dict[str, PriceQuote | None] = Field(default_factory=dict)

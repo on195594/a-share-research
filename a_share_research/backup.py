@@ -202,21 +202,14 @@ def _populate_originals_dir(
 
 
 @_operation
-def stage_originals(
-    data_dir: Path,
-    staging_dir: Path,
-    *,
-    pdf_directory: Path | None = None,
-    evidence_directory: Path | None = None,
-) -> dict[str, dict]:
+def stage_originals(data_dir: Path, staging_dir: Path) -> dict[str, dict]:
     """Copy and hash immutable originals before stopping services to shrink release downtime."""
     data_dir = _safe(data_dir)
-    pdf_directory = _safe(pdf_directory or data_dir / 'pdf')
-    evidence_directory = _safe(evidence_directory or data_dir / 'account-evidence')
+    originals = {name: _safe(data_dir / name) for name in ('pdf', 'account-evidence')}
     target = _new(staging_dir)
     files: dict[str, dict] = {}
     try:
-        for name, source_dir in (('pdf', pdf_directory), ('account-evidence', evidence_directory)):
+        for name, source_dir in originals.items():
             _populate_originals_dir(name, source_dir, target / name, files)
         fs_atomic.sync_directory(target)
         return files

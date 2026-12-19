@@ -30,12 +30,11 @@ class Client:
     trade_cal = index_daily
 
 
-@pytest.mark.parametrize("symbol", ["H00300.CSI", "H00922.CSI", "000300.SH", "399001.SZ"])
-def test_index_close_only_contract(symbol):
+def test_index_close_only_contract():
     client = Client(pd.DataFrame({"trade_date": ["20260623", "20260622"],
                                   "close": [120.0, 110.0], "vol": [None, None]}))
     result = TushareMarketDataProvider(token="fake-token", client=client).fetch_index_bars(
-        symbol, "2026-06-01", "2026-06-24"
+        "H00906.CSI", "2026-06-01", "2026-06-24"
     )
     assert result.status == "ok"
     assert list(result.value) == ["date", "close"]
@@ -44,19 +43,14 @@ def test_index_close_only_contract(symbol):
     assert result.source_as_of == "2026-06-23"
     assert result.freshness_days == 1
     assert result.fetched_at
-    assert client.calls == [{"ts_code": symbol, "start_date": "20260601",
+    assert client.calls == [{"ts_code": "H00906.CSI", "start_date": "20260601",
                              "end_date": "20260624", "fields": "trade_date,close"}]
 
 
-@pytest.mark.parametrize(("symbol", "start", "end"), [
-    ("bad.CSI", "2026-06-01", "2026-06-24"),
-    ("H00300.SH", "2026-06-01", "2026-06-24"),
-    ("H00300.CSI", "bad", "2026-06-24"),
-    ("H00300.CSI", "2026-06-25", "2026-06-24"),
-])
-def test_index_invalid_request_never_calls_client(symbol, start, end):
+@pytest.mark.parametrize("start", ["bad", "2026-06-25"])
+def test_index_invalid_request_never_calls_client(start):
     client = Client(None)
-    result = TushareMarketDataProvider(token="fake-token", client=client).fetch_index_bars(symbol, start, end)
+    result = TushareMarketDataProvider(token="fake-token", client=client).fetch_index_bars("H00906.CSI", start, "2026-06-24")
     assert result.error_code == INVALID_ARGUMENT
     assert not client.calls
 

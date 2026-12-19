@@ -58,10 +58,9 @@ class TushareMarketDataProvider(TushareProviderBase):
             {"cal_date", "is_open"}, normalize=lambda raw: _trading_calendar(raw, start, end),
         )
 
-    def fetch_index_bars(self, symbol: str, start_date: str, end_date: str) -> FrameResult:
+    def fetch_index_bars(self, ts_code: str, start_date: str, end_date: str) -> FrameResult:
         """Index closing points only; total-return indices need not have OHLC/volume."""
         try:
-            ts_code = to_tushare_index_code(symbol)
             start, end = date_range(start_date, end_date)
         except ValueError as exc:
             return invalid_argument_result(INDEX_DAILY_SOURCE, exc)
@@ -112,23 +111,6 @@ def _trading_calendar(result: FrameResult, start: date, end: date) -> FrameResul
     except (TypeError, ValueError) as exc:
         return schema_failure_result(result, exc)
     return replace(result, value=frame)
-
-
-def to_tushare_index_code(symbol: str) -> str:
-    normalized = symbol.strip().upper()
-    if "." in normalized:
-        code, exchange = normalized.rsplit(".", 1)
-        if exchange in {"SH", "SZ", "CSI"} and len(code) == 6 and (
-            code.isdigit() or (exchange == "CSI" and code[0] == "H" and code[1:].isdigit())
-        ):
-            return normalized
-        raise ValueError(f"unsupported index symbol: {symbol}")
-    if normalized in {"000300", "SH000300"}:
-        return "000300.SH"
-    if len(normalized) == 6 and normalized.isdigit():
-        suffix = "SH" if normalized.startswith("0") else "SZ"
-        return f"{normalized}.{suffix}"
-    raise ValueError(f"unsupported index symbol: {symbol}")
 
 
 def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: date) -> FrameResult:

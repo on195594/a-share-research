@@ -148,7 +148,7 @@ def bars(rows: list[dict], start: float = 34.0, end: float = 84.0) -> dict | Non
         return None
     lo, hi = min(values + [0.0]), max(values + [0.0])
     span = (hi - lo) or 1.0
-    at = lambda v: start + (v - lo) / span * (end - start)  # noqa: E731
+    at = lambda v: start + (v - lo) / span * (end - start)
     zero = at(0.0)
     out = []
     for i, r in enumerate(rows):
@@ -167,7 +167,7 @@ def waterfall(items: list[dict], start: float = 47.0, end: float = 82.0) -> dict
         return None
     ticks = nice_ticks(min(values), max(values), 3)
     lo, hi = ticks[0], ticks[-1]
-    at = lambda v: round(start + (v - lo) / (hi - lo) * (end - start), 3)  # noqa: E731
+    at = lambda v: round(start + (v - lo) / (hi - lo) * (end - start), 3)
     zero = at(0.0)
     out = []
     for i, r in enumerate(items):
@@ -176,7 +176,7 @@ def waterfall(items: list[dict], start: float = 47.0, end: float = 82.0) -> dict
         x0, x1 = (at(a), at(b)) if not missing else (zero, zero)
         out.append({**r, "y": i * 32, "x": round(min(x0, x1), 3),
                     "w": round(abs(x1 - x0), 3) if not missing else 0.0,
-                    "x_from": x0, "x_to": x1, "missing": missing})
+                    "x_to": x1, "missing": missing})
     connectors = []
     for i, r in enumerate(out):
         if r.get("flow_mode") == "capex" and not r["missing"]:
@@ -199,7 +199,7 @@ def paired_bars(rows: list[dict], labels: tuple[str, str], mode: str = "period",
         return None
     lo, hi = min(values + [0.0]), max(values + [0.0])
     span = (hi - lo) or 1.0
-    at = lambda v: round(start + (v - lo) / span * (end - start), 3)  # noqa: E731
+    at = lambda v: round(start + (v - lo) / span * (end - start), 3)
     zero = at(0.0)
     out = []
     for i, r in enumerate(rows):
@@ -402,7 +402,7 @@ def spark_columns(values: list[float | None]) -> dict | None:
         return None
     lo, hi = min(present + [0.0]), max(present + [0.0])
     span = (hi - lo) or 1.0
-    y = lambda v: round(2 + (hi - v) / span * (SPARK - 4), 2)  # noqa: E731
+    y = lambda v: round(2 + (hi - v) / span * (SPARK - 4), 2)
     zero, slot = y(0.0), 100.0 / len(values)
     width = slot * 0.6
     out = []
@@ -532,7 +532,7 @@ def dumbbell(fin: list[dict], start: float = 30.0, end: float = 72.0) -> dict | 
     values = [number(v) for r in rows for v in (r["before"], r["after"]) if number(v) is not None]
     ticks = nice_ticks(min(values), max(values), 4)
     lo, hi = ticks[0], ticks[-1]
-    at = lambda v: round(start + (v - lo) / (hi - lo) * (end - start), 3)  # noqa: E731
+    at = lambda v: round(start + (v - lo) / (hi - lo) * (end - start), 3)
     for i, r in enumerate(rows):
         b, a = number(r["before"]), number(r["after"])
         r.update(y=i * 34, x_after=at(a), x_before=at(b) if b is not None else None)

@@ -50,7 +50,7 @@ def test_disclosure_notice_shows_detail_and_review_action(reason, label, held):
     assert '%' not in text and '卖出比例' not in text
 
 
-def test_scan_and_weekly_show_check_failures_gaps_and_open_events(conn, disclosure_replay):  # noqa: F811
+def test_scan_and_weekly_show_check_failures_gaps_and_open_events(conn, disclosure_replay):
     from support.scans import AT, CapturedSources, run_scan
     from support.valuation import BODY, assumptions
 
@@ -94,7 +94,7 @@ def test_scan_and_weekly_show_check_failures_gaps_and_open_events(conn, disclosu
     assert '报告 #pending' in advisor_text.render_weekly(unlinked_week)
 
 
-def test_weekly_includes_opportunity_cost(conn):  # noqa: F811
+def test_weekly_includes_opportunity_cost(conn):
     from support.scans import AT
 
     from a_share_research import scans
@@ -115,7 +115,7 @@ def test_weekly_includes_opportunity_cost(conn):  # noqa: F811
     assert '测算透支区' not in output.split('换仓机会成本复核')[1]
 
 
-def test_weekly_counts_scan_scope_companies_without_listing_them(conn):  # noqa: F811
+def test_weekly_counts_scan_scope_companies_without_listing_them(conn):
     from a_share_research import scans
     week = json.loads(json.dumps(scans.weekly(conn, at='2026-10-30T18:00:00+08:00'), default=str))
     text = advisor_text.render_weekly(week)

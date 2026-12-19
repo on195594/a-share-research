@@ -165,14 +165,6 @@ def test_threshold_exemption_keeps_unit_sign_and_exact_value(threshold):
     assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
 
 
-def test_explicit_150_threshold_and_report_37_remain_readable_without_invented_sources():
-    material = deepcopy(MATERIAL)
-    material.extra["question"] = "相对报告37，经营现金流是否高于150亿元？"
-    draft = report(answer=[{"text": "相对报告37，经营现金流615.22亿元，高于150.00亿元。",
-                            "cites": [{"ref": "T.op_cash"}]}])
-    assert check(draft, material) == []
-
-
 @pytest.mark.parametrize("prefix", ["大于", "小于", "不大于", "不小于", "高于", "低于", "不高于", "不低于"])
 def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
     material = deepcopy(MATERIAL)

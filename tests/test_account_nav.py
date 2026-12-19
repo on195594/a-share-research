@@ -338,7 +338,7 @@ def test_tool_reports_missing_benchmark_or_a_calendar_failure(tool, nav_market, 
     assert tool({}) == result  # The incomplete calendar did not poison the same historical key.
 
 
-def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bind_account, nav_market, owner_request):  # noqa: F811
+def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bind_account, nav_market, owner_request):
     bind_account(book['conn'], 'a')
     api_keys.enable_web_proxy(book['conn'])
 

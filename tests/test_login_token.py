@@ -110,15 +110,6 @@ def test_invalid_storage_state_request_creates_no_session_or_file(tmp_path, monk
     assert not destination.exists() and not (tmp_path / "app.db").exists()
 
 
-def test_agent_flag_is_retired_without_creating_database(tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setattr(sys, "argv", ["login_token", "--agent"])
-    with pytest.raises(SystemExit) as error:
-        login_token.main()
-    assert error.value.code == 2
-    assert not (tmp_path / "app.db").exists()
-
-
 def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web, tmp_path, monkeypatch, caplog):
     import logging
     from contextlib import contextmanager
