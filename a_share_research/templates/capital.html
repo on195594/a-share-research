@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_capital_ruling.html" import review_items, ruling %}
 {% from "_capital_score.html" import execution, latest, terms %}
 {% macro company_records(company) %}
 {% set named = company.reports + company.later_reports %}
@@ -20,7 +21,6 @@
 {% block main %}
 {% set recommendation = view.recommendation %}
 {% set sim = recommendation.simulation %}
-{% set review_page = true %}
 <div class="overview">
   <p><a class="link" href="/account/nav">返回复盘</a></p>
   <h1>{{ recommendation.close_day }} 资金建议</h1>
@@ -35,7 +35,13 @@
   </dl>
   {% if sim and sim.error %}<p class="notice caution">模拟推进失败 · {{ sim.error }}</p>{% endif %}
   {% if sim and sim.mark %}<p class="small muted">模拟差额为采纳建议与维持原组合的扣费后资产之差。</p>{% endif %}
-  {% include "_capital_decision.html" %}
+  <section class="decision-sheet" aria-labelledby="decision-title">
+    <h2 id="decision-title">当时的建议</h2>
+    <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
+    {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
+    {{ ruling(recommendation, recommendation.changes, '当时的建议', evidence_gap=true) }}
+    {{ review_items(view.remaining_review_items) }}
+  </section>
   <section class="policy-section">
     <h2>报告与披露</h2>
     {% set traded = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}

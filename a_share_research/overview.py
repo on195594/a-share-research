@@ -1,6 +1,7 @@
 """Compact read models shared by authenticated owner and assistant entry points."""
 from collections import Counter, defaultdict
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
@@ -503,7 +504,6 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
     if recommendation is None:
         raise research_queries.RequestError('没有找到这份资金建议', 404)
     decision_at = research_queries.aware_shanghai(recommendation['created_at'])
-    _, reviews = _decision_attention(None, recommendation, decision_at if 'review_items' in recommendation else None)
     # Matching consumes trades across recommendations, including later extensions of the window.
     scores = capital_scores(conn, scope)
     row = next((r for r in scores['rows'] if r['id'] == recommendation_id), None)
@@ -515,7 +515,8 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
         execution = (dict(status='unknown', reason='已被同一收盘日的后续建议替代，未参与成交匹配')
                      if executable else dict(status='no_trade'))
         status = _simulation_status(recommendation['simulation'], executable)
-    return dict(recommendation=recommendation, remaining_review_items=reviews, execution=execution,
+    return dict(recommendation=recommendation, remaining_review_items=list(_reviewed_items(recommendation).values()),
+                execution=execution,
                 latest_trade_date=scores['owner_activity']['latest_trade_date'], simulation_status=status,
                 companies=_capital_research(conn, recommendation, decision_at))
 
@@ -717,121 +718,119 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
                 policy=policy, gaps=gaps)
 
 
-def _overview(conn, code=None, *, history=None, include_decision=False):
-    account_gaps = []
-    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
-        # An unverified account is unknown, including when public company research exists.
-        try:
-            current = account_view.verified_current(conn)
-        except policies.PolicyError as exc:
-            if exc.status != 409:
-                raise
-            current = None
-            account_gaps.append(str(exc))
+@dataclass(frozen=True)
+class _AccountState:
+    current: dict | None
+    account: dict | None
+    gaps: list[str]
+    positions: dict
+    saved: policies.Evaluation | None
+    monitor_current: bool
+    stale_reason: str | None
+
+    def company(self, conn, code, history, *, decision_at=None):
+        held = code in self.current['codes'] if self.current else None
+        return _company(conn, code, held, self.positions.get(code), self.saved, history,
+                        monitor_current=self.monitor_current, stale_reason=self.stale_reason, decision_at=decision_at)
+
+
+def _read_transaction(conn):
+    return nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False)
+
+
+def _account_state(conn, code=None):
+    """The verified account with its saved evaluation; ``code`` limits positions to one company."""
+    gaps = []
+    # An unverified account is unknown, including when public company research exists.
+    try:
+        current = account_view.verified_current(conn)
+    except policies.PolicyError as exc:
+        if exc.status != 409:
+            raise
+        return _AccountState(None, None, [str(exc)], {}, None, False, None)
+    gaps.extend(current['policy_gaps'])
+    source = current['source']
+    if not source:
+        return _AccountState(current, None, gaps, {}, None, False, None)
+    account_id = source['account_id']
+    opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
+                   **_account_context(conn, source), **_receipt_refs(conn, account_id))
+    positions = _positions(conn, source, code)
+    activation = account_view.active_activation(conn)
+    saved, monitor_current, stale_reason = None, False, None
+    try:
+        saved = _saved_monitor(conn)
+    except policies.PolicyError as exc:
+        gaps.append(str(exc))
+    else:
+        if saved is None:
+            gaps.append('暂无绑定账户的已保存监控评估')
         else:
-            account_gaps.extend(current['policy_gaps'])
-        source = current['source'] if current else None
-        account, positions, saved, activation = None, {}, None, None
-        monitor_current, stale_reason = False, None
-        if source:
-            account_id = source['account_id']
-            opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
-            account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
-                           **_account_context(conn, source), **_receipt_refs(conn, account_id))
-            positions = _positions(conn, source, code)
-            activation = account_view.active_activation(conn)
-            try:
-                saved = _saved_monitor(conn)
-            except policies.PolicyError as exc:
-                account_gaps.append(str(exc))
-            else:
-                if saved is None:
-                    account_gaps.append('暂无绑定账户的已保存监控评估')
-                else:
-                    monitor_current = account_view.is_current_monitor(saved, watermarks=source, activation=activation)
-                    stale_reason = account_view.monitor_stale_reason(saved, watermarks=source, activation=activation)
-        if history is None and (code is not None or (current and current['codes'])):
-            history = research_queries.ScanHistory(conn)
-        if code is not None:
-            held = code in current['codes'] if current else None
-            result = _company(conn, code, held, positions.get(code), saved, history,
-                              monitor_current=monitor_current, stale_reason=stale_reason)
-            return result | {'account': account, 'account_gaps': account_gaps}
-        capital = capital_recommendation(conn, bound_scope(conn)) if include_decision else {}
-        recommendation = capital.get('recommendation')
-        decision_at = (research_queries.aware_shanghai(recommendation['created_at'])
-                       if recommendation is not None and 'review_items' in recommendation else None)
-        if decision_at and account and (receipt := account['latest_receipt']) and receipt['status'] != 'posted':
-            if research_queries.aware_shanghai(receipt['created_at']) > decision_at:
-                receipt['after_decision'] = True
-        holdings = [_company(conn, key, True, positions.get(key), saved, history,
-                             monitor_current=monitor_current, stale_reason=stale_reason, decision_at=decision_at)
-                    for key in current['codes']] if current else None
-        if holdings:
-            # Largest position first; holdings the evaluation could not weigh go last, by code.
-            holdings.sort(key=lambda c: (
-                -Decimal(str(weight)) if (c['policy'] or {}).get('current') and (weight := c['policy'].get('weight_pct')) is not None else 1,
-                c['code']))
-        view = dict(account=account, policy=_policy(saved, current=monitor_current, stale_reason=stale_reason),
-                    gaps=account_gaps, holdings=holdings)
-        saved = saved if monitor_current else None
-        if not include_decision:
-            return view | {'attention': attention(saved)}
-
-        if recommendation is not None:
-            view['recommendation'] = recommendation
-        if capital['task'] is not None:
-            view['task'] = capital['task']
-        alerts, remaining = _decision_attention(saved, recommendation, decision_at)
-        if remaining:
-            view['remaining_review_items'] = remaining
-        return view | {'attention': alerts}
+            monitor_current = account_view.is_current_monitor(saved, watermarks=source, activation=activation)
+            stale_reason = account_view.monitor_stale_reason(saved, watermarks=source, activation=activation)
+    return _AccountState(current, account, gaps, positions, saved, monitor_current, stale_reason)
 
 
-def _decision_attention(saved, recommendation, decision_at):
-    if decision_at is None:
-        return attention(saved), []
+def _portfolio(conn, state, *, decision_at=None):
+    codes = state.current['codes'] if state.current else None
+    history = research_queries.ScanHistory(conn) if codes else None
+    holdings = None if codes is None else [state.company(conn, code, history, decision_at=decision_at) for code in codes]
+    if holdings:
+        # Largest position first; holdings the evaluation could not weigh go last, by code.
+        holdings.sort(key=lambda c: (
+            -Decimal(str(weight)) if (c['policy'] or {}).get('current') and (weight := c['policy'].get('weight_pct')) is not None else 1,
+            c['code']))
+    return dict(account=state.account,
+                policy=_policy(state.saved, current=state.monitor_current, stale_reason=state.stale_reason),
+                gaps=state.gaps, holdings=holdings)
 
+
+def _reviewed_items(recommendation):
+    """Each frozen review item with the response it got and any conflict with the ruling."""
     responses = recommendation.get('review_responses', {})
-    items = {tuple(item['dedup_key']): item for item in recommendation['review_items']}
     legs = [leg for change in recommendation['changes'] for leg in change['legs']]
     net = capital_recommendations.net_trades(legs)
     sold = {leg['code'] for leg in legs if leg['side'] == 'sell' and leg['executed_shares'] > 0}
 
-    def review_note(item):
-        code, reason = item['code'], item['reason_code']
-        conflict = None
+    def conflict(code, reason):
         if reason in ('price_stop_1', 'price_stop_2') and net.get(code, 0) > 0:
-            conflict = '已破止损，裁决仍为加仓'
-        elif reason == 'price_stop_2' and code not in sold:
-            conflict = '已破第二档止损，裁决未卖出'
-        return dict(response=responses.get(item['id']), conflict=conflict)
+            return '已破止损，裁决仍为加仓'
+        if reason == 'price_stop_2' and code not in sold:
+            return '已破第二档止损，裁决未卖出'
+        return None
 
+    return {tuple(item['dedup_key']): item | dict(response=responses.get(item['id']),
+                                                  conflict=conflict(item['code'], item['reason_code']))
+            for item in recommendation.get('review_items', ())}
+
+
+def _decision_attention(saved, reviewed, decision_at):
+    """Current alerts annotated with the decision's responses, and the review items no alert matches."""
+    if saved is None:
+        return None, list(reviewed.values())
+    snapshot = saved.snapshot
+    assert snapshot is not None
+    groups = models.monitor_attention_groups(snapshot)
+    after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
     matched = set()
-    alerts = None
-    if saved is not None:
-        snapshot = saved.snapshot
-        assert snapshot is not None
-        groups = models.monitor_attention_groups(snapshot)
-        after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
-        alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
-        for group in ('urgent', 'review'):
-            alerts[group] = []
-            for who, text, signals in groups[group]:
-                row = dict(who=who, text=text)
-                notes = []
-                for signal in signals:
-                    key = signal.dedup_key
-                    if key in items:
-                        notes.append(dict(who=signal.code if len(signals) > 1 else None, **review_note(items[key])))
-                        matched.add(key)
-                    elif after_decision and not isinstance(signal, models.DataGap):
-                        notes.append(dict(who=signal.code if len(signals) > 1 else None, after_decision=True))
-                if notes:
-                    row['decision_notes'] = notes
-                alerts[group].append(row)
-    remaining = [item | review_note(item) for key, item in items.items() if key not in matched]
-    return alerts, remaining
+    alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
+    for group in ('urgent', 'review'):
+        alerts[group] = []
+        for who, text, signals in groups[group]:
+            row = dict(who=who, text=text)
+            notes = []
+            for signal in signals:
+                subject = signal.code if len(signals) > 1 else None
+                if item := reviewed.get(signal.dedup_key):
+                    notes.append(dict(who=subject, response=item['response'], conflict=item['conflict']))
+                    matched.add(signal.dedup_key)
+                elif after_decision and not isinstance(signal, models.DataGap):
+                    notes.append(dict(who=subject, after_decision=True))
+            if notes:
+                row['decision_notes'] = notes
+            alerts[group].append(row)
+    return alerts, [item for key, item in reviewed.items() if key not in matched]
 
 
 def attention(saved):
@@ -848,15 +847,43 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
         code = stock_codes.normalize_key(code)
     except ValueError as exc:
         raise research_queries.RequestError(str(exc)) from exc
-    return _overview(conn, code, history=history)
+    with _read_transaction(conn):
+        state = _account_state(conn, code)
+        if history is None:
+            history = research_queries.ScanHistory(conn)
+        return state.company(conn, code, history) | {'account': state.account, 'account_gaps': state.gaps}
 
 
 def portfolio_overview(conn: sqlite3.Connection) -> dict:
-    return _overview(conn)
+    with _read_transaction(conn):
+        state = _account_state(conn)
+        return _portfolio(conn, state) | {'attention': attention(state.saved if state.monitor_current else None)}
 
 
 def home_overview(conn: sqlite3.Connection) -> dict:
-    return _overview(conn, include_decision=True)
+    """The portfolio lined up with the latest capital decision."""
+    with _read_transaction(conn):
+        state = _account_state(conn)
+        capital = capital_recommendation(conn, bound_scope(conn))
+        recommendation = capital['recommendation']
+        # Decisions saved before review items existed have nothing to line current alerts up with.
+        decision_at = (research_queries.aware_shanghai(recommendation['created_at'])
+                       if recommendation is not None and 'review_items' in recommendation else None)
+        if decision_at and state.account and (receipt := state.account['latest_receipt']) and receipt['status'] != 'posted':
+            if research_queries.aware_shanghai(receipt['created_at']) > decision_at:
+                receipt['after_decision'] = True
+        view = _portfolio(conn, state, decision_at=decision_at)
+        if recommendation is not None:
+            view['recommendation'] = recommendation
+        if capital['task'] is not None:
+            view['task'] = capital['task']
+        saved = state.saved if state.monitor_current else None
+        if decision_at is None:
+            return view | {'attention': attention(saved)}
+        alerts, remaining = _decision_attention(saved, _reviewed_items(recommendation), decision_at)
+        if remaining:
+            view['remaining_review_items'] = remaining
+        return view | {'attention': alerts}
 
 
 def _account_context(conn, source):

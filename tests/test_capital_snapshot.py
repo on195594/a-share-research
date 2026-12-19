@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -1514,16 +1515,22 @@ def test_capital_tradeoff(expected, conservative, drift, label):
     assert capital_material._classified(plan) == plan | dict(tradeoff=label)
 
 
-def test_sell_to_cash_needs_evidence_and_switches_need_a_new_reason(account, monkeypatch):
+@pytest.fixture
+def evidence_days(account, monkeypatch):
+    """Three holdings at their first stop, decided day after day on the same ledger; selling any costs more than drift."""
     conn, owner = account
     base = capital_snapshot.freeze(conn)
     sizes = {'601600': 900, '603606': 200, '002648': 300}
     holdings = {code: capital_recommendations.PricedHolding(
         shares, shares, Decimal(9), 'A通用', Decimal(10), stop_loss_15=Decimal('10.2'))
         for code, shares in sizes.items()}
+
+    def publish(code, *, annual_return=0.05, at=AS_OF):
+        _publish_blind_fixture(conn, code, close=10, support=8, horizon=3, annual_return=annual_return,
+                               created_at=at, paired=False)
+
     for code in sizes:
-        _publish_blind_fixture(conn, code, close=10, support=8, horizon=3, annual_return=0.05,
-                               created_at=AS_OF, paired=False)
+        publish(code)
 
     def prepare(day, *, cash=base.cash):
         now = AS_OF.replace(day=day)
@@ -1555,82 +1562,111 @@ def test_sell_to_cash_needs_evidence_and_switches_need_a_new_reason(account, mon
             snapshot=snap, proposal=proposal, close_day=day, candidate_codes=(),
             ruling=capital_material.rule(snap, params, legs, cards=material['holding_cards'], previous=previous))
 
-    stopped = holdings.copy()
-    holdings.update({code: replace(h, stop_loss_15=None) for code, h in stopped.items()})
-    no_stop = prepare(14)
+    return SimpleNamespace(conn=conn, base=base, holdings=holdings, publish=publish, prepare=prepare, submit=submit)
+
+
+def review_ids(session):
+    return {item.code: item.id for item in session[0].citable_evidence if item.id.startswith('R')}
+
+
+def test_sale_costing_more_than_drift_needs_evidence_about_what_it_sells(evidence_days):
+    days = evidence_days
+    stopped = days.holdings.copy()
+    days.holdings.update({code: replace(h, stop_loss_15=None) for code, h in stopped.items()})
+    no_stop = days.prepare(14)
     assert not no_stop[0].citable_evidence
     with pytest.raises(capital_recommendations.ProposalError, match='代价超过误差'):
-        submit(no_stop, '601600')
-    holdings.update(stopped)
-    first = prepare(14)
+        days.submit(no_stop, '601600')
+
+    days.holdings.update(stopped)
+    first = days.prepare(14)
     assert not first[0].ready_codes
     assert all(p['tradeoff'] == '代价超过误差' for p in first[2]['comparisons']['sell_to_cash'])
-    stops = {item.code: item.id for item in first[0].citable_evidence}
+    stops = review_ids(first)
     with pytest.raises(capital_recommendations.ProposalError, match='代价超过误差'):
-        submit(first, '601600', [stops['603606']])
+        days.submit(first, '601600', [stops['603606']])
     with pytest.raises(capital_recommendations.ProposalError, match='E99'):
-        submit(first, '601600', ['E99'])
-    saved = submit(first, '601600', [stops['601600']])
+        days.submit(first, '601600', ['E99'])
+    saved = days.submit(first, '601600', [stops['601600']])
     assert saved['ruling']['comparison']['proposed']['tradeoff'] == '代价超过误差'
     assert saved['snapshot']['citable_evidence'] == first[2]['snapshot']['citable_evidence']
-    assert submit(first, '601600', [stops['601600']]) == saved
+    assert days.submit(first, '601600', [stops['601600']]) == saved
 
-    submit(prepare(15))
-    after_keep = prepare(16)
+
+def test_switch_after_keep_needs_evidence_the_keep_had_not_seen(evidence_days):
+    days = evidence_days
+    days.submit(days.prepare(15))
+    after_keep = days.prepare(16)
     assert after_keep[0].previous_decision.net_shares == {} and after_keep[3] is None
     assert all(item.is_new is False for item in after_keep[0].citable_evidence)
     with pytest.raises(capital_recommendations.ProposalError, match='换案'):
-        submit(after_keep, '603606', [stops['603606']])
+        days.submit(after_keep, '603606', [review_ids(after_keep)['603606']])
     # Rerunning the same material within the drift band is not new evidence; a moved estimate is.
-    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.06,
-                           created_at=AS_OF.replace(day=16, hour=9), paired=False)
-    assert not any(item.is_new for item in prepare(16)[0].citable_evidence)
-    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.09,
-                           created_at=AS_OF.replace(day=16, hour=10), paired=False)
-    updated = prepare(16)
+    days.publish('603606', annual_return=0.06, at=AS_OF.replace(day=16, hour=9))
+    assert not any(item.is_new for item in days.prepare(16)[0].citable_evidence)
+    days.publish('603606', annual_return=0.09, at=AS_OF.replace(day=16, hour=10))
+    updated = days.prepare(16)
     report_item, = [item for item in updated[0].citable_evidence if item.is_new]
     assert report_item.code == '603606' and '新正式报告' in report_item.text
-    submit(updated, '603606', [report_item.id])
+    days.submit(updated, '603606', [report_item.id])
 
-    holdings['002648'] = replace(holdings['002648'], close=Decimal('10.01'))
-    tomorrow = prepare(17)
-    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
-        submit(tomorrow, '002648', [stops['002648']])
-    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
-        submit(tomorrow, '603606', [stops['603606']], shares=100)
-    submit(tomorrow, '603606', [stops['603606']])
 
-    _publish_blind_fixture(conn, '601600', close=10, support=8, horizon=3,
-                           created_at=AS_OF.replace(day=18, hour=10), paired=False)
-    unrelated = prepare(18)
+def test_standing_plan_repeats_freely_but_a_different_one_needs_its_own_new_evidence(evidence_days):
+    days = evidence_days
+    first = days.prepare(16)
+    stops = review_ids(first)
+    days.submit(first, '603606', [stops['603606']])
+
+    days.holdings['002648'] = replace(days.holdings['002648'], close=Decimal('10.01'))
+    tomorrow = days.prepare(17)
     with pytest.raises(capital_recommendations.ProposalError, match='换案'):
-        submit(unrelated, '002648', [stops['002648'], 'E1'])
-    _publish_blind_fixture(conn, '002648', close=10, support=8, horizon=3,
-                           created_at=AS_OF.replace(day=18, hour=11), paired=False)
-    last = prepare(18)
+        days.submit(tomorrow, '002648', [stops['002648']])
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        days.submit(tomorrow, '603606', [stops['603606']], shares=100)
+    days.submit(tomorrow, '603606', [stops['603606']])
+
+    days.publish('601600', annual_return=0.15, at=AS_OF.replace(day=18, hour=10))
+    unrelated = days.prepare(18)
+    report_item, = [item for item in unrelated[0].citable_evidence if item.is_new]
+    assert report_item.code == '601600'
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        days.submit(unrelated, '002648', [stops['002648'], report_item.id])
+    days.publish('002648', annual_return=0.15, at=AS_OF.replace(day=18, hour=11))
+    last = days.prepare(18)
     report_item, = [item for item in last[0].citable_evidence if item.is_new and item.code == '002648']
-    changed = submit(last, '002648', [report_item.id])
-    assert capital_recommendations.get(conn, changed['id']) == changed
+    changed = days.submit(last, '002648', [report_item.id])
+    assert capital_recommendations.get(days.conn, changed['id']) == changed
 
+
+def test_evidence_accumulates_from_the_day_the_standing_plan_was_first_proposed(evidence_days):
+    days = evidence_days
+    first = days.prepare(18)
+    stops = review_ids(first)
+    days.submit(first, '002648', [stops['002648']])
     # Each day moves the estimate by under 3pp, but the same plan has stood since the 18th and the total does not.
     for day, close in ((19, '9.5'), (20, '9.05')):
-        holdings['603606'] = replace(holdings['603606'], close=Decimal(close))
-        session = prepare(day)
+        days.holdings['603606'] = replace(days.holdings['603606'], close=Decimal(close))
+        session = days.prepare(day)
         moves = [e for e in session[0].citable_evidence if e.code == '603606' and '期望年化' in e.text]
         assert session[0].previous_decision.since_close_day == '2026-12-18'
         assert bool(moves) is (day == 20)
         if day == 19:
-            submit(session, '002648', [stops['002648']])
-    submit(session, '603606', [moves[0].id])
+            days.submit(session, '002648', [stops['002648']])
+    days.submit(session, '603606', [moves[0].id])
 
+
+def test_deferred_second_stop_and_a_changed_ledger_reopen_the_decision(evidence_days):
+    days = evidence_days
+    days.holdings['601600'] = replace(days.holdings['601600'], close=Decimal('8.9'))
+    days.submit(days.prepare(21))
     # Deferring a second-stop sale must not block the same sale on the next day.
-    holdings['601600'] = replace(holdings['601600'], close=Decimal('8.9'))
-    submit(prepare(21))
-    breached = prepare(22)
+    breached = days.prepare(22)
     stop, = [e for e in breached[0].citable_evidence if e.code == '601600' and e.id.startswith('R')]
     assert stop.is_new and '第二档' in stop.text
-    submit(breached, '601600', [stop.id])
-    submit(prepare(23, cash=base.cash + 1), '002648', [stops['002648']])
+    days.submit(breached, '601600', [stop.id])
+    # On a different ledger the earlier plan no longer binds, so an already seen stop is enough.
+    moved = days.prepare(23, cash=days.base.cash + 1)
+    days.submit(moved, '002648', [review_ids(moved)['002648']])
 
 
 def test_evidence_from_legacy_keep_unknown_fields_and_same_card_price_move(account, monkeypatch):
