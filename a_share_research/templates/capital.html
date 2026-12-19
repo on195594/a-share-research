@@ -23,7 +23,7 @@
 {% set sim = recommendation.simulation %}
 <div class="overview">
   <p><a class="link" href="/account/nav">返回复盘</a></p>
-  <h1>{{ recommendation.close_day }} 资金建议</h1>
+  <h1 class="page-title">{{ recommendation.close_day }} 资金建议</h1>
   <dl class="stat-cards capital-results">
     <div><dt>实盘执行</dt><dd>{{ execution(view.execution) }}</dd>
       {% if view.latest_trade_date %}<dd class="small muted">账本最近成交 {{ view.latest_trade_date }}</dd>{% endif %}</div>

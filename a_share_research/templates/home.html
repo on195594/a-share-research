@@ -24,7 +24,7 @@
 {% set policy = view.policy %}
 {% set f = policy.figures if policy and policy.current else none %}
 <header class="portfolio-head">
-  <h1>我的组合</h1>
+  <h1 class="page-title">我的组合</h1>
   <nav class="portfolio-actions" aria-label="账户操作">
     <a href="#portfolio-holdings">持仓明细</a>
     {% if analysis_request %}<a href="#analysis">AI 持仓分析</a>{% endif %}

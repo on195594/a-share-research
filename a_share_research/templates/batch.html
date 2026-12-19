@@ -10,7 +10,7 @@
 {% set dual = "small" in (batch.get("rule") or {}) %}
 {% set coverage = batch.get("coverage") %}
 <section>
-  <h1>{{ b.batch_title(batch) }}</h1>
+  <h1 class="page-title">{{ b.batch_title(batch) }}</h1>
   <p class="meta">{% if batch.as_of %}<span class="date">基准日 {{ b.day(batch.as_of) }}</span> · {% endif %}规则 {{ batch.rule.version }}{% if batch.frozen_at %} · <span class="date">冻结于 {{ batch.frozen_at[:16].replace("T", " ") }}</span>{% endif %}</p>
 
   {% if batch.status == "failed" %}

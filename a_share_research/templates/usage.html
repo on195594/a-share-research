@@ -5,7 +5,7 @@
 {% set purposes = [('research', '研究'), ('screen', '初筛'), ('capital', '资金决定'), ('portfolio', '持仓分析')] %}
 {% block main %}
 <section class="narrow">
-  <h1>模型用量</h1>
+  <h1 class="page-title">模型用量</h1>
   <p>按上海自然月汇总每次实际模型请求，含失败与重试。输入不含缓存读取。{% if not view.priced %}当前模型档未登记单价，只列调用次数、耗时和 token。{% endif %}</p>
   {% if view.months %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="模型用量">

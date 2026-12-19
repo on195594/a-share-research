@@ -5,7 +5,7 @@
 {% block title %}{{ run.name or run.code }} · {{ {'queued':'排队中','failed':'未完成'}.get(run.status, '研究中') }}{% endblock %}
 {% block main %}
 <section class="narrow">
-  <h1>{{ run.name or run.code }}</h1>
+  <h1 class="page-title">{{ run.name or run.code }}</h1>
   <p class="code">{{ run.code }}</p>
   {% if mode is defined %}<p class="muted">输入模式 · {{ '知仓研究' if mode.input_mode == 'holdings_context' else '盲研究' }}{% if mode.holdings_snapshot %} · 受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）{% endif %}</p>{% endif %}
   {% if run.status == "queued" %}

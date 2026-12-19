@@ -24,7 +24,7 @@
   <li><a href="#records">研究记录 <small class="num">{{ reports | length }}</small></a></li>
 </ul></nav>
 <div class="overview">
-<h1>{{ name or code }}{% if name %} <span class="code">{{ code }}</span>{% endif %}</h1>
+<h1 class="page-title">{{ name or code }}{% if name %} <span class="code">{{ code }}</span>{% endif %}</h1>
 {% if company.held or (company.held is none and company.account_gaps) %}
 {% set policy_current = company.policy and company.policy.current %}
 {% set account = company.account %}

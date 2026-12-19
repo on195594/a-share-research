@@ -133,6 +133,24 @@ main { padding-block: 24px 56px; }
     padding-bottom: env(safe-area-inset-bottom, 0px);
   }
   .shell-nav a { flex: 1; justify-content: center; min-height: 49px; }
+  /* The tabs sit at the bottom here, so the page title fills the bar's empty left side. */
+  .page-title.page-title {
+    position: absolute;
+    top: 0;
+    left: 12px;
+    height: 50px;
+    max-width: calc(100% - 128px);
+    margin: 0;
+    overflow: hidden;
+    font-size: var(--text-heading);
+    line-height: 50px;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .page-title :is(h1, .link) { line-height: inherit; padding-block: 0; }
+  .page-title h1 { font-size: inherit; }
+  main:has(.page-title) { padding-top: 14px; }
+  .page-title + h2, .page-title + section > h2:first-child { margin-top: 0; }
 }
 
 /* ---------- Typography & Prose ---------- */
