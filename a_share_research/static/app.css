@@ -496,6 +496,11 @@ form.inline { display: inline; margin: 0; }
 .stat-cards dd.num { font-size: var(--text-heading); font-weight: 700; color: var(--accent); }
 .stat-cards dd.num.pos { color: var(--positive); }
 .stat-cards dd.num.flag { color: var(--caution); }
+.score-table td { white-space: normal; }
+.score-table .date[href] { display: inline-flex; min-height: 44px; align-items: center; }
+@media (max-width: 600px) {
+  .capital-results { grid-template-columns: 1fr; }
+}
 /* Account actions and research tasks keep separate counts. */
 .portfolio-todo.urgent { border-top: 3px solid var(--caution); }
 .portfolio-todo .count { margin-left: 4px; color: var(--muted); }

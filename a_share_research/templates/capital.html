@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% from "_capital_score.html" import execution, latest, terms %}
+{% macro company_records(company) %}
+{% set named = company.reports + company.later_reports %}
+<h3>{% if named %}{{ named[0].name }} {% endif %}<a class="code" href="/stock/{{ company.code }}">{{ company.code }}</a></h3>
+<ul class="list">
+  {% for label, reports in [('当时采用', company.reports), ('此后新出', company.later_reports)] %}{% for report in reports %}
+  <li>{{ label }} <a href="{{ report.path }}">报告 #{{ report.id }}{% if report.verdict %} · {{ report.verdict }}{% endif %}</a> <span class="small muted date">{{ report.completed_at|shanghai_minute }}</span></li>
+  {% endfor %}{% endfor %}
+  {% for item in company.disclosures %}
+  <li>此后披露 {% if item.source_url %}<a href="{{ item.source_url }}" rel="noreferrer">{{ item.title }}</a>{% else %}{{ item.title }} · 缺少原文链接{% endif %}
+    <span class="small muted">公告 {{ item.announced }} · 发现于 {{ item.detected_at|shanghai_minute }}</span></li>
+  {% endfor %}
+</ul>
+{% if not company.reports %}<p class="small muted">缺少当时采用的报告。</p>{% endif %}
+{% if not company.later_reports and not company.disclosures %}<p class="small muted">此后没有新报告或披露。</p>{% endif %}
+{% endmacro %}
+{% block title %}{{ view.recommendation.close_day }} 资金建议 · 复盘{% endblock %}
+{% block body_attrs %} class="page-medium"{% endblock %}
+{% block main %}
+{% set recommendation = view.recommendation %}
+{% set sim = recommendation.simulation %}
+{% set review_page = true %}
+<div class="overview">
+  <p><a class="link" href="/account/nav">返回复盘</a></p>
+  <h1>{{ recommendation.close_day }} 资金建议</h1>
+  <dl class="stat-cards capital-results">
+    <div><dt>实盘执行</dt><dd>{{ execution(view.execution) }}</dd>
+      {% if view.latest_trade_date %}<dd class="small muted">账本最近成交 {{ view.latest_trade_date }}</dd>{% endif %}</div>
+    {% if view.execution.status != 'no_trade' %}
+    <div><dt>模拟至今差额（元）</dt><dd class="num">{{ latest(sim) }}</dd>
+      <dd class="small muted">模拟成交 · {{ view.simulation_status or '缺少记录' }}</dd></div>
+    <div><dt>模拟期限差额（元）</dt><dd class="num">{{ terms(sim) }}</dd></div>
+    {% endif %}
+  </dl>
+  {% if sim and sim.error %}<p class="notice caution">模拟推进失败 · {{ sim.error }}</p>{% endif %}
+  {% if sim and sim.mark %}<p class="small muted">模拟差额为采纳建议与维持原组合的扣费后资产之差。</p>{% endif %}
+  {% include "_capital_decision.html" %}
+  <section class="policy-section">
+    <h2>报告与披露</h2>
+    {% set traded = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}
+    {% set others = view.companies | rejectattr('code', 'in', traded) | list %}
+    {% for company in view.companies if company.code in traded %}{{ company_records(company) }}{% endfor %}
+    {% if others %}
+    <details class="block"{% if not traded %} open{% endif %}><summary>维持的持仓 {{ others | length }} 只</summary>
+      {% for company in others %}{{ company_records(company) }}{% endfor %}
+    </details>
+    {% endif %}
+    {% if not view.companies %}<p class="muted">没有关联标的。</p>{% endif %}
+  </section>
+</div>
+{% endblock %}

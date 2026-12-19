@@ -20,7 +20,7 @@
     {% for href, label, prefixes in [
       ('/', '首页', ('/portfolio/', '/account/receipts/', '/policy/')),
       ('/research-library', '研究', ('/research/', '/reports/', '/runs/', '/stock/', '/batches/', '/methods/')),
-      ('/account/nav', '复盘', ()),
+      ('/account/nav', '复盘', ('/capital/',)),
     ] %}
     <a href="{{ href }}"{% if path == href or (path ~ '/').startswith(prefixes) %} aria-current="page"{% endif %}>{{ label }}</a>
     {% endfor %}

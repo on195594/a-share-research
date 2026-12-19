@@ -33,5 +33,5 @@
 {% else %}<p class="muted">持仓与现金未变</p>{% endif %}
 {% endif %}
 <p class="small muted">新增事件 {{ view.added }} · 重复 {{ view.duplicates }} · 作废 {{ view.voided }}{% if view.evidence_hashes %} · 凭证 {{ view.evidence_hashes|length }} 份{% endif %}</p>
-<div class="actions"><a class="link" href="/account/nav">查看账户收益</a></div>
+<div class="actions"><a class="link" href="/account/nav">查看复盘</a></div>
 {% endblock %}

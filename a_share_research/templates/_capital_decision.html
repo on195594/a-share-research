@@ -27,6 +27,7 @@
   {% for item in change.get('evidence', []) %}
   <p class="small muted">{{ item.id }} · {{ item.code or '组合' }} · {{ item.text }}</p>
   {% endfor %}
+  {% if review_page and (not change.evidence_ids or change.evidence|length < change.evidence_ids|length) %}<p class="small muted">{{ '引用的部分依据缺少原文。' if change.evidence_ids else '当时没有记录引用的依据。' }}</p>{% endif %}
   <dl class="change-reasons">
     <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
     <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
@@ -44,18 +45,19 @@
 </div>
 {% endmacro %}
 <section class="decision-sheet" aria-labelledby="decision-title">
-  <h2 id="decision-title">资金决定</h2>
+  <h2 id="decision-title">{{ '当时的建议' if review_page else '资金决定' }}</h2>
   {% if recommendation %}
-  <p class="card-meta"><span class="date">{% if task %}上次建议 · {% endif %}{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
+  <p class="card-meta"><span class="date">{% if task %}上次建议 · {% endif %}{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span>
+    {% if not review_page %}<a href="/capital/{{ recommendation.id }}">查看原建议与执行情况</a>{% endif %}</p>
   {% endif %}
   {% if task %}
   <p class="{{ 'notice caution' if task.status == 'failed' else 'hint' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
   {% endif %}
   {% if recommendation %}
     {% set applicability = recommendation.applicability %}
-    {% set historical = applicability.status in ('expired', 'ledger_changed') %}
-    {% set partial = applicability.status == 'partially_expired' %}
-    {% set plan_label = '当时的建议' if historical or partial else '本建议' %}
+    {% set historical = not review_page and applicability.status in ('expired', 'ledger_changed') %}
+    {% set partial = not review_page and applicability.status == 'partially_expired' %}
+    {% set plan_label = '当时的建议' if review_page or historical or partial else '本建议' %}
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {% if historical %}
     <h3 class="keep-title">这份建议已不适用</h3>

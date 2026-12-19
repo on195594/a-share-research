@@ -61,11 +61,15 @@ async function main() {
             const doc = document.documentElement;
             return Math.max(0, doc.scrollWidth - doc.clientWidth);
           });
-          if (p === '/batches' || p === '/research-library') {
+          const targets = {
+            '/batches': [/^\/batches\/\d+$/],
+            '/research-library': [/^\/stock\/\d{6}$/, /^\/reports\/\d+$/],
+            '/account/nav': [/^\/capital\/\d+$/],
+          }[p];
+          if (targets) {
             const links = await page.locator('main a[href]').evaluateAll(
               anchors => anchors.map(a => a.getAttribute('href')),
             );
-            const targets = p === '/batches' ? [/^\/batches\/\d+$/] : [/^\/stock\/\d{6}$/, /^\/reports\/\d+$/];
             for (const pattern of targets) {
               const extra = links.find(link => pattern.test(link));
               if (extra) paths.push(extra);

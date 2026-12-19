@@ -1,0 +1,30 @@
+{% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
+
+{% macro execution(item) -%}
+  {{ {'executed': '已执行', 'partial': '部分执行', 'unexecuted': '未执行', 'pending': '有效期内待执行', 'no_trade': '无可执行交易', 'unknown': '未知'}[item.status] }}
+  {%- if item.status == 'partial' %} {{ item.matched_shares }}/{{ item.total_shares }} 股{% endif %}
+  {% if item.status == 'unexecuted' %}<br><span class="small muted">已过期，未匹配到成交</span>{% endif %}
+  {% if item.reason %}<br><span class="small muted">{{ item.reason }}</span>{% endif %}
+  {% if item.repeat_of %}<br><span class="small muted">沿用 <span class="date">{{ item.repeat_of }}</span> 的匹配结果</span>{% endif %}
+{%- endmacro %}
+
+{% macro latest(sim, share=none) -%}
+  {% if sim and sim.mark %}
+    {{ sim.mark.difference|decimal_format('+,.2f') }}{% if share is not none %} <span class="small muted">（{{ share|decimal_format('+.2f') }}%）</span>{% endif %}
+    <br><span class="small muted date">{{ sim.mark.date }}</span>
+  {% else %}暂无模拟结果{% endif %}
+{%- endmacro %}
+
+{% macro terms(sim) -%}
+  {% if not sim or not sim.mark %}暂无模拟结果
+  {% elif not sim.first_fill %}{{ '模拟未成交，无期限差额' if sim.finished else '模拟尚未成交' }}
+  {% elif not sim.checkpoints %}3、6、12 个月均未到期
+  {% else %}
+    {% for key, label in horizons %}
+      {% set point = sim.checkpoints.get(key) %}
+      {% if not loop.first %}<br>{% endif %}<span class="small muted">{{ label }}</span>
+      {% if point %}{{ point.difference|decimal_format('+,.2f') }} <span class="small muted date">{{ point.date }}</span>
+      {% else %}未到期{% endif %}
+    {% endfor %}
+  {% endif %}
+{%- endmacro %}

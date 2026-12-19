@@ -1,11 +1,13 @@
 {% extends "base.html" %}
-{% block title %}账户收益 · 我的组合{% endblock %}
+{% from "_capital_score.html" import execution, latest, terms, horizons %}
+{% block title %}复盘 · 我的组合{% endblock %}
 {% block body_attrs %} class="page-medium"{% endblock %}
 {% block main %}
 <div class="overview">
-<h1>账户收益</h1>
+<h1>复盘</h1>
 {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
 {% if view %}
+<h2>实盘净值与基准</h2>
 {% for gap in view.gaps %}<p class="notice caution">{{ gap }}</p>{% endfor %}
 {% set head = view.periods[0] if view.periods else none %}
 {% if head %}
@@ -15,13 +17,14 @@
   <div><dt>超额</dt><dd class="num{{ ' pos' if head.excess_percentage_points|float > 0 else (' flag' if head.excess_percentage_points|float < 0 else '') }}">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd><dd class="small muted">个百分点</dd></div>
 </dl>
 {% endif %}
-<p class="small muted">{% if head %}{{ head.label }} {{ head.start }} 至 {{ head.end }} · {% endif %}单位净值截至 {{ view.as_of }} 收盘 · 基准为 {{ view.benchmark }} 全收益{% if view.days %} · 总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
-{% if view.periods|length > 1 %}
+<p class="small muted">{% if head %}{{ head.label }} {{ head.start }} 至 {{ head.end }} · {% endif %}{{ view.as_of }} 收盘{% if view.days %}单位净值 {{ view.days[-1].nav|decimal_format('.4f') }}{% endif %} · 基准为 {{ view.benchmark }} 全收益{% if view.days %} · 总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
+{% set periods = view.periods[1:]|rejectattr('label', 'equalto', '指定区间')|list %}
+{% if periods %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="其他区间">
 <table>
   <thead><tr><th scope="col">区间</th><th scope="col" class="num">账户</th><th scope="col" class="num">基准</th><th scope="col" class="num">超额</th></tr></thead>
   <tbody>
-  {% for p in view.periods[1:] %}
+  {% for p in periods %}
     <tr><th scope="row">{{ p.label }}<br><span class="small muted">{{ p.start }} 至 {{ p.end }}</span></th>
       <td class="num">{{ p.account_return|decimal_format('+.2%') }}</td>
       <td class="num">{{ p.benchmark_return|decimal_format('+.2%') }}</td>
@@ -31,42 +34,16 @@
 </table>
 </div>
 {% endif %}
-<details class="block">
-  <summary>逐日净值</summary>
-  <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
-  <table>
-    <thead><tr><th scope="col">日期</th><th scope="col" class="num">总资产</th><th scope="col" class="num">出入金</th><th scope="col" class="num">单位净值</th><th scope="col" class="num">指数收盘</th></tr></thead>
-    <tbody>
-    {% for d in view.days|reverse %}
-      <tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.total_assets }}</td>
-        <td class="num">{% if d.flow|float %}{{ d.flow }}{% endif %}</td>
-        <td class="num">{{ d.nav|decimal_format('.4f') }}</td><td class="num">{{ d.benchmark }}</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-</details>
 {% endif %}
-{# The date form stays open after an error or a chosen range so it can be corrected in place. #}
-{% set bounds %}{% if view %} min="{{ view.days[0].date }}" max="{{ view.as_of }}"{% endif %}{% endset %}
-<details class="block"{% if error or start or end %} open{% endif %}>
-<summary>计算指定区间</summary>
-<form method="get" action="/account/nav" class="search narrow date-range">
-  <div class="date-range-fields">
-  <div><label for="nav-start">起点</label>
-  <input id="nav-start" name="start" type="date" value="{{ start }}"{{ bounds }}></div>
-  <div><label for="nav-end">终点</label>
-  <input id="nav-end" name="end" type="date" value="{{ end }}"{{ bounds }}></div>
-  </div>
-  <div class="actions"><button class="btn secondary" type="submit">计算</button>
-    {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
-</form>
-</details>
-{% if view %}<details class="block"><summary>计算口径</summary><p class="small muted">{{ view.basis }}。</p></details>{% endif %}
 <section class="policy-section" aria-labelledby="score-title">
-  <h2 id="score-title">建议增值</h2>
+  <h2 id="score-title">建议与执行</h2>
   {% if scores.rows %}
-  {% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
+  {% set counts = scores.execution_counts %}
+  {% set activity = scores.owner_activity %}
+  {% set missed = scores.execution_totals.get('unexecuted') %}
+  <p>共 {{ scores.rows|length }} 条改变建议{% if not activity.missing_reason %}，已执行 {{ counts.get('executed', 0) }} 条，部分执行 {{ counts.get('partial', 0) }} 条，未执行 {{ counts.get('unexecuted', 0) }} 条，待执行 {{ counts.get('pending', 0) }} 条{% endif %}{% if counts.no_trade %}，无可执行交易 {{ counts.no_trade }} 条{% endif %}{% if counts.unknown %}，执行情况未知 {{ counts.unknown }} 条（{{ activity.missing_reason }}）{% endif %}。
+  {% if counts.unexecuted %}未执行的建议{% if missed %}模拟至今合计差额为 <strong class="num">{{ missed.latest|decimal_format('+,.2f') }} 元</strong>（同一账面只计首份）{% else %}暂无可计入合计的模拟差额{% endif %}。{% endif %}</p>
+  <p class="small muted">{% if activity.latest_trade_date %}账本最近成交 {{ activity.latest_trade_date }}。未执行指有效期已过且未匹配到成交。{% endif %}模拟差额为采纳建议与维持原组合的扣费后资产之差（元），与实盘收益分开看。</p>
   {% set origins = [('host', '宿主减仓'), ('ai', 'AI 自主')] %}
   {% set means_by = scores.weighted_mean_pct or {} %}
   {% if scores.totals %}
@@ -78,31 +55,29 @@
   {% endfor %}
   </dl>
   {% endif %}
-  <details class="block"><summary>怎么读</summary><p class="small muted">每条建议独立比较采纳与维持的扣费后资产，单位为元，括号内为占冻结总资产的比例。宿主减仓指有可执行交易、全部为卖出且每只股票累计卖出不超过超限所需股数的建议，衡量风险政策；其余变动建议计为 AI 自主（历史旧记录沿用写入时的逐腿口径）。同一持仓股数与账内现金下的多份建议是同一笔资金的替代方案，只计首份；单条建议本金加权均值为计入合计的已模拟建议差额之和除以对应冻结总资产之和（模拟窗口重叠，不代表账户累计收益）。</p></details>
-  <details class="block">
-  <summary>逐条建议 · {{ scores.rows|length }} 条</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
-  <table class="stack-table">
-    <thead><tr><th scope="col">收盘日</th><th scope="col">改变</th><th scope="col">归因</th><th scope="col">成交状态</th><th scope="col" class="num">至今差额</th>
-      {% for key, label in horizons if key in scores.horizons %}<th scope="col" class="num">{{ label }}</th>{% endfor %}</tr></thead>
+  <table class="stack-table score-table">
+    <thead><tr><th scope="col">收盘日</th><th scope="col">改变</th><th scope="col">实盘执行</th>
+      <th scope="col" class="num">模拟至今差额</th><th scope="col" class="num">模拟期限差额</th></tr></thead>
     <tbody>
     {% for row in scores.rows %}
-      <tr><th scope="row"><span class="date">{{ row.close_day }}</span></th>
-        <td data-label="改变">{% for leg in row.legs %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.code }} {{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
-        <td data-label="归因">{{ '宿主减仓' if row.origin == 'host' else 'AI 自主' }}{% if row.repeat_of %}<br><span class="small muted">重复 <span class="date">{{ row.repeat_of }}</span>，不计入合计</span>{% elif row.same_book_as %}<br><span class="small muted">持仓同 <span class="date">{{ row.same_book_as }}</span>，不计入合计</span>{% endif %}</td>
-        <td data-label="成交">{{ row.status }}{% if row.error %}<br><span class="small">推进失败 · {{ row.error }}</span>{% endif %}</td>
-        <td class="num" data-label="至今差额">{% if row.simulation %}{{ row.simulation.mark.difference|decimal_format('+,.2f') }}<br><span class="small muted">（{{ row.share|decimal_format('+.2f') }}%）</span> <span class="small muted date">{{ row.simulation.mark.date }}</span>{% else %}—{% endif %}</td>
-        {% for key, label in horizons if key in scores.horizons %}
-        <td class="num" data-label="{{ label }}">{% if row.simulation and key in row.simulation.checkpoints %}{% set point = row.simulation.checkpoints[key] %}{{ point.difference|decimal_format('+,.2f') }}<br><span class="small muted date">{{ point.date }}</span>{% else %}—{% endif %}</td>
-        {% endfor %}</tr>
+      <tr><th scope="row"><a class="date" href="/capital/{{ row.id }}">{{ row.close_day }}</a></th>
+        <td data-label="改变">{% for leg in row.legs %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.code }} {{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}<br>{% endfor %}
+          <span class="small muted">{{ '宿主减仓' if row.origin == 'host' else 'AI 自主' }}
+          {% if row.repeat_of %}<br>重复 <span class="date">{{ row.repeat_of }}</span>，不计入合计{% elif row.same_book_as %}<br>账面同 <span class="date">{{ row.same_book_as }}</span>，不计入合计{% endif %}</span></td>
+        <td data-label="实盘执行">{{ execution(row.execution) }}</td>
+        <td class="num" data-label="模拟至今差额">{{ latest(row.simulation, row.share) }}
+          <br><span class="small muted">模拟成交 · {{ row.status or '缺少记录' }}</span>
+          {% if row.error %}<br><span class="small">模拟推进失败 · {{ row.error }}</span>{% endif %}</td>
+        <td class="num" data-label="模拟期限差额">{{ terms(row.simulation) }}</td>
+      </tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
-  </details>
-  {% if scores.owner_activity and (view or scores.owner_activity.unmatched_trades.count or scores.owner_activity.unexecuted_legs_count or scores.owner_activity.pending_legs_count or scores.owner_activity.execution_basis_gap or scores.owner_activity.execution_basis_gap_reason) %}
-  {% set activity = scores.owner_activity %}
-  <h3>执行与账本对照</h3>
+  {% if not activity.missing_reason %}
+  <details class="block">
+  <summary>执行与账本对照</summary>
   <p class="small muted">自首条冻结改变建议起：账本未匹配建议成交 <span class="num">{{ activity.unmatched_trades.count }}</span> 笔（合计 <span class="num">{{ activity.unmatched_trades.total_amount|decimal_format(',.2f') }}</span> 元），已过期未匹配执行腿 <span class="num">{{ activity.unexecuted_legs_count }}</span> 笔{% if activity.pending_legs_count %}，尚在有效期内待执行腿 <span class="num">{{ activity.pending_legs_count }}</span> 笔{% endif %}。</p>
   {% if activity.unmatched_trades['items'] %}
   <details class="block">
@@ -135,25 +110,70 @@
   {% elif activity.execution_basis_gap_reason %}
   <p class="small muted">{{ activity.execution_basis_gap_reason }}</p>
   {% endif %}
+  </details>
   {% endif %}
+  {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
+</section>
+{% if view %}
+<details class="block">
+  <summary>逐日净值</summary>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
+  <table>
+    <thead><tr><th scope="col">日期</th><th scope="col" class="num">总资产</th><th scope="col" class="num">出入金</th><th scope="col" class="num">单位净值</th><th scope="col" class="num">指数收盘</th></tr></thead>
+    <tbody>
+    {% for d in view.days|reverse %}
+      <tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.total_assets }}</td>
+        <td class="num">{% if d.flow|float %}{{ d.flow }}{% endif %}</td>
+        <td class="num">{{ d.nav|decimal_format('.4f') }}</td><td class="num">{{ d.benchmark }}</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</details>
+{% endif %}
+{# The date form stays open after an error or a chosen range so it can be corrected in place. #}
+{% set bounds %}{% if view %} min="{{ view.days[0].date }}" max="{{ view.as_of }}"{% endif %}{% endset %}
+<details class="block"{% if error or start or end %} open{% endif %}>
+<summary>计算指定区间</summary>
+<form method="get" action="/account/nav" class="search narrow date-range">
+  <div class="date-range-fields">
+  <div><label for="nav-start">起点</label>
+  <input id="nav-start" name="start" type="date" value="{{ start }}"{{ bounds }}></div>
+  <div><label for="nav-end">终点</label>
+  <input id="nav-end" name="end" type="date" value="{{ end }}"{{ bounds }}></div>
+  </div>
+  <div class="actions"><button class="btn secondary" type="submit">计算</button>
+    {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
+</form>
+{% if view %}
+{% for p in view.periods if p.label == '指定区间' %}
+<p>{{ p.start }} 至 {{ p.end }} · 账户 {{ p.account_return|decimal_format('+.2%') }} · 基准 {{ p.benchmark_return|decimal_format('+.2%') }} · 超额 {{ p.excess_percentage_points|decimal_format('+.2f') }} 个百分点</p>
+{% endfor %}
+{% endif %}
+</details>
   {% if scores.selection %}
-  <h3>AI 买入对比初筛池</h3>
-  <p class="small muted">从成交日开盘起的复权总收益，不扣费用；池与前列为来源批次冻结名单的等权组合，开盘买不进的席位记现金。</p>
+  <details class="block"><summary>AI 买入对比初筛池</summary>
+  <p class="small muted">从模拟成交日开盘起的复权总收益，不扣费用；池与前列为来源批次冻结名单的等权组合，开盘买不进的席位记现金。</p>
   <div class="table-wrap" tabindex="0" role="region" aria-label="AI 买入对比初筛池">
   <table class="stack-table">
-    <thead><tr><th scope="col">股票</th><th scope="col">成交日</th><th scope="col">对照</th><th scope="col" class="num">个股</th><th scope="col" class="num">池等权</th><th scope="col" class="num">前列等权</th><th scope="col" class="num">个股−池</th></tr></thead>
+    <thead><tr><th scope="col">股票</th><th scope="col">模拟成交日</th><th scope="col">对照</th><th scope="col" class="num">个股</th><th scope="col" class="num">池等权</th><th scope="col" class="num">前列等权</th><th scope="col" class="num">个股−池</th></tr></thead>
     <tbody>
     {% for item in scores.selection %}
-      <tr><th scope="row">{{ item.code }}</th><td data-label="成交日"><span class="date">{{ item.date }}</span></td>
+      <tr><th scope="row">{{ item.code }}</th><td data-label="模拟成交日"><span class="date">{{ item.date }}</span></td>
         <td data-label="对照">批次 {{ item.batch_id }} {{ item.group }} / {{ 'SQ3' if item.group == 'S10' else 'Q5' }}<br><span class="small muted">{{ item.horizon }} <span class="date">{{ item.mark_date }}</span></span></td>
         {% for field, label in (('stock', '个股'), ('pool', '池等权'), ('top', '前列等权'), ('excess', '个股−池')) %}<td class="num" data-label="{{ label }}">{{ item.pct[field]|decimal_format('+.2f') }}%</td>{% endfor %}</tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
+  </details>
   {% endif %}
-  {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
-</section>
+<details class="block">
+  <summary>计算口径</summary>
+  {% if view %}<p class="small muted">{{ view.basis }}。</p>{% endif %}
+  <p class="small muted">同一收盘日取最后一份决定。按方向、标的、股数与有效期匹配已入账成交，重复建议可延长匹配期。条数含重复建议。</p>
+  <p class="small muted">模拟合计按归因分开，同一持股和现金只计首份已模拟的可执行建议。加权均值为差额合计除以对应的冻结资产合计。各期限从首次模拟成交起算，6 个月为主期限。</p>
+</details>
 <p class="actions"><a class="link" href="/">返回首页</a></p>
 </div>
 {% endblock %}

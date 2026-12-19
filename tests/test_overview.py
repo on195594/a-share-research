@@ -61,7 +61,8 @@ def scores_harness(bound_book):
                  executed_override: list[int] | None = None, difference: str | None = None,
                  mark_date: str | None = None, adopt_assets: str | None = None, hold_assets: str | None = None,
                  sim_legs: list[dict] | None = None, checkpoints: dict | None = None,
-                 first_fill: str | None = None, sim_result: dict | None = None, reason: str = '调整'):
+                 first_fill: str | None = None, sim_result: dict | None = None, reason: str = '调整',
+                 refs: dict | None = None):
             if self.manifest is None:
                 self.activate_policy()
             held_map = held if held is not None else {'600001': 100}
@@ -82,14 +83,14 @@ def scores_harness(bound_book):
                 pool_drawdown=Decimal('0'),
                 identity=self.manifest['identity'],
                 activation_id=self.active['id'],
-                evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []},
+                evidence_refs=refs or {'report_ids': [], 'monitor_evaluation_ids': []},
             )
             ruling_legs = []
             for i, leg in enumerate(legs):
                 executed = leg['shares'] if executed_override is None else executed_override[i]
                 status = 'executable' if executed > 0 else 'rejected'
                 item = dict(index=i, side=leg['side'], code=leg['code'], requested_shares=leg['shares'],
-                            executed_shares=executed, status=status)
+                            executed_shares=executed, status=status, cash_delta=executed * (10 if leg['side'] == 'sell' else -20))
                 if status == 'rejected':
                     item['detail'] = '无可执行量'
                 ruling_legs.append(item)
@@ -598,7 +599,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
     holdings = page.index('>持仓 <span class="small muted">2 家')
-    assert page.index('账户收益') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
+    assert page.index('复盘') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
     assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业 · ')
     # Stale monitor (newer ledger or switched policy activation) hides figures, metrics, alerts, and link flags.
     ledger_ref = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
@@ -761,6 +762,18 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
 
     nav_view = dict(days=[dict(date='2026-11-17', total_assets='30000.00'), dict(date='2026-11-20', total_assets='30850.00')])
     scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view)
+    assert scores['execution_counts'] == {'unexecuted': 1, 'executed': 2, 'partial': 1}
+    partial, repeat, first, missed = scores['rows']
+    assert partial['execution'] == dict(status='partial', matched_shares=100, total_shares=300, repeat_of=None)
+    assert first['execution']['status'] == 'executed'
+    assert repeat['execution'] == first['execution'] | {'repeat_of': first['close_day']}
+    assert missed['execution']['status'] == 'unexecuted'
+    assert scores['execution_totals'] == {
+        'unexecuted': {'latest': Decimal('100')}, 'executed': {'latest': Decimal('100'), '3m': Decimal('50')},
+        'partial': {'latest': Decimal('500')}}
+    for horizon in ['latest', *scores['horizons']]:
+        assert sum(v.get(horizon, 0) for v in scores['execution_totals'].values()) == sum(
+            v.get(horizon, 0) for v in scores['totals'].values())
     assert scores['weighted_mean_pct']['host']['latest'] == Decimal('1')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5')
     assert scores['weighted_mean_pct']['ai']['3m'] == Decimal('0.5')
@@ -782,6 +795,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
               for card in soup.find(attrs={'aria-label': '建议增值合计'}).find_all('div')}
     assert totals['AI 自主 · 至今'] == ['+600.00', '单条加权均值 +1.50%', '3 个月 +50.00（+0.50%）']
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
+    assert '部分执行 100/300 股' in section_text and '未执行的建议' in section_text and '+100.00 元' in section_text
     assert '账本未匹配建议成交 1 笔（合计 3,000.00 元）' in section_text
     assert '已过期未匹配执行腿 2 笔' in section_text
     assert '暂不归因为结构性口径差' in section_text and '已知结构性口径差异' not in section_text
@@ -834,6 +848,9 @@ def test_capital_scores_sum_each_unexecuted_book_once(scores_harness):
     save_book('2026-12-11', book_holdings | {'600001': 400}, '28455.16', ['600001'], '-147.12')
 
     scores = overview.capital_scores(h.conn, 'real')
+    assert scores['execution_counts'] == {'unknown': 6}
+    assert '缺少' in scores['owner_activity']['missing_reason']
+    assert scores['execution_totals']['unknown'] == scores['totals']['ai']
     assert scores['totals']['ai']['latest'] == Decimal('303.32')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5166')
     assert [(row['close_day'], row['repeat_of'], row['same_book_as']) for row in scores['rows']] == [
@@ -882,11 +899,11 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
         ('600002', '2026-12-11', Decimal('3.00'))]
     assert scores['owner_activity']['unmatched_trades']['count'] == 0
 
-    rendered = re.sub(r'\s+', ' ', render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None))
-    row_1202 = rendered.split('<th scope="row"><span class="date">2026-12-02</span></th>')[1].split('</tr>')[0]
-    row_1203 = rendered.split('<th scope="row"><span class="date">2026-12-03</span></th>')[1].split('</tr>')[0]
-    assert '不计入合计' not in row_1202
-    assert '重复' in row_1203 and '2026-12-02' in row_1203 and '不计入合计' in row_1203
+    by_day = {row['close_day']: row for row in scores['rows']}
+    assert by_day['2026-12-06']['execution']['status'] == 'no_trade'
+    assert by_day['2026-12-02']['counted'] and not by_day['2026-12-03']['counted']
+    assert by_day['2026-12-02']['execution']['repeat_of'] == '2026-12-01'
+    assert by_day['2026-12-02']['execution']['total_shares'] == 100
 
     # Also verify full nav.html checkpoint cards & peer-selection table moved from capital_recommendations.
     first_fill = '2026-05-29'
@@ -909,14 +926,18 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
     h.save('2026-05-29', [dict(side='sell', code='600001', shares=100)], scope='cp-scope',
            total_assets='14000', held={'600001': 600}, origin_host=True, valid_until='2026-12-01', sim_result=checkpoint_sim)
     cp_scores = overview.capital_scores(h.conn, 'cp-scope')
+    assert cp_scores['execution_counts'] == {'unknown': 3}
+    assert cp_scores['owner_activity']['missing_reason'] == '未绑定账本'
     cp_html = render_template('nav.html', view=None, scores=cp_scores, error=None, start='', end='', session=None)
     soup = BeautifulSoup(cp_html, 'html.parser')
     table = soup.find(attrs={'aria-label': '建议增值'}).table
     rows = table.tbody.find_all('tr')
     assert [r.th.get_text(strip=True) for r in rows] == ['2026-05-29', '2026-05-28', '2026-05-27']
-    assert [r.find_all('td')[1].get_text(strip=True) for r in rows] == ['宿主减仓', 'AI 自主重复2026-05-27，不计入合计', 'AI 自主']
-    assert '卖出 600001 100 股' in table.tbody.get_text() and '2 笔已成交' in table.tbody.get_text()
-    assert '6 个月（主期限）' in table.thead.get_text() and '12 个月' not in table.thead.get_text()
+    text = table.get_text(' ', strip=True)
+    assert '宿主减仓' in text and 'AI 自主' in text and '不计入合计' in text
+    assert '未知' in text and '未绑定账本' in text
+    assert '卖出 600001 100 股' in text and '模拟成交' in text and '2 笔已成交' in text
+    assert '6 个月（主期限）' in text and '12 个月 未到期' in text
     totals = soup.find(attrs={'aria-label': '建议增值合计'})
     assert [card.dt.get_text(strip=True) for card in totals.find_all('div')] == ['宿主减仓 · 至今', 'AI 自主 · 至今']
     for card in totals.find_all('div'):
@@ -942,6 +963,7 @@ def test_capital_scores_split_vs_single_sell_share_ai_book_but_keep_distinct_tra
     h.post([event('sell', code='600001', shares=200, price='10', broker_id='single-only', occurred_at='2026-12-03T10:00:00+08:00')])
 
     scores = overview.capital_scores(h.conn, 'real')
+    assert scores['execution_totals'] == {'unexecuted': {'latest': Decimal('12.00')}}
     assert scores['totals']['ai']['latest'] == Decimal('12.00')
     assert {r['close_day']: (r['origin'], r['repeat_of'], r['same_book_as']) for r in scores['rows']} == {
         '2026-12-01': ('ai', None, None), '2026-12-02': ('ai', None, '2026-12-01')}
@@ -983,6 +1005,8 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
 
     nav_view = dict(days=[dict(date='2026-11-17', total_assets='20000.00'), dict(date='2026-11-20', total_assets='20550.00')])
     scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view)
+    assert scores['execution_counts'] == {'unexecuted': 1, 'executed': 3, 'pending': 1}
+    assert scores['rows'][0]['execution']['status'] == 'pending'
     assert scores['totals']['ai']['latest'] == Decimal('900.00')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('2')
     assert scores['rows'][-1]['share'] is None
@@ -1004,6 +1028,61 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
         ],
     )
     assert activity['execution_basis_gap_reason'] is None
+
+
+def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(server, scores_harness, monkeypatch):
+    from support.continuation import insert_captured_report
+
+    conn, client, url = server
+    h = scores_harness
+    monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-12T16:00:00+08:00')
+
+    def report(*, aware=False, passed=True):
+        run = overview.db.create_run(conn, '600002', status='done', payload={'holdings_context': aware})
+        insert_captured_report(conn, run, '600002', '样本', '2026-09-30', passed, '观察', {})
+        return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
+
+    original = report()
+    report()
+    buy = [dict(side='buy', code='600002', shares=200, framework='A')]
+    saved = h.save('2026-11-12', buy, difference='-15.30', valid_until='2026-11-13',
+                   refs={'candidate_report_ids': [original]}, sim_legs=[dict(status='filled')])
+    other = h.save('2026-11-12', buy, scope='other')
+    monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-16T16:00:00+08:00')
+    later = report()
+    report(aware=True)
+    report(passed=False)
+    conn.execute("INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) "
+                 "VALUES (?,'600002','d','业绩预告','2026-11-15','https://example.org/d','forecast',1,?,'deferred')",
+                 (enqueue_scan(conn), overview.db.now()))
+    latest = h.save('2026-11-13', buy, valid_until='2026-11-16')
+    h.post([event('buy', code='600002', shares=100, occurred_at='2026-11-16T10:00:00+08:00')])
+    conn.execute("""INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,calls)
+                    VALUES (?,'real','2026-11-16',?,?,'queued','[]')""",
+                 (cap_rec.task_key('real', '2026-11-16'), h.principal.key_id, overview.db.now()))
+    path = f"/capital/{saved['id']}"
+    headers = {'Accept': 'application/json'}
+    assert client.get(path, headers=headers).headers['location'] == '/login'
+    client.post('/auth/dev', headers={'Origin': url})
+    assert path in client.get('/account/nav').text
+    home = client.get('/').text
+    assert f"/capital/{latest['id']}" in home and '排队中' in home
+    before = overview.capital_scores(conn, 'real')
+    page = client.get(path)
+    assert page.status_code == 200 and 'Accept' in page.headers['vary'] and '排队中' not in page.text
+    assert all(text in page.text for text in ('部分执行 100/200 股', '-15.30', '示例', '当时没有记录引用的依据',
+                                                f'/reports/{original}', f'/reports/{later}', 'https://example.org/d'))
+    data = client.get(path, headers=headers).json()
+    assert 'task' not in data and data['recommendation']['id'] == saved['id']
+    assert data['execution'] == before['rows'][-1]['execution']
+    company = next(c for c in data['companies'] if c['code'] == '600002')
+    assert [r['id'] for r in company['reports']] == [original]
+    assert [r['id'] for r in company['later_reports']] == [later]
+    assert overview.capital_scores(conn, 'real') == before
+    assert conn.execute('SELECT COUNT(*) FROM capital_decision_tasks').fetchone()[0] == 1
+    for missing in (other['id'], 999, 2**63):
+        for accept in ({}, headers):
+            assert client.get(f'/capital/{missing}', headers=accept).status_code == 404
 
 
 def test_monitor_attention_and_detail_surface_concentration_and_prior_close():
@@ -1091,7 +1170,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert tampered.value.status == 409
 
 
-@pytest.mark.parametrize('path,current', [('/account/nav', '/account/nav'), ('/account/receipts/3', '/'),
+@pytest.mark.parametrize('path,current', [('/capital/3', '/account/nav'), ('/account/nav', '/account/nav'), ('/account/receipts/3', '/'),
                                           ('/runs/3', '/research-library'), ('/reports/3', '/research-library'),
                                           ('/stock/600001', '/research-library'), ('/methods/m', '/research-library'),
                                           ('/connections', '/connections'),

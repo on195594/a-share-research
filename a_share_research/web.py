@@ -342,6 +342,11 @@ def receipt_detail(request: Request, receipt_id: int):
                            conn, view["account_id"], view["before"]["positions"].keys() | view["after"]["positions"].keys())})
 
 
+@pages.get("/capital/{recommendation_id}")
+def capital_detail(request: Request, recommendation_id: int):
+    return _owner_read(request, "capital.html", _overview().capital_detail, recommendation_id)
+
+
 @pages.get("/account/nav")
 async def account_nav(request: Request, start: str = "", end: str = ""):
     conn = _page_conn(request)
