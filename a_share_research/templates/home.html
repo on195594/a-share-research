@@ -72,8 +72,8 @@
   {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
   {% for item in review %}{{ pending_item(item) }}{% endfor %}
   {% for company in view.holdings or [] %}{% set who = company.name or company.code %}
-    {% for gap in company.gaps %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · {{ gap }}</li>{% endfor %}
-    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}{% if event.after_decision %}<p class="small todo-response">决定之后出现</p>{% endif %}</li>{% endfor %}
+    {% for gap in company.gaps %}<li><a href="/stock/{{ company.code }}#evidence-{{ company.code }}">{{ who }}</a> · {{ gap }}</li>{% endfor %}
+    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}#evidence-{{ company.code }}">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}{% if event.after_decision %}<p class="small todo-response">决定之后出现</p>{% endif %}</li>{% endfor %}
   {% endfor %}
 </ul>
 {% elif alerts %}<p class="muted">暂无待处理事项</p>
@@ -112,7 +112,7 @@
 {% include "_capital_decision.html" %}
 </div>
 
-{# One row per holding, largest first; research, thesis and announcements live on the company overview. #}
+{# One row per holding, largest first; research, thesis and announcements live on the company page. #}
 <section class="holding-sheet" aria-labelledby="portfolio-holdings">
 <h2 id="portfolio-holdings" tabindex="-1">持仓 {% if view.holdings is not none %}<span class="small muted">{{ view.holdings|length }} 家</span>{% endif %}</h2>
 {% if view.holdings %}
@@ -123,7 +123,7 @@
   {% for company in view.holdings %}
     {% set p = company.policy if company.policy and company.policy.current else none %}
     {% set position = company.position %}
-    <tr><th scope="row"><a href="/stock/{{ company.code }}/overview">{{ company.name or company.code }}</a>
+    <tr><th scope="row"><a href="/stock/{{ company.code }}">{{ company.name or company.code }}</a>
       <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></th>
       <td data-label="现价 / 成本" class="num">{{ fmt(p.price, '.2f') }}
         <small>{{ fmt(position.cost_price, '.2f') }}</small></td>

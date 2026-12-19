@@ -238,7 +238,7 @@ def test_candidate_matrix_links_flags_to_details():
     assert f'href="#cand-{flagged["code"]}"' in html and '60日跌超30%' in html
 
 
-def test_research_shortlist_moves_with_the_form_and_home_keeps_coverage_reminders(web, owner_request, monkeypatch):
+def test_research_library_shows_all_verdicts_once_and_home_keeps_coverage_reminders(web, owner_request, monkeypatch):
     from a_share_research import companies
 
     # Change one verdict in the isolated captured set so only this company qualifies.
@@ -248,22 +248,16 @@ def test_research_shortlist_moves_with_the_form_and_home_keeps_coverage_reminder
     assert '值得继续研究' not in home and 'id="card-' not in home
     assert home.count('未覆盖 2026 年三季报') == 1 and 'id="attention"' in home
 
-    response = web.new_research(owner_request('/research'))
-    cards = response.context['companies']
-    assert len(cards) > 1
-    chosen = next(c for c in cards if c['id'] == 39)
-    html = response.body.decode()
-    assert html.index('开始研究') < html.index('值得继续研究')
-    assert re.findall(r'id="card-([^"]+)"', html) == [chosen['code']]
-    assert 'href="/research-library">在研究库查看全部公司与历史判断' in html
-    assert 'href="/reports/39">阅读报告' in html and 'id="attention"' not in html
+    page = web.research_library(owner_request('/research-library'))
+    html = page.body.decode()
+    assert len(page.context['rows']) > 1
+    assert BeautifulSoup(html, 'html.parser').get_text().count('值得继续研究') == 1 and 'id="card-' not in html
+    assert 'href="/reports/39"' in html and 'id="attention"' not in html
+    assert '暂不值得' in html or '需要谨慎' in html
 
-    web.conn.execute("UPDATE reports SET passed=0 WHERE id=39")
-    html = web.new_research(owner_request('/research')).body.decode()
-    assert 'id="card-' not in html and '目前没有列为' in html
     web.conn.execute("DELETE FROM reports")
-    html = web.new_research(owner_request('/research')).body.decode()
-    assert '开始研究' in html and '值得继续研究' not in html
+    html = web.research_library(owner_request('/research-library')).body.decode()
+    assert '还没有可查的研究记录' in html and '值得继续研究' not in html
 
 
 def test_contextual_followup_preserves_risk_identity_and_escapes_source():
@@ -357,7 +351,7 @@ def test_library_groups_matches_and_keeps_a_failed_review_separate(web, owner_re
     before = web.conn.total_changes
     response = web.research_library(owner_request('/research-library'), q='东方电缆 现金流', page=1)
     listing = BeautifulSoup(response.body, 'html.parser')
-    assert len(listing.select('main a[href="/stock/603606/overview"]')) == 1
+    assert len(listing.select('main a[href="/stock/603606"]')) == 1
     assert len(listing.select('main a[href="/reports/39"]')) == 1
     assert len(listing.select(f'main a[href="/reports/{failed}"]')) == 1
     matches = listing.select('a.hit-excerpt')
@@ -759,13 +753,13 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     assert page.select_one('main a[href="/batches"]')
     assert [a.text for a in page.select('nav a')].count('候选库') == 0
     baseline = BeautifulSoup(client.get('/batches').text, 'html.parser')
-    assert baseline.select_one('nav [aria-current="page"]').text == '研究库'
+    assert baseline.select_one('nav [aria-current="page"]').text == '研究'
     # Old bookmarks land on the merged page.
     moved = client.get('/candidates?filter=below', follow_redirects=False)
     assert moved.status_code == 301 and moved.headers['location'] == '/research-library'
 
     def row(code):
-        return page.select_one(f'main tbody a[href="/stock/{code}/overview"]').find_parent('tr')
+        return page.select_one(f'main tbody a[href="/stock/{code}"]').find_parent('tr')
 
     codes = [a['href'].split('/')[2] for a in page.select('main tbody th a')]
     assert codes[0] == '603606' and len(codes) == len(set(codes))
@@ -815,5 +809,5 @@ def test_research_library_never_marks_ready_from_older_cards_behind_a_pre_stance
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({
         'closes': {'601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date'])}})))
     page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
-    row = page.select_one('main tbody a[href="/stock/601899/overview"]').find_parent('tr')
+    row = page.select_one('main tbody a[href="/stock/601899"]').find_parent('tr')
     assert '开仓就绪' not in row.text and f'/reports/{latest_id}' in str(row)

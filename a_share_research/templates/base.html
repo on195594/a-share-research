@@ -15,23 +15,17 @@
 {% if csrf %}
 <header class="topbar">
 <div class="shell">
+  {% set path = request.url.path %}
   <nav class="shell-nav" aria-label="主要页面">
-    {% set path = request.url.path if request is defined else '' %}
-    {# First matching section wins. #}
-    {% set sections = [
-      ('/', '首页', ('/', '/portfolio', '/account', '/policy')),
-      ('/research', '新研究', ('/research',)),
-      ('/research-library', '研究库', ('/research-library', '/reports', '/stock', '/batches')),
-      ('/connections', '设置', ('/connections',)),
+    {% for href, label, prefixes in [
+      ('/', '首页', ('/portfolio/', '/account/receipts/', '/policy/')),
+      ('/research-library', '研究', ('/research/', '/reports/', '/runs/', '/stock/', '/batches/', '/methods/')),
+      ('/account/nav', '复盘', ()),
     ] %}
-    {% set current = namespace(href=none) %}
-    {% for href, label, prefixes in sections if current.href is none %}
-      {% for prefix in prefixes if path == prefix or path.startswith(prefix ~ '/') %}{% set current.href = href %}{% endfor %}
-    {% endfor %}
-    {% for href, label, prefixes in sections %}
-    <a href="{{ href }}"{% if current.href == href %} aria-current="page"{% endif %}>{{ label }}</a>
+    <a href="{{ href }}"{% if path == href or (path ~ '/').startswith(prefixes) %} aria-current="page"{% endif %}>{{ label }}</a>
     {% endfor %}
   </nav>
+  <a href="/connections"{% if path == '/connections' %} aria-current="page"{% endif %}>设置</a>
   <form class="shell-logout" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">退出</button></form>
 </div>
 </header>

@@ -28,39 +28,56 @@ def test_historical_feedback_stays_readable_but_never_retries(web):
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
 
 
-def test_new_research_tab_keeps_choices_recent_report_and_retry_off_home(server, monkeypatch):
+def test_library_redisplays_research_without_dispatch_until_confirmed(server, monkeypatch):
     conn, client, url = server
     origin = {'Origin': url}
     assert client.get('/research').headers['location'] == '/login'
     assert client.post('/auth/dev', headers=origin).status_code == 303
     home = BeautifulSoup(client.get('/').text, 'html.parser')
-    assert home.select_one('nav a[href="/research"]').text == '新研究'
+    assert [a.text for a in home.select('nav[aria-label="主要页面"] a')] == ['首页', '研究', '复盘']
     assert not home.select_one('form[action="/research"]')
-    page = BeautifulSoup(client.get('/research').text, 'html.parser')
-    assert page.select_one('nav [aria-current="page"]')['href'] == '/research'
-    form = page.select_one('form[action="/research"]')
-    args = {field['name']: field['value'] for field in form.select('input[type="hidden"]')}
+    moved = client.get('/research')
+    assert moved.status_code == 301 and moved.headers['location'] == '/research-library'
     directory = {code: dict(code=code, zwjc=name) for code, name in [('688001', '示例新材'), ('688002', '示例科技')]}
     monkeypatch.setattr(companies, 'stock_list', lambda: directory)
+    page = client.get('/research-library', params={'q': '示例'})
+    assert page.status_code == 200
+    args = {key: page.context[key] for key in ('csrf', 'request_id')}
     query = args | dict(q='示例', question='现金流是否一致？')
-    choices = BeautifulSoup(client.post('/research', headers=origin, data=query).text, 'html.parser')
-    assert not choices.select_one('#decision-title')
-    assert [field['value'] for field in choices.select('.choices input[name="q"]')] == list(directory)
-    assert all(field['value'] == query['question'] for field in choices.select('.choices input[name="question"]'))
+    assert client.post('/research', headers=origin, data=query | {'csrf': 'invalid'}).status_code == 403
 
+    def submit(data, status=200):
+        response = client.post('/research', headers=origin, data=data)
+        assert response.status_code == status
+        form = BeautifulSoup(response.text, 'html.parser')
+        assert form.select_one('nav [aria-current="page"]')['href'] == '/research-library'
+        assert form.select_one('input[type="search"]')['value'] == data['q']
+        assert form.select_one('[name="request_id"]')['value'] == args['request_id']
+        assert '全部公司' in form.text
+        return form
+
+    choices = submit(query)
+    assert [field['value'] for field in choices.select('form[method="post"] [name="q"]')] == list(directory)
+    assert choices.select_one('[name="question"]').text == query['question']
     monkeypatch.setattr(reading, 'recent_report', lambda conn, code: dict(id=39, name='示例新材', code=code))
-    recent = client.post('/research', headers=origin, data=args | dict(q='688001'))
-    assert 'href="/reports/39"' in recent.text and '仍要重新研究' in recent.text
+    recent = submit(args | dict(q='688001'))
+    assert recent.select_one('a[href="/reports/39"]') and '仍要重新研究' in recent.text
 
     def offline():
         raise ProviderTransportError('down')
     monkeypatch.setattr(companies, 'stock_list', offline)
-    failed = client.post('/research', headers=origin, data=query)
-    assert failed.status_code == 503 and '暂时无法连接' in failed.text
-    retry = BeautifulSoup(failed.text, 'html.parser')
-    assert retry.select_one('#q')['value'] == query['q'] and retry.select_one('#question').text == query['question']
-    assert retry.select_one('input[name="request_id"]')['value'] == args['request_id']
+    failed = submit(query, 503)
+    assert '暂时无法连接' in failed.text and failed.select_one('[name="question"]').text == query['question']
     assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
+
+    monkeypatch.setattr(companies, 'stock_list', lambda: directory)
+    confirmed = query | dict(q='688001')
+    first = client.post('/research', headers=origin, data=confirmed)
+    assert first.status_code == 303
+    client.get('/research-library', params={'q': '示例'})
+    replay = client.post('/research', headers=origin, data=confirmed)
+    assert replay.status_code == 303 and replay.headers['location'] == first.headers['location']
+    assert [r[0] for r in conn.execute("SELECT request ->> '$.question' FROM runs")] == [query['question']]
 
 
 def test_gap_disclosure_and_native_source_navigation():
@@ -133,14 +150,14 @@ def test_library_search_offers_research_for_unresearched_companies(web, monkeypa
                  known['code']: known}
     monkeypatch.setattr(companies, 'stock_list', lambda: directory)
     soup = BeautifulSoup(web.research_library(request, q='示例', page=1).body.decode(), 'html.parser')
-    assert soup.select_one('nav a[href="/research"]').text == '新研究'
+    assert soup.select_one('nav a[href="/research-library"]').text == '研究'
     assert not soup.select('main a[href="/research"]')
     forms = soup.select('form[action="/research"]')
     assert [f.select_one('input[name="q"]')['value'] for f in forms] == ['688001']
     assert '金融类暂不支持' in soup.get_text()
-    # A company already in the library lists its research, not a new-research button.
+    # An existing report stays available alongside the optional question.
     html = web.research_library(request, q=known['code'], page=1).body.decode()
-    assert 'action="/research"' not in html
+    assert 'href="/reports/11"' in html and 'name="question"' in html
 
     def offline():
         raise ProviderTransportError('down')

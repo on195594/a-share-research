@@ -338,20 +338,19 @@ def test_historical_report_links_to_latest_formal_report(client, mixed_codes):
     assert "最新正式研究（复核通过）" in response.text
 
 
-def test_failed_latest_report_stays_off_shortlist_and_links_to_last_passed_on_company_page(client, web, mixed_codes):
+def test_failed_latest_report_stays_in_library_and_links_to_last_passed_on_company_page(client, web, mixed_codes):
     # Status-only variant: preserve the captured report content and historical passed report.
     web.conn.execute("UPDATE reports SET passed = 0 WHERE id = 39")
     web.conn.execute("UPDATE runs SET status = 'failed' WHERE id = (SELECT run_id FROM reports WHERE id = 39)")
     home = client.get("/")
     assert home.status_code == 200
-    research_page = client.get("/research")
+    research_page = client.get("/research-library")
     assert research_page.status_code == 200
-    cards = [c for c in research_page.context["companies"] if c["code"][:6] == "603606"]
-    assert len(cards) == 1 and cards[0]["id"] == 39 and not cards[0]["passed"]
-    card_id = f'id="card-{cards[0]["code"]}"'
-    assert card_id not in home.text
-    assert card_id not in research_page.text
-    response = client.get(f"/stock/{cards[0]['code']}")
+    report, = [c["report"] for c in research_page.context["rows"] if c["code"] == "603606"]
+    assert report["id"] == 39 and not report["passed"]
+    assert "复核未通过" in research_page.text
+    assert 'id="card-' not in home.text + research_page.text
+    response = client.get(f"/stock/{report['code']}")
     assert response.status_code == 200
     card = response.context["card"]
     assert card["id"] == 39 and card["last_passed"]["id"] == 37 and card["last_passed"]["passed"] == 1

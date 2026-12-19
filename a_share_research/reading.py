@@ -417,30 +417,12 @@ def recent_report(conn, code: str):
     return report(conn, rows[0]["id"]) if rows else None
 
 
-CARD_BODY_FIELDS = (
-    'summary', 'risks', 'checkpoints', 'table', 'market_date', 'valuation_calc',
-    'open_questions', 'stance', 'stance_calc', 'prior', 'prior_status', 'evidence_index',
-)
-
-
 def _report_fields(conn, ids, fields: tuple[str, ...]) -> dict[int, report_body.Report]:
     """Project only named paths from a batch of report bodies, keeping their schema order."""
     projection = research_queries.report_fields_sql(fields, column='body')
     marks = ','.join('?' for _ in ids)
     rows = conn.execute(f"SELECT id, {projection} AS fields FROM reports WHERE id IN ({marks})", ids)
     return {r['id']: report_body.load_report_body(r['fields'], fields=fields) for r in rows}
-
-
-def report_cards(conn, reports: list) -> list[dict]:
-    """Project report summaries for the research shortlist and coverage reminders."""
-    if not reports:
-        return []
-    bodies = _report_fields(conn, [report['id'] for report in reports], CARD_BODY_FIELDS)
-    checks = research_queries.ScanHistory(conn, fields=('check_failures', 'checks_succeeded')).checks
-    return [card(r, bodies[r['id']])
-            | {'from_batch': r['from_batch'],
-               'check_failure': checks.get((stock_codes.normalize_key(r['code']), r['id']))}
-            for r in reports]
 
 
 def comparison(conn, report) -> dict:
@@ -534,11 +516,10 @@ CARD_DIMENSIONS = (
 )
 # Saved closing-day valuation, never refreshed.
 CARD_MARKET = (('M.pe_ttm', '市盈率'), ('M.pb', '市净率'), ('M.dv_ttm', '股息率'))
-CARD_KEYS = ('T.revenue_yoy', 'T.core_profit_yoy', 'M.pe_ttm', 'M.dv_ttm')
 
 
 def without_verdict(summary: str, verdict: str | None) -> str:
-    """Summaries often open with the verdict that the page already shows on its scale or badge."""
+    """Summaries often open with the verdict that the page already shows on its scale."""
     summary = summary.strip()
     if verdict and summary[len(verdict):len(verdict) + 1] in ('：', ':', '，') and summary.startswith(verdict):
         return summary[len(verdict) + 1:].lstrip()
@@ -594,13 +575,12 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
             for label, group in CARD_DIMENSIONS]
     dims.append({'label': '估值', 'metrics': [metrics[k] for k, _ in CARD_MARKET if k in metrics]})
     dims = [d for d in dims if any(m['value'] is not None or m['unavailable'] for m in d['metrics'])]
-    bucket = judgment['verdict'] or '复核未通过'
     created_at = report.get('created_at') or ''
     coverage = report.get('coverage') or (latest or report.get('period'))
     calc = body['valuation_calc'] if passed else None
     period_label = (f"{latest[2:4]}年{charts.CUMULATIVE.get(latest[5:], latest[5:])}"
                     if latest and len(latest) >= 7 and latest[:4].isdigit() else (latest or None))
-    return {'id': report['id'], 'code': report['code'], 'name': report['name'], **judgment, 'bucket': bucket,
+    return {'id': report['id'], 'code': report['code'], 'name': report['name'], **judgment,
             'consensus': calc.get('consensus') if calc else None,
             'risks': texts('risks'), 'checkpoints': texts('checkpoints'), 'dims': dims,
             'checks': check_views, 'links': _memo_links(report['id'], body) if passed else {},
@@ -608,7 +588,6 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
             'boundary': stances.on_boundary(calc) if passed else None,
             'flip_distance': stances.flip_distance(calc) if passed else None,
             'stance_market_date': day if passed else None,
-            'figures': [metrics[k] for k in CARD_KEYS if k in metrics],
             'period': period_label, 'created_at': created_at, 'coverage': coverage,
             'market_date': day, 'last_passed': dict(last_passed) if last_passed else None,
             # A continuation restates the prior report's risks and checkpoints with sources:

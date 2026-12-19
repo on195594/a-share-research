@@ -125,4 +125,4 @@ def analysis_markdown(body: str) -> Markup:
 FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, monitor_page=monitor_page, receipt_status=models.receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
-               monitor_lines=monitor_lines, without_verdict=reading.without_verdict)
+               monitor_lines=monitor_lines)

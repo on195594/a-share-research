@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-from support.continuation import read_body, BODY, load
+from support.continuation import read_body
 from support.templates import ENV
-from a_share_research import db, reading
+from a_share_research import reading
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDS = {r['report']['id']: r['report'] for r in
@@ -19,7 +19,7 @@ def test_card_carries_saved_verdict_risks_checkpoints_and_closing_values():
     report = RECORDS[39]
     body = report['body']
     card = reading.card(report, read_body(body))
-    assert card['verdict'] == '需要谨慎' and card['bucket'] == '需要谨慎'
+    assert card['verdict'] == '需要谨慎'
     # The verdict prefix is dropped only because the scale beside it already says it.
     assert body['summary'].startswith('需要谨慎：') and body['summary'].endswith(card['summary'])
     assert not card['summary'].startswith('需要谨慎')
@@ -39,7 +39,6 @@ def test_card_carries_saved_verdict_risks_checkpoints_and_closing_values():
             else:
                 assert m['value'] == row['values'].get(latest) and m['prior'] == row['values'].get(prior)
     assert [d['label'] for d in card['dims']][-1] == '估值'
-    assert [m['label'] for m in card['figures']] == ['营收同比', '扣非同比', '市盈率', '股息率'][:len(card['figures'])]
     assert card['market_date'] == '2026-10-26'
 
 
@@ -47,27 +46,23 @@ def test_failed_card_shows_no_judgement_only_the_dated_last_pass():
     report = dict(RECORDS[39], passed=0)
     last = {'id': 37, 'verdict': '需要谨慎', 'created_at': RECORDS[37]['created_at']}
     card = reading.card(report, read_body(report['body']), last)
-    assert card['verdict'] is None and card['bucket'] == '复核未通过'
+    assert card['verdict'] is None
     assert card['summary'] == '' and card['risks'] == [] and card['checkpoints'] == []
-    assert card['dims'] == [] and card['figures'] == []
-    html = str(CARD.summary_card(card | {'coverage': '2026-06-30', 'created_at': report['created_at']}))
+    assert card['dims'] == []
+    html = str(CARD.full_card(card | {'coverage': '2026-06-30', 'created_at': report['created_at']}))
     assert '最新一次研究复核未通过' in html and '2026-10-26 的报告' in html
     assert report['body']['summary'][5:20] not in html
-    assert 'card-keys' not in html and 'card-fold' not in html
+    assert '财务概览' not in html and '风险与反证' not in html
 
 
 def test_card_text_is_never_truncated():
     report = RECORDS[39]
     card = reading.card(report, read_body(report['body'])) | {'coverage': '2026-06-30', 'created_at': report['created_at']}
-    compact = str(CARD.summary_card(card))
     full = str(CARD.full_card(card, ('2026-09-30', '2026 年三季报')))
     escaped = lambda t: str(ENV.from_string('{{ t }}').render(t=t))  # noqa: E731
-    # The summary card folds the lists but keeps every item whole; the full card shows them open.
-    for html in (compact, full):
-        assert all(escaped(t) in html for t in card['risks'] + card['checkpoints'])
-    assert 'claim=risks:1#claim-risks-1' in compact
-    # The home page states stale coverage once; only the single-company card repeats it.
-    assert '资料未覆盖 2026 年三季报' in full and '资料未覆盖' not in compact
+    assert all(escaped(t) in full for t in card['risks'] + card['checkpoints'])
+    assert 'claim=risks:1#claim-risks-1' in full
+    assert '资料未覆盖 2026 年三季报' in full
 
 
 def test_card_renders_standalone_with_report_dates():
@@ -76,24 +71,8 @@ def test_card_renders_standalone_with_report_dates():
     # Standalone card has created_at and coverage populated from report
     assert card['created_at'] == report['created_at']
     assert card['coverage'] is not None
-    assert '研究于' in str(CARD.summary_card(card))
+    assert '研究于' in str(CARD.full_card(card))
     assert '财务概览' in str(CARD.full_card(card))
-
-
-def test_report_cards_match_cards(tmp_path):
-    conn = db.migrate_database(tmp_path / 'cards.db')
-    try:
-        load(conn)
-        reports = reading.latest_reports(conn)
-        cards = reading.report_cards(conn, reports)
-        assert len(cards) == len(reports) > 0
-        for item, report in zip(cards, reports):
-            assert item == reading.card(report, read_body(BODY[report['id']])) | {
-                'from_batch': report['from_batch'], 'check_failure': None}
-            assert item['last_passed'] is None
-        assert reading.report_cards(conn, []) == []
-    finally:
-        conn.close()
 
 
 def warning_report():
@@ -104,14 +83,13 @@ def warning_report():
     return record | {'passed': 1}
 
 
-@pytest.mark.parametrize('macro', ['summary_card', 'full_card'])
-def test_both_web_cards_preserve_boundary_and_full_open_questions_before_the_fold(macro):
+def test_web_card_preserves_boundary_and_full_open_questions_before_the_fold():
     report = warning_report()
     original = deepcopy(report['body'])
     card = reading.card(report, read_body(report['body']))
     assert card['boundary'] is True and card['open_questions'] == original['open_questions']
-    assert card['verdict'] == report['verdict'] and card['bucket'] == report['verdict']
-    html = str(getattr(CARD, macro)(card))
+    assert card['verdict'] == report['verdict']
+    html = str(CARD.full_card(card))
     assert '边界立场（报告时点）' in html and '同样材料重跑可能得出相反立场' in html
     assert '复核未解决的问题' in html
     for question in original['open_questions']:
@@ -122,25 +100,23 @@ def test_both_web_cards_preserve_boundary_and_full_open_questions_before_the_fol
     assert report['body'] == original  # Neither projection nor render changes the saved report.
 
 
-@pytest.mark.parametrize('macro', ['summary_card', 'full_card'])
 @pytest.mark.parametrize('priced', [True, False])
-def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(macro, priced):
+def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(priced):
     record = deepcopy(json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][5])
     if not priced:
         record['body'].pop('valuation_calc')  # Explicit legacy/missing-basis mutation.
     card = reading.card(record | {'passed': 1}, read_body(record['body']))
     assert card['boundary'] is (False if priced else None)
     assert card['open_questions'] == []
-    html = str(getattr(CARD, macro)(card))
+    html = str(CARD.full_card(card))
     assert '边界立场' not in html and '复核未解决的问题' not in html
 
 
-@pytest.mark.parametrize('macro', ['summary_card', 'full_card'])
-def test_failed_web_card_does_not_present_cautions_as_a_passed_judgment(macro):
+def test_failed_web_card_does_not_present_cautions_as_a_passed_judgment():
     report = warning_report() | {'passed': 0}
     card = reading.card(report, read_body(report['body']))
     assert card['boundary'] is None and card['open_questions'] == [] and card['verdict'] is None
-    html = str(getattr(CARD, macro)(card))
+    html = str(CARD.full_card(card))
     assert '最新一次研究复核未通过' in html
     assert '边界立场' not in html and '复核未解决的问题' not in html
     assert all(q['problem'] not in html for q in report['body']['open_questions'])

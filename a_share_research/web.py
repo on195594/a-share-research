@@ -288,7 +288,7 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
 
     def dashboard(conn, view):
         due = company_data.due_report(datetime.now(db.SHANGHAI).date())
-        stale = [c for c in _own_cards(conn) if c["coverage"] and c["coverage"] < due[0]]
+        stale = [c for c in reading.latest_reports(conn) if c["own"] and c["coverage"] and c["coverage"] < due[0]]
         return dict(recommendation=view.get('recommendation'), task=view.get('task'), **report(conn, view),
                     stale=stale, due=due, active=reading.active_runs(conn))
 
@@ -314,7 +314,19 @@ def model_usage(request: Request):
 
 @pages.get("/stock/{code}/overview")
 def company_overview(request: Request, code: str):
-    return _owner_read(request, "overview.html", _overview().company_overview, code)
+    if _prefers_json(request):
+        response = _owner_read(request, None, _overview().company_overview, code)
+    else:
+        if not (session := current_session(request)):
+            return login_required()
+        try:
+            key = stock_codes.normalize_key(code)
+        except ValueError as exc:
+            response = message(request, session, "无法读取记录", str(exc), 422)
+        else:
+            response = RedirectResponse(f"/stock/{key}", status_code=301)
+    response.headers["Vary"] = "Accept"
+    return response
 
 
 @pages.get("/policy/evaluations/{evaluation_id}")
@@ -410,18 +422,21 @@ async def adjust_policy(request: Request):
 
 @pages.get("/research-library")
 def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000), recent: bool = False):
-    conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
-    q = q.strip()
-    if not q:
+    return _research_page(request, session, uuid.uuid4().hex, q=q.strip(), page=page, recent=recent)
+
+
+def _research_page(request, session, request_id, *, q, page=1, recent=False, status=200, submission=None):
+    conn = _page_conn(request)
+    if not q or submission:
         from a_share_research import candidates
-        return render(request, "research_library.html", session, q=q, recent=recent,
-                      **candidates.library(conn, recent=recent))
+        return render(request, "research_library.html", session, status, q=q, recent=recent,
+                      request_id=request_id, submission=submission, **candidates.library(conn, recent=recent))
     results = reading.library_results(conn, q, page=page)
     unresearched = _unresearched(q) if page == 1 and not results["companies"] else []
     return render(request, "research_library.html", session, q=q, page=page, **results,
-                  unresearched=unresearched, request_id=uuid.uuid4().hex,
+                  unresearched=unresearched, request_id=request_id,
                   previous_url="/research-library?" + urlencode({"q": q, "page": page - 1}),
                   next_url="/research-library?" + urlencode({"q": q, "page": page + 1}))
 
@@ -440,19 +455,9 @@ def _unresearched(q: str) -> list[dict]:
             for c in ([company] if company else choices)]
 
 
-def _own_cards(conn):
-    return reading.report_cards(conn, [report for report in reading.latest_reports(conn) if report["own"]])
-
-
-def _research_page(request: Request, session: str, request_id: str, status: int = 200, **context):
-    return render(request, "research.html", session, status, request_id=request_id,
-                  companies=_own_cards(_page_conn(request)), **context)
-
-
 @pages.get("/research")
 def new_research(request: Request):
-    session = current_session(request)
-    return _research_page(request, session, uuid.uuid4().hex) if session else login_required()
+    return RedirectResponse("/research-library", status_code=301) if current_session(request) else login_required()
 
 
 @pages.post("/research")
@@ -460,18 +465,21 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
                    again: str = Form(""), question: str = Form(""), parent_report_id: int | None = Form(None)):
     conn = _page_conn(request)
     session = current_session(request)
-    if error := owner_form_error(request, session, csrf, "请打开“新研究”重新提交。"):
+    if error := owner_form_error(request, session, csrf, "请打开“研究”重新提交。"):
         return error
+    status = 200
     try:
         result = service.request_research(conn, "web-owner", request_id, q, question=question,
                                           parent_report_id=parent_report_id, form=True, again=bool(again))
     except service.RequestError as exc:
-        if exc.status == 503:
-            return _research_page(request, session, request_id, 503, q=q, question=question, error=str(exc))
-        return message(request, session, "无法提交研究", str(exc), exc.status)
+        if exc.status != 503:
+            return message(request, session, "无法提交研究", str(exc), exc.status)
+        status = exc.status
+        result = {"q": q, "error": str(exc)}
     if "run_id" in result:
         return RedirectResponse(result["path"], status_code=303)
-    return _research_page(request, session, request_id, question=question, **result)
+    return _research_page(request, session, request_id, q=result["q"], status=status,
+                          submission=result | {"question": question})
 
 
 def _holdings_actions(request: Request | None = None) -> bool:
@@ -616,57 +624,50 @@ def stock_page(request: Request, code: str, report: int | None = None):
     except ValueError:
         return not_found(request, session, "公司代码不存在。")
     from a_share_research import research_queries
-    selected = None
     with db.transaction(conn, immediate=False):
         reports = reading.stock_reports(conn, code)
         scan_history = research_queries.ScanHistory(conn)
         overview = _overview().company_overview(conn, code, history=scan_history)
-        if reports:
-            # Formal research heads the page; a feedback check or replay leads only when nothing else exists.
-            # Holdings-aware research is listed, but never heads the page or lends it a card or vitals.
-            ordered = sorted((r for r in reports if r["input_mode"] == "blind"),
-                             key=lambda r: (bool(r["replay_of"]), bool(r["feedback_text"])))
-            head = ordered[0] if ordered else None
-            selected = next((r for r in reports if r['id'] == report), None) if report is not None else head
-            if report is None or selected is not None:
-                # The newest non-replay report with an operating series lends its vitals to the company page,
-                # falling back to the newest non-replay report's saved T.* financial table when no series exists.
-                @cache
-                def full(report_id):
-                    record = reading.report(conn, report_id)
-                    return record, report_body.load_report_body(record['body'])
+        if not reports and not (overview["held"] or overview["announcements"]):
+            return message(request, session, "还没有研究过这家公司", code, 404)
+        blind = [r for r in reports if r["input_mode"] == "blind"]
+        ordered = sorted(blind, key=lambda r: (bool(r["replay_of"]), bool(r["feedback_text"])))
+        head = ordered[0] if ordered else None
+        selected = next((r for r in reports if r["id"] == report), None) if report is not None else head
+        if report is not None and selected is None:
+            return not_found(request, session, "这份报告不属于当前公司。")
 
-                latest = next(((r, v) for r in ordered if r['operating_series']
-                               and (v := charts.vitals(r['operating_series']))), None)
-                if latest is None:
-                    for r in ordered:
-                        b = full(r['id'])[1]
-                        if v := charts.vitals(b['series']):
-                            latest = (r, v)
-                            break
-                latest = latest or (None, None)
-                card = None
-                if head is not None:
-                    before = (next((r for r in ordered if r["passed"] and not r["replay_of"]), None)
-                              if not head["passed"] else None)
-                    card = reading.card(head, full(head['id'])[1], before, checks=research_queries.card_checks(conn, head["id"])) | {
-                        "check_failure": scan_history.checks.get((code, head["id"])),
-                        "coverage": head["coverage"],
-                        "created_at": head["created_at"]}
-                comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
-                if card and head is selected:
-                    card['decision_change'] = reading.decision_change(conn, head, card, comp)
-    if not reports:
-        return render(request, "message.html", session, 404, title="还没有研究过这家公司", text=code,
-                      company_overview=overview)
-    if report is not None and selected is None:
-        return not_found(request, session, "这份报告不属于当前公司。")
+        @cache
+        def full(report_id):
+            record = reading.report(conn, report_id)
+            return record, report_body.load_report_body(record['body'])
+
+        latest = next(((r, v) for r in ordered if r['operating_series']
+                       and (v := charts.vitals(r['operating_series']))), None)
+        if latest is None:
+            for r in ordered:
+                b = full(r['id'])[1]
+                if v := charts.vitals(b['series']):
+                    latest = (r, v)
+                    break
+        latest = latest or (None, None)
+        card = None
+        if head is not None:
+            before = (next((r for r in ordered if r["passed"] and not r["replay_of"]), None)
+                      if not head["passed"] else None)
+            card = reading.card(head, full(head['id'])[1], before, checks=research_queries.card_checks(conn, head["id"])) | {
+                "check_failure": scan_history.checks.get((code, head["id"])),
+                "coverage": head["coverage"],
+                "created_at": head["created_at"]}
+        comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
+        if card and head is selected:
+            card['decision_change'] = reading.decision_change(conn, head, card, comp)
     return render(request, "stock.html", session, reports=reports, code=code, request_id=uuid.uuid4().hex, card=card,
                   company_overview=overview,
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
                   comparison=comp,
-                  track=charts.verdict_track([r for r in reports if r["input_mode"] == "blind"]))
+                  track=charts.verdict_track(blind))
 
 
 @pages.get("/methods/{slug}")

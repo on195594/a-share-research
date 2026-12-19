@@ -1,17 +1,3 @@
-{% from "_card.html" import badge %}
-
-{% macro stock_overview_link(company) %}
-{% set policy_current = company.policy and company.policy.current %}
-{% set needs_review = company.gaps or company.announcements|selectattr('unresolved')|first
-    or (policy_current and (company.policy.data_gaps or company.policy.escalations)) %}
-{% if company.held or needs_review %}
-<p class="notice">{% if company.held %}当前持仓{% if company.position %} · {{ company.position.shares }} 股{% endif %}。{% endif %}
-  {% if needs_review %}总览有待核对项。{% endif %}
-  <a href="/stock/{{ company.code }}/overview">查看公司总览</a></p>
-{% endif %}
-{% endmacro %}
-
-
 {% macro stat_cards(figures) %}
 {% if figures and figures.total_assets is not none %}
 <dl class="stat-cards">
@@ -33,62 +19,4 @@
 {# Version and policy identity live on the evaluation page; here only a stale evaluation is worth a line. #}
 {% macro policy_link(policy) %}
 <p><a href="{{ policy.path }}">监控评估</a> · 评估于 {{ policy.as_of|shanghai_minute }}{% if not policy.current %} · <strong class="flag">{{ policy.stale_reason or '评估已不适用于当前账本或生效政策' }}</strong>{% endif %}</p>
-{% endmacro %}
-
-{# One labelled row per source: research, stance, valuation, monitor, account. #}
-{% macro company_body(company) %}
-{% set r = company.research %}
-{% set account = company.account %}
-{% set policy_current = company.policy and company.policy.current %}
-{% if r %}
-<p class="overview-summary">{% if r.verdict %}{{ badge(r.verdict) }}{% endif %} {{ (r.summary or '') | without_verdict(r.verdict) }}</p>
-{% elif not company.held %}
-<p class="muted">暂无通过复核的研究报告</p>
-{% endif %}
-<dl class="policy-facts overview-facts">
-  {% if r %}
-  <div><dt>研究报告</dt><dd><a href="{{ r.path }}">研究于 {{ r.completed_at|shanghai_minute }}</a> · 资料至 {{ r.period }}
-    {%- if r.status != '有效' %} · <strong class="flag">{{ r.status }}</strong>{% endif %}</dd></div>
-  <div><dt>报告立场</dt><dd>{% if r.stance %}<strong>{{ r.stance.action }}</strong>
-    {%- if r.stance.hurdle is not none %} · 门槛价 <span class="num">{{ r.stance.hurdle }}</span> 元{% endif %}
-    {%- if r.stance.valid_until %} · 有效至 {{ r.stance.valid_until }}{% endif %}
-    {% if r.stance.text %}<span class="small muted block">{{ r.stance.text }}</span>{% endif %}{% else %}未记录{% endif %}</dd></div>
-  <div><dt>估值区间</dt><dd>{{ r.current.current_zone or '暂无测算' }}{% if r.current.last_close_date %} · {{ r.current.last_close_date }} 收盘{% if r.current.last_close is not none %} <span class="num">{{ '%.2f'|format(r.current.last_close) }}</span>{% endif %}{% endif %}
-    {% if r.zone_note %}<strong class="flag block">{{ r.zone_note }}</strong>{% endif %}</dd></div>
-  {% endif %}
-  {% if company.policy %}
-  <div><dt>监控评估</dt><dd><a href="{{ company.policy.path }}">评估于 {{ company.policy.as_of|shanghai_minute }}</a>
-    {%- if policy_current and company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
-    {% if not policy_current %}<strong class="flag block">{{ company.policy.stale_reason or '评估已不适用于当前账本或生效政策' }}</strong>{% endif %}</dd></div>
-  {% endif %}
-  <div><dt>账户来源</dt><dd>{% if account %}<a href="{{ account.path }}">绑定账本</a> · 最近账本记录 {{ account.source_updated_at|shanghai_minute }}
-    {% if account.latest_receipt %}<span class="block">最近对账 <a href="{{ account.latest_receipt.path }}">回执 #{{ account.latest_receipt.id }}</a> · {{ account.latest_receipt.status|receipt_status }} · {{ account.latest_receipt.created_at|shanghai_minute }}
-      {%- if account.last_receipt and account.last_receipt.id != account.latest_receipt.id %} · <a href="{{ account.last_receipt.path }}">上次已入账 #{{ account.last_receipt.id }}</a>{% endif %}</span>
-    {% else %}<span class="block muted">暂无对账回执</span>{% endif %}
-    {% else %}<a href="/policy#policy-source">核对账户来源</a>{% endif %}</dd></div>
-</dl>
-{% if company.account_gaps %}
-<h3>账户待核对项</h3>
-<ul class="facts">{% for gap in company.account_gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
-{% endif %}
-{% if company.position and company.position.theses %}
-<details class="block"><summary>本次持仓周期的在仓论点</summary>
-{% for thesis in company.position.theses %}<p>版本 {{ thesis.version }} · {{ thesis.created_at|shanghai_minute }}</p>
-  <p>{{ thesis.l1 }}</p><p>{{ thesis.l2 }}</p>{% endfor %}</details>
-{% endif %}
-{% set has_evidence = company.gaps or (policy_current and (company.policy.data_gaps or company.policy.escalations)) or company.announcements %}
-<div id="evidence-{{ company.code }}">
-{% if has_evidence %}
-  <h3>待补证据与公告</h3>
-  {% if company.gaps %}<ul class="facts">{% for gap in company.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% endif %}
-  {% if policy_current %}{{ monitor_items(company.policy, company.code) }}{% endif %}
-  {% if company.announcements %}<ul class="list">{% for event in company.announcements %}
-    <li>{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}
-    <p class="small muted">{{ event.announced }} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}
-    {% if event.path != company.path %} · <a href="{{ event.path }}">查看复核记录</a>{% endif %}</p></li>
-  {% endfor %}</ul>{% endif %}
-{% else %}
-  <p class="muted">暂无待补证据与公告记录</p>
-{% endif %}
-</div>
 {% endmacro %}

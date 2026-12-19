@@ -205,8 +205,6 @@ def test_sensitivity_sits_with_the_stance():
     distance = stance.flip_distance(calc)
     for html in (render('report.html', report=rep, body=body, rows={}, comparison=None), cards.full_card(card)):
         assert '假设敏感度' in html and f'{abs(distance) * 100:.1f}%' in html
-    # The home card shows no stance, so a stance-flip distance there has nothing to refer to.
-    assert '假设敏感度' not in cards.summary_card(card)
 
 
 def test_exact_hurdle_has_zero_distance_and_no_direction_claim():

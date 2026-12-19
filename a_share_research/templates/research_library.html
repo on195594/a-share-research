@@ -1,10 +1,10 @@
 {% extends "base.html" %}
 {% from "_macros.html" import research_form %}
-{% block title %}研究库 · 个股研究{% endblock %}
+{% block title %}研究 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-wide library"{% endblock %}
 
 {% macro company(c) -%}
-<a class="company" href="/stock/{{ c.code[:6] }}/overview" aria-label="{{ c.name or '' }} {{ c.code[:6] }} 公司总览">
+<a class="company" href="/stock/{{ c.code[:6] }}" aria-label="{{ c.name or '' }} {{ c.code[:6] }} 公司页">
   <strong>{{ c.name or c.code }}</strong>{% if c.name %}<span class="code">{{ c.code[:6] }}</span>{% endif %}
 </a>
 {%- endmacro %}
@@ -23,7 +23,6 @@
 {% macro result_head(c, is_hit=false) -%}
 <div class="library-head">
   {{ company(c) }}
-  <a class="archive" href="/stock/{{ c.code }}">公司档案</a>
   <small>财务至 {{ (c.period if is_hit else c.coverage) or '未记录' }}</small>
   {% if is_hit and (not c.latest or c.latest.id != c.report_id) %}
     {{ report_link(c, c.report_id) }}
@@ -33,9 +32,28 @@
 </div>
 {%- endmacro %}
 
+{% macro start_form(query, question="", choices=none, direct=false) %}
+<form method="post" action="/research" class="search">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="request_id" value="{{ request_id }}">
+  {% if direct %}<details><summary>研究问题（选填）</summary>
+  {% else %}<label for="question">研究问题（选填）</label>{% endif %}
+  <textarea {% if direct %}aria-label="研究问题"{% else %}id="question"{% endif %} name="question" rows="3" maxlength="4000">{{ question }}</textarea>
+  {% if direct %}</details>{% endif %}
+  {% if choices %}
+  <div class="actions">
+    {% for c in choices %}<button class="btn secondary" name="q" value="{{ c.code }}">{{ c.zwjc }} · {{ c.code }}</button>{% endfor %}
+  </div>
+  {% else %}
+  <input type="hidden" name="q" value="{{ query }}">
+  <button class="btn secondary" type="submit">研究 {{ query }}</button>
+  {% endif %}
+</form>
+{% endmacro %}
+
 {% block main %}
 <div class="page-head">
-  <h1>研究库</h1>
+  <h1>研究</h1>
   <a class="link" href="/batches">年度基线 <span aria-hidden="true">→</span></a>
 </div>
 <form method="get" action="/research-library#results" class="search" role="search" autocomplete="off" data-library-search>
@@ -46,8 +64,20 @@
     <button class="btn" type="submit">搜索</button>
   </div>
 </form>
-<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">用空格组合搜索，例如“紫金 现金流”。</p>
-{% if q %}
+<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">搜索公司后可发起研究。用空格组合搜索，例如“紫金 现金流”。</p>
+{% if submission %}
+  {% if submission.error %}<p class="notice caution" role="alert">{{ submission.error }}</p>{% endif %}
+  {% if submission.recent %}
+    {% set report = submission.recent %}
+    <div class="notice" role="status">
+      今天已经研究过 {{ report.name }}。<a href="/reports/{{ report.id }}">阅读报告</a>
+      {{ research_form(report.code[:6], csrf, request_id, "仍要重新研究") }}
+    </div>
+  {% elif q %}
+    {{ start_form(q, submission.question, submission.choices) }}
+  {% endif %}
+{% endif %}
+{% if q and not submission %}
 <div class="library-tools">
   <h2 id="results" tabindex="-1">“{{ q }}”的结果{% if page > 1 %} · 第 {{ page }} 页{% endif %}</h2>
   <a class="link" href="/research-library">返回全部公司</a>
@@ -68,10 +98,14 @@
 {% for c in unresearched %}
   <li class="library-head">
     <span><strong>{{ c.name }}</strong> <span class="code">{{ c.code }}</span></span>
-    {% if c.financial %}<span class="small muted">金融类暂不支持</span>{% else %}{{ research_form(c.code, csrf, request_id, "研究这家", again=False, cls="btn btn-compact") }}{% endif %}
+    {% if c.financial %}<span class="small muted">金融类暂不支持</span>{% else %}{{ start_form(c.code, direct=true) }}{% endif %}
   </li>
 {% endfor %}
 </ul>
+{% endif %}
+{% if not unresearched and page == 1 and not error and (companies or (not hits and " " not in q)) %}
+  {% set target = companies[0].code[:6] if companies|length == 1 else q %}
+  <details><summary>发起研究 · {{ target }}</summary>{{ start_form(target) }}</details>
 {% endif %}
 {% if hits %}
 {% if unresearched %}<h3>其他研究里提到</h3>{% elif named and not scope_company %}<h3>报告内容</h3>{% endif %}

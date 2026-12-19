@@ -33,11 +33,8 @@ async function main() {
     { name: 'desktop', width: 1440, height: 900 },
     { name: 'mobile', width: 390, height: 844 },
   ];
-  const basePaths = ['/', '/research', '/research-library', '/batches', '/policy', '/connections', '/account/nav', '/usage'];
+  const basePaths = ['/', '/research-library', '/account/nav', '/connections', '/batches', '/policy', '/usage'];
   const results = [];
-  let extraBatchPath = null;
-  let extraReportPath = null;
-
   try {
     for (const vp of viewports) {
       const context = await browser.newContext({
@@ -64,23 +61,15 @@ async function main() {
             const doc = document.documentElement;
             return Math.max(0, doc.scrollWidth - doc.clientWidth);
           });
-          if (p === '/batches' && !extraBatchPath) {
-            extraBatchPath = await page.evaluate(() => {
-              const a = Array.from(document.querySelectorAll('a[href]')).find(
-                (el) => /^\/batches\/\d+$/.test(el.getAttribute('href') || ''),
-              );
-              return a ? a.getAttribute('href') : null;
-            });
-            if (extraBatchPath) paths.push(extraBatchPath);
-          }
-          if (p === '/research-library' && !extraReportPath) {
-            extraReportPath = await page.evaluate(() => {
-              const a = Array.from(document.querySelectorAll('a[href]')).find(
-                (el) => /^\/reports\/\d+$/.test(el.getAttribute('href') || ''),
-              );
-              return a ? a.getAttribute('href') : null;
-            });
-            if (extraReportPath) paths.push(extraReportPath);
+          if (p === '/batches' || p === '/research-library') {
+            const links = await page.locator('main a[href]').evaluateAll(
+              anchors => anchors.map(a => a.getAttribute('href')),
+            );
+            const targets = p === '/batches' ? [/^\/batches\/\d+$/] : [/^\/stock\/\d{6}$/, /^\/reports\/\d+$/];
+            for (const pattern of targets) {
+              const extra = links.find(link => pattern.test(link));
+              if (extra) paths.push(extra);
+            }
           }
           results.push({
             path: p,
@@ -90,28 +79,6 @@ async function main() {
             page_errors: pageErrors.length - pStart,
             overflow_px: overflow,
           });
-        }
-        if (vp.name !== 'desktop') {
-          for (const extra of [extraBatchPath, extraReportPath]) {
-            if (extra && !paths.includes(extra)) {
-              const cStart = consoleErrors.length;
-              const pStart = pageErrors.length;
-              const resp = await page.goto(baseUrl + extra, { waitUntil: 'networkidle', timeout: 25000 });
-              const status = resp ? resp.status() : 0;
-              const overflow = await page.evaluate(() => {
-                const doc = document.documentElement;
-                return Math.max(0, doc.scrollWidth - doc.clientWidth);
-              });
-              results.push({
-                path: extra,
-                viewport: vp.name,
-                status,
-                console_errors: consoleErrors.length - cStart,
-                page_errors: pageErrors.length - pStart,
-                overflow_px: overflow,
-              });
-            }
-          }
         }
       } finally {
         await context.close();

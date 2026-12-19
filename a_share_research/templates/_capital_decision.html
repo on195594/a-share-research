@@ -21,7 +21,7 @@
 {% macro capital_change(change) %}
 <div class="capital-change">
   {% for leg in change.legs %}
-  <h3{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h3>
+  <h3{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}">{{ leg.code }}</a></h3>
   {% endfor %}
   <p>{{ change.reason_vs_keep }}</p>
   {% for item in change.get('evidence', []) %}
@@ -141,7 +141,7 @@
     {% set requested_codes = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}
     <details class="card-fold">
       <summary>维持 {{ kept | length }} 只</summary>
-      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}/overview">{{ holding.code }}</a> · {% if holding.proposed_action is defined and holding.code in requested_codes %}裁决后维持，原提案理由：{% endif %}{{ holding.reason }}</li>{% endfor %}</ul>
+      <ul class="list">{% for holding in kept %}<li>{% if holding.name %}{{ holding.name }} {% endif %}<a class="code" href="/stock/{{ holding.code }}">{{ holding.code }}</a> · {% if holding.proposed_action is defined and holding.code in requested_codes %}裁决后维持，原提案理由：{% endif %}{{ holding.reason }}</li>{% endfor %}</ul>
     </details>
     {% endif %}
     {% endif %}

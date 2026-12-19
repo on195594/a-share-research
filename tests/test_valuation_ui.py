@@ -73,7 +73,7 @@ def test_partial_coverage_keeps_statistics_and_appears_on_cards():
     card = reading.card(RECORD | {'passed': True}, read_body(body))
     template = ENV.get_template('_card.html').module
     # The sell-side coverage note belongs to the full card; summary cards stay terse.
-    assert note in template.full_card(card) and note not in template.summary_card(card)
+    assert note in template.full_card(card)
     assert '部分覆盖' in template.full_card(card) and '可能截断' in template.full_card(card)
 
 

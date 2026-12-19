@@ -41,7 +41,7 @@
 <table class="stop-table">
   <thead><tr><th>持仓</th><th class="num">现价</th><th class="num">第一档</th><th class="num">距第一档</th><th class="num">止损风险</th></tr></thead>
   <tbody>{% for h in page.holdings %}
-    <tr><th><a href="/stock/{{ h.code }}/overview">{{ h.name }}</a></th>
+    <tr><th><a href="/stock/{{ h.code }}">{{ h.name }}</a></th>
       <td class="num">{{ h.price|decimal_format('.2f') if h.price is not none else '—' }}</td>
       <td class="num">{{ h.stop_1|decimal_format('.2f') if h.stop_1 is not none else '—' }}</td>
       <td class="num">{% if h.distance_pct is none %}—{% elif h.distance_pct <= 0 %}<strong class="flag">已跌破 {{ (-h.distance_pct)|decimal_format('.1f') }}%</strong>

@@ -20,7 +20,7 @@ from support.continuation import BODY, RECORDS, read_body
 from support.policy import NOW, run_monitor as save_monitor, scoped_parameters
 from support.positions import batch, event, state, submit
 from support.scans import AT, CapturedSources, captured_events, enqueue_scan, priced, run_scan
-from support.templates import ENV as TEMPLATE_ENV, render as render_template
+from support.templates import render as render_template
 from support.web import page_request
 
 
@@ -363,14 +363,63 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
     assert overview.portfolio_overview(conn)['holdings'] is None
 
     path = f'/stock/{code}/overview'
-    page = html(web.company_overview(owner_request(path), code))
+    page = html(web.stock_page(owner_request(f'/stock/{code}'), code))
     research = company['research']
     announcement = company['announcements'][0]
     for value in (research['verdict'], reading.without_verdict(research['summary'], research['verdict']), research['current']['current_zone'],
                   research['current']['last_close_date'], research['zone_note'], research['period'], research['path'],
                   announcement['title'], announcement['source_url'], *company['account_gaps']):
         assert value in page
-    assert f'href="{path}"' in html(web.stock_page(owner_request(f'/stock/{code}'), code))
+    assert path not in page
+
+
+def test_company_bookmarks_and_json_negotiation(server):
+    _, client, url = server
+    path = '/stock/600002/overview'
+    assert client.get(path).headers['location'] == '/login'
+    assert client.get(path + '?format=json').headers['location'] == '/login'
+    client.post('/auth/dev', headers={'Origin': url})
+    moved = client.get(path)
+    assert moved.status_code == 301 and moved.headers['location'] == '/stock/600002'
+    assert 'Accept' in moved.headers['vary']
+    data = client.get(path + '?format=json')
+    assert data.status_code == 200 and data.json()['code'] == '600002'
+    assert data.json()['path'] == path and data.json()['evidence_path'] == path + '#evidence-600002'
+    assert client.get(path, headers={'Accept': 'application/json'}).json() == data.json()
+    assert client.get('/stock/abc/overview?format=json').status_code == 422
+    assert client.get('/stock/abc').status_code == 404
+
+
+def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bound_book, web, owner_request):
+    from a_share_research import db
+    from support.continuation import insert_captured_report
+
+    _, conn, *_ = bound_book
+
+    def visit(code, status=200, report=None):
+        return html(web.stock_page(owner_request(f'/stock/{code}'), code, report), status)
+
+    assert '还没有研究过' in visit('600002', 404)
+    held = visit('600001')
+    assert '100 股' in held and '暂无通过复核的研究报告' in held and '开始研究' in held
+    for code, aware in [('600001', False), ('600001', True), ('600002', False), ('600003', True)]:
+        run = db.create_run(conn, code, status='done', payload={'holdings_context': aware})
+        insert_captured_report(conn, run, code, '知仓样本' if aware else '盲研样本', '2026-09-30', True,
+                               '需要谨慎', {'summary': '知仓结论' if aware else '核对回款速度',
+                                         'table': [dict(id='T.cash', label='货币资金', unit='亿元',
+                                                        values={'2026-09-30': '99' if aware else '13'})]})
+    held = visit('600001')
+    assert held.count('核对回款速度') == 1 and '知仓结论' not in held and '知仓样本' not in held
+    assert held.index('100 股') < held.index('核对回款速度') < held.index('待补证据与公告') < held.index('知仓研究')
+    anchors = ['card-600001', 'evidence-600001', 'vitals', 'records']
+    sections = BeautifulSoup(held, 'html.parser').find_all(id=anchors)
+    assert [section['id'] for section in sections] == anchors and '重新研究' in held
+    unheld = visit('600002')
+    assert '核对回款速度' in unheld and '当前持仓' not in unheld and '账户来源' not in unheld
+    aware = visit('600003')
+    assert '知仓研究' in aware and '知仓结论' not in aware and '知仓样本' not in aware and '阅读完整报告' not in aware
+    assert '财务走势' not in aware
+    assert '这份报告不属于当前公司' in visit('600001', 404, report=39)
 
 
 def test_account_gaps_do_not_flag_an_unheld_company_or_its_missing_report(bound_book, web, owner_request):
@@ -393,8 +442,8 @@ def test_account_gaps_do_not_flag_an_unheld_company_or_its_missing_report(bound_
         (scan_id, code, disclosure['doc_key'], disclosure['title'], disclosure['announced'],
          disclosure['url'], disclosure['kind'], disclosure['severity'], AT),
     )
-    stock = html(web.stock_page(owner_request(f'/stock/{code}'), code), 404)
-    assert f'href="/stock/{code}/overview"' in stock and '总览有待核对项' in stock
+    stock = html(web.stock_page(owner_request(f'/stock/{code}'), code))
+    assert disclosure['title'] in stock and '待补证据与公告' in stock
 
 
 def test_held_company_without_research_links_to_saved_records_and_evidence(ledger_monitor, web, owner_request):
@@ -440,17 +489,14 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
         for anchor in ('decision-title', 'portfolio-todo', 'portfolio-holdings'):
             assert dashboard.count(f'id="{anchor}"') == 1
         assert 'href="/portfolio/overview"' not in dashboard
-    company = html(web.company_overview(owner_request(company_path), code))
-    # Each holding row opens the company overview, where the thesis and settled items live.
-    assert f'href="{company_path}"' in portfolio
+    company = html(web.stock_page(owner_request(f'/stock/{code}'), code))
+    assert f'href="/stock/{code}"' in portfolio and company_path not in portfolio
     assert f'id="evidence-{code}"' in company
     for page in (portfolio, company):
         for value in (code, evaluation_path, receipt_path, latest['path'], *holding['gaps']):
             assert value in page
     assert evaluation['result']['as_of'][:10] in portfolio and evaluation['identity'] not in portfolio  # identity lives on the evaluation page
     assert '前收盘价 · 补充有效的前收盘价' in company
-    stock = html(web.stock_page(owner_request(f'/stock/{code}'), code), 404)
-    assert f'href="{company_path}"' in stock
     monitor = html(web.monitor_detail(owner_request(evaluation_path), evaluation['id']))
     assert evaluation['request_id'] in monitor and evaluation['identity'] in monitor
     receipt = html(web.receipt_detail(owner_request(latest['path']), latest['id']))
@@ -544,8 +590,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
               'watch': [dict(who='东方电缆', text='观察中')]}
     policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
               'current': True, 'stale_reason': None, 'escalations': [], 'data_gaps': []}
-    held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': [],
-            'evidence_path': '/stock/x/overview'}
+    held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': []}
     view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
                          held | {'code': '601899', 'name': '紫金矿业', 'policy': policy | {'stop_risk_pct': None}}],
             'policy': policy, 'attention': alerts, 'account': None, 'gaps': []}
@@ -582,18 +627,14 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
         assert '500 股' in stale_home and reason_text in stale_home
         for leak in home_leaks:
             assert leak not in stale_home
-        stale_detail = render_template('overview.html', view=stale_company | {'account': acct_ctx, 'account_gaps': []}, session=None)
-        assert reason_text in stale_detail and '暂无待补证据与公告记录' in stale_detail
-        for leak in ('现价跌破第一档止损（低于止损线 3.2%）', '4.56%', '<h3>待补证据与公告</h3>'):
-            assert leak not in stale_detail
-        stale_link = TEMPLATE_ENV.from_string(
-            "{% from '_overview.html' import stock_overview_link %}{{ stock_overview_link(company) }}"
-        ).render(company=stale_company | {'account': acct_ctx})
-        assert '总览有待核对项' not in stale_link
+        stale_detail = render_template('stock.html', code='000963', reports=[],
+                                       company_overview=stale_company | {'account': acct_ctx, 'account_gaps': []})
+        assert reason_text in stale_detail and '暂无记录' in stale_detail
+        assert '现价跌破第一档止损' not in stale_detail and '4.56%' not in stale_detail
 
     current_detail = render_template(
-        'overview.html',
-        view=held | {
+        'stock.html', code='000963', reports=[],
+        company_overview=held | {
             'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
             'account': ledger_ref | {'version': 5},
             'policy': policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56,
@@ -602,7 +643,7 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
         },
         session=None,
     )
-    assert '4.56%' in current_detail and '<h3>待补证据与公告</h3>' in current_detail and '现价跌破第一档止损（低于止损线 3.2%）' in current_detail
+    assert '4.56%' in current_detail and '待补证据与公告' in current_detail and '现价跌破第一档止损（低于止损线 3.2%）' in current_detail
     # A trade the ledger refused is the owner's to fix, so it leads the list rather than sitting in the footer.
     refused = {'id': 9, 'status': 'missing_material', 'created_at': '2026-12-03T14:27:32+08:00', 'path': '/account/receipts/9'}
     unposted = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', render_template('home.html', session=None, view=view | {
@@ -1029,7 +1070,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert overview.monitor_detail(conn, receipt['id'])['id'] == receipt['id']
     assert '政策启用编号' in html(web.home(owner_request('/portfolio/overview')))
-    assert '政策启用编号' in html(web.company_overview(owner_request('/stock/600001/overview'), '600001'))
+    assert '政策启用编号' in html(web.stock_page(owner_request('/stock/600001'), '600001'))
 
     # No active policy (even with saved monitor rows present) degrades gracefully without raising 500.
     monkeypatch.setattr(policy_identity, 'installed', lambda manifest: False)
@@ -1050,16 +1091,19 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert tampered.value.status == 409
 
 
-@pytest.mark.parametrize('path,current', [('/account/nav', '/'),
+@pytest.mark.parametrize('path,current', [('/account/nav', '/account/nav'), ('/account/receipts/3', '/'),
+                                          ('/runs/3', '/research-library'), ('/reports/3', '/research-library'),
+                                          ('/stock/600001', '/research-library'), ('/methods/m', '/research-library'),
+                                          ('/connections', '/connections'),
                                           ('/policy/evaluations/3', '/'),
                                           ('/policy', '/'), ('/batches/7', '/research-library'),
                                           ('/policy-history', None), ('/', '/'),
-                                          ('/portfolio/overview', '/'), ('/research', '/research')])
+                                          ('/portfolio/overview', '/'), ('/research', '/research-library')])
 def test_menu_marks_the_section_a_page_belongs_to(web, path, current):
     rendered = web.templates.env.get_template('base.html').render(
         request=SimpleNamespace(url=SimpleNamespace(path=path)), csrf='x', asset_version='1')
-    marked = [href for href in ('/', '/research', '/research-library', '/connections')
-              if f'<a href="{href}" aria-current="page">' in rendered]
+    menu = BeautifulSoup(rendered, 'html.parser')
+    marked = [link['href'] for link in menu.select('[aria-current="page"]')]
     assert marked == ([current] if current else [])
 
 

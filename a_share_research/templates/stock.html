@@ -2,8 +2,10 @@
 {% from "_macros.html" import research_form, research_context %}
 {% from "_charts.html" import verdict_track, verdict_pips, vitals as vitals_panel %}
 {% from "_card.html" import full_card %}
-{% from "_overview.html" import stock_overview_link %}
-{% block title %}{{ reports[0].name }} · 公司档案{% endblock %}
+{% from "_overview.html" import monitor_items %}
+{% set company = company_overview or {} %}
+{% set name = card.name if card else company.name %}
+{% block title %}{{ name or code }} · 公司档案{% endblock %}
 {% macro record_row(r) %}
     <li>
       <a href="/reports/{{ r.id }}">{{ r.created_at|shanghai_minute }}</a>
@@ -17,21 +19,65 @@
 {% block main %}
 <nav aria-label="公司章节" id="company-sections"><ul class="toc">
   {% if card %}<li><a href="#card-{{ card.code }}">判断与风险</a></li>{% endif %}
+  <li><a href="#evidence-{{ code }}">证据与公告</a></li>
   {% if vitals %}<li><a href="#vitals">财务走势</a></li>{% endif %}
   <li><a href="#records">研究记录 <small class="num">{{ reports | length }}</small></a></li>
 </ul></nav>
-{% if not card %}<h1>{{ reports[0].name }} <span class="code">{{ code }}</span></h1>
-<p class="notice" role="status">暂无盲研究论点卡：本公司目前只有知仓研究，可从下方研究记录打开。</p>{% endif %}
-{% if company_overview %}{{ stock_overview_link(company_overview) }}{% endif %}
-<div>
+<div class="overview">
+<h1>{{ name or code }}{% if name %} <span class="code">{{ code }}</span>{% endif %}</h1>
+{% if company.held or (company.held is none and company.account_gaps) %}
+{% set policy_current = company.policy and company.policy.current %}
+{% set account = company.account %}
+<p>{% if company.held %}当前持仓{% if company.position %} {{ company.position.shares }} 股 · 本周期买入日 {{ company.position.buy_date }}{% endif %}
+  · <a href="/#portfolio-holdings">返回首页持仓</a>{% else %}持仓状态尚未核实{% endif %}</p>
+<dl class="policy-facts overview-facts">
+  {% if company.policy %}
+  <div><dt>监控评估</dt><dd><a href="{{ company.policy.path }}">评估于 {{ company.policy.as_of|shanghai_minute }}</a>
+    {%- if policy_current and company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
+    {% if not policy_current %}<strong class="flag block">{{ company.policy.stale_reason or '评估已不适用于当前账本或生效政策' }}</strong>{% endif %}</dd></div>
+  {% endif %}
+  <div><dt>账户来源</dt><dd>{% if account %}<a href="{{ account.path }}">绑定账本</a> · 最近账本记录 {{ account.source_updated_at|shanghai_minute }}
+    {% if account.latest_receipt %}<span class="block">最近对账 <a href="{{ account.latest_receipt.path }}">回执 #{{ account.latest_receipt.id }}</a> · {{ account.latest_receipt.status|receipt_status }} · {{ account.latest_receipt.created_at|shanghai_minute }}
+      {%- if account.last_receipt and account.last_receipt.id != account.latest_receipt.id %} · <a href="{{ account.last_receipt.path }}">上次已入账 #{{ account.last_receipt.id }}</a>{% endif %}</span>
+    {% else %}<span class="block muted">暂无对账回执</span>{% endif %}
+    {% else %}<a href="/policy#policy-source">核对账户来源</a>{% endif %}</dd></div>
+</dl>
+{% if company.account_gaps %}
+<h3>账户待核对项</h3>
+<ul class="facts">{% for gap in company.account_gaps %}<li>{{ gap }}</li>{% endfor %}</ul>
+{% endif %}
+{% if company.position and company.position.theses %}
+<details class="block"><summary>本次持仓周期的在仓论点</summary>
+{% for thesis in company.position.theses %}<p>版本 {{ thesis.version }} · {{ thesis.created_at|shanghai_minute }}</p>
+  <p>{{ thesis.l1 }}</p><p>{{ thesis.l2 }}</p>{% endfor %}</details>
+{% endif %}
+{% if policy_current %}{{ monitor_items(company.policy, code) }}{% endif %}
+{% endif %}
+{% if not card and reports %}
+<p class="notice" role="status">暂无盲研究论点卡。知仓研究可从下方研究记录打开。</p>
+{% endif %}
   {% if card %}
-  {{ full_card(card, due) }}
+  {{ full_card(card, due, company.research) }}
   <div class="actions card-actions">
     {% if card.prior %}<a class="link" href="{{ card.id | item_link('prior-status') if card.prior_status else card.links.answer or card.id | item_link('answer') }}">相对上次（资料至 {{ card.prior.period }}）的风险与检查点复核</a>{% endif %}
     <a class="link" href="/reports/{{ card.id }}#more">追问或请求核查</a>
     <a class="link" href="#records">全部 {{ reports | length }} 份报告</a>
   </div>
   {% endif %}
+  <section id="evidence-{{ code }}">
+  <h2>待补证据与公告</h2>
+  {% if company.gaps %}
+  <ul class="facts">{% for gap in company.gaps %}
+    <li>{% if card and card.check_failure and gap == card.check_failure.reason %}<a href="#card-{{ card.code }}">披露机械核对未完成</a>{% else %}{{ gap }}{% endif %}</li>
+  {% endfor %}</ul>
+  {% endif %}
+  {% if company.announcements %}<ul class="list">{% for event in company.announcements %}
+    <li>{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}
+    <p class="small muted">{{ event.announced }} · {{ event.review.label if event.review else ('缺少研究卡' if event.action == 'no_card' else '暂无复核记录') }}
+    {% if event.path != company.path %} · <a href="{{ event.path }}">查看复核记录</a>{% endif %}</p></li>
+  {% endfor %}</ul>{% endif %}
+  {% if not company.gaps and not company.announcements %}<p class="muted">暂无记录</p>{% endif %}
+  </section>
   {% if vitals %}
   <details class="block vitals-fold" id="vitals">
   <summary>近 8 期走势（财务体征）· 取自 {{ vitals_report.created_at[:10] }} 的报告</summary>
@@ -45,6 +91,6 @@
     {% if track %}{{ verdict_track(track) }}{% endif %}
     <ul class="list">{% for r in reports %}{{ record_row(r) }}{% endfor %}</ul>
   </details>
-  <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究", cls="btn") }}</div>
+  <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究" if reports else "开始研究", cls="btn") }}</div>
 </div>
 {% endblock %}

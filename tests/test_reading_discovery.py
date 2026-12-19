@@ -88,10 +88,13 @@ def test_legacy_missing_table_and_incomplete_units_are_not_compared(conn):
         reading.comparison(conn, report_row(conn, 39))
 
 
-def test_search_render_escapes_query_and_uses_get_without_research_action():
+def test_search_render_escapes_query_and_keeps_private_fields_out_of_get():
+    from bs4 import BeautifulSoup
     html = ENV.get_template('research_library.html').render(q='<script>&"', page=1, companies=[], more=False)
     assert '<script>&"' not in html and '&lt;script&gt;' in html
-    assert 'method="get"' in html and 'action="/research"' not in html
+    search = BeautifulSoup(html, 'html.parser').select_one('form[method="get"]')
+    assert search['action'].startswith('/research-library')
+    assert [field['name'] for field in search.select('[name]')] == ['q']
     assert 'autocomplete="off"' in html
     assert 'data-library-search' in html
     assert '没有找到匹配' in html
