@@ -63,7 +63,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
     if card is None:
         return PeriodEvidence([], '无卡')
-    inputs = ('stance_calc', 'valuation_calc', 'market_date')
+    inputs = ('stance_calc', 'valuation_calc', 'market_date', 'prior', 'parent_report_id')
     rows = conn.execute(f"""
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
@@ -73,10 +73,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
         SELECT f.id, f.period, u.id AS run_id, u.created_at AS requested_at, u.finished_at,
                u.intent, json_extract(u.identity, '$.contract') AS contract,
                (COALESCE(json_extract(u.request, '$.holdings_context'), 0) = 0
-                AND json_extract(u.request, '$.holdings_snapshot') IS NULL
-                AND json_extract(r.body, '$.prior') IS NULL
-                AND json_extract(r.body, '$.parent_report_id') IS NULL) AS isolated,
-               {research_queries.report_fields_sql(inputs)} AS inputs
+                AND json_extract(u.request, '$.holdings_snapshot') IS NULL) AS isolated
         FROM formal f JOIN reports r ON r.id=f.id JOIN runs u ON u.id=r.run_id
         WHERE f.period=(SELECT max(period) FROM formal)
         ORDER BY f.created_at DESC, f.id DESC
@@ -84,8 +81,14 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
     if not rows or not rows[0]['period'] or rows[0]['id'] != card['report_id']:
         return PeriodEvidence([], '无卡')
     result = []
+    isolated = bool(rows[0]['isolated'])
     for row in rows:
-        body = report.load_report_body(row['inputs'], fields=inputs)
+        # Parsing a body dominates this read and the newest pair usually settles it, so load bodies one by one.
+        stored, = conn.execute(f"SELECT {research_queries.report_fields_sql(inputs)} FROM reports r WHERE r.id=?",
+                               (row['id'],)).fetchone()
+        body = report.load_report_body(stored, fields=inputs)
+        if row is rows[0]:
+            isolated = isolated and body['prior'] is None and body['parent_report_id'] is None
         frozen = body['stance_calc']
         if frozen is None:
             if row['id'] == card['report_id']:
@@ -105,7 +108,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                      and newest['contract'] >= contract.MIN_INDEPENDENT_SECOND_CHECK_CONTRACT
                      and row['finished_at'] is not None
                      and newest['requested_at'] > row['finished_at']
-                     and bool(newest['isolated']))
+                     and isolated)
         if not confirmed:
             # Only the next, independent card can confirm the latest ordinary continuation.
             eligible = all(r['requested_at'][:10] >= AUTO_PAIR_FROM and r['intent'] != 'blind_second_check' for r in rows)

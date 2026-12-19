@@ -245,15 +245,16 @@ def event_reviews(conn, code: str, *, company_events=None, include_no_card=False
     fields = ('document', 'sources', 'evidence_index', 'open_questions', *CITED_SECTIONS, 'methods', 'valuation', 'stance')
     # The coarse SQL date bound includes offset timestamps; compare Shanghai dates below.
     reports = [dict(r) for r in conn.execute(
-        'SELECT r.id, r.run_id, COALESCE(u.finished_at, r.created_at) AS completed_at, '
-        f'{report_fields_sql(fields)} AS sections FROM reports r '
+        'SELECT r.id, r.run_id, COALESCE(u.finished_at, r.created_at) AS completed_at FROM reports r '
         f'JOIN runs u ON u.id=r.run_id WHERE r.company_key=? AND {BLIND_FORMAL_REPORT} '
         'AND completed_at >= ? ORDER BY r.id DESC', (code, (first - timedelta(days=2)).isoformat()))]
 
     def evidence(record, event):
-        """Decode report sections once across all events for this company."""
+        """Read and decode only the reports an event needs, once across all events for this company."""
         if 'body' not in record:
-            record['body'] = load_report_body(record.pop('sections'), fields=fields)
+            sections, = conn.execute(f'SELECT {report_fields_sql(fields)} FROM reports r WHERE r.id=?',
+                                     (record['id'],)).fetchone()
+            record['body'] = load_report_body(sections, fields=fields)
         return event_evidence(record['body'], event)
 
     result = []
@@ -366,16 +367,15 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
 
     if not stock_codes.KEY_RE.fullmatch(code):
         raise RequestError("公司代码必须为六位数字")
-    keys = ",".join(f"'{key}'" for key in ('schema_version', *report.CARD_FIELDS))
     row = conn.execute(
         "SELECT r.id, r.name, r.created_at, COALESCE(u.finished_at,r.created_at) AS completed_at, r.period, "
-        f"(SELECT json_group_object(key, r.body -> fullkey) FROM json_each(r.body) WHERE key IN ({keys})) AS body "
+        f"{report_fields_sql(report.CARD_FIELDS)} AS body "
         "FROM reports r JOIN runs u ON u.id = r.run_id "
         f"WHERE r.id=({LATEST_FORMAL_REPORT_ID})", (code,),
     ).fetchone()
     if row is None:
         raise RequestError("暂无通过复核的非纠错研究报告", 404)
-    body = load_report_body(row["body"])
+    body = load_report_body(row["body"], fields=report.CARD_FIELDS)
     calc = body["valuation_calc"]
     summary = None
     if calc is not None:
