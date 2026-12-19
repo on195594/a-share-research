@@ -66,6 +66,11 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
 
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
+    return _capital_recommendation(conn, account_scope, account_view.active_activation(conn), recommendation_id)
+
+
+def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, activation: dict | None,
+                            recommendation_id: int | None = None) -> dict:
     row = conn.execute("""
         SELECT r.id, r.request_id, r.close_day, r.created_at,
                r.snapshot, r.proposal, r.ruling,
@@ -152,9 +157,9 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         applicability = dict(status='ledger_changed', reason=trade_notice)
     elif changes and all(change['expired'] for change in changes):
         applicability = dict(status='expired', reason='这份建议的所有改变都已过有效期。')
-    elif not snapshot.get('identity') or not snapshot.get('activation_id') or not (active := account_view.active_activation(conn)):
+    elif not snapshot.get('identity') or not snapshot.get('activation_id') or activation is None:
         applicability = dict(status='policy_unavailable', reason='无法核实原建议与当前生效政策，请先核对政策。')
-    elif active['id'] != snapshot['activation_id'] or active['identity'] != snapshot['identity']:
+    elif activation['id'] != snapshot['activation_id'] or activation['identity'] != snapshot['identity']:
         applicability = dict(status='policy_changed', reason='建议生成后政策已切换或重新启用，原裁决仅供复盘。')
     elif any(change['expired'] for change in changes):
         applicability = dict(status='partially_expired', reason='部分改变已过有效期。')
@@ -395,26 +400,30 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         )
         origin = capital_recommendations.recommendation_origin(ruling_for_origin)
         executable = _executable_legs(legs, changes)
-        trade_key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0), leg['shares'])
-                                 for leg in executable))
-        key = tuple(leg[:3] for leg in trade_key)  # Historical selection and simulation dedup ignore target size.
+        picks, trades = [], []
+        for leg in executable:
+            position = (leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
+            picks.append(position)
+            trades.append((position, leg['shares']))
+        selection_key = tuple(sorted(picks))
+        trade_key = tuple(sorted(trades))
         trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id']))
         if trade_key and trade_repeat is None:
             seen_trades[trade_key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
-        selection_repeat = key in seen_selection
+        selection_repeat = selection_key in seen_selection
         repeat_of = same_book_as = None
         # Only a valued executable change claims money. Selection and trade links span books.
-        if key and simulation is not None:
-            seen_selection.add(key)
+        if selection_key and simulation is not None:
+            seen_selection.add(selection_key)
             book = (origin, *capital_recommendations.book_key(dict(cash=row['cash'], holdings=holdings)))
             plans = books.setdefault(book, {})
-            repeat_of = plans.get(key)
+            repeat_of = plans.get(selection_key)
             if plans and repeat_of is None:
                 same_book_as = next(iter(plans.values()))
-            plans.setdefault(key, row['close_day'])
+            plans.setdefault(selection_key, row['close_day'])
         selection = []
-        status = _simulation_status(simulation, bool(key))
+        status = _simulation_status(simulation, bool(executable))
         if simulation is not None:
             # Each distinct traded-code pick keeps its stock-versus-pool record; only money totals are per book.
             for leg in simulation['legs'] if not selection_repeat else []:
@@ -425,7 +434,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                 selection.append(dict(code=leg['code'], date=leg['selection']['date'], batch_id=leg['peers']['batch_id'],
                                       group=leg['peers']['group'], horizon=horizon, mark_date=mark['date'],
                                       pct={k: Decimal(mark[k]) * 100 for k in ('stock', 'pool', 'top', 'excess')}))
-        counted = bool(key and simulation is not None and repeat_of is None and same_book_as is None)
+        counted = bool(executable and simulation is not None and repeat_of is None and same_book_as is None)
         rows.append(dict(id=row['id'], counted=counted, close_day=row['close_day'], legs=legs,
                          status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
@@ -727,6 +736,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
 
 @dataclass(frozen=True)
 class _AccountState:
+    activation: dict | None
     current: dict | None
     account: dict | None
     gaps: list[str]
@@ -747,6 +757,7 @@ def _read_transaction(conn):
 
 def _account_state(conn, code=None):
     """The verified account with its saved evaluation; ``code`` limits positions to one company."""
+    activation = account_view.active_activation(conn)
     gaps = []
     # An unverified account is unknown, including when public company research exists.
     try:
@@ -754,17 +765,16 @@ def _account_state(conn, code=None):
     except policies.PolicyError as exc:
         if exc.status != 409:
             raise
-        return _AccountState(None, None, [str(exc)], {}, None, False, None)
+        return _AccountState(activation, None, None, [str(exc)], {}, None, False, None)
     gaps.extend(current['policy_gaps'])
     source = current['source']
     if not source:
-        return _AccountState(current, None, gaps, {}, None, False, None)
+        return _AccountState(activation, current, None, gaps, {}, None, False, None)
     account_id = source['account_id']
     opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
                    **_account_context(conn, source), **_receipt_refs(conn, account_id))
     positions = _positions(conn, source, code)
-    activation = account_view.active_activation(conn)
     saved, monitor_current, stale_reason = None, False, None
     try:
         saved = _saved_monitor(conn)
@@ -776,7 +786,7 @@ def _account_state(conn, code=None):
         else:
             monitor_current = account_view.is_current_monitor(saved, watermarks=source, activation=activation)
             stale_reason = account_view.monitor_stale_reason(saved, watermarks=source, activation=activation)
-    return _AccountState(current, account, gaps, positions, saved, monitor_current, stale_reason)
+    return _AccountState(activation, current, account, gaps, positions, saved, monitor_current, stale_reason)
 
 
 def _portfolio(conn, state, *, decision_at=None):
@@ -871,7 +881,7 @@ def home_overview(conn: sqlite3.Connection) -> dict:
     """The portfolio lined up with the latest capital decision."""
     with _read_transaction(conn):
         state = _account_state(conn)
-        capital = capital_recommendation(conn, bound_scope(conn))
+        capital = _capital_recommendation(conn, bound_scope(conn), state.activation)
         recommendation = capital['recommendation']
         # Decisions saved before review items existed have nothing to line current alerts up with.
         decision_at = (research_queries.aware_shanghai(recommendation['created_at'])

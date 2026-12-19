@@ -721,6 +721,22 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         assert note['conflict'] == conflict and (conflict is None or conflict in page)
 
 
+def test_home_does_not_mix_two_policy_windows(scores_harness, monkeypatch):
+    h = scores_harness
+    monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-15T10:00:00+08:00')
+    h.save('2026-11-12', [dict(side='buy', code='600002', shares=100, framework='A')])
+    save_monitor(((h.database, h.conn, h.principal, h.directory, h.sha), h.manifest, h.active, []))
+    # The effective window opens between reads. Neither view can mix policies within a request.
+    windows = iter((None, h.active))
+    monkeypatch.setattr(overview.account_view, 'active_activation', lambda conn: next(windows, h.active))
+    before = overview.home_overview(h.conn)
+    assert not before['policy']['current']
+    assert before['recommendation']['applicability']['status'] == 'policy_unavailable'
+    after = overview.home_overview(h.conn)
+    assert after['policy']['current']
+    assert after['recommendation']['applicability']['status'] == 'current'
+
+
 def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     h = scores_harness
     h.activate_policy(request_id='scores-policy')

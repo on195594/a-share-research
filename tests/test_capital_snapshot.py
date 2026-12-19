@@ -1637,6 +1637,17 @@ def test_close_review_uses_frozen_answers_and_changed_stock_without_writing(evid
     assert not change['issues'] and not keep['issues']
     assert capital_recommendations.get(days.conn, second['id']) == second
 
+    # A later archive can carry more evidence metadata than the current writer knows.
+    extended = second['snapshot']
+    cited, = [e for e in extended['citable_evidence'] if e['id'] == new.id]
+    cited['source_url'] = 'https://example.org/report'
+    days.conn.execute("""INSERT INTO capital_recommendations
+        (request_id, close_day, ledger_version, created_at, created_by, snapshot, proposal, ruling)
+        SELECT 'extended', close_day, ledger_version, created_at, created_by, ?, proposal, ruling
+        FROM capital_recommendations WHERE id=?""", (gate.canonical(extended), second['id']))
+    latest = offline_scoring.load().capital_review(database)['rows'][0]
+    assert latest['switch'] == change['switch'] and cited in latest['evidence'] and not latest['issues']
+
 
 def test_standing_plan_repeats_freely_but_a_different_one_needs_its_own_new_evidence(evidence_days):
     days = evidence_days

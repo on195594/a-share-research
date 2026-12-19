@@ -51,7 +51,7 @@ from a_share_research.core.market_data import compact_date, months_after, positi
 from a_share_research.db import SHANGHAI
 from a_share_research.report import RunIntent
 from a_share_research.research_queries import HOLDINGS_AWARE, report_fields_sql
-from scripts.research_cohorts import profile_audit, role_key
+from scripts.research_cohorts import REQUIRED_FIELDS, ROLES, model_roles, profile_audit, role_key
 
 log = logging.getLogger(__name__)
 
@@ -99,10 +99,10 @@ ZONE_METHOD = {
 
 # ---------- shared identity, cohort and excess-return primitives ----------
 
-def scoring_identity(body: dict) -> dict:
+def scoring_identity(body: dict, *, include_unknown_roles: bool = False) -> dict:
     judgment = body.get("judgment") or {}
     identity = {"contract": judgment.get("contract"), "profile_sha256": judgment.get("profile_sha256") or "未记录"}
-    if "author" in judgment or "reviewer" in judgment:
+    if include_unknown_roles or any(role in judgment for role in ROLES):
         identity["models"] = model_roles(body)
     return identity
 
@@ -468,7 +468,7 @@ def capital_review(database: str) -> dict:
             if previous and previous["same_ledger"] and proposal["decision"] == "change":
                 changed, relevant = capital.switch_basis(
                     capital.stock_trades(previous["net_shares"]), net,
-                    [capital.DecisionEvidence(**evidence[key]) for key in ids if key in evidence])
+                    {key: evidence[key]["code"] for key in ids if key in evidence and evidence[key]["is_new"]})
                 if changed:
                     switch = dict(codes=changed, new_evidence_ids=relevant)
                     if not relevant:
@@ -576,18 +576,8 @@ def summarize_forecasts(scored: list[dict]) -> dict:
     }
 
 
-def model_roles(body: dict) -> dict:
-    """Frozen configuration only, never infer historical roles from today's environment."""
-    judgment = body.get("judgment") or {}
-    return {
-        role: {key: (judgment.get(role) or {}).get(key) for key in ("provider", "model", "reasoning", "max_tokens")
-               if key != "max_tokens" or key in (judgment.get(role) or {})}
-        for role in ("author", "reviewer")
-    }
-
-
 def model_label(role: dict) -> str:
-    return " / ".join(str(role.get(k) or "未记录") for k in ("provider", "model", "reasoning"))
+    return " / ".join(str(role.get(k) or "未记录") for k in REQUIRED_FIELDS)
 
 
 def _item_baseline_note(item: dict) -> str | None:
@@ -649,7 +639,7 @@ def forecast_diagnostics(item: dict) -> dict:
 def _role_labels(rows: list[dict]) -> dict:
     # Historical reports without a profile may list more than one model in the same cohort.
     models = [row.get("models") or model_roles({}) for row in rows]
-    return {role: "、".join(sorted({model_label(model[role]) for model in models})) for role in ("author", "reviewer")}
+    return {role: "、".join(sorted({model_label(model[role]) for model in models})) for role in ROLES}
 
 
 def confidence_coverage(items: list[dict]) -> list[dict]:
@@ -780,7 +770,7 @@ def load_forecasts(database: str, contract: int | None = None) -> list[dict]:
             if base and forecast and not forecasts.problems(forecast, table):
                 out.append({
                     "report": report_id, "code": code, "name": name, "created": created, "index": i,
-                    **_mode_key(mode), **scoring_identity(body), "models": model_roles(body),
+                    **_mode_key(mode), **scoring_identity(body, include_unknown_roles=True),
                     "base": base, "forecast": forecast, "written": written[forecast["metric"]],
                 })
     return mark_first(filter_contract(out, contract))

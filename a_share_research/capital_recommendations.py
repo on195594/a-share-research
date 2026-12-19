@@ -569,10 +569,10 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
 
 
 def switch_basis(prior: Mapping[str, int], net: Mapping[str, int],
-                 cited: Sequence[DecisionEvidence]) -> tuple[list[str], list[str]]:
-    """Compare executable stock quantities, not proposals or benchmark funding lots."""
+                 new_evidence: Mapping[str, str | None]) -> tuple[list[str], list[str]]:
+    """Match newly cited evidence IDs to changed stock quantities; None covers the portfolio."""
     changed = sorted(code for code in net.keys() | prior.keys() if net.get(code) != prior.get(code))
-    relevant = [item.id for item in cited if item.is_new and (item.code is None or item.code in changed)]
+    relevant = [key for key, code in new_evidence.items() if code is None or code in changed]
     return changed, relevant
 
 
@@ -596,7 +596,7 @@ def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: 
         if not any(item.code is None or item.code in subjects for item in cited):
             problems.append(f'代价超过误差，须引用所卖标的 {sorted(subjects)} 或组合级依据')
     if previous:
-        changed, relevant = switch_basis(prior, net, cited)
+        changed, relevant = switch_basis(prior, net, {item.id: item.code for item in cited if item.is_new})
         if changed and not relevant:
             problems.append(f'账本未变，换案须引用净股数变化标的 {changed} 或组合级的新依据（is_new=true）')
     if problems:
