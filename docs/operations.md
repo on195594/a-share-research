@@ -44,7 +44,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录，仅软链 `install`。
 
-[worker](../a_share_research/runner_process.py) 每次启动 runner 时解析 Pi：显式 `PI_RUNTIME` 优先，否则跟随宿主 `install/current-version`。回退业务镜像或模型覆写不会回退宿主 Pi。升级前后分别核对运行时版本；定位问题时区分 Pi、业务代码和模型档的变化。
+**生产默认跟随宿主 Pi。** [worker](../a_share_research/runner_process.py) 每次启动 runner 时解析宿主 `install/current-version`；已启动的进程继续使用原版本。显式 `PI_RUNTIME` 会覆盖默认选择，排查版本不一致时先核对该项。回退业务镜像或模型覆写不会回退宿主 Pi。升级前后分别核对运行时版本；定位问题时区分 Pi、业务代码和模型档的变化。
 
 每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中预检角色模型、凭据配置与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
 

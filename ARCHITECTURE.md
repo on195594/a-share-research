@@ -4,7 +4,7 @@
 
 ## 一次任务如何运行
 
-1. **入口受理。** Pi / Hermes 通过[客户端 Skill](skill/a-share/SKILL.md)和外部 MCP 或 CLI 使用服务。Web、[外部工具](a_share_research/tools/registry.py)和[定时任务](a_share_research/tools/scheduling.py)按调用身份访问同一业务逻辑。查账、计算、查回执不必启动模型。
+1. **入口受理。** [Web](a_share_research/web.py) 是所有者的[主交互界面](DESIGN.md#web-主交互设计)，负责发起任务、呈现状态和核对结果。Pi / Hermes 通过[客户端 Skill](skill/a-share/SKILL.md)与外部 MCP 或 CLI 补充对话、取证和自动化。页面、[外部工具](a_share_research/tools/registry.py)和[定时任务](a_share_research/tools/scheduling.py)按各自身份调用同一业务逻辑，不互借权限。查账、计算、查回执不必启动模型。
 2. **宿主划定边界。** Python 处理器按任务意图和阶段选择材料、模型档、预算、工具与完成条件。外部 MCP 面向用户；[研究](a_share_research/research_mcp.py)和[快槽](a_share_research/fast_mcp.py)用任务私有 MCP。外部授权不传给内部 Agent，记录调用等控制工具不交给模型。
 3. **Pi 执行。** [父进程](a_share_research/runner_process.py)启动 [Node runner](agent-runner/main.ts)。Pi 提供模型调用、Agent 循环、会话和原生工具；runner 适配协议，限制[工作区](agent-runner/workspace.ts)和调用预算。模型在授权范围内选择证据、提出判断。
 4. **宿主验收。** 处理器核对输出、权限与业务版本，决定拒绝、退回或提交。下游只消费对应的正式结果。比如研究作者交稿不等于发布，资金提案不等于可执行股数，持仓分析不参与资金决定。
@@ -31,7 +31,7 @@
 | 当前监控 | [account_view.current_monitor](a_share_research/policy/account_view.py) | 最新回执不一定有效；不得用它替换指定的历史回执 |
 | 公司质量与价格 | [研究](docs/research.md#估值与立场)分别给公司分档和价格立场，[stance](a_share_research/stance.py)取单卡门槛 | 持仓成本、事后收益、用现价高低给公司分档 |
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py)按分档、立场等筛选机会理由 | 没有提示不等于禁止开仓 |
-| 个股买入资格 | 新仓看[同期双卡](docs/judgment-validation.md#同期盲研与开仓就绪)，加仓由 [capital_material](a_share_research/capital_material.py) 查当前有效盲研单卡的立场与价格 | 排序、近价、二检名额、检查点 |
+| 个股买入资格 | 新仓看[同期双卡](docs/judgment-validation.md#同期盲研与开仓就绪)，加仓由 [capital_material](a_share_research/capital_material.py) 查当前有效盲研单卡的立场与价格 | 公司分档、排序、近价、二检名额、检查点均不能代替资格判断 |
 | 变动理由与执行量 | [模型提案](a_share_research/capital_decide.py)解释为什么，[政策裁决](a_share_research/policy/portfolio_scenario.py)决定能执行多少 | 申请量不是裁决量 |
 | 成效 | 分开看[实盘净值](a_share_research/account/nav.py)与[建议增值](docs/judgment-validation.md#资金建议记分与成交匹配) | 未匹配不等于主动放弃 |
 
@@ -78,7 +78,14 @@ Python 应用的外部网络访问收在 [core/providers](a_share_research/core/
 
 ## 演进路线
 
-以下是**待实施**的顺序和完成条件，不是当前接口。每步独立验证、可回退；完成后把生效边界移回上文或所属文档。先用现有样本做[能力对照](docs/judgment-validation.md#能力对照)，不用等到 P3。
+以下是**待实施**的顺序和完成条件，不是当前接口。每步独立验证、可回退；完成后把生效边界移回上文或所属文档。从第一步就用现有样本做[能力对照](docs/judgment-validation.md#能力对照)。
+
+### Web 主界面改版（可与 P0 并行）
+
+沿用服务端模板和现有业务查询，按[四个投资任务](DESIGN.md#web-主交互设计)改版。不为页面另起 Agent、复制资格规则或在浏览器保存第二份业务状态。
+
+1. **先改导航与收盘首屏。** 复用[组合总览](a_share_research/overview.py)与资金回执，先验证同一份建议在桌面和手机上都能分清维持、变动、全拒绝、失效及生成失败。缺监控不能显示为安全。保留旧书签、任务锚点、JSON 和无脚本读取。
+2. **再串起组合、研究和复盘。** 从待办到公司、披露或回执，从研究请求到正式报告，从实盘到独立模拟，都能返回原来的上下文。对照同一身份、时点和版本下的 Web 与服务结果；刷新、返回和跨端查回不得重复派单。模型设置随 P0 的真实配置能力调整，不提前展示尚未支持的开关。
 
 ### P0 先分清评估对象，再拆模型绑定
 
@@ -89,9 +96,9 @@ Python 应用的外部网络访问收在 [core/providers](a_share_research/core/
 
 先分离[分析指令](a_share_research/portfolio_analysis.py)与事实、授权、发布逻辑。用[同一组持仓样本](tests/test_portfolio_analysis.py)更换并回切指令，验证模型所见事实、工具权限、过期判断和结果去向不变，另评分析质量。再按研究作者、复核、公告标注、资金决定逐项迁移。切换时只选择已验证的指令版本，新任务记录所用版本，旧版本能回切。验证方法卡更新不改变在途研究的目录，不为统一格式改写完成条件。
 
-### P2 隔离 Pi 升级
+### P2 跟随宿主 Pi 升级
 
-将版本解析和[非公开接口依赖](agent-runner/runtime.ts)限制在适配层。升级前用[runner 测试](agent-runner/tests/runner.test.ts)覆盖模型解析、工具越权拒绝、会话、预算和中断；隔离验证研究、快槽与公告标注，再演练切回旧运行时。无需修改投资规则或任务指令即可切换，才算适配完成。
+保持[新进程跟随宿主](docs/operations.md#模型配置)，不另设生产版本锁或第二套发布流程。将版本解析和[非公开接口依赖](agent-runner/runtime.ts)限制在适配层。用[版本切换测试](tests/test_model_profile.py)验证在途进程不换版本、下次启动使用宿主新版；用[runner 测试](agent-runner/tests/runner.test.ts)覆盖模型解析、工具越权拒绝、会话、预算与中断。研究、快槽、公告标注均能运行；不兼容时明确报告版本和失败原因，不发布残稿。
 
 ### P3 用结果淘汰无效能力
 

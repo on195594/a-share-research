@@ -2,7 +2,7 @@
 
 单一所有者的 A 股收盘决策工具：用公开证据研究公司，结合账本和生效政策提出资金方案，事后核对结果。**不自动交易。**
 
-- 开发：[铁律与授权](AGENTS.md) · [系统架构](ARCHITECTURE.md) · [演进路线](ARCHITECTURE.md#演进路线) · [产品与界面](DESIGN.md)
+- 开发：[铁律与授权](AGENTS.md) · [系统架构](ARCHITECTURE.md) · [演进路线](ARCHITECTURE.md#演进路线) · [产品目标](DESIGN.md) · [Web 主交互设计](DESIGN.md#web-主交互设计)
 - 业务：[研究与披露](docs/research.md) · [候选、开仓与记分](docs/judgment-validation.md) · [投资政策](a_share_research/policy/RULES.md)
 - 使用：[客户端 Skill](skill/a-share/SKILL.md) · [接入、发布与恢复](docs/operations.md)
 
