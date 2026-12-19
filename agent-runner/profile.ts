@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import type * as Schema from "@earendil-works/pi-schema";
 
-export const roles = ["author", "reviewer", "portfolio"] as const;
+export const roles = ["author", "reviewer", "capital", "portfolio"] as const;
 const steps = ["author", "review", "capital_decide", "portfolio", "announcement_label"] as const;
 export type Stage = (typeof steps)[number];
 export type Role = (typeof roles)[number];

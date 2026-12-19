@@ -7,6 +7,7 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 from pydantic import ValidationError
 
 from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process, worker
@@ -53,6 +54,7 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
     assert active.profile.roles["author"].reasoning == "high"
     assert active.profile.roles["reviewer"] == PROFILE.roles["reviewer"]
     assert active.profile.roles["portfolio"] == PROFILE.roles["portfolio"]
+    assert active.profile.roles["capital"] == PROFILE.roles["author"]
     assert active.sha256 != _DEFAULT_SHA256
     assert active.sha256 == hashlib.sha256(active.raw).hexdigest()
 
@@ -116,6 +118,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert "material_sha256" not in frozen
     assert "material_sha256" not in body and "review_binding" not in body
     assert frozen["author"]["reasoning"] == "high"
+    assert frozen["reviewer"] == PROFILE.roles["reviewer"].model_dump()
+    assert "capital" not in frozen and "capital" not in body["judgment"]
     assert body["judgment"]["profile_sha256"] == active.sha256
     assert body["judgment"]["author"]["reasoning"] == "high"
 
@@ -146,6 +150,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
 
     def check_capital(session):
         context = session._context()
+        assert context["role"] == "capital"
         seen_capital.append((session.active_profile, context["profile_sha256"],
                              session.deadline, context["remaining_ms"]))
         session.finished = True
@@ -210,27 +215,78 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     assert cand_summary["profile_sha256"] != _DEFAULT_SHA256
 
 
-def test_python_and_node_read_profile_sha256_match(tmp_path):
+@pytest.mark.parametrize("overrides", [
+    pytest.param({"author": {"model": "gpt-4o", "reasoning": "high"}}, id="author-only"),
+    pytest.param({"capital": {"model": "gpt-4o-mini", "reasoning": "low"}}, id="capital-only"),
+    pytest.param({"reviewer": {"reasoning": "medium"}, "portfolio": {"reasoning": "low"}}, id="legacy"),
+])
+def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides):
     root = Path(__file__).resolve().parents[1]
-    new_author = PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
+    _, client, url = server
+    origin = {"Origin": url}
+    assert client.post("/auth/dev", headers=origin).status_code == 303
+    roles = {role: model.model_dump() for role, model in PROFILE.roles.items()}
+    assert roles["capital"] == roles["author"]
+    patch = {role: roles[role] | fields for role, fields in overrides.items()}
+    expected = roles | patch
+    before_upgrade = {
+        "author": "author", "review": "reviewer", "capital_decide": "author",
+        "portfolio": "portfolio", "announcement_label": "author",
+    }
+    expected_stages = {stage: expected[role] for stage, role in before_upgrade.items()}
+    expected_stages["capital_decide"] = expected["capital"]
+    if patch.keys() == {"reviewer", "portfolio"}:
+        assert expected_stages == {stage: expected[role] for stage, role in before_upgrade.items()}
+
     cand = tmp_path / "cand.json"
-    cand.write_text(json.dumps({"author": new_author}), encoding="utf-8")
-    active = model_profile.load_active(override=cand)
+    cand.write_text(json.dumps(patch), encoding="utf-8")
+    target = _override_file()
+    target.write_bytes(cand.read_bytes())
+
+    def web_form():
+        page = client.get("/connections")
+        assert page.status_code == 200
+        soup = BeautifulSoup(page.text, "html.parser")
+        form = soup.select_one('form[action="/connections/models"]')
+        assert "研究与披露标注" in form.get_text() and "资金决定" in form.get_text()
+        values = {e["name"]: e["value"] for e in form.select("input[name]")}
+        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
+        return values
+
     script = (
         "import { loadPi } from './agent-runner/runtime.ts';"
         "import { readProfile } from './agent-runner/profile.ts';"
         "const pi = await loadPi();"
         "const p = await readProfile(process.argv[1], pi.schema);"
-        "console.log(JSON.stringify({ sha256: p.sha256, reasoning: p.roles.author.reasoning }));"
+        "const stages = Object.fromEntries(Object.entries(p.role_for).map(([stage, role]) => [stage, p.roles[role]]));"
+        "console.log(JSON.stringify({ sha256: p.sha256, stages }));"
     )
-    with runner_process._profile_file(active.raw) as path:
-        proc = subprocess.run(["node", "--input-type=module", "-e", script, str(path)],
-                              cwd=root, capture_output=True, text=True, timeout=30)
-    if proc.returncode != 0 and "ENOENT" in proc.stderr:
-        pytest.skip("local pi runtime unavailable in this environment")
-    assert proc.returncode == 0, proc.stderr
-    parsed = json.loads(proc.stdout)
-    assert parsed == {"sha256": active.sha256, "reasoning": "high"}
+
+    def assert_profile(path, expected_roles, expected_by_stage):
+        form = web_form()
+        model_profile.main(["--file", str(path)])
+        cli = json.loads(capsys.readouterr().out)
+        for role, model in expected_roles.items():
+            assert cli[role] == model
+            assert {key: form[f"{role}_{key}"] for key in model} == {key: str(value) for key, value in model.items()}
+        active = model_profile.load_active()
+        with runner_process._profile_file(active.raw) as profile_path:
+            proc = subprocess.run(["node", "--input-type=module", "-e", script, str(profile_path)],
+                                  cwd=root, capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0 and "ENOENT" in proc.stderr:
+            pytest.skip("local pi runtime unavailable in this environment")
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout) == {"sha256": cli["profile_sha256"], "stages": expected_by_stage}
+
+    assert_profile(cand, expected, expected_stages)
+    if "capital" in patch:
+        form = web_form()
+        form.update({f"capital_{key}": str(value) for key, value in roles["capital"].items()})
+        assert client.post("/connections/models", data=form, headers=origin).status_code == 303
+        assert not target.exists()
+        assert model_profile.load_active().sha256 == _DEFAULT_SHA256
+        cand.write_text(json.dumps({"capital": roles["capital"]}), encoding="utf-8")
+        assert_profile(cand, roles, expected_stages | {"capital_decide": roles["capital"]})
 
 
 def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch):
@@ -321,14 +377,15 @@ def test_runner_stderr_is_logged_on_success_and_failure(monkeypatch, caplog):
     assert any("exit 3" in msg and "runner failure diagnostic" in msg for msg in warn_logs)
 
 
-def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, monkeypatch):
+def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, monkeypatch, capsys):
     target = _override_file()
     conn = db.migrate_database()
     run = db.create_run(conn, MATERIAL.code)
     target.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}))
     original = target.read_bytes()
     candidate = tmp_path / "candidate"
-    candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning":"low"}}))
+    capital = PROFILE.roles["capital"].model_dump() | {"reasoning": "low"}
+    candidate.write_text(json.dumps({"capital": capital}))
     checked = model_profile.load_active(override=candidate)
     def preflight(active):
         assert active == checked
@@ -342,6 +399,7 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     assert target.read_bytes() == original and not list(target.parent.glob("models-backup-*"))
     monkeypatch.setattr(runner_process, "check_profile", preflight)
     runner_process.main(["--apply", str(candidate)])
+    assert json.loads(capsys.readouterr().out)["capital"] == capital
     backup, = target.parent.glob("models-backup-*")
     assert backup.stat().st_mode & 0o777 == 0o600 and backup.read_bytes() == original
     assert model_profile.load_active() == checked and target.read_bytes() == candidate.read_bytes()
@@ -364,6 +422,7 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     expected_default = model_profile.load_active(override=default_candidate)
     applied_default = model_profile.apply_override(default_candidate, verify_runner=lambda active: dict(ok=active == expected_default))
     assert applied_default.override_used is False and not target.exists()
+    assert applied_default.profile.roles["capital"] == PROFILE.roles["capital"]
     assert len(list(target.parent.glob("models-backup-*"))) == 2
     conn.close()
 

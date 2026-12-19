@@ -19,7 +19,7 @@ from a_share_research import core, db
 from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
-Role = Literal["author", "reviewer", "portfolio"]
+Role = Literal["author", "reviewer", "capital", "portfolio"]
 Stage = Literal["author", "review", "capital_decide", "portfolio", "announcement_label"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(min_length=1)]
@@ -43,6 +43,7 @@ class Model(ProfileFields):
 class RolesOverride(ProfileFields):
     author: Model | None = None
     reviewer: Model | None = None
+    capital: Model | None = None
     portfolio: Model | None = None
 
     @model_validator(mode="after")

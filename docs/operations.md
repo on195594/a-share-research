@@ -48,7 +48,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中预检角色模型、凭据配置与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
 
-「设置 → 模型设置」和 CLI 当前按[角色](../a_share_research/model_profile.json)覆写。**改 `author` 会同时改变研究作者、资金决定和公告标题标注**；`reviewer` 负责复核，`portfolio` 负责 Web 和对话端的独立持仓分析。旧覆写未指定 `portfolio` 时用其内置默认值，不跟随 `author`。研究中的[引文分类与复核问题分类](research.md#什么能发布)由代码指定，不随角色覆写。CLI 候选文件替换整个覆写，需保留的其他角色也要一并带上。
+「设置 → 模型设置」和 CLI 按[角色](../a_share_research/model_profile.json)覆写。`author` 用于研究与公告标题标注，`reviewer` 用于复核，`capital` 用于资金决定，`portfolio` 用于 Web 和对话端的独立持仓分析。各角色在未指定或撤销覆写时使用各自的内置默认值。研究中的[引文分类与复核问题分类](research.md#什么能发布)由代码指定，不随角色覆写。CLI 候选文件替换整个覆写，需保留的其他角色也要一并带上。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 

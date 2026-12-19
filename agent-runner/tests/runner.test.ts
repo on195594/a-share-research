@@ -31,14 +31,16 @@ const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const profilePath = join(dir, "profile.json");
 const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_tokens: 4000 };
+const capitalConfig = { ...config, model: "gpt-4.1", reasoning: "low" };
 const limits = {
   model_calls: 30, run_seconds: 600, model_call_seconds: 10,
   capital_decision_attempts: 4, portfolio_analysis_calls: 6, portfolio_run_seconds: 300,
 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" },
+    capital: capitalConfig,
     portfolio: { ...config, model: "gpt-4.1-mini", reasoning: "low", max_tokens: 1600 } },
-  role_for: { author: "author", review: "reviewer", capital_decide: "author", portfolio: "portfolio", announcement_label: "author" },
+  role_for: { author: "author", review: "reviewer", capital_decide: "capital", portfolio: "portfolio", announcement_label: "author" },
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -740,7 +742,7 @@ test("research session identity follows the initial system instructions and tool
 });
 
 const capitalContext = "fast://task/context";
-const task = { task_id: 1, step: "capital_decide", role: "author", budget: "capital_decision_attempts",
+const task = { task_id: 1, step: "capital_decide", role: profile.role_for.capital_decide, budget: "capital_decision_attempts",
   tools: ["evaluate_legs", "submit_proposal"], submit: "submit_proposal" as string | null,
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
   max_attempts: 4, remaining_ms: 60_000 };
@@ -792,6 +794,7 @@ test("capital corrections keep the frozen materials and expose evaluate_legs and
   assert.deepEqual(w.requests[0].messages[0], pi.ai.createInitialSystemMessage(task.system_prompt, declarations));
   assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
   assert.deepEqual(w.requests.map(r => r.tools), [["evaluate_legs", "submit_proposal"], ["evaluate_legs", "submit_proposal"]]);
+  assert.deepEqual(w.requests.map(r => r.model), [capitalConfig.model, capitalConfig.model]);
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
   assert.equal(w.requests[1].messages.at(-1)!.role, "toolResult");
   assert.deepEqual(w.audits.map(a => a.step), ["capital_decide", "capital_decide"]);
@@ -1078,7 +1081,7 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
   return { code, stderr };
 }
 
-test("capital fast mode resolves only author and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
+test("capital fast mode resolves only capital and ignores a broken reviewer; bad model or missing credentials name role and model", async (t) => {
   const cliDir = await mkdtemp(join(tmpdir(), "pi-cli-"));
   t.after(() => rm(cliDir, { recursive: true, force: true }));
   const brokenReviewerPath = join(cliDir, "broken-reviewer.json");
@@ -1124,8 +1127,8 @@ test("capital fast mode resolves only author and ignores a broken reviewer; bad 
     capitalResponder,
   );
   assert.equal(missingCreds.code, 2);
-  assert.match(missingCreds.stderr, /author/);
-  assert.match(missingCreds.stderr, /openai\/gpt-4o/);
+  assert.match(missingCreds.stderr, /capital/);
+  assert.match(missingCreds.stderr, /openai\/gpt-4\.1/);
   assert.match(missingCreds.stderr, /No configured credentials/);
 });
 
@@ -1151,6 +1154,7 @@ test("check resolves all roles with credentials and reports pi version and profi
     roles: {
       author: { provider: "openai", model: "gpt-4o", reasoning: "medium", model_source: "catalog", extension: null },
       reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium", model_source: "catalog", extension: null },
+      capital: { provider: "openai", model: "gpt-4.1", reasoning: "low", model_source: "catalog", extension: null },
       portfolio: { provider: "openai", model: "gpt-4.1-mini", reasoning: "low", model_source: "catalog", extension: null },
     },
   });
@@ -1280,9 +1284,9 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "messages", "response", "seconds", "step", "stop_reason", "tools", "usage"]);
           const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
-          const capitalModels = await resolveModels(pi, runtime, capitalProfile, { roles: ["author"] });
+          assert.equal(context.role, "capital");
           const requests: Request[] = [];
-          await assert.rejects(runFast(client, pi, async () => capitalModels, capitalProfile,
+          await assert.rejects(runFast(client, pi, role => resolveModels(pi, runtime, capitalProfile, { roles: [role] }), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = pi.ai.getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });

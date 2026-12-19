@@ -6,7 +6,7 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, db
+from a_share_research import api_keys, db, model_profile
 from support.continuation import RECORDS
 from support.mcp import rpc
 from support.web import legacy_web_proxy
@@ -102,12 +102,14 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     page = client.get(url + "/connections")
     assert "模型设置" in page.text and "使用内置默认模型" in page.text and "网页不会预检" in page.text
     assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
+    assert "研究与披露标注" in page.text and '<legend>资金决定</legend>' in page.text
     csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
     form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
             "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
             "reviewer_reasoning": "high", "reviewer_max_tokens": "48000",
             "portfolio_provider": "openai", "portfolio_model": "independent-model",
             "portfolio_reasoning": "low", "portfolio_max_tokens": "16000"}
+    form.update({f"capital_{key}": str(value) for key, value in model_profile.PROFILE.roles["capital"].model_dump().items()})
     assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, follow_redirects=False).status_code == 303
     saved = json.loads((tmp_path / "models.json").read_text())
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
@@ -157,6 +159,8 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
                     "portfolio_provider": "openai", "portfolio_model": "isolated-portfolio-v1",
                     "portfolio_reasoning": "low", "portfolio_max_tokens": "12000",
                 }
+                form1.update({f"capital_{key}": str(value)
+                              for key, value in model_profile.PROFILE.roles["capital"].model_dump().items()})
                 res = client.post("/connections/models", data=form1, headers=origin)
                 assert res.status_code == 303
                 local_models = isolated_dir / "models.json"

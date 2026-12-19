@@ -2,7 +2,7 @@
 {% block title %}设置 · 个股研究{% endblock %}
 {% block main %}
 <h1>设置</h1>
-{% set role_labels = [('author', '研究、资金决定与披露标注'), ('reviewer', '复核'), ('portfolio', 'AI 持仓分析')] %}
+{% set role_labels = [('author', '研究与披露标注'), ('reviewer', '复核'), ('capital', '资金决定'), ('portfolio', 'AI 持仓分析')] %}
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">模型设置</h2>
   <dl class="model-summary">
@@ -20,7 +20,7 @@
   <summary>修改模型</summary>
   <form method="post" action="/connections/models" class="search narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <p class="hint">三个用途可独立配置。保存前请核对模型和凭据，网页不会预检；配置有误时，对应任务会失败。</p>
+    <p class="hint">各角色可独立配置。保存前请核对模型和凭据，网页不会预检；配置有误时，对应任务会失败。</p>
     {% for role, label in role_labels %}
     {% set current = roles[role] %}
     <fieldset class="model-role">
