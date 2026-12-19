@@ -33,6 +33,26 @@ class ReviewItem:
     reason_code: str
     text: str
     dedup_key: tuple[str | int | None, ...]
+    citable: Annotated[bool | None, Field(exclude_if=lambda v: v is None)] = None
+
+
+@dataclass(frozen=True)
+class DecisionEvidence:
+    id: str
+    code: str | None
+    text: str
+    is_new: bool
+
+
+@dataclass(frozen=True)
+class PreviousDecision:
+    recommendation_id: int
+    close_day: str
+    decision: str
+    net_shares: dict[str, int]
+    same_ledger: bool | None
+    since_close_day: str  # Evidence counts as new from the day this unchanged plan was first proposed.
+    evidence_checked: bool  # False when the plan predates the evidence rule, so repeating it must make the case.
 
 
 Text = Annotated[str, Field(pattern=r'\S')]
@@ -98,6 +118,8 @@ class Snapshot:
     posted_batch_id: int | None = None
     candidate_evidence: tuple[CandidateEvidence, ...] | None = None
     review_items: tuple[ReviewItem, ...] | None = None
+    citable_evidence: tuple[DecisionEvidence, ...] | None = None
+    previous_decision: PreviousDecision | None = None
 
     @property
     def review_ids(self) -> tuple[str, ...]:
@@ -126,6 +148,7 @@ class Change[T: RequestedLeg](Fields):
     funding_source: Text
     destination: Text
     reason_vs_keep: Text
+    evidence_ids: list[Text] = Field(default_factory=list)
     invalidating_evidence: Text
     valid_until: str = Field(pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 
@@ -264,6 +287,11 @@ def net_trades(ruling_legs: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {code: shares for code, shares in sorted(net.items()) if shares}
 
 
+def stock_trades(net: Mapping[str, int]) -> dict[str, int]:
+    """The benchmark sleeve is quasi-cash: its funding lots follow prices and do not make a different plan."""
+    return {code: shares for code, shares in net.items() if code != domain.BENCHMARK}
+
+
 def derive_origin(ruling_legs: Sequence[Mapping[str, Any]], reductions: Mapping[str, Mapping[str, Any]]) -> Origin:
     """Attribute a decision to 'host' only when all executable legs are sells within per-code reductions."""
     totals = executed_by_side(ruling_legs)
@@ -358,7 +386,7 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
     return legs
 
 
-def previous_change_record(
+def previous_recommendation(
     conn: sqlite3.Connection,
     scope: str | None,
     snapshot: Snapshot | Mapping[str, Any],
@@ -367,7 +395,7 @@ def previous_change_record(
     before_id: int | None = None,
     account_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """The immediately preceding recommendation before ``before_close_day`` if it was an executable change on the same book."""
+    """The last recommendation of the preceding close, including keep and fully rejected plans."""
     if scope is None:
         return None
     row = conn.execute(
@@ -379,11 +407,7 @@ def previous_change_record(
     if row is None:
         return None
     prior_snapshot = json.loads(row['snapshot'])
-    if book_key(prior_snapshot) != book_key(snapshot):
-        return None
     prior_proposal, prior_ruling = json.loads(row['proposal']), json.loads(row['ruling'])
-    if prior_proposal['decision'] != 'change':
-        return None
     prior_record = dict(
         id=row['id'],
         close_day=row['close_day'],
@@ -392,8 +416,6 @@ def previous_change_record(
         ruling=prior_ruling,
     )
     exec_legs = tuple(executable_legs(prior_record))
-    if not exec_legs:
-        return None
     net_shares = net_trades(prior_ruling['legs'])
     resolved_account = account_id
     if resolved_account is None:
@@ -419,13 +441,28 @@ def previous_change_record(
         recommendation_id=row['id'],
         close_day=row['close_day'],
         decision=prior_proposal['decision'],
-        same_book=True,
+        same_book=book_key(prior_snapshot) == book_key(snapshot),
         ledger_status=ledger_status,
         net_shares=net_shares,
         valid_until=max((leg.valid_until for leg in exec_legs), default=None),
         legs=exec_legs,
         record=prior_record,
     )
+
+
+def plan_baseline(conn: sqlite3.Connection, scope: str, snapshot: Snapshot, found: dict[str, Any],
+                  *, account_id: str | None) -> dict[str, Any]:
+    """The first of the consecutive recommendations that proposed the same net shares on the same ledger.
+
+    Comparing only with the latest one would hide changes that build up over several days of keeping.
+    """
+    while found['same_book'] and found['ledger_status'] == 'no_postings':
+        older = previous_recommendation(conn, scope, snapshot, before_close_day=found['close_day'], account_id=account_id)
+        if (older is None or not older['same_book'] or older['ledger_status'] != 'no_postings'
+                or stock_trades(older['net_shares']) != stock_trades(found['net_shares'])):
+            break
+        found = older
+    return found
 
 
 def previous_change(
@@ -438,10 +475,10 @@ def previous_change(
     account_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Public summary of the immediately preceding executable change on the same frozen book."""
-    found = previous_change_record(
+    found = previous_recommendation(
         conn, scope, snapshot, before_close_day=before_close_day, before_id=before_id, account_id=account_id,
     )
-    if found is None:
+    if found is None or not found['same_book'] or not found['legs']:
         return None
     return {k: v for k, v in found.items() if k not in ('record', 'legs')}
 
@@ -529,6 +566,33 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
                       addable_codes=snapshot.addable_codes, frameworks=frameworks,
                       path_prefix=f'proposal.alternatives[{i}].legs')
     return parsed
+
+
+def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: dict) -> None:
+    if proposal.decision == 'keep':
+        return
+    available = {item.id: item for item in snapshot.citable_evidence or ()}
+    cited = []
+    for i, change in enumerate(proposal.changes):
+        if missing := set(change.evidence_ids) - available.keys():
+            raise ProposalError(f'proposal.changes[{i}].evidence_ids 中 {sorted(missing)} 不在 snapshot.citable_evidence 内')
+        cited.extend(available[key] for key in change.evidence_ids)
+
+    problems = []
+    net = stock_trades(net_trades(ruling['legs']))
+    previous = snapshot.previous_decision if snapshot.previous_decision and snapshot.previous_decision.same_ledger else None
+    prior = stock_trades(previous.net_shares) if previous else {}
+    standing = previous is not None and previous.evidence_checked and net == prior
+    if ruling.get('comparison', {}).get('proposed', {}).get('tradeoff') == '代价超过误差' and net and not standing:
+        subjects = {code for code, shares in net.items() if shares < 0} or net.keys()
+        if not any(item.code is None or item.code in subjects for item in cited):
+            problems.append(f'代价超过误差，须引用所卖标的 {sorted(subjects)} 或组合级依据')
+    if previous:
+        changed = {code for code in net.keys() | prior.keys() if net.get(code) != prior.get(code)}
+        if changed and not any(item.is_new and (item.code is None or item.code in changed) for item in cited):
+            problems.append(f'账本未变，换案须引用净股数变化标的 {sorted(changed)} 或组合级的新依据（is_new=true）')
+    if problems:
+        raise ProposalError('proposal.changes[].evidence_ids ' + '；'.join(problems) + '。可维持现状')
 
 
 def _actions_from_net(snapshot: Snapshot, net: Mapping[str, int]) -> dict[str, str]:
@@ -628,13 +692,8 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
     """Freeze the requested and executable directions and economic origin after adjudication."""
     if 'origin' in ruling:
         raise ValueError('ruling.origin 由宿主派生，不得外部传入')
-    exclude: set[str] = set()
-    if snapshot.posted_batch_id is None:
-        exclude.add('posted_batch_id')
-    if snapshot.candidate_evidence is None:
-        exclude.add('candidate_evidence')
-    if snapshot.review_items is None:
-        exclude.add('review_items')
+    optional = ('posted_batch_id', 'candidate_evidence', 'review_items', 'citable_evidence', 'previous_decision')
+    exclude = {key for key in optional if getattr(snapshot, key) is None}
     frozen = SNAPSHOT.dump_python(snapshot, mode='json', exclude=exclude)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()
@@ -648,6 +707,7 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
+            _validate_decision_evidence(snapshot, parsed, ruling)
             if snapshot.candidate_evidence is not None:
                 validate_candidate_evidence(
                     frozen['candidate_evidence'],

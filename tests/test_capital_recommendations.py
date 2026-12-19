@@ -226,6 +226,53 @@ def test_holding_actions_follow_requested_and_executed_quantities(account, legs,
         assert (leg['requested_shares'], leg['executed_shares'], leg['reason_code']) == (400, 0, 'insufficient_sellable')
 
 
+def test_evidence_compares_executed_shares_and_accepts_portfolio_review(account):
+    conn, creator, snapshot = account
+    prior = ledger.PreviousDecision(1, '2026-11-26', 'change', {'600981': -300}, True, '2026-11-26', True)
+    evidence = ledger.DecisionEvidence('R1', None, '组合止损参考风险超过上限', True)
+    snapshot = replace(snapshot, previous_decision=prior, citable_evidence=(evidence,))
+    proposal = rotation()
+    change, = proposal['changes']
+    change['legs'] = [dict(side='sell', code='600981', shares=n) for n in (300, 100)]
+    # Only the first leg can execute, so the prior 300-share sale needs no new evidence.
+    args = dict(created_by=creator, snapshot=snapshot, proposal=proposal, candidate_codes=(), close_day='2026-11-27')
+    ledger.save(conn, request_id='same', ruling=ruling(snapshot, proposal), **args)
+    change['legs'] = [dict(side='sell', code='600981', shares=100)]
+    cards = {'600981': dict(expected_return=0.05, conservative_return=-0.14, horizon_years=3)}
+    result = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
+    with pytest.raises(ledger.ProposalError, match='代价超过误差.*换案'):
+        ledger.save(conn, request_id='changed', ruling=result, **args)
+    change['evidence_ids'] = ['R1']
+    ledger.save(conn, request_id='changed', ruling=result, **args)
+
+
+def test_evidence_rule_ignores_sleeve_lots_and_accepts_a_standing_plan(account):
+    _, _, snapshot = account
+
+    def check(legs, *, net=None, checked=True, tradeoff='代价超过误差', evidence=()):
+        prior = net and ledger.PreviousDecision(1, '2026-11-26', 'change', net, True, '2026-11-26', checked)
+        change = rotation()['changes'][0] | dict(legs=[dict(side=s, code=c, shares=n) for s, c, n in legs],
+                                                 evidence_ids=[e.id for e in evidence])
+        for leg in change['legs']:
+            if leg['side'] == 'buy':
+                leg['framework'] = 'A通用'
+        proposal = ledger.Proposal.model_validate(rotation() | dict(changes=[change]))
+        ledger._validate_decision_evidence(
+            replace(snapshot, previous_decision=prior, citable_evidence=tuple(evidence)), proposal,
+            dict(comparison=dict(proposed=dict(tradeoff=tradeoff)),
+                 legs=[dict(side=s, code=c, executed_shares=n) for s, c, n in legs]))
+
+    # The funding lots of the sleeve follow prices; the stock plan is unchanged.
+    check([('sell', '515800', 2900), ('buy', '000982', 100)], net={'515800': -2800, '000982': 100})
+    check([('sell', '515800', 2900)])
+    # A standing plan needs no new case, unless it was proposed before evidence was required.
+    sale = [('sell', '600981', 300)]
+    check(sale, net={'600981': -300})
+    with pytest.raises(ledger.ProposalError, match='代价超过误差'):
+        check(sale, net={'600981': -300}, checked=False)
+    check(sale, net={'600981': -300}, checked=False, evidence=[ledger.DecisionEvidence('R1', '600981', '触及第一档', False)])
+
+
 def test_new_positions_keep_the_material_framework(account):
     _, _, snapshot = account
     # A new position takes the framework its material opening priced; aliases of it are accepted.
@@ -391,6 +438,8 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     from a_share_research import capital_material
     conn, creator, snapshot, token, _ = bound_snapshot
     proposal = rotation()
+    snapshot = replace(snapshot, citable_evidence=(ledger.DecisionEvidence('E1', '600981', '新正式报告 #19', True),))
+    proposal['changes'][0]['evidence_ids'] = ['E1']
     proposal['holdings']['000980'] = dict(reason='订单稳定')
     cards = {
         '600981': {'card_status': '有效', 'expected_return': 0.0435, 'conservative_return': -0.02, 'horizon_years': 2.41},
@@ -409,6 +458,9 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     read = overview.capital_recommendation(conn, snapshot.account_scope)
     assert read['recommendation']['id'] == saved['id']
     assert read['recommendation']['comparison'] == ruled['comparison']
+    assert read['recommendation']['changes'][0]['evidence'] == saved['snapshot']['citable_evidence']
+    assert alternative['comparison']['proposed']['tradeoff'] == '代价超过误差'
+    assert unvalued['comparison']['proposed']['tradeoff'] == '未知'
     alt, _ = read['recommendation']['alternatives']
     assert alt['verdict'] == '留现预期少于持有' and alt['plan'] == alternative['comparison']['proposed']
     assert [(leg['side'], leg['code'], leg['executed_shares']) for leg in alt['legs']] == [('sell', '600981', 100)]
@@ -434,6 +486,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     proposed = ruled['comparison']['proposed']
     assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
     assert '组合止损风险' in text and '组合止损风险参考' not in text
+    assert 'E1 · 600981 · 新正式报告 #19' in panel.find('dt', string='调整理由').parent.get_text()
     assert '仓位/风控参考' not in text
     for detail in panel.find_all('details'):
         detail.decompose()
@@ -1128,7 +1181,7 @@ def test_previous_change_detects_net_zero_roundtrip_and_takes_valid_until_from_e
         snapshot=snapshot, proposal=prop, ruling=ruled,
         candidate_codes=snapshot.candidate_closes, close_day='2026-11-27',
     )
-    found = ledger.previous_change_record(conn, snapshot.account_scope, snapshot, before_close_day='2026-11-30')
+    found = ledger.previous_recommendation(conn, snapshot.account_scope, snapshot, before_close_day='2026-11-30')
     assert found is not None and len(found['legs']) == 2
     prev = ledger.previous_change(conn, snapshot.account_scope, snapshot, before_close_day='2026-11-30')
     assert prev is not None and 'record' not in prev and 'legs' not in prev

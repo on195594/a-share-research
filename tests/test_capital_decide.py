@@ -473,9 +473,13 @@ def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monk
         legs=[dict(side='buy', code='002946', shares=100)],
         funding_source='账户现金', destination='买入新乳业', reason_vs_keep='独立二检且价格达门槛',
         invalidating_evidence='毛利率下滑', valid_until='2026-12-10')])
-    replies = scripted(monkeypatch, [buy_milk])
-    assert worker.run_once(conn, 'fast') and not replies[0].is_error
+    cited = buy_milk | dict(changes=[buy_milk['changes'][0] | dict(evidence_ids=['E1'])])
+    replies = scripted(monkeypatch, [buy_milk, cited])
+    assert worker.run_once(conn, 'fast')
+    assert replies[0].is_error and '换案' in replies[0].structured_content['error']
+    assert not replies[1].is_error
     bought_rec = capital_recommendations.get(conn, 2)
+    assert bought_rec['snapshot']['citable_evidence'][0]['code'] == '002946'
     assert bought_rec['snapshot']['candidate_evidence'] == [dict(
         code='002946', name='新乳业', ready=True,
         thresholds=[SAMPLES[3]['body']['stance_calc']['price'], SAMPLES[1]['body']['valuation_calc']['v2']['support_below']],
@@ -1536,7 +1540,9 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                     {'side': 'buy', 'code': '601899', 'shares': 100},
                 ]})
                 assert not eval_res.is_error
+                assert eval_res.structured_content['comparison']['proposed']['tradeoff'] == '改善超过误差'
                 vp = eval_res.structured_content['comparison']['vs_previous']
+                assert vp['tradeoff'] == '误差范围内'
                 assert vp['comparable'] is True
                 assert vp['adjudication_status'] == 'executable'
                 assert vp['previous_recommendation_id'] == 1

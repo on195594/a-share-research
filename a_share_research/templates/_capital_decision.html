@@ -49,7 +49,11 @@
       {% endfor %}
       <dl class="change-reasons">
         <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
-        <div><dt>调整理由</dt><dd>{{ change.reason_vs_keep }}</dd></div>
+        <div><dt>调整理由</dt><dd>{{ change.reason_vs_keep }}
+          {% for item in change.get('evidence', []) %}
+          <p class="small muted">{{ item.id }} · {{ item.code or '组合' }} · {{ item.text }}</p>
+          {% endfor %}
+        </dd></div>
         <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
       </dl>
     </div>

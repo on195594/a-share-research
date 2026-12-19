@@ -37,8 +37,13 @@ def _review_items(holdings: dict[str, PricedHolding], monitor: models.MonitorSna
     if monitor is not None:
         signals.extend(e for e in models.reminded_escalations(monitor)
                        if not isinstance(e, models.PriceStopEscalation) and e.reason_code != 'l3_watch')
-    return tuple(ReviewItem(f'R{i}', e.code, e.reason_code, e.render_zh(), e.dedup_key)
-                 for i, e in enumerate(signals, 1))
+    items = []
+    for i, signal in enumerate(signals, 1):
+        citable = signal.reason_code in {
+            'price_stop_1', 'price_stop_2', 'risk_budget_exceeded', 'research_thesis_review', 'alert_review_due',
+        } or (signal.reason_code == 'l3_candidate' and signal.condition_id is not None)
+        items.append(ReviewItem(f'R{i}', signal.code, signal.reason_code, signal.render_zh(), signal.dedup_key, citable))
+    return tuple(items)
 
 
 def market_breadth(day: date, halted: set[str] | None) -> dict[str, float] | None:

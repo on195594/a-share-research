@@ -442,6 +442,8 @@ class CapitalRecommendationItem(TypedDict):
     simulation: dict | None
     holdings: list[dict]
     review_items: NotRequired[list[dict]]
+    citable_evidence: NotRequired[list[dict]]
+    previous_decision: NotRequired[dict]
     review_responses: NotRequired[dict[str, str]]
     cash_after: float | str
     total_stop_risk_pct: float | str

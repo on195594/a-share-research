@@ -247,6 +247,23 @@ def test_reviews_use_frozen_closes_and_only_reminded_monitor_signals(account, tm
         ('R1', ['600994', 'price_stop_2']), ('R2', ['600994', 'daily_drop']),
         ('R3', ['600994', 'relative_underperformance'])]
     assert '触及第二档' in snapshot.review_items[0].text
+    assert [item.id for item in snapshot.citable_evidence] == ['R1']
+
+
+def test_only_triggered_l3_conditions_are_citable():
+    from policy.helpers import snapshot, stock
+
+    facts = stock('600994', shares=100, price=6, now=AS_OF)
+    condition, = facts.analysis.l3_conditions
+    facts.analysis.l3_conditions[:] = [
+        condition.model_copy(update=dict(status='triggered')),
+        condition.model_copy(update=dict(id=2, status='pending')),
+    ]
+    monitor = snapshot([facts], day=AS_OF.date())
+    items = capital_snapshot._review_items({}, monitor)
+    l3 = [item for item in items if item.reason_code == 'l3_candidate']
+    assert len(l3) == 2
+    assert [item.text for item in l3 if item.citable] == ['L3 条件 #1 已触发']
 
 
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
@@ -444,7 +461,8 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     snapshot, _, material, _ = capital_material.prepare_session(conn)
     assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
     assert set(material['snapshot']) == {
-        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown', 'review_items'}
+        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown', 'review_items',
+        'citable_evidence', 'previous_decision'}
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600997': '10', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
@@ -1270,6 +1288,8 @@ def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
     # On the next close day, the intermediate keep stops looking past it to the earlier change.
     snap_d2, params_d2, after_keep, _ = capital_material.prepare_session(conn)
     assert 'previous_change' not in after_keep
+    assert snap_d2.previous_decision.decision == 'keep'
+    ready = next(item for item in snap_d2.citable_evidence if item.code == '600996' and '开仓资格' in item.text)
 
     # 1. Mixed valid_until: sell expires 2026-12-03, buy stays valid until 2026-12-10 -> whole prior plan infeasible on 2026-12-03.
     legs_prev = [Leg('sell', '600991', 100), Leg('buy', '600996', 100, 'E消费')]
@@ -1277,7 +1297,8 @@ def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
         dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='600991',
              destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善', valid_until='2026-12-03'),
         dict(legs=[dict(side='buy', code='600996', shares=100, framework='E消费')], funding_source='现金',
-             destination='600996', reason_vs_keep='换仓', invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
+             destination='600996', evidence_ids=[ready.id], reason_vs_keep='换仓',
+             invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
     ], close_day='2026-12-02')
     assert mixed_rec['close_day'] == '2026-12-02'
 
@@ -1354,7 +1375,7 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     assert prev_blk['original_day']['comparable'] is False and prev_blk['original_day']['expected_net_diff_yuan'] is None
     assert prev_blk['today_reevaluation']['feasible'] is True and prev_blk['today_reevaluation']['plan']['comparable'] is True
 
-    ev_600996 = next(e for e in prev_blk['evidence_changes'] if e['code'] == '600996')
+    ev_600996 = next(e for e in mat_today['evidence_changes'] if e['code'] == '600996')
     assert ev_600996['close_changed'] is True and ev_600996['previous_close'] == 12.0 and ev_600996['current_close'] == 11.5
     assert ev_600996['report_changed'] is False and ev_600996['threshold_changed'] is False
     assert ev_600996['disclosure_status'] == 'no_recorded_events'
@@ -1411,7 +1432,7 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     _publish_blind_fixture(conn, '600996', close=12.0, support=12.5, horizon=3.0,
                            created_at=datetime.fromisoformat('2026-12-01T18:00:00+08:00'), paired=True)
     _, _, mat_card_changed, _ = capital_material.prepare_session(conn)
-    ev_card = next(e for e in mat_card_changed['previous_change']['evidence_changes'] if e['code'] == '600996')
+    ev_card = next(e for e in mat_card_changed['evidence_changes'] if e['code'] == '600996')
     assert ev_card['close_changed'] is False and ev_card['report_changed'] is True and ev_card['threshold_changed'] is True
     assert ev_card['previous_thresholds'] == [13.0, 13.0] and ev_card['current_thresholds'] == [12.5, 12.5]
 
@@ -1436,10 +1457,12 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     visible = capital_material.for_model(mat_d2)['candidates']
     snap_d2 = replace(snap_d2, candidate_evidence=capital_material.candidate_evidence(mat_d2, (c['code'] for c in visible)))
     cand_cards = {c['code']: c['card'] for c in mat_d2['candidates']}
-    env['save_switch'](snap_d2, params_d2, legs_prev, [
+    # A different size starts a new plan, so the next day compares with this snapshot instead of the first one.
+    report_ev = next(e for e in snap_d2.citable_evidence if e.code == '600996' and '新正式报告' in e.text)
+    env['save_switch'](snap_d2, params_d2, [legs_prev[0], Leg('buy', '600996', 200, 'E消费')], [
         dict(legs=[dict(side='sell', code='600991', shares=100),
-                   dict(side='buy', code='600996', shares=100, framework='E消费')],
-             funding_source='600991', destination='600996', reason_vs_keep='预期更高',
+                   dict(side='buy', code='600996', shares=200, framework='E消费')],
+             funding_source='600991', destination='600996', evidence_ids=[report_ev.id], reason_vs_keep='预期更高',
              invalidating_evidence='毛利率下滑', valid_until='2026-12-10'),
     ], close_day='2026-12-02', cards=mat_d2['holding_cards'] | cand_cards)
 
@@ -1455,8 +1478,8 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     assert mat_d3['previous_change']['today_reevaluation']['feasible'] is False
     assert any(b['reason_code'] == 'ineligible' and b['code'] == '600996'
                for b in mat_d3['previous_change']['today_reevaluation']['blockers'])
-    ev_d3_996 = next(e for e in mat_d3['previous_change']['evidence_changes'] if e['code'] == '600996')
-    ev_d3_991 = next(e for e in mat_d3['previous_change']['evidence_changes'] if e['code'] == '600991')
+    ev_d3_996 = next(e for e in mat_d3['evidence_changes'] if e['code'] == '600996')
+    ev_d3_991 = next(e for e in mat_d3['evidence_changes'] if e['code'] == '600991')
     assert (ev_d3_996['previous_thresholds'], ev_d3_996['current_thresholds'],
             ev_d3_996['threshold_changed'], ev_d3_996['disclosure_status']) == ([11.0, 11.5], [11.0, None], True, 'unknown')
     assert (ev_d3_991['previous_thresholds'], ev_d3_991['threshold_changed'], ev_d3_991['disclosure_status']) == (
@@ -1483,5 +1506,185 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', mock_quotes_publish_during_fetch)
     snap_cut, _, mat_cut, _ = capital_material.prepare_session(conn)
     assert snap_cut.as_of == datetime.fromisoformat('2026-12-03T15:02:00+08:00')
-    ev_cut = next(e for e in mat_cut['previous_change']['evidence_changes'] if e['code'] == '600996')
+    ev_cut = next(e for e in mat_cut['evidence_changes'] if e['code'] == '600996')
     assert ev_cut['report_changed'] is True and ev_cut['disclosure_status'] == 'changed'
+    assert any(item.code == '600996' and '重大合同' in item.text for item in snap_cut.citable_evidence)
+
+
+@pytest.mark.parametrize('expected,conservative,drift,label', [
+    (-923, 3292, 556, '代价超过误差'),
+    (-861, 2623, 544, '代价超过误差'),
+    (-915, None, 522, '代价超过误差'),
+    (-608, 3158, 592, '代价超过误差'),
+    (-592, 3158, 592, '误差范围内'),
+    (592, None, 592, '误差范围内'),
+    (592.01, None, 592, '改善超过误差'),
+    (None, None, None, '未知'),
+    (-5, -5, 0.0, '未知'),  # Only the benchmark sleeve moves.
+    (0.0, 0.0, 0.0, '误差范围内'),
+])
+def test_capital_tradeoff(expected, conservative, drift, label):
+    plan = dict(expected_net_diff_yuan=expected, conservative_net_diff_yuan=conservative, drift_3pp_yuan=drift)
+    assert capital_material._classified(plan) == plan | dict(tradeoff=label)
+
+
+def test_sell_to_cash_needs_evidence_and_switches_need_a_new_reason(account, monkeypatch):
+    conn, owner = account
+    base = capital_snapshot.freeze(conn)
+    sizes = {'601600': 900, '603606': 200, '002648': 300}
+    holdings = {code: capital_recommendations.PricedHolding(
+        shares, shares, Decimal(9), 'A通用', Decimal(10), stop_loss_15=Decimal('10.2'))
+        for code, shares in sizes.items()}
+    for code in sizes:
+        _publish_blind_fixture(conn, code, close=10, support=8, horizon=3, annual_return=0.05,
+                               created_at=AS_OF, paired=False)
+
+    def prepare(day, *, cash=base.cash):
+        now = AS_OF.replace(day=day)
+        monkeypatch.setattr(db, 'now', lambda: now.isoformat())
+        frozen = replace(base, close_day=now.date(), as_of=now, cash=cash, holdings=holdings,
+                         total_assets=cash + sum(h.close * h.shares for h in holdings.values()),
+                         holding_names=dict.fromkeys(holdings), monitor=None,
+                         review_items=capital_snapshot._review_items(holdings, None))
+        monkeypatch.setattr(capital_snapshot, 'freeze', lambda *a, **kw: frozen)
+        return capital_material.prepare_session(conn)
+
+    def submit(session, code=None, ids=(), shares=None):
+        snap, params, material, previous = session
+        legs, changes = [], []
+        if code:
+            size = shares or sizes[code]
+            legs = [Leg('sell', code, size)]
+            changes = [dict(legs=[dict(side='sell', code=code, shares=size)], evidence_ids=list(ids),
+                            funding_source=code, destination='现金', reason_vs_keep='订单风险上升',
+                            invalidating_evidence='回款改善', valid_until='2026-12-25')]
+        proposal = dict(decision='change' if code else 'keep', changes=changes,
+                        holdings={c: dict(reason='已核对订单风险') for c in holdings},
+                        review_responses=dict.fromkeys(snap.review_ids, '已核对止损风险'))
+        if not code:
+            proposal['keep_reason'] = '暂无新增风险'
+        day = snap.close_day.isoformat()
+        return capital_recommendations.save(
+            conn, request_id=capital_recommendations.task_key(snap.account_scope, day), created_by=owner.key_id,
+            snapshot=snap, proposal=proposal, close_day=day, candidate_codes=(),
+            ruling=capital_material.rule(snap, params, legs, cards=material['holding_cards'], previous=previous))
+
+    stopped = holdings.copy()
+    holdings.update({code: replace(h, stop_loss_15=None) for code, h in stopped.items()})
+    no_stop = prepare(14)
+    assert not no_stop[0].citable_evidence
+    with pytest.raises(capital_recommendations.ProposalError, match='代价超过误差'):
+        submit(no_stop, '601600')
+    holdings.update(stopped)
+    first = prepare(14)
+    assert not first[0].ready_codes
+    assert all(p['tradeoff'] == '代价超过误差' for p in first[2]['comparisons']['sell_to_cash'])
+    stops = {item.code: item.id for item in first[0].citable_evidence}
+    with pytest.raises(capital_recommendations.ProposalError, match='代价超过误差'):
+        submit(first, '601600', [stops['603606']])
+    with pytest.raises(capital_recommendations.ProposalError, match='E99'):
+        submit(first, '601600', ['E99'])
+    saved = submit(first, '601600', [stops['601600']])
+    assert saved['ruling']['comparison']['proposed']['tradeoff'] == '代价超过误差'
+    assert saved['snapshot']['citable_evidence'] == first[2]['snapshot']['citable_evidence']
+    assert submit(first, '601600', [stops['601600']]) == saved
+
+    submit(prepare(15))
+    after_keep = prepare(16)
+    assert after_keep[0].previous_decision.net_shares == {} and after_keep[3] is None
+    assert all(item.is_new is False for item in after_keep[0].citable_evidence)
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        submit(after_keep, '603606', [stops['603606']])
+    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.05,
+                           created_at=AS_OF.replace(day=16, hour=10), paired=False)
+    updated = prepare(16)
+    report_item, = [item for item in updated[0].citable_evidence if item.is_new]
+    assert report_item.code == '603606' and '新正式报告' in report_item.text
+    submit(updated, '603606', [report_item.id])
+
+    holdings['002648'] = replace(holdings['002648'], close=Decimal('10.01'))
+    tomorrow = prepare(17)
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        submit(tomorrow, '002648', [stops['002648']])
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        submit(tomorrow, '603606', [stops['603606']], shares=100)
+    submit(tomorrow, '603606', [stops['603606']])
+
+    _publish_blind_fixture(conn, '601600', close=10, support=8, horizon=3,
+                           created_at=AS_OF.replace(day=18, hour=10), paired=False)
+    unrelated = prepare(18)
+    with pytest.raises(capital_recommendations.ProposalError, match='换案'):
+        submit(unrelated, '002648', [stops['002648'], 'E1'])
+    _publish_blind_fixture(conn, '002648', close=10, support=8, horizon=3,
+                           created_at=AS_OF.replace(day=18, hour=11), paired=False)
+    last = prepare(18)
+    report_item, = [item for item in last[0].citable_evidence if item.is_new and item.code == '002648']
+    changed = submit(last, '002648', [report_item.id])
+    assert capital_recommendations.get(conn, changed['id']) == changed
+
+    # Each day moves the estimate by under 3pp, but the same plan has stood since the 18th and the total does not.
+    for day, close in ((19, '9.5'), (20, '9.05')):
+        holdings['603606'] = replace(holdings['603606'], close=Decimal(close))
+        session = prepare(day)
+        moves = [e for e in session[0].citable_evidence if e.code == '603606' and '期望年化' in e.text]
+        assert session[0].previous_decision.since_close_day == '2026-12-18'
+        assert bool(moves) is (day == 20)
+        if day == 19:
+            submit(session, '002648', [stops['002648']])
+    submit(session, '603606', [moves[0].id])
+
+    # Deferring a second-stop sale must not block the same sale on the next day.
+    holdings['601600'] = replace(holdings['601600'], close=Decimal('8.9'))
+    submit(prepare(21))
+    breached = prepare(22)
+    stop, = [e for e in breached[0].citable_evidence if e.code == '601600' and e.id.startswith('R')]
+    assert stop.is_new and '第二档' in stop.text
+    submit(breached, '601600', [stop.id])
+    submit(prepare(23, cash=base.cash + 1), '002648', [stops['002648']])
+
+
+def test_evidence_from_legacy_keep_unknown_fields_and_same_card_price_move(account, monkeypatch):
+    conn, owner = account
+    env = prior_switch_env(conn, owner, monkeypatch, extra_days=('2026-12-02',))
+    _publish_blind_fixture(conn, '600991', close=10, support=9, horizon=3, created_at=AS_OF, paired=False)
+    env['set_day'](AS_OF, set(DAYS))
+    snap, params, _, _ = capital_material.prepare_session(conn)
+    legacy = capital_recommendations.SNAPSHOT.dump_python(snap, mode='json', exclude={
+        'review_items', 'candidate_evidence', 'citable_evidence', 'previous_decision', 'ready_codes', 'addable_codes'})
+    legacy['evidence_refs'].pop('candidate_report_ids')
+    keep = dict(decision='keep', holdings={c: dict(reason='维持', action='keep') for c in snap.holdings},
+                changes=[], keep_reason='观察')
+    saved_id, = conn.execute("""INSERT INTO capital_recommendations
+        (request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
+        VALUES ('old-keep','2026-12-01',?,?,?,?,?) RETURNING id""",
+        (db.now(), owner.key_id, gate.canonical(legacy), gate.canonical(keep),
+         gate.canonical(capital_material.rule(snap, params, [])))).fetchone()
+    assert capital_recommendations.get(conn, saved_id)['snapshot'] == legacy
+    assert 'citable_evidence' not in overview.capital_recommendation(conn, snap.account_scope)['recommendation']
+
+    earlier = AS_OF - timedelta(hours=1)
+    env['set_day'](earlier)  # reports.created_at is the insertion time
+    _publish_blind_fixture(conn, '600996', close=12, support=13, horizon=3, created_at=earlier, paired=True)
+    env['set_day'](AS_OF.replace(day=2))
+    env['quote_prices']['600991'] = 10.01
+    today, _, material, _ = capital_material.prepare_session(conn)
+    candidate = next(c for c in material['evidence_changes'] if c['code'] == '600996')
+    assert candidate['qualification_now'] and candidate['qualification_before'] is None
+    assert candidate['report_changed'] is None and not any(e.id.startswith('E') for e in today.citable_evidence)
+    # A card published before the baseline but missing from its list, as after a failed scan, is not a new report.
+    dump = capital_recommendations.SNAPSHOT.dump_python(snap, mode='json', exclude={'review_items', 'citable_evidence', 'previous_decision'})
+    dump['evidence_refs']['candidate_report_ids'] = dump['evidence_refs']['report_ids'][:1]
+    conn.execute("""INSERT INTO capital_recommendations
+        (request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
+        SELECT 'newer-keep', close_day, created_at, created_by, ?, proposal, ruling
+        FROM capital_recommendations WHERE id=?""", (gate.canonical(dump), saved_id))
+    again, _, material, _ = capital_material.prepare_session(conn)
+    candidate = next(c for c in material['evidence_changes'] if c['code'] == '600996')
+    assert candidate['report_changed'] and not candidate['new_report']
+    assert not any('新正式报告' in e.text for e in again.citable_evidence)
+    env['quote_prices']['600991'] = 8
+    moved, _, _, _ = capital_material.prepare_session(conn)
+    # The legacy decision never saw review items, so a standing breach still counts as new to it.
+    assert all(item.is_new for item in moved.citable_evidence if item.id.startswith('R'))
+    price, = [item for item in moved.citable_evidence if '期望年化' in item.text]
+    assert price.code == '600991' and '期望年化' in price.text

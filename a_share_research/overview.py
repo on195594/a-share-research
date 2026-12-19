@@ -98,10 +98,13 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
             if latest['status'] != 'pending' and latest != ref['check']:
                 leg['latest_check'] = latest | {'label': research_cards.CHECK_STATUS_LABELS[latest['status']]}
     today = db.now()[:10]
+    evidence = {item['id']: item for item in snapshot.get('citable_evidence', ())}
     changes = []
     index = 0
     for change in proposal['changes']:
         end = index + len(change['legs'])
+        if 'evidence_ids' in change:
+            change = change | dict(evidence=[evidence[key] for key in change['evidence_ids']])
         changes.append(change | dict(legs=[legs[i] for i in range(index, end)], expired=change['valid_until'] < today))
         index = end
     holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
@@ -154,8 +157,9 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
         trade_notice=trade_notice, versus_previous=previous)
-    if 'review_items' in snapshot:
-        result['recommendation']['review_items'] = snapshot['review_items']
+    for key in ('review_items', 'citable_evidence', 'previous_decision'):
+        if key in snapshot:
+            result['recommendation'][key] = snapshot[key]
     if 'review_responses' in proposal:
         result['recommendation']['review_responses'] = proposal['review_responses']
     return result
