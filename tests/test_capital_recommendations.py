@@ -467,6 +467,48 @@ def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadl
         assert 'review_items' not in rec and 'evidence' not in rec['changes'][0]
 
 
+@pytest.mark.parametrize('scenario', ['switch', 'reactivate', 'unavailable'])
+def test_published_change_requires_its_effective_activation(bound_snapshot, web, owner_request, mcp_http, monkeypatch, scenario):
+    from a_share_research.policy import account_view
+
+    conn, creator, snapshot, token, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单稳定')
+    saved = save_for_close(conn, creator, snapshot, '2026-11-27', proposal)
+    assert overview.home_overview(conn)['recommendation']['applicability']['status'] == 'current'
+    if scenario == 'unavailable':
+        monkeypatch.setattr(account_view, 'active_activation', lambda conn: None)
+    else:
+        identity = snapshot.identity
+        if scenario == 'switch':
+            identity = registry.register(conn, PARAMETERS | dict(drawdown_halt_amount=100))['identity']
+        registry.activate(conn, identity, expected_id=snapshot.activation_id, request_id='change', reason='fixture')
+
+    page = web.home(owner_request('/'))
+    panel = BeautifulSoup(page.body, 'html.parser').find('h2', string='资金决定').parent
+    history = panel.find('summary', string='当时的建议').parent
+    assert '买入 丙公司 100 股' in history.get_text(' ', strip=True)
+    history.decompose()
+    assert '这份建议已不适用' in panel.get_text() and '买入 丙公司' not in panel.get_text(' ', strip=True)
+    rec = page.context['recommendation']
+    assert rec['applicability']['status'] == ('policy_unavailable' if scenario == 'unavailable' else 'policy_changed')
+    assert '政策' in rec['applicability']['reason']
+    assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
+    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation'] == rec
+    assert ledger.get(conn, saved['id']) == saved
+
+
+def test_capital_review_does_not_reconstruct_missing_inputs(bound_snapshot, tmp_path):
+    from support import offline_scoring
+
+    conn, creator, snapshot, _, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单稳定')
+    saved = save_for_close(conn, creator, snapshot, '2026-11-27', proposal)
+    result = offline_scoring.load().capital_review(tmp_path / 'app.db')
+    assert result['rows'] == [] and [r['id'] for r in result['missing_decisions']] == [saved['id']]
+
+
 def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, owner_request, mcp_http):
     from a_share_research import capital_material
     conn, creator, snapshot, token, _ = bound_snapshot

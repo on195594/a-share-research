@@ -244,6 +244,30 @@ def test_profiles_separate_same_company_trials_including_failed_runs(tmp_path):
     assert newer['median_agreement'] == 1
 
 
+@pytest.mark.parametrize('role', ['author', 'reviewer'])
+def test_research_roles_not_full_profile_partition_stability(tmp_path, role):
+    from a_share_research.model_profile import run_identity
+
+    path = tmp_path / 'profiles.db'
+    stability = _load()
+    conn = db.migrate_database(path)
+    for run in range(1, 5):
+        _trial(conn, run, SAMPLES[116])
+        identity = run_identity(21) | {'profile_sha256': str(run) * 64}
+        if run >= 3:
+            identity[role]['model'] = 'different'
+        conn.execute('UPDATE runs SET identity=? WHERE id=?', (json.dumps(identity), run))
+    conn.commit()
+    observed = stability.observed(conn, '', None)
+    conn.close()
+    active = stability.experiment([(path, i) for i in range(1, 5)])
+    for groups in (observed['profiles'], observed['groups'], active['profiles'], active['companies']):
+        assert [g['profile_sha256s'] for g in groups] == [['1' * 64, '2' * 64], ['3' * 64, '4' * 64]]
+        assert all(g['profile_sha256'] is None for g in groups)
+    assert [group['runs'] for group in active['companies']] == [[1, 2], [3, 4]]
+    assert all(not p['mixed_config'] for p in active['profiles'])
+
+
 def test_stability_uses_visible_snapshot_and_forecast_express_anchors():
     from a_share_research import disclosure_checks, material
 

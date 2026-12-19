@@ -1611,6 +1611,33 @@ def test_switch_after_keep_needs_evidence_the_keep_had_not_seen(evidence_days):
     days.submit(updated, '603606', [report_item.id])
 
 
+def test_close_review_uses_frozen_answers_and_changed_stock_without_writing(evidence_days, tmp_path, monkeypatch):
+    import sys
+    from support import offline_scoring
+
+    days = evidence_days
+    first = days.submit(days.prepare(15))
+    days.publish('603606', annual_return=0.09, at=AS_OF.replace(day=16, hour=10))
+    today = days.prepare(16)
+    new, = [item for item in today[0].citable_evidence if item.is_new]
+    second = days.submit(today, '603606', [new.id])
+    database = tmp_path / 'app.db'
+    output = tmp_path / 'review.json'
+    monkeypatch.setattr(sys, 'argv', ['offline', '--capital-review', '--database', str(database), '--json', str(output)])
+    offline_scoring.load().main()
+    assert output.stat().st_mode & 0o777 == 0o600
+    report = json.loads(output.read_text())
+    assert not report['missing_decisions'] and not report['unfinished_tasks']
+    change, keep = report['rows']
+    assert keep['decision'] == 'keep' and keep['switch'] is None and keep['keep_reason'] == '暂无新增风险'
+    assert len(keep['reviews']) == 3 and all(item['response'] == '已核对止损风险' for item in keep['reviews'])
+    assert change['previous']['recommendation_id'] == first['id']
+    assert change['rulings'][0]['executed_shares'] == 200
+    assert change['switch'] == {'codes': ['603606'], 'new_evidence_ids': [new.id]}
+    assert not change['issues'] and not keep['issues']
+    assert capital_recommendations.get(days.conn, second['id']) == second
+
+
 def test_standing_plan_repeats_freely_but_a_different_one_needs_its_own_new_evidence(evidence_days):
     days = evidence_days
     first = days.prepare(16)

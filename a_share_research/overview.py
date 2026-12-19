@@ -60,7 +60,7 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
     drawdown = money(raw_drawdown)
     if risk.drawdown_halted(drawdown, parameters):
         limit = money(parameters['drawdown_halt_amount'])
-        return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当前政策禁止新增买入，现有持仓不强迫卖出。'
+        return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当时政策禁止新增买入，现有持仓不强迫卖出。'
     return None
 
 
@@ -152,6 +152,10 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         applicability = dict(status='ledger_changed', reason=trade_notice)
     elif changes and all(change['expired'] for change in changes):
         applicability = dict(status='expired', reason='这份建议的所有改变都已过有效期。')
+    elif not snapshot.get('identity') or not snapshot.get('activation_id') or not (active := account_view.active_activation(conn)):
+        applicability = dict(status='policy_unavailable', reason='无法核实原建议与当前生效政策，请先核对政策。')
+    elif active['id'] != snapshot['activation_id'] or active['identity'] != snapshot['identity']:
+        applicability = dict(status='policy_changed', reason='建议生成后政策已切换或重新启用，原裁决仅供复盘。')
     elif any(change['expired'] for change in changes):
         applicability = dict(status='partially_expired', reason='部分改变已过有效期。')
     else:
@@ -245,19 +249,20 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
                            code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
 
     root_legs = []
-    root_index: dict[tuple[int, str, str], list[dict]] = defaultdict(list)
+    root_index = {}
     for rec in records:
         as_of = datetime.fromisoformat(rec['as_of']).astimezone(db.SHANGHAI)
         for leg in rec['executable_legs']:
             valid_until = date.fromisoformat(leg['valid_until'])
+            key = (rec['root_id'], leg['side'], leg['code'], leg['shares'], leg['occurrence'])
             if rec['repeat_of'] is None:
                 entry = dict(rec_id=rec['id'], as_of=as_of, valid_until=valid_until, side=leg['side'],
                              code=leg['code'], shares=leg['shares'], remaining_shares=leg['shares'])
                 root_legs.append(entry)
-                root_index[(rec['id'], leg['side'], leg['code'])].append(entry)
+                root_index[key] = entry
             else:
-                for target in root_index.get((rec['root_id'], leg['side'], leg['code']), ()):
-                    target['valid_until'] = max(target['valid_until'], valid_until)
+                target = root_index[key]
+                target['valid_until'] = max(target['valid_until'], valid_until)
 
     for leg in root_legs:
         for trade in trades:
@@ -362,7 +367,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
 
     Changes the owner left unexecuted are alternatives for one sum of money; adding each day's simulated
     difference would count the same holdings switch several times. Owner trade matching (including extended
-    windows) and historical selection comparisons stay keyed on the traded-code tuple independently of book totals.
+    windows) also requires identical executable quantities. Historical selection and book totals do not.
     """
     rows, records = [], []
     seen_trades, seen_selection, books = {}, set(), {}
@@ -389,11 +394,13 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             else {'legs': legs, 'reductions': json.loads(row['reductions'] or '{}')}
         )
         origin = capital_recommendations.recommendation_origin(ruling_for_origin)
-        key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
-                           for leg in legs if leg['executed_shares']))
-        trade_repeat, root_id = seen_trades.get(key, (None, row['id']))
-        if key and trade_repeat is None:
-            seen_trades[key] = (row['close_day'], root_id)
+        executable = _executable_legs(legs, changes)
+        trade_key = tuple(sorted((leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0), leg['shares'])
+                                 for leg in executable))
+        key = tuple(leg[:3] for leg in trade_key)  # Historical selection and simulation dedup ignore target size.
+        trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id']))
+        if trade_key and trade_repeat is None:
+            seen_trades[trade_key] = (row['close_day'], root_id)
         simulation = json.loads(row['result']) if row['result'] is not None else None
         selection_repeat = key in seen_selection
         repeat_of = same_book_as = None
@@ -424,7 +431,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
         records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'], as_of=row['as_of'],
                             repeat_of=trade_repeat, total_assets=row['total_assets'], simulation=simulation,
-                            executable_legs=_executable_legs(legs, changes)))
+                            executable_legs=executable))
     owner_activity, executions = _owner_activity(conn, account_scope, records, nav_view=nav_view)
     execution_counts = Counter()
     execution_totals = defaultdict(lambda: defaultdict(Decimal))

@@ -902,8 +902,9 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
     by_day = {row['close_day']: row for row in scores['rows']}
     assert by_day['2026-12-06']['execution']['status'] == 'no_trade'
     assert by_day['2026-12-02']['counted'] and not by_day['2026-12-03']['counted']
-    assert by_day['2026-12-02']['execution']['repeat_of'] == '2026-12-01'
-    assert by_day['2026-12-02']['execution']['total_shares'] == 100
+    # Same selection and money bucket, but a different size is not the same execution.
+    assert by_day['2026-12-02']['execution'] == dict(status='unexecuted', matched_shares=0, total_shares=200, repeat_of=None)
+    assert by_day['2026-12-03']['execution']['repeat_of'] == '2026-12-01'
 
     # Also verify full nav.html checkpoint cards & peer-selection table moved from capital_recommendations.
     first_fill = '2026-05-29'
@@ -946,6 +947,22 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
     picks = soup.find(attrs={'aria-label': 'AI 买入对比初筛池'}).table.tbody
     assert [[c.get_text(' ', strip=True) for c in r.find_all(['th', 'td'])] for r in picks.find_all('tr')][0] == [
         '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
+
+
+def test_new_volume_cannot_inherit_an_earlier_fill_or_spend_one_trade_twice(scores_harness):
+    h = scores_harness
+    for day, shares in [('2026-11-12', 100), ('2026-11-13', 200)]:
+        h.save(day, [dict(side='buy', code='600002', shares=shares, framework='A')],
+               valid_until='2026-11-19', difference='20.00')
+    h.post([event('buy', code='600002', shares=100, price='10', broker_id='only',
+                  occurred_at='2026-11-16T10:00:00+08:00')])
+    scores = overview.capital_scores(h.conn, 'real')
+    later, first = scores['rows']
+    assert first['execution']['status'] == 'executed'
+    assert later['execution'] == dict(status='unexecuted', matched_shares=0, total_shares=200, repeat_of=None)
+    assert scores['execution_counts'] == {'executed': 1, 'unexecuted': 1}
+    assert scores['totals']['ai']['latest'] == Decimal('20')
+    assert overview.capital_detail(h.conn, later['id'])['execution'] == later['execution']
 
 
 def test_capital_scores_split_vs_single_sell_share_ai_book_but_keep_distinct_trade_keys(scores_harness):
@@ -1005,17 +1022,21 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
 
     nav_view = dict(days=[dict(date='2026-11-17', total_assets='20000.00'), dict(date='2026-11-20', total_assets='20550.00')])
     scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view)
-    assert scores['execution_counts'] == {'unexecuted': 1, 'executed': 3, 'pending': 1}
+    # The 200-share order expired before the fills. Only the later 150-share order can match.
+    assert scores['execution_counts'] == {'unexecuted': 2, 'executed': 2, 'pending': 1}
+    assert scores['rows'][2]['execution'] == dict(status='executed', matched_shares=200, total_shares=200, repeat_of=None)
+    assert scores['rows'][3]['execution'] == dict(status='unexecuted', matched_shares=0, total_shares=250, repeat_of=None)
     assert scores['rows'][0]['execution']['status'] == 'pending'
     assert scores['totals']['ai']['latest'] == Decimal('900.00')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('2')
     assert scores['rows'][-1]['share'] is None
 
     activity = scores['owner_activity']
-    assert activity['unexecuted_legs_count'] == 1 and activity['pending_legs_count'] == 1
+    assert activity['unexecuted_legs_count'] == 3 and activity['pending_legs_count'] == 1
     assert activity['unmatched_trades'] == dict(
-        count=1, total_amount=Decimal('500.00'),
-        items=[dict(date='2026-11-14', side='sell', code='600001', shares=50, amount=Decimal('500.00'))],
+        count=2, total_amount=Decimal('1500.00'),
+        items=[dict(date='2026-11-15', side='buy', code='600002', shares=50, amount=Decimal('1000.00')),
+               dict(date='2026-11-14', side='sell', code='600001', shares=50, amount=Decimal('500.00'))],
     )
     assert activity['execution_basis_gap'] == dict(
         label='执行与模拟口径差', start_date='2026-11-17', end_date='2026-11-20',

@@ -2,7 +2,7 @@
 """Same-material stability of research stances and hurdle prices. Read-only, no model calls.
 
 Natural observation (default): consecutive passed reports of one company on the same financial
-period (no new periodic report in between), frozen profile, judgment contract and input mode are
+period (no new periodic report in between), frozen author/reviewer, judgment contract and input mode are
 treated as reruns on the same material; this prints each group's stance sequence, flips and
 hurdle-price range. Nothing about them was controlled, so they describe production noise, not one
 configuration.
@@ -10,7 +10,7 @@ configuration.
 Active experiment (--runs): exactly the listed runs form one repeated trial, whatever else the
 database holds. Every listed run gets an outcome (priced, not_priced, no_stance, unpassed, failed,
 unfinished, excluded, missing), so failures count against a configuration instead of vanishing.
-Runs from different frozen profiles, contracts or input modes can be listed together; each combination has its
+Runs from different research roles, contracts or input modes can be listed together; each combination has its
 own summary and compares one company per financial period. Controls are read back from each run's request
 and report and reported per group, never assumed:
 
@@ -52,6 +52,7 @@ from a_share_research import report as report_body
 from a_share_research import research_queries
 from a_share_research.material import holdings_projection
 from a_share_research.core import stock_codes
+from scripts.research_cohorts import profile_audit, role_key
 
 DATABASE = Path('/home/lin/a-share-research-data/app.db')
 NATURAL_SINCE = '2026-11-01'
@@ -106,9 +107,7 @@ def _explore_model(conn, run_id: int) -> str | None:
 
 def observed(conn, since: str, code: str | None) -> dict:
     rows = conn.execute(
-        "SELECT r.id, r.code, r.verdict, r.created_at, r.body, c.identity, json_extract(u.identity, '$.profile_sha256') AS profile, "
-        "json_extract(u.identity, '$.code_commit') AS code_commit, "
-        "json_extract(u.identity, '$.contract') AS contract, "
+        "SELECT r.id, r.code, r.verdict, r.created_at, r.body, c.identity, u.identity AS run_identity, "
         f"{research_queries.INPUT_MODE} AS input_mode "
         "FROM reports r JOIN runs u ON u.id = r.run_id "
         "LEFT JOIN calls c ON c.id = (SELECT max(id) FROM calls WHERE run_id = r.run_id AND step IN ('author', 'explore')) "
@@ -121,30 +120,32 @@ def observed(conn, since: str, code: str | None) -> dict:
             continue
         # 600900 and 600900.SH are one company; grouping on the raw code would split it.
         mode = row['input_mode']
-        contract = body['judgment']['contract'] if 'judgment' in body else row['contract']
+        identity = body.get('judgment', {}) | (_object(row['run_identity']) or {})
+        contract = body.get('judgment', {}).get('contract', identity.get('contract'))
+        profile = identity.get('profile_sha256') or '未记录'
         calc = body['valuation_calc']
-        groups.setdefault((company_key(row['code']) or row['code'], body.get('period'), row['profile'] or '未记录',
+        groups.setdefault((company_key(row['code']) or row['code'], body.get('period'), role_key(identity, profile),
                            contract, mode), []).append(dict(
-            report=row['id'], date=row['created_at'][:10], code_commit=row['code_commit'], model=((_object(row['identity']) or {}).get('actual') or {}).get('model'),
+            report=row['id'], date=row['created_at'][:10], code_commit=identity.get('code_commit'), profile_sha256=profile,
+            model=((_object(row['identity']) or {}).get('actual') or {}).get('model'),
             close=calc.get('close') if calc else None, verdict=row['verdict'], action=body['stance']['action'],
             hurdle=hurdle_of(body)))
     result = []
-    for (company, period, profile, contract, mode), items in groups.items():
+    partitions = {}
+    for (company, period, roles, contract, mode), items in groups.items():
         if len(items) < 2:
             continue
         actions = [item['action'] for item in items]
-        result.append(dict(code=company, period=period, profile_sha256=profile, contract=contract, input_mode=mode,
+        result.append(dict(code=company, period=period, **profile_audit(items), contract=contract, input_mode=mode,
                            reports=items,
                            flips=sum(a != b for a, b in zip(actions, actions[1:])),
                            hurdle=spread([item['hurdle'] for item in items])))
-    partitions = {}
-    for group in result:
-        key = (group['profile_sha256'], group['contract'], group['input_mode'])
-        partitions.setdefault(key, []).append(group)
+        partitions.setdefault((roles, contract, mode), []).append(result[-1])
     summaries = []
-    for (profile, contract, mode), groups in partitions.items():
+    for (_, contract, mode), groups in partitions.items():
         ranges = [g['hurdle']['range_pct'] for g in groups if g['hurdle'].get('n', 0) >= 2]
-        summaries.append(dict(profile_sha256=profile, contract=contract, input_mode=mode,
+        audit = profile_audit(item for group in groups for item in group['reports'])
+        summaries.append(dict(**audit, contract=contract, input_mode=mode,
                               companies=len({g['code'] for g in groups}), groups=len(groups),
                               with_flip=len({g['code'] for g in groups if g['flips']}),
                               median_range_pct=statistics.median(ranges) if ranges else None))
@@ -245,7 +246,7 @@ def trial(conn, run_id: int) -> dict:
     record = dict(run=run_id, code=company_key(run['code']), status=run['status'], period=body.get('period'),
                   report=report['id'] if report else None, verdict=None, outcome=None, action=None, hurdle=None,
                   config=dict(application_sha256=identity.get('application_sha256'), code_commit=identity.get('code_commit'),
-                              profile_sha256=identity.get('profile_sha256') or '未记录',
+                              profile_sha256=identity.get('profile_sha256') or judgment.get('profile_sha256') or '未记录',
                               **({'input_mode': 'holdings_context'} if (request or {}).get('holdings_context') else {}),
                               contract=identity.get('contract', judgment.get('contract')),
                               author=identity.get('author', judgment.get('author')),
@@ -295,13 +296,16 @@ def experiment(targets: list[tuple[Path, int]], label: str | None = None) -> dic
     finally:
         for conn in connections.values():
             conn.close()
-    cohorts = _grouped([r for r in records if r['code'] is not None],
-                       lambda r: (r['config']['profile_sha256'], r['config'].get('input_mode', 'blind')),
-                       lambda r: r['config']['contract'])
+    cohorts = {}
+    for record in records:
+        if record['code'] is not None:
+            config = record['config']
+            roles = role_key(config, config['profile_sha256'])
+            cohorts.setdefault((roles, config.get('input_mode', 'blind'), config['contract']), []).append(record)
     profiles, groups = [], []
-    for ((profile, mode), contract), items in cohorts.items():
+    for (_, mode, contract), items in cohorts.items():
         summary, companies = _profile_summary(items)
-        key = dict(profile_sha256=profile, contract=contract, input_mode=mode)
+        key = dict(**profile_audit(summary['configs']), contract=contract, input_mode=mode)
         profiles.append(key | summary)
         groups.extend(key | company for company in companies)
     # Across different configurations only sample counts can be combined.
@@ -383,7 +387,7 @@ def main(argv=None) -> int:
     parser.add_argument('--since', help=f'自然观测起始日，默认 {NATURAL_SINCE}')
     parser.add_argument('--code')
     parser.add_argument('--runs', nargs='+', metavar='[PATH:]RUN_ID',
-                        help='主动实验：按冻结配置档统计列出的独立重复试验，PATH 省略时取 --db')
+                        help='主动实验：按冻结研究角色统计列出的独立重复试验，PATH 省略时取 --db')
     parser.add_argument('--label', help='主动实验组名，如 old/new，原样写入输出')
     args = parser.parse_args(argv)
     if not args.runs:

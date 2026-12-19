@@ -36,8 +36,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from a_share_research import (
     agenda,
     batches,
+    capital_recommendations as capital,
     capital_scoring,
     forecasts,
+    fs_atomic,
     market,
     report as report_body,
     research_queries,
@@ -49,6 +51,7 @@ from a_share_research.core.market_data import compact_date, months_after, positi
 from a_share_research.db import SHANGHAI
 from a_share_research.report import RunIntent
 from a_share_research.research_queries import HOLDINGS_AWARE, report_fields_sql
+from scripts.research_cohorts import profile_audit, role_key
 
 log = logging.getLogger(__name__)
 
@@ -98,7 +101,10 @@ ZONE_METHOD = {
 
 def scoring_identity(body: dict) -> dict:
     judgment = body.get("judgment") or {}
-    return {"contract": judgment.get("contract"), "profile_sha256": judgment.get("profile_sha256") or "未记录"}
+    identity = {"contract": judgment.get("contract"), "profile_sha256": judgment.get("profile_sha256") or "未记录"}
+    if "author" in judgment or "reviewer" in judgment:
+        identity["models"] = model_roles(body)
+    return identity
 
 
 def row_mode(row: dict) -> str:
@@ -127,14 +133,21 @@ def scoring_cohorts(rows: list[dict]) -> dict:
     return groups
 
 
+def _profile_key(row: dict) -> tuple:
+    return row.get("contract"), role_key(row.get("models", {}), row.get("profile_sha256")), row_mode(row)
+
+
+def _profile_label(group: dict) -> str:
+    return group["profile_sha256"] or "、".join(group["profile_sha256s"])
+
+
 def profile_groups(rows: list[dict]):
     """Partition already selected samples, preserving all first-report and maturity rules."""
     groups = {}
     for row in rows:
-        key = (row.get("contract"), row.get("profile_sha256") or "未记录", row_mode(row))
-        groups.setdefault(key, []).append(row)
-    for (contract, profile, mode), group in groups.items():
-        yield {"contract": contract, "profile_sha256": profile} | _mode_key(mode), group
+        groups.setdefault(_profile_key(row), []).append(row)
+    for (contract, _, mode), group in groups.items():
+        yield {"contract": contract, **profile_audit(group)} | _mode_key(mode), group
 
 
 def filter_contract(rows: list[dict], contract: int | None) -> list[dict]:
@@ -419,6 +432,57 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
     }
 
 
+def capital_review(database: str) -> dict:
+    """Read frozen inputs only. A complete answer or a valid citation is not a quality verdict."""
+    rows, legacy = [], []
+    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        book = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
+        if not book:
+            raise ValueError("没有绑定账本，无法确定资金建议范围")
+        tasks = [dict(t) for t in conn.execute(
+            "SELECT id, close_day, status FROM capital_decision_tasks WHERE scope=? AND status!='done' ORDER BY id DESC",
+            (book[0],))]
+        for row in conn.execute(f"""
+            SELECT r.id, r.close_day, r.snapshot, r.proposal, r.ruling FROM capital_recommendations r
+            WHERE r.account_scope=? AND {capital.LATEST_PER_CLOSE_DAY} ORDER BY r.close_day DESC
+        """, (book[0],)):
+            snapshot, proposal, ruling = (json.loads(row[key]) for key in ("snapshot", "proposal", "ruling"))
+            ref = dict(id=row["id"], close_day=row["close_day"], path=f"/capital/{row['id']}")
+            if "review_items" not in snapshot or "citable_evidence" not in snapshot:
+                legacy.append(ref)
+                continue
+            responses = proposal.get("review_responses", {})
+            reviews = [item | {"response": responses.get(item["id"])} for item in snapshot["review_items"]]
+            issues = []
+            if set(responses) != {item["id"] for item in reviews} or not all(v.strip() for v in responses.values()):
+                issues.append("复查项与回应不完整或不对应")
+            evidence = {item["id"]: item for item in snapshot["citable_evidence"]}
+            ids = dict.fromkeys(key for change in proposal["changes"] for key in change.get("evidence_ids", []))
+            if ids.keys() - evidence.keys():
+                issues.append("引用的冻结依据缺失")
+            net = capital.stock_trades(capital.net_trades(ruling["legs"]))
+            previous = snapshot.get("previous_decision")
+            switch = None
+            if previous and previous["same_ledger"] and proposal["decision"] == "change":
+                changed, relevant = capital.switch_basis(
+                    capital.stock_trades(previous["net_shares"]), net,
+                    [capital.DecisionEvidence(**evidence[key]) for key in ids if key in evidence])
+                if changed:
+                    switch = dict(codes=changed, new_evidence_ids=relevant)
+                    if not relevant:
+                        issues.append("同账本换案缺少相关新依据")
+            rows.append(ref | dict(decision=proposal["decision"], keep_reason=proposal.get("keep_reason"),
+                                   reviews=reviews, net_shares=net, previous=previous, switch=switch,
+                                   changes=proposal["changes"], evidence=list(evidence.values()), issues=issues,
+                                   alternatives=[a["verdict"] for a in proposal.get("alternatives", [])],
+                                   rulings=[{k: leg[k] for k in ("code", "side", "requested_shares", "executed_shares",
+                                                                "status", "reason_code", "detail") if k in leg}
+                                            for leg in ruling["legs"]]))
+    return dict(rows=rows, missing_decisions=legacy, unfinished_tasks=tasks)
+
+
 def score_opportunities(pro, database: str, today: date) -> dict:
     samples, missing = capital_scoring.opportunity_samples(database)
     rows = score(pro, samples, today) if samples else []
@@ -516,7 +580,8 @@ def model_roles(body: dict) -> dict:
     """Frozen configuration only, never infer historical roles from today's environment."""
     judgment = body.get("judgment") or {}
     return {
-        role: {key: (judgment.get(role) or {}).get(key) for key in ("provider", "model", "reasoning")}
+        role: {key: (judgment.get(role) or {}).get(key) for key in ("provider", "model", "reasoning", "max_tokens")
+               if key != "max_tokens" or key in (judgment.get(role) or {})}
         for role in ("author", "reviewer")
     }
 
@@ -615,11 +680,11 @@ def forecast_review(scored: list[dict]) -> dict:
     groups = {}
     shadowed = {}
     for item in items:
-        key = (item.get("contract"), item.get("profile_sha256") or "未记录", item.get("input_mode", "blind"))
+        key = _profile_key(item)
         (groups if item["first"] else shadowed).setdefault(key, []).append(item)
     cohorts = []
     # Stable identity order, not a model performance ranking.
-    for (contract, profile, mode), group in sorted(groups.items(), key=lambda pair: str(pair[0])):
+    for (contract, _, mode), group in sorted(groups.items(), key=lambda pair: str(pair[0])):
         strata = {}
         for item in group:
             key = (item["forecast"]["confidence"], item["forecast"]["metric"], item["diagnostics"]["unit"])
@@ -639,7 +704,7 @@ def forecast_review(scored: list[dict]) -> dict:
             width_groups.append(width_group)
         summary = summarize_forecasts(group)
         cohorts.append({
-            "contract": contract, "profile_sha256": profile, **_mode_key(mode), **_role_labels(group),
+            "contract": contract, **profile_audit(group), **_mode_key(mode), **_role_labels(group),
             "reports": len({i["report"] for i in group}), **summary, "width_groups": width_groups,
         })
     shadowed_cohorts = []
@@ -647,7 +712,7 @@ def forecast_review(scored: list[dict]) -> dict:
         if (contract, profile, mode) in groups:
             continue
         shadowed_cohorts.append({
-            "contract": contract, "profile_sha256": profile, **_mode_key(mode), **_role_labels(rows),
+            "contract": contract, **profile_audit(rows), **_mode_key(mode), **_role_labels(rows),
             "reports": len({i["report"] for i in rows}),
             "companies": len({i["code"] for i in rows}),
             "updates": len(rows),
@@ -1023,7 +1088,7 @@ def run_hypotheses(database: str, output: str | None, contract: int | None = Non
         log.info("%s %s", kind.upper(), contract_line(result["rows"][kind]))
         for group in result["profile_groups"][kind]:
             log.info(
-                "%s 配置档 %s 契约 %s %s", kind.upper(), group["profile_sha256"], group["contract"],
+                "%s 配置档 %s 契约 %s %s", kind.upper(), _profile_label(group), group["contract"],
                 json.dumps(group["summary"], ensure_ascii=False),
             )
     for b in result["rows"]["h1"]:
@@ -1279,7 +1344,7 @@ def agenda_lines(result: dict) -> list[str]:
         )
     for group in result["profile_groups"]:
         lines.append(
-            f"配置档 {group['profile_sha256']} 契约 {group['contract']}{_mode_suffix(group)}："
+            f"配置档 {_profile_label(group)} 契约 {group['contract']}{_mode_suffix(group)}："
             f"旧风险已发生 {share(group['tally']['occurred'])}，"
             f"检查点已触发 {share(group['tally']['triggered'])}"
         )
@@ -1369,6 +1434,7 @@ def zone_observations(reports: list[dict], trade_days: list[str], closes: dict[s
                 "report": report["id"], "code": report["code"], "name": report["name"],
                 "source": report["source"], "period": report.get("period"), "contract": report.get("contract"),
                 "profile_sha256": report.get("profile_sha256") or "未记录",
+                **({"models": report["models"]} if "models" in report else {}),
                 "rule": {"pe": PE_RULE, "v2": valuation.RULE_V2}.get(kind, report["valuation_calc"]["rule"]),
                 "zone": labels[day], "observation": day, "entry": next_day.get(day),
                 "valuation_zone": valuations[day], "pe_zone": percentiles[day],
@@ -1399,17 +1465,17 @@ def summarize_zones(rows: list[dict]) -> list[dict]:
     groups = {}
     for row in rows:
         groups.setdefault(
-            (row.get("contract"), row.get("profile_sha256") or "未记录", row_mode(row), row["rule"], row["zone"]), []
+            (*_profile_key(row), row["rule"], row["zone"]), []
         ).append(row)
     out = []
     partitioned = len({(r.get("contract"), row_mode(r)) for r in rows}) > 1
-    for (contract, profile, mode, rule, zone), group in sorted(groups.items(), key=lambda item: str(item[0])):
+    for (contract, _, mode, rule, zone), group in sorted(groups.items(), key=lambda item: str(item[0])):
         identity = {"contract": contract, "input_mode": mode} if partitioned or mode != "blind" else {}
         for horizon in ZONE_HORIZONS:
             done = [r for r in group if horizon in r["returns"]]
             values = [r["returns"][horizon]["excess"] for r in done]
             out.append({
-                **identity, "profile_sha256": profile, "rule": rule, "zone": zone,
+                **identity, **profile_audit(group), "rule": rule, "zone": zone,
                 "horizon": horizon, **excess_stats(values),
                 "companies": len({r["code"] for r in done}), "observations": len(group),
                 "pending": len(group) - len(done),
@@ -1631,14 +1697,15 @@ def cli_parser():
     modes.add_argument("--stances", action="store_true", help="V4：研究立场、加仓检查点与历史等证据兑现与等待代价")
     modes.add_argument("--agenda", action="store_true", help="V5：接续报告对旧风险与检查点的逐项状态及各状态组后续表现")
     modes.add_argument("--zones", action="store_true", help="A3：估值区间条件收益诊断（v1/v2 对照 5 年 PE 分位）")
+    modes.add_argument("--capital-review", action="store_true", help="只读核对收盘复查回应、换案依据和未完成任务，不取行情")
     modes.add_argument("--opportunities", action="store_true", help="收盘未建议开仓的近价候选：冻结阻碍与后续超额")
     return parser, modes
 
 
 def scoring_args(parser):
     args = parser.parse_args()
-    if args.opportunities and args.contract is not None:
-        parser.error("--opportunities 使用冻结资金建议，不按研究契约筛选")
+    if (args.opportunities or args.capital_review) and args.contract is not None:
+        parser.error("资金建议使用冻结记录，不按研究契约筛选")
     if (args.html or args.frozen) and not args.forecasts:
         parser.error("--html / --frozen 仅适用于 --forecasts")
     if args.json and Path(args.json).resolve() == Path(args.database).expanduser().resolve():
@@ -1653,6 +1720,21 @@ def _write_scores(path, result):
 
 
 def run(args) -> None:
+    if args.capital_review:
+        result = capital_review(args.database)
+        log.info("收盘验收：可核对 %d 份，缺历史材料 %d 份，失败或在途 %d 项。%s",
+                 len(result["rows"]), len(result["missing_decisions"]), len(result["unfinished_tasks"]),
+                 "逐份核对回应和换案理由，不代表投资效果。" if result["rows"] else "尚无新版样本，待验证。")
+        for task in result["unfinished_tasks"]:
+            log.info("%s 资金任务 #%s：%s", task["close_day"], task["id"], task["status"])
+        for row in result["rows"]:
+            comparable = row["previous"] and row["previous"]["same_ledger"]
+            switch = ("是" if row["switch"] else "否") if comparable else "不可比"
+            log.info("%s %s：%s，复查 %d 项，同账本换案 %s，%s", row["close_day"], row["path"], row["decision"],
+                     len(row["reviews"]), switch, "；".join(row["issues"]) or "待人工复核")
+        if args.json:
+            fs_atomic.write_bytes_atomic(Path(args.json), json.dumps(result, ensure_ascii=False, indent=1).encode())
+        return
     if args.hypotheses:
         run_hypotheses(args.database, args.json, args.contract)
         return
@@ -1719,7 +1801,7 @@ def run(args) -> None:
             )
         for group in review["model_groups"]:
             lines.append(
-                f"契约 {group['contract']}{_mode_suffix(group)} 配置档 {group['profile_sha256']} "
+                f"契约 {group['contract']}{_mode_suffix(group)} 配置档 {_profile_label(group)} "
                 f"作者 {group['author']} × 复核 {group['reviewer']}："
                 f"{group['reports']} 份报告，{group['companies']} 家公司，{group['periods']} 个目标期，"
                 f"首份 {group['total']} 条，已兑现 {group['scored']}，朴素可比 {group['compared']}（仅描述，不作排名）"
@@ -1741,7 +1823,7 @@ def run(args) -> None:
             for sg in review["shadowed_model_groups"]:
                 hint = f"（单独观测请加 --contract {sg['contract']}）" if sg["contract"] is not None else ""
                 lines.append(
-                    f"  契约 {sg['contract']}{_mode_suffix(sg)} 配置档 {sg['profile_sha256']} "
+                    f"  契约 {sg['contract']}{_mode_suffix(sg)} 配置档 {_profile_label(sg)} "
                     f"作者 {sg['author']} × 复核 {sg['reviewer']}："
                     f"{sg['reports']} 份报告，{sg['companies']} 家公司，更新 {sg['updates']} 条{hint}"
                 )
@@ -1827,7 +1909,7 @@ def run(args) -> None:
         for profile in profiles:
             for key, g in profile["summary"].items():
                 lines.append(
-                    f"配置档 {profile['profile_sha256']} 契约 {profile['contract']}{_mode_suffix(profile)} {key} "
+                    f"配置档 {_profile_label(profile)} 契约 {profile['contract']}{_mode_suffix(profile)} {key} "
                     f"n={g['n']} 已入场 {g['scored']} 平均超额 {_pct(g['mean_excess'])}"
                 )
         log.info("\n%s", "\n".join(lines))

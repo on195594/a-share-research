@@ -792,6 +792,10 @@ def test_failed_decision_requeues_only_on_request_and_keeps_calls(account, monke
     conn.execute("""UPDATE capital_decision_tasks SET status='failed', error='服务重启',
                     calls='[{"step":"capital_decide"}]' WHERE id=?""", (first['task_id'],))
     assert not worker.run_once(conn, 'fast')
+    from support import offline_scoring
+    audit = offline_scoring.load().capital_review(ctx.database)
+    assert not audit['rows'] and audit['unfinished_tasks'] == [
+        dict(id=first['task_id'], close_day=CLOSE.date().isoformat(), status='failed')]
 
     # Another connection can pause while the calendar request is in flight.
     def pause_during_calendar(*args):

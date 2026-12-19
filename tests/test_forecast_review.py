@@ -81,6 +81,27 @@ def test_model_metadata_does_not_create_new_sample_slots(tmp_path):
     assert group['reviewer'].endswith('未记录')  # Never infer missing reasoning from current settings.
 
 
+def test_offline_groups_follow_research_roles_not_capital_profile(tmp_path):
+    from a_share_research.model_profile import judgment_identity
+
+    first, second = frozen(tmp_path / 'capture.db')
+    judgment = judgment_identity()
+    a, b = [dict(item, **offline.scoring_identity({'judgment': judgment | {'profile_sha256': sha * 64}}))
+            for item, sha in [(first, 'a'), (second, 'b')]]
+    group, = offline.forecast_review([a, b])['model_groups']
+    assert group['profile_sha256s'] == ['a' * 64, 'b' * 64] and group['total'] == 2
+    assert len(list(offline.profile_groups([a, b]))) == 1
+    for role in ('author', 'reviewer'):
+        changed = copy.deepcopy(b)
+        changed['models'][role]['max_tokens'] += 1
+        assert len(offline.forecast_review([a, changed])['model_groups']) == 2
+    legacy = [dict(row, models=offline.model_roles({})) for row in (a, b)]
+    assert len(list(offline.profile_groups(legacy))) == 2
+    zones = offline.summarize_zones([dict(r, rule='rule', zone='low', returns={}) for r in (a, b)])
+    assert len(zones) == len(offline.ZONE_HORIZONS)
+    assert zones[0]['observations'] == 2 and zones[0]['profile_sha256s'] == group['profile_sha256s']
+
+
 def test_width_zero_missing_and_negative_denominators_are_explicit(tmp_path):
     item = frozen(tmp_path / 'capture.db')[0]
     # Minimal boundary variants, deliberately not production forecasts or financial observations.

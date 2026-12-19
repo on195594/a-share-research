@@ -432,7 +432,7 @@ class CapitalTaskStatus(TypedDict):
 
 
 class CapitalApplicability(TypedDict):
-    status: Literal['current', 'partially_expired', 'expired', 'ledger_changed']
+    status: Literal['current', 'partially_expired', 'expired', 'ledger_changed', 'policy_changed', 'policy_unavailable']
     reason: str | None
 
 
@@ -929,7 +929,7 @@ _TOOLS = (
           access='write', collects=True),
     _tool('capital_scores', '读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计',
           Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
-    _tool('capital_recommendation', '查询绑定账户范围的收盘资金建议与宿主裁决，省略建议编号取最新一条',
+    _tool('capital_recommendation', '查询绑定账户的收盘建议与当时裁决，省略编号取最新一条；先看 applicability，政策失配、无法核实、账本变化或到期时不得沿用原裁决',
           CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
     _tool('research_request', '提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检',
           service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),

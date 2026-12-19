@@ -171,7 +171,7 @@
 <details class="block">
   <summary>计算口径</summary>
   {% if view %}<p class="small muted">{{ view.basis }}。</p>{% endif %}
-  <p class="small muted">同一收盘日取最后一份决定。按方向、标的、股数与有效期匹配已入账成交，重复建议可延长匹配期。条数含重复建议。</p>
+  <p class="small muted">同一收盘日取最后一份决定。按建议顺序匹配有效期内已入账成交。逐腿方向、标的、原持股和裁决股数均相同才沿用首次匹配并可延长匹配期。条数含重复建议。</p>
   <p class="small muted">模拟合计按归因分开，同一持股和现金只计首份已模拟的可执行建议。加权均值为差额合计除以对应的冻结资产合计。各期限从首次模拟成交起算，6 个月为主期限。</p>
 </details>
 <p class="actions"><a class="link" href="/">返回首页</a></p>

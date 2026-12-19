@@ -45,4 +45,5 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```bash
 uv run python scripts/judgment_scoring_offline.py --database "$DATA_DIR/app.db" --forecasts --frozen --html "$work/review.html"
 uv run python scripts/stability.py --db "$DATA_DIR/app.db"
+uv run python scripts/judgment_scoring_offline.py --database "$DATA_DIR/app.db" --capital-review --json "$work/close.json"
 ```

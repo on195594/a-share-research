@@ -11,7 +11,7 @@
   {% if note.after_decision %}<p class="small todo-response">{{ who }}决定之后出现</p>
   {% elif note.response %}
   {% set lead, stop, detail = note.response.partition('。') %}
-  {% set label = who ~ ('当时的回应' if recommendation.applicability.status in ('expired', 'ledger_changed') else '决定回应') %}
+  {% set label = who ~ ('当时的回应' if recommendation.applicability.status not in ('current', 'partially_expired') else '决定回应') %}
   {% if detail %}<details class="small todo-response"><summary>{{ label }}：{{ lead }}</summary><p>{{ detail }}</p></details>
   {% else %}<p class="small todo-response">{{ label }}：{{ note.response }}</p>{% endif %}
   {% endif %}
