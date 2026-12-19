@@ -156,6 +156,15 @@ def _stop_breached(price, line) -> bool:
     return price is not None and bool(line) and price <= line
 
 
+def price_stop_escalation(code, price, stop_loss_15, stop_loss_20) -> models.PriceStopEscalation | None:
+    if _stop_breached(price, stop_loss_20):
+        return models.PriceStopEscalation(reason_code='price_stop_2', code=code, price=price,
+                                          stop_price=stop_loss_20, candidate='trade')
+    if _stop_breached(price, stop_loss_15):
+        return models.PriceStopEscalation(reason_code='price_stop_1', code=code, price=price, stop_price=stop_loss_15)
+    return None
+
+
 def _defer(facts: CycleFacts):
     """Evidence of the outstanding defer, {} when unreadable, or None only when there is no such alert."""
     for alert in facts.analysis.alerts:
@@ -266,17 +275,15 @@ def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, g
     # Persisted snapshots keep this shape without action_eligible. Unlike the holdings check, an outstanding
     # defer above the current line stays a review item (alerts below) and passes no market breadth to P3.
     p3 = dict(status='not_applicable', reason_code='stop_loss_20_not_triggered')
-    if _stop_breached(price, basis.stop_loss_20):
-        escalations.append(models.PriceStopEscalation(reason_code='price_stop_2', code=code,
-                           price=price, stop_price=basis.stop_loss_20, candidate='trade'))
+    stop = price_stop_escalation(code, price, basis.stop_loss_15, basis.stop_loss_20)
+    if stop:
+        escalations.append(stop)
+    if stop and stop.reason_code == 'price_stop_2':
         p3 = risk.liquidity_shock_gate(dict(stop_loss_triggered=True, stop_loss_20=basis.stop_loss_20,
                                             quote=quote, existing_defer=_defer(facts), now=now))
         if not p3['action_eligible']:
             gaps.append(models.DataGap(code=code, field='p3_liquidity_gate', action_code='complete_p3_review',
                                        reason=p3['reason_code']))
-    elif _stop_breached(price, basis.stop_loss_15):
-        escalations.append(models.PriceStopEscalation(reason_code='price_stop_1', code=code,
-                                                     price=price, stop_price=basis.stop_loss_15))
     if q['daily_change_pct'] is not None and q['daily_change_pct'] <= -3:
         escalations.append(models.DailyDropEscalation(code=code, change_pct=q['daily_change_pct']))
     if q['relative_change_pct'] is not None and q['relative_change_pct'] <= -2:

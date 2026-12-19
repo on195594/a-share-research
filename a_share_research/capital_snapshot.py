@@ -11,19 +11,34 @@ from a_share_research.account import ledger, nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.core.market_data import positive_finite
 from a_share_research.core.stock_codes import to_tushare_stock_code
-from a_share_research.capital_recommendations import PricedHolding, Snapshot
-from a_share_research.policy import account_view, domain, identity, monitor_engine, registry, risk, service
+from a_share_research.capital_recommendations import PricedHolding, ReviewItem, Snapshot
+from a_share_research.policy import account_view, domain, identity, models, monitor_engine, registry, risk, service
 from a_share_research.industry import industry_cache_path
 
 
 @dataclass(frozen=True, kw_only=True)
 class FrozenSnapshot(Snapshot):
     close_day: date
+    watermarks: dict
+    monitor: models.MonitorSnapshot | None
     holding_names: dict[str, str | None]
     # Tushare stock_basic industry from the cache the quotes were read with; a code without one is unconfirmed.
     candidate_industries: dict[str, str]
     csi800_total_return_pct: dict[str, float | None]
     market_breadth: dict[str, float] | None
+
+
+def _review_items(holdings: dict[str, PricedHolding], monitor: models.MonitorSnapshot | None) -> tuple[ReviewItem, ...]:
+    signals: list[models.Escalation] = []
+    for code, holding in sorted(holdings.items()):
+        stop = monitor_engine.price_stop_escalation(code, holding.close, holding.stop_loss_15, holding.stop_loss_20)
+        if stop:
+            signals.append(stop)
+    if monitor is not None:
+        signals.extend(e for e in models.reminded_escalations(monitor)
+                       if not isinstance(e, models.PriceStopEscalation) and e.reason_code != 'l3_watch')
+    return tuple(ReviewItem(f'R{i}', e.code, e.reason_code, e.render_zh(), e.dedup_key)
+                 for i, e in enumerate(signals, 1))
 
 
 def market_breadth(day: date, halted: set[str] | None) -> dict[str, float] | None:
@@ -142,13 +157,14 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             shares = book.positions[code]
             benchmark = code == domain.BENCHMARK  # quasi-cash sleeve: no framework or stop line
             baseline = facts.analysis.policy_baseline
-            stop = monitor_engine.cycle_risk_basis(facts).stop_loss_20
-            if not benchmark and (baseline is None or stop is None):
+            basis = monitor_engine.cycle_risk_basis(facts)
+            if not benchmark and (baseline is None or basis.stop_loss_20 is None):
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
             holdings[code] = PricedHolding(shares=shares, sellable_shares=shares if quote.suspended is False else 0,
                                            suspended=quote.suspended, close=Decimal(str(quote.price)),
                                            framework=None if benchmark else baseline.framework,
-                                           stop_loss_20=None if benchmark else stop)
+                                           stop_loss_15=None if benchmark else basis.stop_loss_15,
+                                           stop_loss_20=None if benchmark else basis.stop_loss_20)
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
             if quotes[code] is None:  # No historical price lookup for a prospective buy.
@@ -175,7 +191,9 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                        for row in conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,))]
             monitor = account_view.current_monitor(conn, watermarks=watermarks, activation=current)
         refs = dict(report_ids=reports, monitor_evaluation_ids=[monitor['id']] if monitor is not None else [])
+        policy = monitor.snapshot if monitor is not None else None
         return FrozenSnapshot(close_day=close_day, holding_names=holding_names, candidate_industries=candidate_industries,
+                              watermarks=watermarks, monitor=policy, review_items=_review_items(holdings, policy),
                               as_of=refreshed_as_of, account_scope=scope, cash=book.cash, posted_batch_id=posted_batch_id,
                               total_assets=assets, holdings=holdings, candidate_closes=candidates,
                               pool_high_water=high, csi800_total_return_pct=trend, market_breadth=breadth,

@@ -215,6 +215,40 @@ def test_frozen_capital_and_ruling_inputs(account):
         capital_snapshot.decision_parameters(conn, capital_snapshot.freeze(conn))
 
 
+def test_reviews_use_frozen_closes_and_only_reminded_monitor_signals(account, tmp_path, monkeypatch):
+    from policy.helpers import stock
+
+    conn, owner = account
+    facts = stock('600994', shares=100, price=6, now=AS_OF)
+    condition, = facts.analysis.l3_conditions
+    facts.analysis.l3_conditions[:] = [
+        condition.model_copy(update=dict(status='pending')),
+        condition.model_copy(update=dict(id=2, status='watch', next_review_date=date(2026, 12, 3))),
+    ]
+    capture = policy_service.Capture(
+        risk_policy=PARAMETERS, account_scope='real', ledger_cash=16375, cycles=[facts],
+        now=AS_OF, quote_day=AS_OF.date(), quotes={'600994': policy_service.domain.PriceQuote(
+            price=5, previous_close=6, industry_change_pct=0, quote_date='2026-12-01', quote_time='15:00:00', source='fixture')})
+    monkeypatch.setattr(policy_service, '_bounded_collect', lambda *_: capture)
+    receipt = policy_service.evaluate_monitor(conn, owner, tmp_path / 'app.db', 'review', 1)
+    assert {e['reason_code'] for e in receipt['result']['escalations']} == {
+        'price_stop_1', 'daily_drop', 'relative_underperformance', 'l3_candidate', 'l3_watch'}
+    fetch = market.fetch_monitor_price_quotes
+
+    def quotes(*args, **kwargs):
+        found, industry = fetch(*args, **kwargs)
+        found['600994'] = PriceQuote(4.8, '2026-12-01', '15:00:00', 'fixture', suspended=False)
+        return found, industry
+
+    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', quotes)
+    snapshot, _, material, _ = capital_material.prepare_session(conn)
+    assert snapshot.evidence_refs['monitor_evaluation_ids'] == [receipt['id']]
+    assert [(item['id'], item['dedup_key']) for item in material['snapshot']['review_items']] == [
+        ('R1', ['600994', 'price_stop_2']), ('R2', ['600994', 'daily_drop']),
+        ('R3', ['600994', 'relative_underperformance'])]
+    assert '触及第二档' in snapshot.review_items[0].text
+
+
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
     monkeypatch.setattr(market, 'last_close', lambda code, current, quote_day=None, **options: None)
     with pytest.raises(ValueError, match='600992.*收盘价'):
@@ -366,6 +400,7 @@ def test_adds_to_a_holding_need_its_blind_card_buy_threshold(account, monkeypatc
     targets |= {code for item in material['comparisons']['blocked_buys'] for code in (item.get('code'), item.get('buy_code'))}
     assert ('600991' in targets) is (ready and card['expected_return'] is not None)
     add = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
+               review_responses=dict.fromkeys(snapshot.review_ids, '维持，已核对止损风险'),
                changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='账内现金',
                              destination='600991', reason_vs_keep='收盘达到买入门槛', invalidating_evidence='回款恶化',
                              valid_until='2026-12-04')])
@@ -409,7 +444,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     snapshot, _, material, _ = capital_material.prepare_session(conn)
     assert material['close_day'] == '2026-12-01' and material['snapshot']['as_of'].startswith('2026-12-02')
     assert set(material['snapshot']) == {
-        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown'}
+        'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes', 'pool_high_water', 'pool_drawdown', 'review_items'}
     assert material['snapshot']['candidate_closes'] == {'600995': '7', '600997': '10', '600998': '10'}
     assert material['holding_cards']['600991'] == {
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
@@ -653,7 +688,7 @@ def test_policy_switch_replaces_stale_monitor_and_aligns_off_account_risk(accoun
     snapshot, _, material, _ = capital_material.prepare_session(conn)
     assert snapshot.activation_id == new['id']
     assert snapshot.evidence_refs['monitor_evaluation_ids'] == []
-    assert material['monitor'] is None
+    assert '监控缺失' in material['monitor']['note']
     assert material['position_references']['portfolio_risk_pct'] < 2.0
     assert material['position_references']['reference_reductions'] == {}
 
@@ -860,6 +895,7 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
     assert '已披露未达标' in missed_card['add_trigger_reference']['note']
     assert missed_card['add_ready'] is True and '600991' in snapshot_missed.addable_codes
     add_proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot_missed.holdings},
+                        review_responses=dict.fromkeys(snapshot_missed.review_ids, '维持，已核对止损风险'),
                         changes=[dict(legs=[dict(side='buy', code='600991', shares=100)], funding_source='现金',
                                       destination='600991', reason_vs_keep='价格达门槛且已评估检查点',
                                       invalidating_evidence='现金流继续恶化', valid_until='2026-12-05')])
@@ -976,7 +1012,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     frozen1 = capital_snapshot.freeze(conn)
     assert frozen1.evidence_refs['monitor_evaluation_ids'] == []
     _, _, material1, _ = capital_material.prepare_session(conn)
-    assert material1['monitor'] is None
+    assert '监控缺失' in material1['monitor']['note'] and not frozen1.review_items
     assert material1['position_references']['portfolio_risk_pct'] > 0
     assert '600991' in material1['position_references']['reference_reductions']
     assert overview.portfolio_overview(conn)['attention'] is None
@@ -1167,7 +1203,8 @@ def prior_switch_env(conn, owner, monkeypatch, *, extra_days=(), include_600997=
         return insert_captured_report(conn, run_id, code, f'样本{code}', '2026-09-30', True, body['verdict'], body)
 
     def save_switch(snap, params, legs, changes, *, close_day: str, cards=None):
-        proposal = dict(decision='change', holdings={code: dict(reason='调仓') for code in snap.holdings}, changes=changes)
+        proposal = dict(decision='change', holdings={code: dict(reason='调仓') for code in snap.holdings}, changes=changes,
+                        review_responses=dict.fromkeys(snap.review_ids, '减仓，降低单股风险'))
         return capital_recommendations.save(
             conn, request_id=capital_recommendations.task_key(snap.account_scope, close_day),
             created_by=owner.key_id, snapshot=snap, proposal=proposal,
@@ -1186,6 +1223,7 @@ def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
     assert 'previous_change' not in material
     legs = [Leg('sell', '600991', 100)]
     proposal = dict(decision='change', holdings={code: dict(reason='维持') for code in snapshot.holdings},
+                    review_responses=dict.fromkeys(snapshot.review_ids, '减仓，降低单股风险'),
                     changes=[dict(legs=[dict(side='sell', code='600991', shares=100)], funding_source='减持',
                                   destination='现金', reason_vs_keep='降险', invalidating_evidence='回款改善',
                                   valid_until='2026-12-03')])
@@ -1205,6 +1243,7 @@ def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
 
     # Superseded same-day records must not become previous_change; book divergence also clears it.
     keep_same_day = dict(decision='keep', holdings={c: dict(reason='维持') for c in snapshot.holdings},
+                         review_responses=dict.fromkeys(snapshot.review_ids, '维持，回款稳定'),
                          changes=[], keep_reason='盘后先观察')
     same_day_saved = capital_recommendations.save(
         conn, request_id=capital_recommendations.task_key(snapshot.account_scope, '2026-12-01'),

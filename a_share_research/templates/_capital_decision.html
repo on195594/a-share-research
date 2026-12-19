@@ -59,6 +59,15 @@
       <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
     </dl>
     {% endif %}
+    {% if recommendation.get('review_items') %}
+    <details class="card-fold">
+      <summary>待复查项与回应</summary>
+      <ul class="list">{% for item in recommendation.review_items %}
+        <li><strong>{{ item.id }} · {{ item.code or '组合' }}</strong> · {{ item.text }}
+          <p>{{ recommendation.review_responses[item.id] }}</p></li>
+      {% endfor %}</ul>
+    </details>
+    {% endif %}
     {% set prev = recommendation.versus_previous %}
     {% if prev %}
     <div class="versus-previous small">

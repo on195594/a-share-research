@@ -23,7 +23,7 @@ from a_share_research.account.reconciliation import Opening
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from support.batches import groups
-from support.policy import initialize_open_baselines
+from support.policy import bind_empty_ledger, initialize_open_baselines
 from a_share_research.core.providers.sina_quotes import PriceQuote
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
@@ -117,7 +117,7 @@ def scripted(monkeypatch, proposals):
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
                 assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
                 held = sorted(session.snapshot.holdings)
-                assert declared['submit_proposal'] == capital_decide.proposal_schema(held)
+                assert declared['submit_proposal'] == capital_decide.proposal_schema(held, session.snapshot.review_ids)
                 assert declared['submit_proposal']['properties']['holdings']['required'] == held
                 assert declared['evaluate_legs'] == capital_decide.EVALUATE_LEGS_SCHEMA
                 assert '$defs' not in declared['evaluate_legs']
@@ -145,6 +145,7 @@ def scripted(monkeypatch, proposals):
 
 def test_model_legs_exclude_host_framework():
     schema = capital_decide.proposal_schema(['600981'])
+    assert 'review_responses' not in schema['required']
     decision = schema['properties']['holdings']['properties']['600981']
     assert set(decision['properties']) == {'reason'} and not decision['additionalProperties']
     trial = capital_decide.EVALUATE_LEGS_SCHEMA['properties']['legs']['items']
@@ -861,6 +862,79 @@ def post_transfer(ctx, version, events, void_ids, cash):
         expected_version=version, evidence_hashes=[sha], events=events, void_event_ids=void_ids,
         snapshot=dict(positions={}, market_values={}, cash=cash, total_assets=cash)), ctx.database.parent / 'account-evidence')
     assert posted['status'] == 'posted'
+
+
+def test_first_stop_without_monitor_requires_response_before_freeze(account, monkeypatch, web_module, owner_request):
+    ctx, _ = account
+    conn = ctx.connection
+    sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+    batch = dict(expected_version=0, evidence_hashes=[sha],
+                 events=[dict(kind='buy', code='600990', shares=100, price=12, occurred_at=CLOSE.replace(hour=14))],
+                 snapshot=dict(positions={'600990': 100}, market_values={'600990': 1000}, cash=13800, total_assets=14800))
+    posted = ledger.submit(conn, ctx.principal, 'fictional-asset-book', batch, ctx.database.parent / 'account-evidence')
+    assert posted['status'] == 'posted'
+    initialize_open_baselines(conn, ctx.principal, 'fictional-asset-book', sha)
+    invoke(ctx, 'capital_decision_request', {})
+    keep = KEEP | dict(holdings={'600990': dict(reason='订单尚未证伪')})
+    responses = {'R1': '维持，回款稳定且未触及第二档。'}
+    replies = scripted(monkeypatch, [keep, keep | dict(review_responses={'R1': '  '}),
+                                     keep | dict(review_responses=responses | {'R2': '减仓'}),
+                                     keep | dict(review_responses=responses)])
+    assert worker.run_once(conn, 'fast')
+    assert [r.is_error for r in replies] == [True, True, True, False]
+    assert 'R1' in replies[0].structured_content['error'] and 'R2' in replies[2].structured_content['error']
+    call = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()[0])[0]
+    schema = call['tools'][0]['parameters']
+    assert 'review_responses' in schema['required']
+    field = schema['properties']['review_responses']
+    assert field['required'] == list(field['properties']) == ['R1'] and not field['additionalProperties']
+    material = json.loads(call['messages'][1]['content'])
+    assert '监控缺失' in material['monitor']['note']
+    saved = capital_recommendations.get(conn, replies[-1].structured_content['recommendation_id'])
+    snapshot = saved['snapshot']
+    assert not snapshot['evidence_refs']['monitor_evaluation_ids']
+    assert snapshot['holdings']['600990']['stop_loss_15'] == '10.200'
+    assert snapshot['review_items'] == material['snapshot']['review_items']
+    item, = snapshot['review_items']
+    assert (item['id'], item['code'], item['reason_code']) == ('R1', '600990', 'price_stop_1')
+    assert item['dedup_key'] == ['600990', 'price_stop_1'] and '跌破第一档止损' in item['text']
+    assert saved['proposal']['review_responses'] == responses
+    read = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
+    assert read['review_items'] == [item] and read['review_responses'] == responses
+    assert read['holdings'][0]['stop_loss_15'] == '10.200'
+    assert json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation'] == read
+    html = web_module.home(owner_request('/')).body.decode()
+    assert '待复查项与回应' in html and item['text'] in html and responses['R1'] in html
+
+
+@pytest.mark.parametrize('change,reason', [
+    ('post', '账本'), ('rebind', '绑定账户'), ('reactivate', '生效政策已变化'), ('interrupt', '服务重启'),
+])
+def test_stale_submission_cannot_publish(account, monkeypatch, change, reason):
+    ctx, _ = account
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+
+    def submit(session):
+        session._record(dict(step='capital_decide', messages=[], tools=[], response=KEEP,
+                             error_kind=None, identity={}, usage=None, seconds=0, stop_reason='toolUse'))
+        if change == 'post':
+            post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=CLOSE.replace(hour=14))], [], 15123)
+        elif change == 'rebind':
+            bind_empty_ledger(conn, ctx.principal, ctx.database.parent, account_id='other', cash='15000')
+        elif change == 'reactivate':
+            registry.activate(conn, session.snapshot.identity, expected_id=session.snapshot.activation_id,
+                              request_id='reactivate', reason='fixture')
+        else:
+            capital_decide.recover(conn)
+        session._submit(KEEP)
+        pytest.fail('A stale submission must abort the runner')
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', submit)
+    assert worker.run_once(conn, 'fast')
+    task = capital_recommendations.latest_task(conn, 'real')
+    assert task['status'] == 'failed' and reason in task['error']
+    assert task['recommendation_id'] is None and not conn.execute('SELECT 1 FROM capital_recommendations').fetchone()
 
 
 def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pending_change, monkeypatch, caplog):

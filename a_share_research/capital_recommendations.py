@@ -23,6 +23,16 @@ from a_share_research.policy.portfolio_scenario import Holding
 @dataclass(frozen=True)
 class PricedHolding(Holding):
     close: Decimal
+    stop_loss_15: Annotated[Decimal | None, Field(exclude_if=lambda v: v is None)] = None
+
+
+@dataclass(frozen=True)
+class ReviewItem:
+    id: str
+    code: str | None
+    reason_code: str
+    text: str
+    dedup_key: tuple[str | int | None, ...]
 
 
 Text = Annotated[str, Field(pattern=r'\S')]
@@ -87,6 +97,11 @@ class Snapshot:
     addable_codes: tuple[str, ...] = ()  # Held codes at or below their blind card's buy threshold.
     posted_batch_id: int | None = None
     candidate_evidence: tuple[CandidateEvidence, ...] | None = None
+    review_items: tuple[ReviewItem, ...] | None = None
+
+    @property
+    def review_ids(self) -> tuple[str, ...]:
+        return tuple(item.id for item in self.review_items or ())
 
 
 SNAPSHOT = TypeAdapter(Snapshot)
@@ -444,6 +459,7 @@ class Proposal[T: RequestedLeg = ProposedLeg](Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change[T]]
+    review_responses: dict[str, Text] = Field(default_factory=dict)
     keep_reason: Text | None = None
     alternatives: list[Alternative[T]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
 
@@ -489,6 +505,11 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     if parsed.holdings.keys() != held:
         raise ProposalError(f'proposal.holdings 缺少 {sorted(held - parsed.holdings.keys())}，'
                             f'多出 {sorted(parsed.holdings.keys() - held)}')
+    expected = set(snapshot.review_ids)
+    received = parsed.review_responses.keys()
+    if received != expected:
+        raise ProposalError(f'proposal.review_responses 缺少 {sorted(expected - received)}，'
+                            f'多出 {sorted(received - expected)}')
     if (parsed.decision == 'change') != bool(parsed.changes):
         raise ProposalError('proposal.changes 在 change 时须列出改变，在 keep 时须为空列表')
     if parsed.decision == 'keep':
@@ -612,6 +633,8 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
         exclude.add('posted_batch_id')
     if snapshot.candidate_evidence is None:
         exclude.add('candidate_evidence')
+    if snapshot.review_items is None:
+        exclude.add('review_items')
     frozen = SNAPSHOT.dump_python(snapshot, mode='json', exclude=exclude)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
         row = conn.execute('SELECT * FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone()

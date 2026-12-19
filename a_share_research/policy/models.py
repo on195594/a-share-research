@@ -636,8 +636,8 @@ def _l3_unverified_quiet(escalation, holding: dict | None, horizon: str) -> bool
                     for c in conditions if c['status'] == 'pending'))
 
 
-def _reminded(policy: 'MonitorSnapshot', escalations):
-    for e in escalations:
+def reminded_escalations(policy: MonitorSnapshot) -> Iterable[Escalation]:
+    for e in policy.escalations:
         if e.reason_code == 'l3_watch' and l3_quiet('watch', e.next_review, l3_notice_horizon(policy.as_of)):
             continue
         if e.reason_code == 'l3_candidate':
@@ -683,7 +683,7 @@ def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, 
 def monitor_attention(policy: MonitorSnapshot) -> dict:
     names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 
-    escalations = list(_reminded(policy, policy.escalations))
+    escalations = list(reminded_escalations(policy))
     urgent = sorted((e for e in escalations if e.reason_code in _URGENT), key=lambda e: _URGENT.index(e.reason_code))
     review = [e for e in escalations if e.reason_code not in (*_URGENT, 'l3_watch')]
     watch = []

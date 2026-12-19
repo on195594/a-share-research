@@ -89,6 +89,9 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
         'rotation', 'fixture-pool', '2026-11-27', None, creator)
     monkeypatch.setattr(model_profile, 'load_active', lambda: pytest.fail('frozen retries must not read the profile'))
     assert ledger.save(conn, **(args | dict(proposal=dict(reversed(proposal.items()))))) == first
+    legacy = ledger.SNAPSHOT.validate_python(first['snapshot'])
+    assert legacy.holdings['600981'].stop_loss_15 is None and not legacy.review_ids
+    assert ledger.save(conn, **(args | dict(snapshot=legacy))) == first
     for changed in (dict(snapshot=replace(snapshot, evidence_refs={'report_ids': [12]})),
                     dict(proposal=proposal | dict(holdings={'600981': dict(reason='依据改变')})),
                     dict(ruling=ruling(snapshot, dict(changes=[]))),

@@ -279,10 +279,12 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     def json_report(conn, view):
+        recommendation = overview.capital_recommendation(conn, overview.bound_scope(conn))['recommendation']
+        extras = dict(recommendation=recommendation) if recommendation is not None else {}
         if analysis is None:
-            return {}
+            return extras
         data = report(conn, view)
-        return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
+        return extras | {key: data[key] for key in ("analysis", "analysis_error") if key in data}
 
     overview = _overview()
 

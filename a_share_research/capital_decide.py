@@ -13,6 +13,7 @@ from a_share_research import (
     runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
+from a_share_research.policy import account_view
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import render_capital_system_prompt, render_prompt
 from a_share_research.research_mcp import RECORD_CALL_META_FIELDS, _receipt, _tool
@@ -44,8 +45,8 @@ EVALUATE_LEGS = types.Tool(
 )
 
 
-def proposal_schema(held: Iterable[str]) -> dict:
-    """The Proposal schema with holdings closed to the frozen held codes, each required.
+def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict:
+    """Close the proposal maps to the frozen holdings and review items.
 
     Strict tool schemas reject open-keyed maps; fixed keys also keep the decoder from dropping a holding or adding
     one the account does not hold. validate_proposal still checks the same rule for any other caller.
@@ -57,6 +58,13 @@ def proposal_schema(held: Iterable[str]) -> dict:
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
     holdings |= {'properties': dict.fromkeys(codes, decision), 'required': codes, 'additionalProperties': False}
+    if ids := list(review_ids):
+        responses = schema['properties']['review_responses']
+        value = responses['additionalProperties']
+        responses |= {'properties': dict.fromkeys(ids, value), 'required': ids, 'additionalProperties': False}
+        schema['required'].append('review_responses')
+    else:
+        del schema['properties']['review_responses']
     return schema
 
 
@@ -169,11 +177,17 @@ class CapitalSession:
                                       for value in alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
-        if problems and self.attempt < self.limit:
-            self.problem = '；'.join(p['detail'] for p in problems)
-            return _receipt({'legs': problems}, error=True)
         snapshot = replace(self.snapshot, candidate_evidence=self._candidate_evidence)
         with db.transaction(self.conn):
+            if not self.conn.execute("SELECT 1 FROM capital_decision_tasks WHERE id=? AND status='running'",
+                                     (self.task_id,)).fetchone():
+                raise ValueError('资金决定任务已不在执行中，已中止提交')
+            if account_view.account_watermarks(self.conn) != snapshot.watermarks:
+                raise ValueError('冻结后绑定账户、账本或持仓资料已变化，已中止提交')
+            account_view.effective_policy(self.conn, expected_id=snapshot.activation_id)
+            if problems and self.attempt < self.limit:
+                self.problem = '；'.join(p['detail'] for p in problems)
+                return _receipt({'legs': problems}, error=True)
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=snapshot, proposal=proposal, ruling=ruling,
                                                   candidate_codes=self.candidate_codes, close_day=self.close_day,
@@ -184,7 +198,8 @@ class CapitalSession:
         return _receipt({'status': 'frozen', 'recommendation_id': record['id']})
 
     async def serve(self, read_stream, write_stream):
-        submit = types.Tool(name='submit_proposal', input_schema=proposal_schema(self.snapshot.holdings))
+        schema = proposal_schema(self.snapshot.holdings, self.snapshot.review_ids)
+        submit = types.Tool(name='submit_proposal', input_schema=schema)
         await fast_mcp.serve(self, read_stream, write_stream,
                              visible=[(EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
                              internal=[(AUDIT, self._record)])

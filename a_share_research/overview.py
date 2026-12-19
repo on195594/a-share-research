@@ -105,6 +105,10 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         changes.append(change | dict(legs=[legs[i] for i in range(index, end)], expired=change['valid_until'] < today))
         index = end
     holdings = [dict(code=code, name=names.get(code), **h) for code, h in proposal['holdings'].items()]
+    for holding in holdings:
+        frozen = snapshot['holdings'][holding['code']]
+        if 'stop_loss_15' in frozen:
+            holding['stop_loss_15'] = frozen['stop_loss_15']
     # Records frozen before alternatives existed have neither key.
     alternatives = [
         dict(
@@ -150,6 +154,10 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
         trade_notice=trade_notice, versus_previous=previous)
+    if 'review_items' in snapshot:
+        result['recommendation']['review_items'] = snapshot['review_items']
+    if 'review_responses' in proposal:
+        result['recommendation']['review_responses'] = proposal['review_responses']
     return result
 
 

@@ -4,7 +4,6 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, localcontext
-import json
 from math import isfinite
 import sqlite3
 from typing import Any, Literal
@@ -12,7 +11,7 @@ from typing import Any, Literal
 from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, report, research_queries, stance, valuation
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards, trading_costs
-from a_share_research.policy import domain, portfolio_scenario, position_size, research_cards, risk
+from a_share_research.policy import domain, models, portfolio_scenario, position_size, research_cards, risk
 from a_share_research.policy.domain import BENCHMARK
 
 PlanKind = Literal['keep', 'cash_buy', 'sell_to_cash', 'sell_then_buy']
@@ -462,25 +461,21 @@ def rule(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[portfoli
     return _rule_adjudication(snapshot, parameters, adjudication, cards=cards, previous=previous)
 
 
-def _monitor(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[str, Any] | None:
-    if not ids:
-        return None
-    evaluation_id, = ids  # One monitor is frozen with each capital snapshot.
-    row = conn.execute('SELECT result FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone()
-    if row is None:
-        return {'id': evaluation_id, 'archived': True}
-    result = json.loads(row['result'])
-    account = result['account']
-    risk_pct = {h['code']: h['stop_risk_pct'] for h in result['holdings']} | {None: account['total_stop_risk_pct']}
+def _monitor(monitor: models.MonitorSnapshot | None) -> dict[str, Any]:
+    if monitor is None:
+        return dict(note='当期监控缺失或与快照失配，待复查项仅覆盖按收盘价核对的价格止损。')
     over_budget = []
-    for e in result['escalations']:
-        if e['reason_code'] == 'risk_budget_exceeded':
-            code = e['code']
-            limit = 'max_portfolio_risk_pct' if code is None else 'max_position_risk_pct'
-            over_budget.append(dict(code=code, risk_pct=risk_pct[code], limit_pct=account['risk_policy'][limit]))
-    return dict(as_of=result['as_of'], over_budget=over_budget,
-        alerts=[dict(code=h['code'], **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
-                for h in result['holdings'] for a in h['alerts']])
+    for signal in monitor.escalations:
+        if isinstance(signal, models.RiskBudgetEscalation):
+            # A portfolio breach can be proven by a lower bound while total risk is unknown.
+            pct = signal.ratio_pct if signal.code is not None else monitor.account.total_stop_risk_pct
+            over_budget.append(dict(code=signal.code, risk_pct=str(pct) if pct is not None else None,
+                                    limit_pct=str(signal.limit_pct)))
+    return dict(
+        as_of=monitor.as_of, over_budget=over_budget,
+        alerts=[dict(code=h.code, **{k: a[k] for k in ('level', 'category', 'reason_code', 'status', 'review_due')})
+                for h in monitor.holdings for a in h.alerts],
+    )
 
 
 def _opening(code: str, close: Decimal, industry: str | None, total_assets: Decimal,
@@ -1227,7 +1222,7 @@ def _evaluate_previous_change(
 
 def prepare_session(
     conn: sqlite3.Connection,
-) -> tuple[Snapshot, dict[str, Any], dict[str, Any], PriorPlanContext | None]:
+) -> tuple[capital_snapshot.FrozenSnapshot, dict[str, Any], dict[str, Any], PriorPlanContext | None]:
     codes = research_queries.blind_card_codes(conn)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
     with db.transaction(conn, immediate=False):
@@ -1306,17 +1301,12 @@ def prepare_session(
                                candidate_report_ids=report_ids))
         public = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'candidate_closes',
-            'pool_high_water', 'pool_drawdown'})
+            'pool_high_water', 'pool_drawdown', 'review_items'})
         current = _rule_adjudication(snapshot, parameters, current_adj)
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
             reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
-        bound_row = conn.execute(
-            'SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?',
-            (snapshot.account_scope,),
-        ).fetchone()
-        account_id = bound_row[0] if bound_row is not None else None
         found_previous = capital_recommendations.previous_change_record(
-            conn, snapshot.account_scope, snapshot, before_close_day=close_day, account_id=account_id,
+            conn, snapshot.account_scope, snapshot, before_close_day=close_day, account_id=snapshot.watermarks['account_id'],
         )
         previous_change_payload: dict[str, Any] | None = None
         prior_context: PriorPlanContext | None = None
@@ -1348,7 +1338,7 @@ def prepare_session(
                         policy_constraints=policy_constraints,
                         position_references=position_references,
                         holding_names=snapshot.holding_names,
-                        holding_cards=held, monitor=_monitor(conn, snapshot.evidence_refs['monitor_evaluation_ids']),
+                        holding_cards=held, monitor=_monitor(snapshot.monitor),
                         candidates=candidates,
                         comparisons=comparisons)
         if previous_change_payload is not None:
