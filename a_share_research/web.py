@@ -279,22 +279,20 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     def json_report(conn, view):
-        recommendation = overview.capital_recommendation(conn, overview.bound_scope(conn))['recommendation']
-        extras = dict(recommendation=recommendation) if recommendation is not None else {}
         if analysis is None:
-            return extras
+            return {}
         data = report(conn, view)
-        return extras | {key: data[key] for key in ("analysis", "analysis_error") if key in data}
+        return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
 
     overview = _overview()
 
     def dashboard(conn, view):
-        capital = overview.capital_recommendation(conn, overview.bound_scope(conn))
         due = company_data.due_report(datetime.now(db.SHANGHAI).date())
         stale = [c for c in _own_cards(conn) if c["coverage"] and c["coverage"] < due[0]]
-        return dict(**capital, **report(conn, view), stale=stale, due=due, active=reading.active_runs(conn))
+        return dict(recommendation=view.get('recommendation'), task=view.get('task'), **report(conn, view),
+                    stale=stale, due=due, active=reading.active_runs(conn))
 
-    return _owner_read(request, "home.html", overview.portfolio_overview, extra=dashboard, json_extra=json_report)
+    return _owner_read(request, "home.html", overview.home_overview, extra=dashboard, json_extra=json_report)
 
 
 @pages.post("/portfolio/analysis")

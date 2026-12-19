@@ -666,21 +666,33 @@ def monitor_names(research: dict, holdings: Iterable[tuple[str, str | None]]) ->
 
 def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
                        own_code: str | None = None) -> list[tuple[str, str]]:
+    return [(who, text) for who, text, _ in _monitor_line_groups(items, names, own_code)]
+
+
+def _monitor_line_groups(items: Iterable[Escalation | DataGap], names: dict[str, str], own_code: str | None = None):
     seen = set()
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, list[Escalation | DataGap]] = {}
     for item in items:
         key = item.dedup_key
         if key in seen:
             continue
         seen.add(key)
-        codes = groups.setdefault(item.render_zh(), [])
-        if item.code and item.code not in codes:
-            codes.append(item.code)
-    return [('' if own_code and codes == [own_code] else '、'.join(names.get(c, c) for c in codes), line)
-            for line, codes in groups.items()]
+        groups.setdefault(item.render_zh(), []).append(item)
+    for text, group in groups.items():
+        codes = list(dict.fromkeys(item.code for item in group if item.code))
+        who = '' if own_code and codes == [own_code] else '、'.join(names.get(c, c) for c in codes)
+        yield who, text, group
 
 
 def monitor_attention(policy: MonitorSnapshot) -> dict:
+    result = monitor_attention_groups(policy)
+    for key in ('urgent', 'review'):
+        result[key] = [(who, text) for who, text, _ in result[key]]
+    return result
+
+
+def monitor_attention_groups(policy: MonitorSnapshot) -> dict:
+    """Keep the typed items behind each pending line for readers that need their identity."""
     names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 
     escalations = list(reminded_escalations(policy))
@@ -698,5 +710,6 @@ def monitor_attention(policy: MonitorSnapshot) -> dict:
     watch.extend(group_monitor_lines((e for e in escalations if e.reason_code == 'l3_watch'), names))
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
         names.get(e.code, e.code) for e in escalations if e.reason_code == 'l3_candidate'))
-    return dict(urgent=group_monitor_lines(urgent, names), review=group_monitor_lines([*review, *policy.data_gaps], names),
+    return dict(urgent=list(_monitor_line_groups(urgent, names)),
+                review=list(_monitor_line_groups([*review, *policy.data_gaps], names)),
                 watch=watch, unverified=unverified)

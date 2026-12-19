@@ -373,7 +373,7 @@ form.inline { display: inline; margin: 0; }
 .trade-side.buy { color: var(--positive); }
 .flag .trade-side { color: inherit; }
 .change-reasons { margin: 8px 0 16px; }
-.change-reasons div { display: grid; grid-template-columns: 4em 1fr; gap: 16px; margin-top: 8px; }
+.change-reasons div { display: grid; grid-template-columns: 4em minmax(0, 1fr); gap: 16px; margin-top: 8px; }
 .change-reasons dt:not(.flag), .decision-summary dt, .decision-summary small { color: var(--muted); }
 .change-reasons dd, .decision-summary dd { margin: 0; }
 .decision-summary {
@@ -388,9 +388,6 @@ form.inline { display: inline; margin: 0; }
 .decision-sheet > .card-fold + .card-fold { margin-top: 0; }
 .decision-sheet > .card-fold > summary { width: 100%; }
 .decision-sheet > .card-fold[open] { padding-bottom: 14px; }
-@media (min-width: 760px) {
-  .validity { float: right; margin: 10px 0 4px 12px; }
-}
 .plan { margin-top: 14px; }
 .plan > p { margin: 0; }
 .plan .plan-keys { margin: 8px 0 6px; padding: 8px 0; }
@@ -514,6 +511,8 @@ form.inline { display: inline; margin: 0; }
 .todo-list { margin: 0; padding-left: 1.15em; }
 .todo-list li + li { margin-top: 8px; }
 .todo-list .todo-urgent { color: var(--caution); font-weight: 650; }
+.todo-response { margin: 4px 0 0; color: var(--ink); font-weight: 400; }
+.todo-response > p { margin: 0 0 4px; }
 .todo-list time, .todo-list .nowrap { white-space: nowrap; }
 .watch-list { margin-top: 12px; border-top: 1px solid var(--line); }
 .holding-sheet { margin: 24px 0 20px; }
@@ -549,7 +548,7 @@ h2 > .small { font-weight: 400; margin-left: 4px; }
 #analysis article :is(ul, ol) { padding-left: 1.5em; margin-block: 8px; }
 #analysis article li + li { margin-top: 6px; }
 #analysis article blockquote { margin-inline: 0; border-left: 3px solid var(--accent); padding-left: 14px; }
-#analysis article table, #analysis pre { display: block; overflow-x: auto; margin-block: 14px; }
+#analysis article table, #analysis pre, .report :is(section, [id^="claim-memo-"]) > table { display: block; overflow-x: auto; margin-block: 14px; }
 #analysis article :is(th, td) { white-space: normal; min-width: 6em; vertical-align: top; }
 #analysis .card-keys { margin: 0; }
 #analysis .table-wrap { margin-top: 12px; }
@@ -1283,9 +1282,9 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .research-sheet label[for="question"] { grid-area: 1 / 2; }
   .page-wide .research-sheet textarea { grid-area: 2 / 2 / 4; margin: 0; }
   .research-sheet .search .btn { place-self: end start; }
-  .home-top { grid-template-columns: minmax(0, 1.85fr) minmax(340px, 1fr); }
-  .home-rail { grid-column: 2; grid-row: 1; }
-  .decision-sheet { grid-column: 1; grid-row: 1; }
+  .home-top { grid-template-columns: minmax(340px, 1fr) minmax(0, 1.85fr); }
+  .home-rail { grid-column: 1; grid-row: 1; }
+  .decision-sheet { grid-column: 2; grid-row: 1; }
   .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cards .card { display: flex; flex-direction: column; }
   .cards .card-keys { margin-top: auto; }

@@ -4,6 +4,21 @@
 {% block body_attrs %} class="page-wide"{% endblock %}
 {% macro fmt(value, spec, suffix='') %}{{ value|decimal_format(spec) ~ suffix if value is defined and value is not none else '—' }}{% endmacro %}
 {% macro yuan(value) %}{% if value is defined and value is not none %}{{ fmt(value, ',.0f') }}<small>元</small>{% else %}未记录{% endif %}{% endmacro %}
+{% macro pending_item(item, urgent=false) %}
+<li{% if urgent %} class="todo-urgent"{% endif %}>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}
+  {% for note in item.get('decision_notes', []) %}
+  {% set who = note.who ~ ' · ' if note.who else '' %}
+  {% if note.after_decision %}<p class="small todo-response">{{ who }}决定之后出现</p>
+  {% elif note.response %}
+  {% set lead, stop, detail = note.response.partition('。') %}
+  {% set label = who ~ ('当时的回应' if recommendation.applicability.status in ('expired', 'ledger_changed') else '决定回应') %}
+  {% if detail %}<details class="small todo-response"><summary>{{ label }}：{{ lead }}</summary><p>{{ detail }}</p></details>
+  {% else %}<p class="small todo-response">{{ label }}：{{ note.response }}</p>{% endif %}
+  {% endif %}
+  {% if note.conflict %}<strong class="flag block">{{ who }}{{ note.conflict }}</strong>{% endif %}
+  {% endfor %}
+</li>
+{% endmacro %}
 {% block main %}
 {% set account = view.account %}
 {% set policy = view.policy %}
@@ -52,13 +67,13 @@
 {% if todo_count %}
 <ul class="todo-list">
   {% if unposted %}<li class="todo-urgent"><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> <span class="nowrap">{{ unposted.status|receipt_status }}，未入账</span>
-    <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time></li>{% endif %}
-  {% for item in urgent %}<li class="todo-urgent">{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+    <time class="small muted">{{ unposted.created_at|shanghai_minute }}</time>{% if unposted.after_decision %}<p class="small todo-response">决定之后出现</p>{% endif %}</li>{% endif %}
+  {% for item in urgent %}{{ pending_item(item, true) }}{% endfor %}
   {% for gap in view.gaps %}<li>{{ gap }}</li>{% endfor %}
-  {% for item in review %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}
+  {% for item in review %}{{ pending_item(item) }}{% endfor %}
   {% for company in view.holdings or [] %}{% set who = company.name or company.code %}
     {% for gap in company.gaps %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · {{ gap }}</li>{% endfor %}
-    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}</li>{% endfor %}
+    {% for event in company.announcements if event.unresolved %}<li><a href="/stock/{{ company.code }}/overview">{{ who }}</a> · 公告待复核：{% if event.source_url %}<a href="{{ event.source_url }}" rel="noreferrer">{{ event.title }}</a>{% else %}{{ event.title }}{% endif %}{% if event.after_decision %}<p class="small todo-response">决定之后出现</p>{% endif %}</li>{% endfor %}
   {% endfor %}
 </ul>
 {% elif alerts %}<p class="muted">暂无待处理事项</p>

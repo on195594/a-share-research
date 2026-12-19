@@ -18,6 +18,31 @@
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
 {% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
+{% macro capital_change(change) %}
+<div class="capital-change">
+  {% for leg in change.legs %}
+  <h3{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h3>
+  {% endfor %}
+  <p>{{ change.reason_vs_keep }}</p>
+  {% for item in change.get('evidence', []) %}
+  <p class="small muted">{{ item.id }} · {{ item.code or '组合' }} · {{ item.text }}</p>
+  {% endfor %}
+  <dl class="change-reasons">
+    <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
+    <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
+  </dl>
+  <p class="small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
+  {% for leg in change.legs %}
+  {% set who = (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 else '' %}
+  {% if leg.status != 'executable' %}<p class="flag">{{ who }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
+  {% if leg.add_trigger_reference is defined %}
+  {% set ref = leg.add_trigger_reference %}
+  <p class="small muted">{{ who }}建议时检查点参考 · {{ ref.note }}{% if ref.first_tranche_shares is defined %} 按止损预算，首批参考 {{ ref.first_tranche_shares }} 股。{% endif %}</p>
+  {% if leg.latest_check is defined %}<p class="small">{{ who }}后续披露 · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</p>{% endif %}
+  {% endif %}
+  {% endfor %}
+</div>
+{% endmacro %}
 <section class="decision-sheet" aria-labelledby="decision-title">
   <h2 id="decision-title">资金决定</h2>
   {% if recommendation %}
@@ -27,50 +52,30 @@
   <p class="{{ 'notice caution' if task.status == 'failed' else 'hint' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
   {% endif %}
   {% if recommendation %}
-    {% if recommendation.trade_notice %}
-    <p class="notice caution">{{ recommendation.trade_notice }}</p>
-    {% endif %}
+    {% set applicability = recommendation.applicability %}
+    {% set historical = applicability.status in ('expired', 'ledger_changed') %}
+    {% set partial = applicability.status == 'partially_expired' %}
+    {% set plan_label = '当时的建议' if historical or partial else '本建议' %}
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
+    {% if historical %}
+    <h3 class="keep-title">这份建议已不适用</h3>
+    <p>{{ applicability.reason }}</p>
+    <details class="card-fold">
+      <summary>当时的建议</summary>
+    {% elif partial %}
+    {% for change in recommendation.changes if not change.expired %}{{ capital_change(change) }}{% endfor %}
+    <details class="card-fold">
+      <summary>{{ applicability.reason }}查看当时的裁决</summary>
+    {% endif %}
     {% if recommendation.decision == 'keep' %}
     <h3 class="keep-title">维持现状</h3>
     <p>{{ recommendation.keep_reason }}</p>
     {% else %}
-    {% for change in recommendation.changes %}
-    <div class="capital-change">
-      <p class="validity small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
-      {% for leg in change.legs %}
-      <h3{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %} <a class="code" href="/stock/{{ leg.code }}/overview">{{ leg.code }}</a></h3>
-      {% if leg.status != 'executable' %}<p class="flag">{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
-      {% if leg.add_trigger_reference is defined %}
-      {% set ref = leg.add_trigger_reference %}
-      <p class="small muted">建议时检查点参考 · {{ ref.note }}{% if ref.first_tranche_shares is defined %} 按止损预算，首批参考 {{ ref.first_tranche_shares }} 股。{% endif %}</p>
-      {% if leg.latest_check is defined %}<p class="small">后续披露 · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</p>{% endif %}
-      {% endif %}
-      {% endfor %}
-      <dl class="change-reasons">
-        <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
-        <div><dt>调整理由</dt><dd>{{ change.reason_vs_keep }}
-          {% for item in change.get('evidence', []) %}
-          <p class="small muted">{{ item.id }} · {{ item.code or '组合' }} · {{ item.text }}</p>
-          {% endfor %}
-        </dd></div>
-        <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
-      </dl>
-    </div>
-    {% endfor %}
+    {% for change in recommendation.changes if not partial or change.expired %}{{ capital_change(change) }}{% endfor %}
     <dl class="decision-summary">
       <div><dt>裁决后现金</dt><dd>{{ recommendation.cash_after | decimal_format(',.2f') }}<small>元</small></dd></div>
       <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
     </dl>
-    {% endif %}
-    {% if recommendation.get('review_items') %}
-    <details class="card-fold">
-      <summary>待复查项与回应</summary>
-      <ul class="list">{% for item in recommendation.review_items %}
-        <li><strong>{{ item.id }} · {{ item.code or '组合' }}</strong> · {{ item.text }}
-          <p>{{ recommendation.review_responses[item.id] }}</p></li>
-      {% endfor %}</ul>
-    </details>
     {% endif %}
     {% set prev = recommendation.versus_previous %}
     {% if prev %}
@@ -87,10 +92,10 @@
     {% set cmp = recommendation.comparison %}
     {% if cmp %}
     <details class="card-fold decision-plans">
-      <summary>方案对照 · 本建议与维持{% if cmp.sell_to_cash %}、仅卖留现{% endif %}{% if cmp.vs_previous %}、上次建议{% endif %}</summary>
+      <summary>方案对照 · {{ plan_label }}与维持{% if cmp.sell_to_cash %}、仅卖留现{% endif %}{% if cmp.vs_previous %}、上次建议{% endif %}</summary>
       <p class="small muted">{{ plan_basis() }}</p>
       <div class="{{ 'plan-compare' if cmp.sell_to_cash else '' }}">
-      <div class="plan"><p><strong>本建议</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
+      <div class="plan"><p><strong>{{ plan_label }}</strong></p>{{ plan_figures(cmp.proposed, recommendation.unknowns) }}</div>
       {% if cmp.sell_to_cash %}<div class="plan"><p><strong>仅卖留现</strong>（同样卖出，不买入）</p>{{ plan_figures(cmp.sell_to_cash, recommendation.unknowns) }}</div>{% endif %}
       </div>
       {% if cmp.vs_previous %}
@@ -144,6 +149,17 @@
     <details class="card-fold">
       <summary>测算口径与未知项</summary>
       <ul class="list small muted">{% for item in recommendation.unknowns %}<li>{{ item }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
+    {% if historical or partial %}</details>{% endif %}
+    {% if view.remaining_review_items %}
+    <details class="card-fold">
+      <summary>{% if historical %}当时的{% endif %}待复查项与回应</summary>
+      <ul class="list">{% for item in view.remaining_review_items %}
+        <li><strong>{{ item.id }} · {{ item.code or '组合' }}</strong> · {{ item.text }}
+          {% if item.response %}<p>{{ item.response }}</p>{% endif %}
+          {% if item.conflict %}<strong class="flag block">{{ item.conflict }}</strong>{% endif %}</li>
+      {% endfor %}</ul>
     </details>
     {% endif %}
   {% elif not task %}

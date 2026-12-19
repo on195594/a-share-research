@@ -149,6 +149,14 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         trade_notice = '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
     else:
         trade_notice = None
+    if ledger_updated:
+        applicability = dict(status='ledger_changed', reason=trade_notice)
+    elif changes and all(change['expired'] for change in changes):
+        applicability = dict(status='expired', reason='这份建议的所有改变都已过有效期。')
+    elif any(change['expired'] for change in changes):
+        applicability = dict(status='partially_expired', reason='部分改变已过有效期。')
+    else:
+        applicability = dict(status='current', reason=None)
     result['recommendation'] = dict(
         id=row['id'], close_day=row['close_day'], created_at=row['created_at'], decision=proposal['decision'],
         keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,
@@ -156,7 +164,7 @@ def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, 
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
-        trade_notice=trade_notice, versus_previous=previous)
+        trade_notice=trade_notice, applicability=applicability, versus_previous=previous)
     for key in ('review_items', 'citable_evidence', 'previous_decision'):
         if key in snapshot:
             result['recommendation'][key] = snapshot[key]
@@ -546,7 +554,7 @@ def account_figures(account):
             'priced_at': account['portfolio_value_as_of']}
 
 
-def _announcements(events, reviews, path):
+def _announcements(events, reviews, path, *, decision_at=None):
     reviews = {e['id']: e['review'] for e in reviews}
     events = sorted(events, key=lambda e: (e['announced'], e['id']), reverse=True)
     announcements = []
@@ -560,13 +568,16 @@ def _announcements(events, reviews, path):
             event_path = f"/reports/{review['report_id']}"
         elif event['run_id']:
             event_path = f"/runs/{event['run_id']}"
-        announcements.append({k: event[k] for k in ('id', 'scan_id', 'title', 'kind', 'announced', 'action')} | {
+        item = {k: event[k] for k in ('id', 'scan_id', 'title', 'kind', 'announced', 'action')} | {
             'review': {k: review[k] for k in ('state', 'label', 'report_id')} if review else None,
-            'unresolved': unresolved, 'path': event_path, 'source_url': safe_url(event['url'])})
+            'unresolved': unresolved, 'path': event_path, 'source_url': safe_url(event['url'])}
+        if unresolved and decision_at and research_queries.aware_shanghai(event['detected_at']) > decision_at:
+            item['after_decision'] = True
+        announcements.append(item)
     return announcements
 
 
-def _company(conn, code, held, position, saved, history, *, monitor_current=False, stale_reason=None):
+def _company(conn, code, held, position, saved, history, *, monitor_current=False, stale_reason=None, decision_at=None):
     from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = research_queries.events(conn, code=code)
@@ -609,11 +620,11 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
     return dict(code=code, name=card['name'] if card else (position or {}).get('name'), path=path,
                 evidence_path=f'/stock/{code}/overview#evidence-{code}',
                 held=held, position=position, research=research, holdings_research=holdings_research,
-                announcements=_announcements(events, reviews, path),
+                announcements=_announcements(events, reviews, path, decision_at=decision_at),
                 policy=policy, gaps=gaps)
 
 
-def _overview(conn, code=None, *, history=None):
+def _overview(conn, code=None, *, history=None, include_decision=False):
     account_gaps = []
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         # An unverified account is unknown, including when public company research exists.
@@ -653,18 +664,81 @@ def _overview(conn, code=None, *, history=None):
             result = _company(conn, code, held, positions.get(code), saved, history,
                               monitor_current=monitor_current, stale_reason=stale_reason)
             return result | {'account': account, 'account_gaps': account_gaps}
+        capital = capital_recommendation(conn, bound_scope(conn)) if include_decision else {}
+        recommendation = capital.get('recommendation')
+        decision_at = (research_queries.aware_shanghai(recommendation['created_at'])
+                       if recommendation is not None and 'review_items' in recommendation else None)
+        if decision_at and account and (receipt := account['latest_receipt']) and receipt['status'] != 'posted':
+            if research_queries.aware_shanghai(receipt['created_at']) > decision_at:
+                receipt['after_decision'] = True
         holdings = [_company(conn, key, True, positions.get(key), saved, history,
-                             monitor_current=monitor_current, stale_reason=stale_reason)
+                             monitor_current=monitor_current, stale_reason=stale_reason, decision_at=decision_at)
                     for key in current['codes']] if current else None
         if holdings:
             # Largest position first; holdings the evaluation could not weigh go last, by code.
             holdings.sort(key=lambda c: (
                 -Decimal(str(weight)) if (c['policy'] or {}).get('current') and (weight := c['policy'].get('weight_pct')) is not None else 1,
                 c['code']))
-        return dict(account=account,
-                    policy=_policy(saved, current=monitor_current, stale_reason=stale_reason),
-                    attention=current_attention(conn, saved, watermarks=source, activation=activation),
+        view = dict(account=account, policy=_policy(saved, current=monitor_current, stale_reason=stale_reason),
                     gaps=account_gaps, holdings=holdings)
+        saved = saved if monitor_current else None
+        if not include_decision:
+            return view | {'attention': attention(saved)}
+
+        if recommendation is not None:
+            view['recommendation'] = recommendation
+        if capital['task'] is not None:
+            view['task'] = capital['task']
+        alerts, remaining = _decision_attention(saved, recommendation, decision_at)
+        if remaining:
+            view['remaining_review_items'] = remaining
+        return view | {'attention': alerts}
+
+
+def _decision_attention(saved, recommendation, decision_at):
+    if decision_at is None:
+        return attention(saved), []
+
+    responses = recommendation.get('review_responses', {})
+    items = {tuple(item['dedup_key']): item for item in recommendation['review_items']}
+    legs = [leg for change in recommendation['changes'] for leg in change['legs']]
+    net = capital_recommendations.net_trades(legs)
+    sold = {leg['code'] for leg in legs if leg['side'] == 'sell' and leg['executed_shares'] > 0}
+
+    def review_note(item):
+        code, reason = item['code'], item['reason_code']
+        conflict = None
+        if reason in ('price_stop_1', 'price_stop_2') and net.get(code, 0) > 0:
+            conflict = '已破止损，裁决仍为加仓'
+        elif reason == 'price_stop_2' and code not in sold:
+            conflict = '已破第二档止损，裁决未卖出'
+        return dict(response=responses.get(item['id']), conflict=conflict)
+
+    matched = set()
+    alerts = None
+    if saved is not None:
+        snapshot = saved.snapshot
+        assert snapshot is not None
+        groups = models.monitor_attention_groups(snapshot)
+        after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
+        alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
+        for group in ('urgent', 'review'):
+            alerts[group] = []
+            for who, text, signals in groups[group]:
+                row = dict(who=who, text=text)
+                notes = []
+                for signal in signals:
+                    key = signal.dedup_key
+                    if key in items:
+                        notes.append(dict(who=signal.code if len(signals) > 1 else None, **review_note(items[key])))
+                        matched.add(key)
+                    elif after_decision and not isinstance(signal, models.DataGap):
+                        notes.append(dict(who=signal.code if len(signals) > 1 else None, after_decision=True))
+                if notes:
+                    row['decision_notes'] = notes
+                alerts[group].append(row)
+    remaining = [item | review_note(item) for key, item in items.items() if key not in matched]
+    return alerts, remaining
 
 
 def current_attention(conn, saved, *, watermarks=_UNSET, activation=_UNSET):
@@ -699,6 +773,10 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
 
 def portfolio_overview(conn: sqlite3.Connection) -> dict:
     return _overview(conn)
+
+
+def home_overview(conn: sqlite3.Connection) -> dict:
+    return _overview(conn, include_decision=True)
 
 
 def _account_context(conn, source):

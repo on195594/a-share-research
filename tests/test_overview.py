@@ -619,6 +619,66 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     assert '98,425' in calm and '12.9%' in calm and '14.1%' in calm and '上限 18%' in calm
 
 
+@pytest.mark.parametrize(('scenario', 'conflict'), [
+    ('matched', None),
+    ('after_decision', None),
+    ('second_stop', '已破第二档止损，裁决未卖出'),
+    ('add_at_stop', '已破止损，裁决仍为加仓'),
+])
+def test_home_projects_decision_responses_against_current_attention(ledger_monitor, web, owner_request, monkeypatch,
+                                                                   scenario, conflict):
+    (_, conn, principal, _, _), _, active, _ = ledger_monitor
+    now = NOW.replace(hour=16, minute=5)
+    monkeypatch.setattr(overview.db, 'now', now.isoformat)
+    price = Decimal('7.5' if scenario == 'second_stop' else '8.25')
+    stop = 'price_stop_2' if scenario == 'second_stop' else 'price_stop_1'
+
+    def collect(capture, action, database):
+        capture.now = now + timedelta(minutes=5 if scenario == 'after_decision' else -5)
+        capture.quote_day = now.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=price, quote_date=now.date().isoformat(),
+                                                     quote_time='15:00:00', source='fixture')}
+        return capture
+
+    monkeypatch.setattr(policy_service, '_collect', collect)
+    item = cap_rec.ReviewItem('R1', '600001', stop, '冻结时止损说明的文字不同', ('600001', stop))
+    unmatched = cap_rec.ReviewItem('R2', '600001', 'daily_drop', '冻结时跌幅提醒', ('600001', 'daily_drop'))
+    response = '核对了持仓风险，维持仓位。订单仍在增长'
+    review_items = (unmatched,) if scenario == 'after_decision' else (item, unmatched)
+    responses = {'R2': '已核对当日跌幅'} | ({'R1': response} if item in review_items else {})
+    snapshot = cap_rec.Snapshot(
+        as_of=now.replace(hour=15, minute=0), account_scope='real', cash=Decimal('10000'),
+        total_assets=Decimal('10000') + price * 100, pool_high_water=Decimal('11000'), pool_drawdown=Decimal('0'),
+        holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', price)},
+        candidate_closes={}, ready_codes=(), addable_codes=('600001',), identity=active['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': []}, review_items=review_items,
+    )
+    holdings = {'600001': dict(reason='等待下次复核')}
+    proposal = dict(decision='keep', changes=[], keep_reason='等待下次复核', holdings=holdings, review_responses=responses)
+    ruling = dict(legs=[], cash_after=10000, total_stop_risk_pct=0)
+    if scenario == 'add_at_stop':
+        leg = dict(side='buy', code='600001')
+        proposal = dict(decision='change', holdings=holdings, review_responses=responses,
+                        changes=[dict(legs=[leg | {'shares': 100}], funding_source='现金', destination='补仓',
+                                      reason_vs_keep='价格已进入买入区间', invalidating_evidence='订单减少',
+                                      valid_until='2026-11-12')])
+        ruling['legs'] = [leg | dict(index=0, requested_shares=100, executed_shares=100, status='executable')]
+    cap_rec.save(conn, request_id='home-review', created_by=principal.key_id, snapshot=snapshot, candidate_codes=(),
+                 close_day=now.date().isoformat(), ruling=ruling, proposal=proposal)
+    receipt = save_monitor(ledger_monitor)
+    view = overview.home_overview(conn)
+    stop_row = next(row for row in view['attention']['urgent'] if '止损' in row['text'])
+    note, = stop_row['decision_notes']
+    assert overview.attention(receipt) == overview.portfolio_overview(conn)['attention']
+    assert [entry['id'] for entry in view['remaining_review_items']] == ['R2']
+    page = html(web.home(owner_request('/')))
+    if scenario == 'after_decision':
+        assert note['after_decision'] and '决定之后出现' in page
+    else:
+        assert note['response'] == response and all(page.count(part) == 1 for part in response.split('。'))
+        assert note['conflict'] == conflict and (conflict is None or conflict in page)
+
+
 def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     h = scores_harness
     h.activate_policy(request_id='scores-policy')

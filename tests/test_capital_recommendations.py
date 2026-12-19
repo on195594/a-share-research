@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
+import json
 import re
 import sqlite3
 
@@ -386,6 +387,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert (rejected['name'], rejected['executed_shares'], rejected['status']) == ('丙公司', 0, 'rejected')
     assert (adjusted['name'], adjusted['requested_shares'], adjusted['executed_shares'], adjusted['status']) == ('甲公司', 101, 100, 'adjusted')
     assert first['expired'] and not second['expired'] and 'detail' not in second['legs'][0]
+    assert rec['applicability']['status'] == 'ledger_changed'
     assert [h['code'] for h in rec['holdings']] == ['600981', '000980']
 
     response = web.home(owner_request('/'))
@@ -399,9 +401,12 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert '快照后已入账 1 笔成交，本建议未计入，可按最新账本重算' in text
     assert panel.find('form', action='/capital/decision') is None
     assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
-    fold = panel.find('details')
-    assert not fold.has_attr('open') and fold.summary.get_text(strip=True) == '维持 1 只'
-    assert fold.find('a')['href'] == '/stock/000980/overview' and '订单仍按期交付' in fold.get_text()
+    history = panel.find('summary', string='当时的建议').parent
+    assert not history.has_attr('open') and '卖出 甲公司 100 股' in history.get_text(' ', strip=True)
+    assert '订单仍按期交付' in history.get_text()
+    history.decompose()
+    assert '这份建议已不适用' in panel.get_text() and '卖出 甲公司' not in panel.get_text(' ', strip=True)
+    assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
 
     client, _ = mcp_http
     foreign = save_for_close(conn, creator, replace(snapshot, account_scope=snapshot.account_scope + ':secondary'),
@@ -432,6 +437,34 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert deposit['status'] == 'posted'
     deposit_read = overview.capital_recommendation(conn, snapshot.account_scope)
     assert deposit_read['recommendation']['trade_notice'] == '快照后账本有新入账变动，本建议未计入，可按最新账本重算'
+    assert deposit_read['recommendation']['applicability']['status'] == 'ledger_changed'
+
+
+@pytest.mark.parametrize(('deadlines', 'status'), [
+    (('2026-11-28', '2026-11-29'), 'expired'),
+    (('2026-11-29', '2026-11-30'), 'partially_expired'),
+    (('2026-11-30', '2026-12-01'), 'current'),
+])
+def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadlines, status):
+    conn, creator, snapshot, _, _ = bound_snapshot
+    proposal = rotation()
+    proposal['holdings']['000980'] = dict(reason='订单仍按期交付')
+    change, = proposal['changes']
+    proposal['changes'] = [change | dict(legs=[leg], valid_until=deadline, reason_vs_keep=reason)
+                           for leg, deadline, reason in zip(change['legs'], deadlines, ('降低持仓风险', '候选股价格合适'), strict=True)]
+    save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
+
+    page = web.home(owner_request('/'))
+    rec = page.context['recommendation']
+    assert rec['applicability']['status'] == status
+    panel = BeautifulSoup(page.body, 'html.parser').find('h2', string='资金决定').parent
+    for fold in panel.find_all('details'):
+        fold.decompose()
+    visible = panel.get_text(' ', strip=True)
+    assert ('降低持仓风险' in visible, '候选股价格合适' in visible, '这份建议已不适用' in visible) == (
+        status == 'current', status != 'expired', status == 'expired')
+    if status == 'current':
+        assert 'review_items' not in rec and 'evidence' not in rec['changes'][0]
 
 
 def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapshot, web, owner_request, mcp_http):
@@ -486,7 +519,8 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     proposed = ruled['comparison']['proposed']
     assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
     assert '组合止损风险' in text and '组合止损风险参考' not in text
-    assert 'E1 · 600981 · 新正式报告 #19' in panel.find('dt', string='调整理由').parent.get_text()
+    reason = proposal['changes'][0]['reason_vs_keep']
+    assert text.index(reason) < text.index('E1 · 600981 · 新正式报告 #19') < text.index('资金去向')
     assert '仓位/风控参考' not in text
     for detail in panel.find_all('details'):
         detail.decompose()

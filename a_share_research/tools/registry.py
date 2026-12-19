@@ -431,6 +431,11 @@ class CapitalTaskStatus(TypedDict):
     error: str | None
 
 
+class CapitalApplicability(TypedDict):
+    status: Literal['current', 'partially_expired', 'expired', 'ledger_changed']
+    reason: str | None
+
+
 @with_config(_OPEN)
 class CapitalRecommendationItem(TypedDict):
     id: int
@@ -452,6 +457,7 @@ class CapitalRecommendationItem(TypedDict):
     alternatives: list[dict]
     unknowns: list[str]
     trade_notice: str | None
+    applicability: CapitalApplicability
     versus_previous: dict | None
 
 
