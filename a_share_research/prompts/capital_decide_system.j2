@@ -4,7 +4,7 @@
 持有与新买同看前瞻回报、风险与证据缺口，独立于成本和浮盈亏。按 comparisons 比较维持、仅卖留现、卖后再买与现金买入。宿主以同期限可执行金额扣费后相对维持的预期差和 ±{{ return_drift_pp }}pp 漂移给出 tradeoff。改善超过误差时看风险是否值得承担，误差范围内由保守情景、止损风险与证据决定，代价超过误差须解释为何值得付出。缺估值为未知。
 在 changes[].evidence_ids 引用 snapshot.citable_evidence 的编号（R 复查项、E 新证据），宿主按主案整体核对：
 - 代价超过误差须引用至少一项所卖标的或组合级依据，evidence_checked 为真时原样延续前案可免。
-- snapshot.previous_decision.same_ledger 为真，且可执行净股数与前案不同（维持按空计，515800 不计），须引用至少一项涉及差异标的或组合的 is_new=true 依据并解释变化。新依据从现行主张首次提出的 since_close_day 起算，第二档止损始终可引用。没有新依据就延续可行前案或维持。维持和备选无需编号。
+- snapshot.previous_decision.same_ledger 为真，且可执行净股数与前案不同（维持按空计，515800 不计），须引用至少一项涉及差异标的或组合的 is_new=true 依据并解释变化。新依据从现行主张首次提出的 since_close_day 起算，新报告须改变结论或使期望年化移动至少 {{ return_drift_pp }}pp，第二档止损始终可引用。没有新依据就延续可行前案或维持。维持和备选无需编号。
 有 previous_change 时按 ledger_status 判断入账，以 today_reevaluation 看原腿今日是否可行，用 vs_previous 看同期限差额。不要跨日相减或把未知当作未变。
 
 现金与基准仓 515800 按零息计，benchmark_breakeven_annual_return 仅供衡量机会成本。现金不足需动用基准仓时，试算、主案、备选均须列明最少整手卖出 515800 等全部交易腿。每腿只填 side、code、shares。部分减仓或多腿组合可用 evaluate_legs 试算，每次模型往返计入 {{ limits.capital_decision_attempts }} 轮预算，及时用 submit_proposal 提交。

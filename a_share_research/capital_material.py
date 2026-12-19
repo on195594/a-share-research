@@ -932,13 +932,13 @@ def _scan_covered_codes(
     return covered
 
 
-def _price_effect(body: report.Report, before: Decimal, now: Decimal, close_day: date) -> dict[str, float] | None:
-    # Hold the exit horizon fixed so the passage of time cannot count as a price move.
-    calc = body['valuation_calc']
-    if calc is None:
-        return None
-    old, new = [(valuation.at(dict(calc), price, close_day.isoformat())['v2'] or {}).get('annual_return')
-                for price in (before, now)]
+def _return_effect(before: tuple[report.Report, Decimal], now: tuple[report.Report, Decimal],
+                   close_day: date) -> dict[str, float] | None:
+    """The expected annual return each card gives at its own close, on one day so elapsed time is not a change."""
+    old, new = [
+        (valuation.at(dict(calc), price, close_day.isoformat())['v2'] or {}).get('annual_return')
+        if (calc := body['valuation_calc']) is not None else None
+        for body, price in (before, now)]
     return dict(before=old, now=new) if old is not None and new is not None else None
 
 
@@ -982,8 +982,7 @@ def _prior_evidence_changes(
         code_ids = index.get(code)
         if not code_ids:
             continue
-        if code_ids[:1] == current_report_ids_by_code[code][:1]:
-            needed_report_ids.add(code_ids[0])
+        needed_report_ids.update((code_ids[0], *current_report_ids_by_code[code][:1]))
         if (was_held and code in prior_addable) or (not was_held and code not in prior_evidence_by_code and code in prior_ready):
             needed_report_ids.update(code_ids)
 
@@ -991,7 +990,7 @@ def _prior_evidence_changes(
     if needed_report_ids:
         sorted_ids = sorted(needed_report_ids)
         placeholders = ','.join('?' for _ in sorted_ids)
-        fields = ('stance_calc', 'valuation_calc')
+        fields = ('verdict', 'stance_calc', 'valuation_calc')
         fields_sql = research_queries.report_fields_sql(fields, column='body')
         report_bodies_by_id = {
             int(r['id']): report.load_report_body(r['body'], fields=fields)
@@ -1052,10 +1051,13 @@ def _prior_evidence_changes(
             compared = 1 if was_held != now_held else None
             report_changed = previous_report_ids[:compared] != current_ids[:compared]
 
-        price_effect = None
-        if (previous_report_ids and previous_report_ids[:1] == current_ids[:1] and prev_close is not None and cur_close is not None
-                and (not now_held or (held.get(code) or {}).get('card_status') == '有效')):
-            price_effect = _price_effect(report_bodies_by_id[current_ids[0]], prev_close, cur_close, snapshot.close_day)
+        return_effect = verdict_change = None
+        if previous_report_ids and current_ids and (not now_held or (held.get(code) or {}).get('card_status') == '有效'):
+            old, new = report_bodies_by_id[previous_report_ids[0]], report_bodies_by_id[current_ids[0]]
+            if (before := old.get('verdict')) != (after := new.get('verdict')):
+                verdict_change = dict(before=before, now=after)
+            if prev_close is not None and cur_close is not None:
+                return_effect = _return_effect((old, prev_close), (new, cur_close), snapshot.close_day)
 
         previous_thresholds: list[float | None] | None
         current_thresholds: list[float | None] | None
@@ -1116,7 +1118,8 @@ def _prior_evidence_changes(
             close_change_pct=close_change_pct,
             previous_report_ids=previous_report_ids,
             current_report_ids=current_ids,
-            price_effect=price_effect,
+            return_effect=return_effect,
+            verdict_change=verdict_change,
             report_changed=report_changed,
             new_report=bool(current_ids and current_ids[0] in published_since),
             previous_thresholds=previous_thresholds,
@@ -1147,9 +1150,14 @@ def _citable_evidence(
     number = 0
     for row in changes:
         texts = []
-        current = row['current_report_ids']
-        if row['report_changed'] and row['new_report'] and current[0] not in row['previous_report_ids']:
-            texts.append(f'新正式报告 #{current[0]}')
+        previous_ids, current = row['previous_report_ids'], row['current_report_ids']
+        new_report = row['new_report'] and previous_ids is not None and current[0] not in previous_ids
+        source = f'新正式报告 #{current[0]}' if new_report else '同一张估值卡'
+        # Reruns of the same material drift, so a new report counts only when it moves the verdict or the return.
+        if new_report and not previous_ids:
+            texts.append(f'首份正式报告 #{current[0]}')
+        if new_report and (change := row['verdict_change']):
+            texts.append(f"{source}，结论从“{change['before']}”变为“{change['now']}”")
         for event in row['new_scan_events']:
             texts.append(f"{event['announced']} 披露《{event['title']}》")
         for check in row['new_disclosure_checks']:
@@ -1159,10 +1167,10 @@ def _citable_evidence(
         if before is not None and now is not None and before != now:
             action = '加仓' if row['role'] == 'holding' else '开仓'
             texts.append(f"{action}资格由未就绪转为就绪" if now else f"{action}资格由就绪转为未就绪")
-        if effect := row['price_effect']:
+        if effect := row['return_effect']:
             old, new = Decimal(str(effect['before'])), Decimal(str(effect['now']))
             if abs(new - old) >= valuation.RETURN_DRIFT:
-                texts.append(f"按同一张估值卡，收盘价从 {row['previous_close']} 变为 {row['current_close']} 元，期望年化从 {old:.2%} 变为 {new:.2%}")
+                texts.append(f"{source}，收盘价从 {row['previous_close']} 变为 {row['current_close']} 元，期望年化从 {old:.2%} 变为 {new:.2%}")
         for text in texts:
             number += 1
             evidence.append(DecisionEvidence(f'E{number}', row['code'], text, True))

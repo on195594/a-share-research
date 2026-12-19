@@ -1458,7 +1458,8 @@ def test_previous_change_valuation_evidence_and_cutoffs(account, monkeypatch):
     snap_d2 = replace(snap_d2, candidate_evidence=capital_material.candidate_evidence(mat_d2, (c['code'] for c in visible)))
     cand_cards = {c['code']: c['card'] for c in mat_d2['candidates']}
     # A different size starts a new plan, so the next day compares with this snapshot instead of the first one.
-    report_ev = next(e for e in snap_d2.citable_evidence if e.code == '600996' and '新正式报告' in e.text)
+    report_ev = capital_recommendations.DecisionEvidence('E1', '600996', '毛利率改善', True)
+    snap_d2 = replace(snap_d2, citable_evidence=(report_ev,))
     env['save_switch'](snap_d2, params_d2, [legs_prev[0], Leg('buy', '600996', 200, 'E消费')], [
         dict(legs=[dict(side='sell', code='600991', shares=100),
                    dict(side='buy', code='600996', shares=200, framework='E消费')],
@@ -1595,7 +1596,11 @@ def test_sell_to_cash_needs_evidence_and_switches_need_a_new_reason(account, mon
     assert all(item.is_new is False for item in after_keep[0].citable_evidence)
     with pytest.raises(capital_recommendations.ProposalError, match='换案'):
         submit(after_keep, '603606', [stops['603606']])
-    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.05,
+    # Rerunning the same material within the drift band is not new evidence; a moved estimate is.
+    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.06,
+                           created_at=AS_OF.replace(day=16, hour=9), paired=False)
+    assert not any(item.is_new for item in prepare(16)[0].citable_evidence)
+    _publish_blind_fixture(conn, '603606', close=10, support=8, horizon=3, annual_return=0.09,
                            created_at=AS_OF.replace(day=16, hour=10), paired=False)
     updated = prepare(16)
     report_item, = [item for item in updated[0].citable_evidence if item.is_new]
