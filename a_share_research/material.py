@@ -9,7 +9,7 @@ import pandas as pd
 
 from a_share_research import db, sources, evidence
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
-from a_share_research.prompts import render_prompt
+from a_share_research.formats import render_format
 from a_share_research.report import RunIntent
 from a_share_research.sources import Document
 
@@ -53,7 +53,7 @@ MARKET = [
     ("dv_ttm", "股息率TTM", "%", 1),
     ("total_mv", "总市值", "亿元", 1e4),  # TuShare reports 万元
 ]
-# M.pb and M.dv_ttm carry a basis_meta the program recomputes from table rows; market_basis.j2 words it.
+# M.pb and M.dv_ttm carry a basis_meta the program recomputes from table rows; formats/market_basis.j2 words it.
 # TuShare PB equals close / fina_indicator BPS or market cap / parent equity of one period at 4 decimals
 # (42 of 42 companies on 2026-11-27; 34 match both, 7 only per share, 300475 only in aggregate).
 PB_MATCH = Decimal("0.001")
@@ -497,7 +497,7 @@ def estimate_rows(observations: list[dict], *, code: str, period: str, announced
             if number is None:
                 continue
             matched, reference = revenue_basis
-            note = render_prompt(
+            note = render_format(
                 "estimate_note.j2", tolerance=f"{t.normalize():f}" if (t := interval.get("tolerance")) else None,
                 revenue=source == "express" and metric == "T.revenue",
                 period=period, matched=matched, reference=reference)

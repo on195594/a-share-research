@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from a_share_research import db, evidence, sources
+from a_share_research.formats import render_format
 from a_share_research.material import Material, ResearchError, holdings_projection
-from a_share_research.prompts import render_prompt
 
 # Paths the author may create or change, relative to its workspace. Everything else is host evidence.
 AUTHOR_WRITABLE = ("notes/", "report.md", "decision.json")
@@ -165,7 +165,7 @@ def _table_group(row_id: str) -> str:
 
 def evidence_files(material: Material) -> dict[str, str]:
     """Relative path → text of every host-written evidence file for this material."""
-    files = {"company.md": render_prompt(
+    files = {"company.md": render_format(
         "workspace_company.j2", name=material.name, code=material.code, market_date=material.market_date,
         ownership=material.extra.get("ownership"), region_mix=material.extra.get("region_mix"),
         question=material.extra.get("question"), context=material.extra.get("context"),
@@ -180,7 +180,7 @@ def evidence_files(material: Material) -> dict[str, str]:
         if group == "calculations":
             text = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
         else:
-            text = render_prompt("table_rows.j2", table=rows, market_date=material.market_date) + "\n"
+            text = render_format("table_rows.j2", table=rows, market_date=material.market_date) + "\n"
         files[f"tables/{group}.{'jsonl' if group == 'calculations' else 'md'}"] = text
     registry = material.source_registry()
     index = []

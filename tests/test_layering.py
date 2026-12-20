@@ -12,8 +12,8 @@ PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 RESEARCH_MODELS = {"report.py", "forecasts.py", "valuation.py", "stance.py", "agenda.py", "batches.py", "charts.py"}
 RUNNER_SHARED = {"model_profile.py", "runner_mcp.py", "runner_process.py", "fast_mcp.py"}
 RESEARCH_CORE = {
-    "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py", "eval_report.py",
-    "research_tools.py", "research_mcp.py", "research.py",
+    "formats.py", "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py",
+    "eval_report.py", "research_tools.py", "research_mcp.py", "research.py",
 }
 
 
@@ -127,6 +127,13 @@ def test_task_mcp_and_runner_boundaries(graph):
         reached = _reachable(graph, path) & research_private
         assert not reached, f"{path} transitively imports {sorted(reached)}"
     assert not (_reachable(graph, "announcement_labels.py") & (portfolio | {"fast_mcp.py", "capital_decide.py"}))
+    assert not (_reachable(graph, "formats.py") & (RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED))
+    capital_domain = {"capital_recommendations.py", "capital_snapshot.py", "capital_material.py", "capital_scoring.py"}
+    for path in capital_domain | {"material.py", "workspace.py"}:
+        assert "prompts.py" not in _reachable(graph, path), f"{path} transitively imports prompts.py"
+    assert not (_reachable(graph, "prompts.py") & (
+        RESEARCH_MODELS | research_private | other_tasks | capital_domain | RUNNER_SHARED | {"scans.py", "web.py", "worker.py"}
+    ))
 
 
 def test_network_and_market_gateway_boundaries(trees, imports):

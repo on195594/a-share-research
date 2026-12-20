@@ -10,12 +10,12 @@ from pydantic import Field, ValidationError
 
 from a_share_research import (
     capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
-    runner_process,
+    runner_process, valuation,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
 from a_share_research.policy.portfolio_scenario import Leg
-from a_share_research.prompts import render_capital_system_prompt, render_prompt
+from a_share_research.prompts import render_prompt
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
 log = logging.getLogger(__name__)
@@ -43,6 +43,16 @@ EVALUATE_LEGS = types.Tool(
     description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较（存在 previous_change 时附带同期限 vs_previous 对照）；不冻结建议，但每次模型往返计入总调用轮数。',
     input_schema=EVALUATE_LEGS_SCHEMA,
 )
+
+
+def render_capital_system_prompt(active_profile: model_profile.ActiveProfile) -> str:
+    return render_prompt(
+        'capital_decide_system.j2',
+        limits=active_profile.profile.limits,
+        max_alternatives=capital_recommendations.MAX_ALTERNATIVES,
+        keep_reason_chars=capital_recommendations.KEEP_REASON_CHARS,
+        return_drift_pp=(valuation.RETURN_DRIFT * 100).normalize(),
+    )
 
 
 def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict:

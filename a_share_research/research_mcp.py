@@ -20,7 +20,7 @@ from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import render_prompt, schema_facts
+from a_share_research.prompts import render_prompt
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp
@@ -135,6 +135,10 @@ SUPPORT_VERDICTS = {
     "contradicted": "至少一项援引的事实与证据冲突：数值、指标、主体、期间、单位或变动方向不同",
     "absent": "没有冲突，但至少一项援引的具体事实在证据里找不到",
 }
+UNCITED_CRITERIA = {
+    "true": "断言了一件需要出处才能确认的具体往事",
+    "false": "标题、概括、说明、评价、假设、预测或条件",
+}
 CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
@@ -192,16 +196,28 @@ def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | Non
     return {"model_calls": model_calls, "run_duration": duration}
 
 
+def _author_fields(material: Material) -> dict:
+    """Only the author sees this request's agenda and the program's valuation constraints."""
+    flags = {key: bool(material.extra.get(key)) for key in ("question", "prior", "events")}
+    anchor = (material.extra.get("prior") or {}).get("valuation_anchor") or {}
+    base = forecasts.base_period(material.table)
+    return dict(**flags, prior_anchored=bool(flags["prior"] and anchor.get("same_period_no_events") is True),
+                prior_pure=material.intent == "continuation",
+                years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
+                hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE,
+                verdicts=report.VERDICTS)
+
+
 def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None,
                   last_rejection: dict | None = None) -> dict[str, str]:
     latest = max(material.extra.get("catalog", {}).items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
-    return {"system_prompt": render_prompt("author_system.j2"),
+    return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards,
                                     budget=_budget_view(model_calls, run_seconds),
-                                    last_rejection=last_rejection, **schema_facts(material))}
+                                    last_rejection=last_rejection, **_author_fields(material))}
 
 
 def review_prompt(material: Material, submission: Submission, *, valuation: str, doubts: list[dict],
@@ -225,15 +241,11 @@ def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
 
 
 def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.Entry], material: Material) -> list[dict]:
-    questions = {k: {"type": "choice", "criteria": SUPPORT_VERDICTS, "instructions": (
-        f"逐项核对报告句子 claims.{k} 援引的事实与 evidence.{k}。援引的事实指已经发生的数值、变动、事件，以及公司披露的内容。"
-        "期间按证据标注核对：表格日期是期末日，单季行的 03-31、06-30、09-30、12-31 依次为第一至第四季度，累计行为年初至该日。"
-        "括号表示负数；单位换算与四舍五入不算冲突；可由所给数字直接算出的比较或推算算一致。"
-        "作者自己的情景假设（含情景表里的利润、倍数、概率）、预测、条件、评价和提醒不是援引的事实，不参与核对。")} for k in entries}
-    questions |= {k: {"type": "bool", "instructions": (
-        f"判断报告句子 sentences.{k} 是否断言了一件具体的、已经发生的事，读者要查公告或报表才能确认它（如某项交易完成、某人任职、某指标上升）。"
-        "小标题、引导句、对研究过程的说明、对公司业务的概括、作者的归纳与评价、假设、预测和条件句都选 false。"),
-        "criteria": {"true": "断言了一件需要出处才能确认的具体往事", "false": "标题、概括、说明、评价、假设、预测或条件"}} for k in uncited}
+    questions = {k: {"type": "choice", "criteria": SUPPORT_VERDICTS,
+                     "instructions": render_prompt("classify_support_claim.j2", key=k).rstrip("\n")} for k in entries}
+    questions |= {k: {"type": "bool",
+                      "instructions": render_prompt("classify_support_uncited.j2", key=k).rstrip("\n"),
+                      "criteria": UNCITED_CRITERIA} for k in uncited}
     return _batches(questions, {
         "claims": {k: e.text for k, e in entries.items()},
         "evidence": {k: memo.evidence_text(e.cites, material) for k, e in entries.items()},
@@ -251,10 +263,9 @@ def _support_answered(answers: dict, cited: dict, uncited: dict) -> bool:
 
 
 def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
-    questions: dict[str, dict] = {}
-    for i, _ in enumerate(issues):
-        questions[f"i{i}_category"] = {"type": "choice", "criteria": ISSUE_CATEGORIES, "instructions": (
-            f"复核员对研究报告提出了问题 issues.i{i}（含其证据）。按问题实质归入一类。")}
+    questions = {f"i{i}_category": {"type": "choice", "criteria": ISSUE_CATEGORIES,
+                                    "instructions": render_prompt("classify_issue_category.j2", index=i).rstrip("\n")}
+                 for i in range(len(issues))}
     # Each request carries the whole memo: the category depends on what the report actually says.
     return [{"model": CLASSIFIER, "context": {"state": {"report": memo_text, "issues": {
         k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},

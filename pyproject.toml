@@ -62,7 +62,6 @@ exclude = [
     "a_share_research/policy/monitor_engine.py",
     "a_share_research/policy/presentation.py",
     "a_share_research/policy/risk.py",
-    "a_share_research/prompts.py",
     "a_share_research/reading.py",
     "a_share_research/ready_set.py",
     "a_share_research/research_mcp.py",

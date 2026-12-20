@@ -302,7 +302,7 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(c
 def test_run_intent_controls_default_question_and_explicit_continuation_parent(
         tmp_path, monkeypatch, intent, request_args, expected_prior, question_added):
     from copy import deepcopy
-    from a_share_research import checking, prompts, research, service
+    from a_share_research import checking, research, research_mcp, service
     from a_share_research.report import BatchScreenRun
     from support.reports import MATERIAL, SALES
 
@@ -324,7 +324,6 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     row = conn.execute('SELECT intent, status, body FROM runs JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
     assert row['status'] == 'done'
     assert material.intent == row['intent'] == intent
-    assert prompts.schema_facts(material)['prior_pure'] is (intent == 'continuation')
     body = json.loads(row['body'])
     if expected_prior is not None:
         assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30', 'question_added': question_added}
@@ -332,6 +331,8 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
         prior = material.extra['prior']
         assert material.doc.announced < prior['researched'] and material.doc.url not in material.extra['prior_source_urls']
         prior['valuation_anchor'] = {'same_period_no_events': True, 'researched': prior['researched']}
+        prompt = research_mcp.author_prompt(material)['prompt']
+        assert ('基线报告未读过的原始出处' in prompt) is (intent != 'continuation')
         changed = {'valuation': {'not_priced': {'cites': [SALES]}}}
         drift = checking._prior_valuation_drift(changed, material)
         assert [p['where'] for p in drift] == (['valuation.not_priced'] if intent == 'continuation' else [])

@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 import json
+from pathlib import Path
 import re
 import sqlite3
 
@@ -196,9 +197,10 @@ def test_proposal_reports_field_paths_before_writing(account):
                                       changes=[]), snapshot, snapshot.candidate_closes)
     keep = dict(decision='keep', holdings={'600981': dict(reason='等待订单')}, changes=[])
     # Recommendation #5 (close 2026-12-03) restated five plans' amounts in a 593-character keep_reason.
-    with pytest.raises(ValueError, match=r'keep_reason 共 201 字.*alternatives'):
-        ledger.validate_proposal(keep | dict(keep_reason='等' * 201), snapshot, snapshot.candidate_closes)
-    ledger.validate_proposal(keep | dict(keep_reason='等' * 200), snapshot, snapshot.candidate_closes)
+    limit = ledger.KEEP_REASON_CHARS
+    with pytest.raises(ValueError, match=rf'keep_reason 共 {limit + 1} 字.*alternatives'):
+        ledger.validate_proposal(keep | dict(keep_reason='等' * (limit + 1)), snapshot, snapshot.candidate_closes)
+    ledger.validate_proposal(keep | dict(keep_reason='等' * limit), snapshot, snapshot.candidate_closes)
     with pytest.raises(ValueError, match=r'alternatives\[0\]\.legs\[0\]\.code'):
         ledger.validate_proposal(keep | dict(keep_reason='等待订单', alternatives=[
             dict(legs=[dict(side='buy', code='600999', shares=100, framework='A')], verdict='不在材料中')]),
@@ -1263,3 +1265,55 @@ def test_previous_change_detects_net_zero_roundtrip_and_takes_valid_until_from_e
     assert prev is not None and 'record' not in prev and 'legs' not in prev
     assert prev['net_shares'] == {}
     assert prev['valid_until'] == '2026-12-03'
+
+
+def test_proposal_alternative_limit_and_decision_scope(account):
+    _, _, snapshot = account
+    alt = dict(legs=[dict(side='sell', code='600981', shares=100)], verdict='留现预期偏低')
+    keep = dict(decision='keep', holdings={'600981': dict(reason='等待订单')}, changes=[], keep_reason='等待')
+    ledger.validate_proposal(keep | dict(alternatives=[alt] * ledger.MAX_ALTERNATIVES), snapshot, snapshot.candidate_closes)
+    with pytest.raises(ValidationError, match='alternatives'):
+        ledger.validate_proposal(keep | dict(alternatives=[alt] * (ledger.MAX_ALTERNATIVES + 1)),
+                                 snapshot, snapshot.candidate_closes)
+    # The optional keep-only explanation was not a reason to reject a valid rotation.
+    ledger.validate_proposal(rotation() | dict(keep_reason='等' * (ledger.KEEP_REASON_CHARS + 1)),
+                             snapshot, snapshot.candidate_closes)
+
+
+def test_historical_recommendation_exceeding_current_limits_is_read_only(account, tmp_path):
+    from a_share_research import integrity
+
+    conn, creator, snapshot = account
+    alt = dict(legs=[dict(side='sell', code='600981', shares=100)], verdict='留现预期偏低')
+    # Historical records stored under earlier rules (e.g. 593-char keep_reason) remain readable and pass integrity.
+    historical_proposal = dict(
+        decision='keep',
+        holdings={'600981': dict(reason='历史记录', proposed_action='keep', action='keep')},
+        changes=[],
+        keep_reason='史' * 593,
+        alternatives=[alt] * (ledger.MAX_ALTERNATIVES + 1),
+    )
+    frozen_snap = ledger.SNAPSHOT.dump_python(snapshot, mode='json', exclude={
+        'posted_batch_id', 'candidate_evidence', 'review_items', 'citable_evidence', 'previous_decision'})
+    alt_ruled = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards={})
+    historical_ruling = dict(
+        legs=[], reductions={}, cash_after=float(snapshot.cash),
+        total_assets_after=float(snapshot.total_assets), total_stop_risk_pct=1.5,
+        alternatives=[dict(legs=alt_ruled['legs'], comparison=alt_ruled['comparison'])] * (ledger.MAX_ALTERNATIVES + 1),
+    )
+    row = conn.execute(
+        """INSERT INTO capital_recommendations
+           (request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
+           VALUES ('historical-rec-5', '2026-11-26', ?, ?, ?, ?, ?) RETURNING id""",
+        (db.now(), creator, gate.canonical(frozen_snap),
+         gate.canonical(historical_proposal), gate.canonical(historical_ruling)),
+    ).fetchone()
+    conn.commit()
+    loaded = ledger.get(conn, row['id'])
+    assert loaded is not None and len(loaded['proposal']['keep_reason']) == 593
+    assert len(loaded['proposal']['alternatives']) == ledger.MAX_ALTERNATIVES + 1
+    projected = overview.capital_recommendation(conn, snapshot.account_scope)
+    assert projected['recommendation']['keep_reason'] == '史' * 593
+    db_file = conn.execute('PRAGMA database_list').fetchone()[2]
+    problems, _ = integrity.check(Path(db_file), tmp_path / 'pdf')
+    assert not [p for p in problems if '资金建议' in p]

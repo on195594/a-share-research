@@ -7,7 +7,8 @@ from copy import deepcopy
 from mcp import Client
 
 from a_share_research import db, drafts, model_profile, research, research_mcp, valuation
-from a_share_research.prompts import render_capital_system_prompt
+from a_share_research import capital_recommendations as proposal
+from a_share_research.capital_decide import render_capital_system_prompt
 from a_share_research.research_tools import method_cards
 from a_share_research.workspace import Submission, evidence_files
 from support.continuation import BODY
@@ -131,7 +132,7 @@ def test_capital_prompt_uses_frozen_profile_limits():
     frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
     system = render_capital_system_prompt(frozen)
     assert "计入 7 轮" in system
-    assert "至多 4 个" in system and "200 字以内" in system
+    assert f"至多 {proposal.MAX_ALTERNATIVES} 个" in system and f"{proposal.KEEP_REASON_CHARS} 字以内" in system
 
 
 def test_material_block_boundaries():
@@ -216,3 +217,76 @@ def test_program_valuation_and_event_question():
     assert json.dumps(summary, ensure_ascii=False) in text
     assert "hurdle_price" in text and "C.n" in text
     assert "events" in research.EVENT_QUESTION and "影响" in research.EVENT_QUESTION
+
+
+def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):
+    from jinja2 import ChoiceLoader, DictLoader
+    from a_share_research import announcement_labels, capital_decide, material as mat_mod, prompts
+    from support import memos
+
+    active = model_profile.load_active()
+    cable, moutai = material(), deepcopy(MATERIAL)
+    for case in (cable, moutai):
+        case.extra["catalog"] = {"D0": case.doc.info()}
+
+    def consumers():
+        obs = [{"source": "express", "period": "2025-12-31", "announced": "2026-01-23", "type": None,
+                "identity": "id-1", "values": {"T.revenue": {"low": 10.5, "high": 10.5}}}]
+        estimates, err = mat_mod.estimate_rows(
+            obs, code="603606", period="2025-12-31", announced="2026-01-23",
+            revenue_basis=(True, "2025-12-31"), retrieved_at="2026-01-24T00:00:00+08:00",
+            expected_source="express",
+        )
+        assert err is None and estimates
+        labels = announcement_labels.LabelSession(1, ["关于计提资产减值准备的公告"], active, [])._context()
+        return (estimates, evidence_files(cable), author_prompt(cable)["prompt"], author_prompt(moutai)["prompt"],
+                research.prior_question(BODY[39]["prior"]), review_prompt(cable, BODY[39]),
+                render_capital_system_prompt(active), capital_decide.proposal_schema(["600519"]),
+                labels["system_prompt"], labels["prompt"])
+
+    def run_submission_and_asymmetric_classifiers():
+        case = deepcopy(moutai)
+        run_id = db.create_run(scan_db, case.code, status="running")
+        db.save_material(scan_db, run_id, case.snapshot())
+        session = research_mcp.ResearchSession(scan_db, run_id, case)
+        ctx = session._context()
+
+        # Mechanical gate still rejects unsupported figures before reaching review.
+        memos.write(session, memos.TEXT.replace("现金流波动", "现金流 9120.54 亿元"))
+        bad = session._submit({})
+        assert bad["status"] == "rejected" and bad["stage"] == "check"
+
+        # Valid memo reaches support classification; support failure routes all claims as doubts to review.
+        memos.write(session, memos.TEXT)
+        support_req = session._submit({})
+        assert support_req["status"] == "classify"
+        failed = {"answers": None, "stop_reason": "error", "error": "down", "usage": None, "seconds": 0.1, "identity": {}}
+        to_review = session._classify_result({"results": [failed for _ in support_req["requests"]]})
+        assert to_review["status"] == "review" and session.doubts
+
+        # Issue classification failure treats all review issues as blocking (never ships unverified).
+        issue_req = session._review({"agree": False, "critique": "核对口径",
+                                     "issues": [{"text": "现金流期间有误", "evidence": "[T.op_cash]"}]})
+        assert issue_req["status"] == "classify"
+        blocked = session._classify_result({"results": [failed for _ in issue_req["requests"]]})
+        assert blocked["status"] == "rejected" and blocked["stage"] == "review"
+
+        # Valid revision + normal classification + clean review approves that exact draft digest.
+        memos.reviewed(session)
+        _, problems, reviewed = session.finish()
+        assert reviewed and not problems
+        return ctx["system_prompt"], support_req["requests"], issue_req["requests"]
+
+    original, support, issue = run_submission_and_asymmetric_classifiers()
+    assert author_prompt(cable)["system_prompt"] == original
+    frozen = consumers()
+    # Exercise a removable author-only edit without making its wording a permanent test requirement.
+    loader = ChoiceLoader([DictLoader({"author_system.j2": "隔离演练：直接写判断。"}), prompts._ENV.loader])
+    with monkeypatch.context() as isolated:
+        isolated.setattr(prompts, "_ENV", prompts._ENV.overlay(loader=loader))
+        changed, new_support, new_issue = run_submission_and_asymmetric_classifiers()
+        assert changed == author_prompt(cable)["system_prompt"] != original
+        assert (new_support, new_issue) == (support, issue)
+        assert consumers() == frozen
+    assert author_prompt(cable)["system_prompt"] == original
+    assert consumers() == frozen

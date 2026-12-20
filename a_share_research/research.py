@@ -238,9 +238,7 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
 def prior_question(prior: dict) -> str:
     """The question a continuation asks when the user brought none."""
     cutoff = max((s["until"] for s in prior.get("announcement_searches", []) if s.get("until")), default=None)
-    scope = f"公告检索至 {cutoff}" if cutoff else "公告检索截止日未记录"
-    return (f"上次研究用的是 {prior['period']} 财报，{scope}。此后的新披露或更正"
-            "是否改变盈利判断、估值假设或行动条件？")
+    return render_prompt("continuation_question.j2", period=prior["period"], cutoff=cutoff).rstrip("\n")
 
 
 def publish(conn, run_id: int, material: Material, period: str, passed: bool,

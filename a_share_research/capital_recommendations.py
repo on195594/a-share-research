@@ -15,9 +15,11 @@ from a_share_research import db, gate, research_queries, stance, valuation
 from a_share_research.core.trading_costs import Side
 from a_share_research.account.reconciliation import Code
 from a_share_research.account.positions import PositiveId as Quantity
-from a_share_research.prompts import KEEP_REASON_CHARS, MAX_ALTERNATIVES
 from a_share_research.policy import domain
 from a_share_research.policy.portfolio_scenario import Holding
+
+MAX_ALTERNATIVES = 4
+KEEP_REASON_CHARS = 200
 
 
 @dataclass(frozen=True)

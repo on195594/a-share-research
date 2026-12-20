@@ -520,7 +520,7 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
 
     def revise_after_resume(resumed):
         ctx = resumed._context()
-        assert ctx["system_prompt"] == research_mcp.render_prompt("author_system.j2")
+        assert ctx["system_prompt"] == research_mcp.author_prompt(resumed.material)["system_prompt"]
         assert rejected2["critique"] in ctx["prompt"]
         assert all(p["problem"] in ctx["prompt"] for p in rejected2["problems"])
         assert "现金流期间与合并口径不符。" in ctx["prompt"]

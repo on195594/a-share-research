@@ -231,3 +231,15 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
             assert session.labels is None and calls == []
 
         anyio.run(reject)
+
+
+def test_label_prompt_covers_exact_enum_without_leaking_host_severity():
+    import re
+    from a_share_research import model_profile
+
+    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [])._context()
+    documented = re.findall(r'^- ([a-z_]+)：', ctx['system_prompt'], flags=re.M)
+    assert len(documented) == len(set(documented))
+    assert set(documented) == set(labels.SEVERITY)
+    # Severity scores (2 / 3) and scan dispatch rules stay in host code, not in the semantic labeling prompt.
+    assert 'SEVERITY' not in ctx['system_prompt'] and 'severity' not in ctx['system_prompt'].lower()
