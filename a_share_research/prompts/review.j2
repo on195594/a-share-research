@@ -12,3 +12,7 @@
 {% for s in searches %}- {{ s.code }}：{{ s.since }} 至 {{ s.until }}，{{ "标题关键词「" ~ s.query ~ "」" if s.query else "全部标题" }}，扫描目录 {{ s.scanned }} 条，{{ "超出扫描上限，结果被截断" if s.truncated else "未截断" }}
 {% endfor %}这些记录说明作者查过哪些范围。
 {%- endif %}
+{%- if holdings %}
+
+{% include "holdings_task.j2" %}
+{%- endif %}

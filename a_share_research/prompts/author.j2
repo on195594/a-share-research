@@ -3,6 +3,7 @@
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），已载入 disclosures/{{ latest[0] }}/，当期经营以它为准。
 {% endif %}{% if question %}本次问题见 company.md，答在 ## 回答。
 {% endif %}{% if events %}company.md 列有待核查公告，逐份用 read_disclosure 读原文，再定它是否改变你的数字或行动。
+{% endif %}{% if holdings %}{% include "holdings_task.j2" %}
 {% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}，取证、撰写、复核、修订共用。
 {% endif %}
 # decision.json

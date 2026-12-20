@@ -195,6 +195,11 @@ def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | Non
     return {"model_calls": model_calls, "run_duration": duration}
 
 
+def _holdings_status(material: Material) -> str | None:
+    snapshot = material.extra.get("holdings_snapshot")
+    return snapshot["status"] if snapshot else None
+
+
 def _author_fields(material: Material) -> dict:
     """Only the author sees this request's agenda and the program's valuation constraints."""
     flags = {key: bool(material.extra.get(key)) for key in ("question", "prior", "events")}
@@ -214,7 +219,7 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
     return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS),
-            "prompt": render_prompt("author.j2", latest=latest, cards=cards,
+            "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
                                     budget=_budget_view(model_calls, run_seconds),
                                     last_rejection=last_rejection, **_author_fields(material))}
 
@@ -226,7 +231,7 @@ def review_prompt(material: Material, submission: Submission, *, valuation: str,
     return {"system_prompt": render_prompt("review_system.j2"),
             "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
                                     program_valuation=valuation, doubts=doubts, previous=previous or [],
-                                    responses=responses or [],
+                                    responses=responses or [], holdings=_holdings_status(material),
                                     searches=material.extra.get("announcement_searches") or [])}
 
 

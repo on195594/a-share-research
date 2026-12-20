@@ -17,5 +17,9 @@
 
 {{ program_valuation }}
 {%- include "review_doubts.j2" %}
+{%- if holdings %}
+
+{% include "holdings_task.j2" %}
+{%- endif %}
 
 请调用 review_submit 提交本轮复核。

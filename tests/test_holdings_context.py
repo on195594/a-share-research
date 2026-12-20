@@ -275,7 +275,9 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
     block = evidence_files(aware)['company.md']
     assert block.startswith(evidence_files(blind)['company.md'])
     assert '知仓研究' not in evidence_files(blind)['company.md'] and '知仓研究' in block
-    assert '海缆订单' in block and '受理时在仓' in block and '与持仓成本、买入日期、持有天数和仓位无关' in block
+    assert '海缆订单' in block and '受理时在仓' in block
+    # The evidence file states facts; how to use them is task instruction (see the prompt test below).
+    assert '逐条检验' not in block and '与持仓成本、买入日期、持有天数和仓位无关' not in block
     assert 'frozen_at' not in block
     assert 'secret-account' not in block and 'revision_version' not in block
     assert aware.snapshot() != blind.snapshot() and 'sha256' not in aware.snapshot()
@@ -286,6 +288,42 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
     restored = load_material(saved)
     assert saved == json.loads(json.dumps(aware.snapshot()))
     assert restored.extra['holdings_snapshot'] == held and evidence_files(restored)['company.md'] == block
+
+
+@pytest.mark.parametrize('status, fact, task', [
+    ('held', '受理时在仓。', '逐条检验在仓论点的前提今天是否仍成立，证据削弱或证伪了哪条就直说。'),
+    ('unheld', '受理时未持有本公司。', None),
+    ('unverified', '受理时持仓状态未能核实。', '持仓状态未能核实，按未知处理。'),
+])
+def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, fact, task):
+    from copy import deepcopy
+    from a_share_research import research_mcp
+    from a_share_research.workspace import Submission
+    from support.reports import MATERIAL
+
+    rule = '企业价值与等待价只由公司基本面和估值得出，与持仓成本、买入日期、持有天数和仓位无关。'
+    submission = Submission('待审正文', '{}', '0' * 64)
+
+    def stages(material):
+        return (research_mcp.author_prompt(material),
+                research_mcp.review_prompt(material, submission, valuation='', doubts=[]),
+                # A fresh runner after interruption can start with the follow-up rather than the initial review.
+                research_mcp.review_prompt(material, submission, valuation='', doubts=[], previous=[]))
+
+    blind = deepcopy(MATERIAL)
+    aware = deepcopy(MATERIAL)
+    aware.extra |= {'holdings_context': True, 'holdings_snapshot': SNAPSHOT | {'status': status}}
+    company = evidence_files(aware)['company.md']
+    assert fact in company and rule not in company and (task is None or task not in company)
+    for seen, unseen in zip(stages(aware), stages(blind)):
+        # Same cacheable system prefix; only the user prompt of a holdings-aware run carries the task.
+        assert seen['system_prompt'] == unseen['system_prompt']
+        assert rule in seen['prompt'] and '知仓研究' in seen['prompt']
+        if task:
+            assert task in seen['prompt']
+        else:
+            assert '逐条检验' not in seen['prompt'] and '按未知处理' not in seen['prompt']
+        assert '知仓' not in unseen['prompt'] and rule not in unseen['prompt']
 
 
 def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):

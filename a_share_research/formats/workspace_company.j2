@@ -19,5 +19,5 @@
 {% endfor %}{% endif %}{% if holdings_snapshot %}
 ## 知仓研究：受理时冻结的本公司持仓快照（所有者账户记录，仅作背景）
 {{ holdings_snapshot.facts }}
-{% if holdings_snapshot.status == "held" %}受理时在仓。逐条检验在仓论点的前提今天是否仍成立，证据削弱或证伪了哪条就直说。{% elif holdings_snapshot.status == "unheld" %}受理时未持有本公司。{% else %}受理时持仓状态未能核实，按未知处理。{% endif %}企业价值与等待价只由公司基本面和估值得出，与持仓成本、买入日期、持有天数和仓位无关。
+{% if holdings_snapshot.status == "held" %}受理时在仓。{% elif holdings_snapshot.status == "unheld" %}受理时未持有本公司。{% else %}受理时持仓状态未能核实。{% endif %}
 {% endif %}
