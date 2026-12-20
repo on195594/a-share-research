@@ -1,5 +1,6 @@
 """Serve a real worker session on the test process's stdin/stdout."""
 import gzip
+import hashlib
 import json
 import os
 import sys
@@ -96,6 +97,12 @@ async def main():
             assert session.text == "完整正文" and body is None
             call, = json.loads(calls)
             assert call["stop_reason"] == "stop" and "messages" not in call and "response" not in call
+            assert call["identity"]["profile_sha256"] == session.active_profile.sha256
+            assert call["identity"]["instruction"] == {
+                "source": portfolio_analysis.INSTRUCTION_SOURCE,
+                "version": portfolio_analysis.INSTRUCTION_VERSION,
+                "sha256": hashlib.sha256(session.system_prompt.encode("utf-8")).hexdigest(),
+            }
         elif isinstance(session, announcement_labels.LabelSession):
             assert session.labels == ["impairment"]
             call, = session.calls

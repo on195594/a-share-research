@@ -531,14 +531,16 @@ def test_fast_mcp_rejects_foreign_tools_and_forged_audit(bound_book, quotes):
     active = model_profile.load_active()
     call = dict(step='portfolio', seconds=1, identity={}, usage=None, error_kind=None, stop_reason='toolUse')
 
-    for name, args, expected in (
+    for i, (name, args, expected) in enumerate((
         ('submit_proposal', {}, MCPError),
         ('read_disclosure', {'source': 'D0'}, MCPError),
         ('public_data', {'topic': 'benchmark'}, ValueError),
         ('record_call', call | {'step': 'author'}, SchemaValidationError),
         ('record_call', call | {'messages': []}, SchemaValidationError),
-    ):
-        created = analysis.request(conn, actor, request_id=f'forbid-{name}-{list(args)}')
+        ('record_call', call | {'instruction': {'source': 'forged', 'version': 'v0', 'sha256': '0' * 64}},
+         SchemaValidationError),
+    ), 1):
+        created = analysis.request(conn, actor, request_id=f'forbid-{i}-{name}')
         row = conn.execute("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=? RETURNING *",
                            (created['task_id'],)).fetchone()
         session = analysis.AnalysisSession(conn, row, f, active)
@@ -556,6 +558,7 @@ def test_fast_mcp_rejects_foreign_tools_and_forged_audit(bound_book, quotes):
         anyio.run(reject)
         assert isinstance(session.failure, expected)
         assert session.text is None and session.attempt == 0
+        assert conn.execute('SELECT calls FROM portfolio_analysis_tasks WHERE id=?', (row['id'],)).fetchone()[0] == '[]'
         conn.execute("UPDATE portfolio_analysis_tasks SET status='failed' WHERE id=?", (row['id'],))
 
 
@@ -633,3 +636,120 @@ def test_missing_opening_and_corporate_actions(quotes):
     assert f.lines[0].contribution == 1212 and f.gain == 1210 and f.account_income == -2
     f = read(DAY)
     assert f.unposted and f.gain is f.lines[0].contribution is None and f.gaps
+
+
+@pytest.mark.parametrize('content', [None, b'', b' \n\t', b'bad\x00text', b'\xff', 'symlink'])
+def test_unusable_instruction_fails_before_request(bound_book, quotes, monkeypatch, tmp_path, content):
+    from a_share_research import portfolio_analysis as analysis, runner_process
+
+    _, conn, actor, _, _ = bound_book
+    path = tmp_path / analysis.INSTRUCTION_SOURCE
+    path.parent.mkdir(parents=True)
+    if content == 'symlink':
+        path.symlink_to(analysis.ROOT / analysis.INSTRUCTION_SOURCE)
+    elif content is not None:
+        path.write_bytes(content)
+    monkeypatch.setattr(analysis, 'ROOT', tmp_path)
+    monkeypatch.setattr(runner_process, 'run_fast', lambda s: pytest.fail('invalid instruction reached runner'))
+    analysis.request(conn, actor, request_id='bad-instruction')
+    assert analysis.run_one(conn)
+    row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
+    assert row['status'] == 'failed' and row['calls'] == '[]'
+    assert row['facts'] is row['body'] is row['completed_at'] is None
+    assert '指令' in row['error'] and str(tmp_path) not in row['error']
+
+
+def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, quotes, monkeypatch, tmp_path):
+    import hashlib
+    import json
+    from a_share_research import model_profile, portfolio_analysis as analysis, runner_process, sources
+
+    _, conn, actor, _, _ = bound_book
+    raw_a = (analysis.ROOT / analysis.INSTRUCTION_SOURCE).read_bytes()
+    raw_b = raw_a + '\n补充要求：单列最大持仓的现金流反证与改判触发条件。'.encode()
+    path = tmp_path / analysis.INSTRUCTION_SOURCE
+    path.parent.mkdir(parents=True)
+    monkeypatch.setattr(analysis, 'ROOT', tmp_path)
+    monkeypatch.setenv('GIT_COMMIT', 'fixed-commit')
+    monkeypatch.setattr(sources, 'reports', lambda code, **kw: [sources.Document(
+        '600001.SH', '样本', '2025年年度报告', '2025-12-31', '2026-04-20', 'https://example.invalid/report.pdf',
+        pages=['经营现金流与资本开支核对'])])
+    monkeypatch.setattr(sources, 'announcements', lambda code, **kw: ([], {}))
+    observed = []
+
+    def respond(session):
+        ctx = session._context()
+        system = ctx.pop('system_prompt')
+        observed.append((system.encode(), {k: v for k, v in ctx.items() if k not in ('remaining_ms', 'task_id')}))
+        path.write_bytes(b'changed during call')
+        assert session._context()['system_prompt'] == system
+        meta = {'pi_version': 'fixture', 'future_key': 1, 'instruction': {'source': 'forged'},
+                'profile_sha256': 'forged', 'code_commit': 'forged'}
+        session._record(dict(step='portfolio', identity=meta, usage=None, seconds=1,
+                             error_kind=None, stop_reason='toolUse'))
+        assert session._read('public_data', {'code': '600002', 'topic': 'announcements'}).is_error
+        docs = session._read('public_data', {'code': '600001', 'topic': 'announcements'}).structured_content
+        page = session._read('disclosure_page', {'document': docs['rows'][0]['document'], 'page': 1})
+        assert '经营现金流' in page.structured_content['text']
+        complete(session)
+
+    def state():
+        return [conn.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall() for table in (
+            'account_books', 'account_journal', 'account_batches', 'account_analysis_history',
+            'runs', 'reports', 'policy_versions', 'policy_activations', 'policy_evaluations',
+            'capital_decision_tasks', 'capital_recommendations')]
+
+    before = state()
+    monkeypatch.setattr(runner_process, 'run_fast', respond)
+    for n, raw in enumerate((raw_a, raw_b, raw_a)):
+        path.write_bytes(raw)
+        task = analysis.request(conn, actor, request_id=f'swap-{n}')
+        assert analysis.run_one(conn)
+        assert analysis.request(conn, actor, task_id=task['task_id'])['body'] == ANSWER
+        calls, = conn.execute('SELECT calls FROM portfolio_analysis_tasks WHERE id=?', (task['task_id'],)).fetchone()
+        first, last = json.loads(calls)
+        assert first['identity']['future_key'] == 1
+        for call in (first, last):
+            assert call['identity']['profile_sha256'] == model_profile.load_active().sha256
+            assert call['identity']['code_commit'] == 'fixed-commit'
+            assert call['identity']['instruction'] == {
+                'source': analysis.INSTRUCTION_SOURCE, 'version': analysis.INSTRUCTION_VERSION,
+                'sha256': hashlib.sha256(raw).hexdigest(),
+            }
+        assert not any(key in calls for key in ('forged', 'account_id', 'shares', 'positions', ANSWER, raw.decode()))
+        assert state() == before
+    assert [system for system, _ in observed] == [raw_a, raw_b, raw_a]
+    assert observed[0][1] == observed[1][1] == observed[2][1]
+
+
+@pytest.mark.parametrize('failure', ['truncated', 'whitespace', 'budget', 'revoked'])
+def test_failed_call_keeps_usage_and_instruction_without_publishing(bound_book, quotes, monkeypatch, failure):
+    import hashlib
+    import json
+    from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
+
+    _, conn, actor, _, _ = bound_book
+    active = []
+    def respond(session):
+        active.append(session)
+        call = dict(step='portfolio', seconds=1, identity={}, usage={'input': 13}, error_kind=None, stop_reason='stop')
+        if failure == 'revoked':
+            api_keys.revoke(conn, actor.key_id)
+        if failure == 'budget':
+            for _ in range(session.limit):
+                session._record(call | {'stop_reason': 'toolUse'})
+        if failure == 'truncated':
+            call.update(stop_reason='length', error_kind='incomplete:length')
+        session._record(call)
+        session._finish({'text': '   ' if failure == 'whitespace' else '残稿'})
+
+    monkeypatch.setattr(runner_process, 'run_fast', respond)
+    analysis.request(conn, actor, request_id=failure)
+    assert analysis.run_one(conn)
+    row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
+    assert row['status'] == 'failed' and row['facts'] is row['body'] is row['completed_at'] is None
+    recorded = json.loads(row['calls'])
+    assert len(recorded) == (active[0].limit if failure == 'budget' else 1)
+    expected_sha = hashlib.sha256((analysis.ROOT / analysis.INSTRUCTION_SOURCE).read_bytes()).hexdigest()
+    assert all(c['usage'] == {'input': 13} and c['identity']['instruction']['sha256'] == expected_sha for c in recorded)
+    assert '残稿' not in row['calls']
