@@ -2,10 +2,20 @@
 
 import hashlib
 
+from bs4 import BeautifulSoup
 from starlette.requests import Request
 
 from a_share_research.oauth_store import token_hash
 from a_share_research import api_keys, db
+
+
+def models_form(page) -> dict:
+    """Read model settings and the CSRF and revision tokens from the same response."""
+    assert page.status_code == 200
+    form = BeautifulSoup(page.text, "html.parser").select_one('form[action="/connections/models"]')
+    values = {e["name"]: e["value"] for e in form.select("input[name]")}
+    values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
+    return values
 
 
 def legacy_web_proxy(conn, token):

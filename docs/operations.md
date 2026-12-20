@@ -48,7 +48,7 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中按模型类型预检生成角色与分类器目录、对应凭据与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
 
-「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写。`author`、`reviewer`、`capital`、`portfolio` 为四个生成角色；`announcement_label` 用于公告标题标注，未覆写或撤销覆写后跟随生效 `author`。研究中的[引文支持与复核问题分类](research.md#什么能发布)在 `classifiers` 下按 `support`、`issues` 分别配置分类器（仅 `provider` 与 `model`，不套用推理档位和输出上限），撤销后回到各自内置默认分类器。模型不存在或缺少对应凭据在推理前按出错用途报错停止，不走运行中分类兜底。Web 保存时保留未提交用途的既有覆写；页面打开后配置发生变化时，拒绝旧表单并展示最新设置。公告即使和作者暂时同款，单独指定仍保留，只有撤销才恢复跟随。CLI 候选文件替换整个 `models.json`，需保留的其他覆写也要一并带上。
+「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写。`author`、`reviewer`、`capital`、`portfolio` 为四个生成角色；`announcement_label` 用于公告标题标注，未覆写或撤销覆写后跟随生效 `author`。研究中的[引文支持与复核问题分类](research.md#什么能发布)在 `classifiers` 下按 `support`、`issues` 分别配置分类器（仅 `provider` 与 `model`，不套用推理档位和输出上限），撤销后回到各自内置默认分类器。模型不存在或缺少对应凭据在推理前按出错用途报错停止，不走运行中分类兜底。Web 保存时保留未提交用途的既有覆写；保存、单项撤销和全部恢复默认都须带页面打开时的设置版本，版本缺失或配置已变化时不写入、不备份，展示最新设置并要求刷新后再提交。公告即使和作者暂时同款，单独指定仍保留，只有撤销才恢复跟随。CLI 候选文件替换整个 `models.json`，需保留的其他覆写也要一并带上。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 

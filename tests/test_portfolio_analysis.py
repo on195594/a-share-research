@@ -249,6 +249,7 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
     from fastapi.testclient import TestClient
     from a_share_research import api_keys, model_profile, reading, runner_process, worker
     from support.mcp import tool_data, tool_error
+    from support.web import models_form
 
     _, conn, _, _, _ = bound_book
     api_keys.enable_web_proxy(conn)
@@ -275,14 +276,13 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
             assert 'id="decision-title"' in page.text
             assert page.status_code == 200 and '排队中' in page.text and 'data-refresh=' in page.text
         # Save only the portfolio role via the real form, then change it again after the worker finishes.
-        form = BeautifulSoup(client.get('/connections').text, 'html.parser').select_one('form[action="/connections/models"]')
-        config = {e['name']: e['value'] for e in form.select('input[name]')}
-        config.update({e['name']: e.select_one('option[selected]')['value'] for e in form.select('select')})
+        config = models_form(client.get('/connections'))
         config['portfolio_model'] = 'independent-test'
         assert client.post('/connections/models', data=config).status_code == 303
         assert model_profile.load_active().profile.roles['author'] == model_profile.PROFILE.roles['author']
         assert worker.run_once(conn, 'fast')
-        assert client.post('/connections/models', data={'csrf': config['csrf'], 'action': 'reset'}).status_code == 303
+        reset = models_form(client.get('/connections')) | {'action': 'reset'}
+        assert client.post('/connections/models', data=reset).status_code == 303
         with client.app.state.gate.slot(), client.app.state.gate.slot():
             report = tool_data(client, token, TOOL, {'task_id': task['task_id']})['data']
             assert tool_data(client, token, TOOL, {'latest': True})['data'] == report

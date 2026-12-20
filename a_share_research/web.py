@@ -247,9 +247,9 @@ async def save_models(request: Request):
     try:
         raw = model_profile.read_override(path)
         revision = model_profile.override_revision(raw)
-        # Older four-role forms have no revision. Still guard the read-to-write window.
-        if form.get("models_revision", revision) != revision:
-            raise model_profile.StaleOverrideError("模型设置已变更，请核对最新配置再保存。")
+        # Every write, revoke and reset must prove which settings the owner saw; a missing revision is stale.
+        if form.get("models_revision") != revision:
+            raise model_profile.StaleOverrideError("模型设置已变更或页面已过期，未保存。请刷新页面，核对最新配置后再提交。")
         if form.get("action") != "reset":
             current = model_profile.resolve_override(raw).profile
             candidate = _model_edits(form, current)

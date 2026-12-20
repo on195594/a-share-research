@@ -6,10 +6,10 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, db, model_profile
+from a_share_research import api_keys, db
 from support.continuation import RECORDS
 from support.mcp import rpc
-from support.web import legacy_web_proxy
+from support.web import legacy_web_proxy, models_form
 
 
 @pytest.mark.parametrize("url", [
@@ -95,28 +95,27 @@ def test_factory_uses_its_database_and_origin_for_browser_oauth_and_mcp(web, tmp
 
 def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     import json
-    import re
 
-    conn, client, url, *_ = server
+    _, client, url = server
     client.post(url + "/auth/dev", headers={"Origin": url})
     page = client.get(url + "/connections")
     assert "模型设置" in page.text and "使用内置默认模型" in page.text and "网页不会预检" in page.text
     assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
     assert "研究作者" in page.text and "公告标题标注" in page.text and '<legend>资金决定</legend>' in page.text
     assert "引文支持分类" in page.text and "复核问题分类" in page.text
-    csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
-    form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
-            "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
-            "reviewer_reasoning": "high", "reviewer_max_tokens": "48000",
-            "portfolio_provider": "openai", "portfolio_model": "independent-model",
-            "portfolio_reasoning": "low", "portfolio_max_tokens": "16000"}
-    form.update({f"capital_{key}": str(value) for key, value in model_profile.PROFILE.roles["capital"].model_dump().items()})
+    form = models_form(page) | {
+        "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
+        "author_max_tokens": "32000", "portfolio_provider": "openai", "portfolio_model": "independent-model",
+        "portfolio_reasoning": "low", "portfolio_max_tokens": "16000",
+    }
     assert client.post(url + "/connections/models", data=form, headers={"Origin": url}, follow_redirects=False).status_code == 303
     saved = json.loads((tmp_path / "models.json").read_text())
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
     assert saved["portfolio"] == {"provider": "openai", "model": "independent-model", "reasoning": "low", "max_tokens": 16000}
-    loaded = client.get(url + "/connections").text
-    assert "已改用自定义模型" in loaded and 'value="independent-model"' in loaded
+    loaded = client.get(url + "/connections")
+    assert "已改用自定义模型" in loaded.text and 'value="independent-model"' in loaded.text
+    form = models_form(loaded)
+    current = {key: form[key] for key in ("csrf", "models_revision")}
     for bad in (
         {"author_reasoning": "turbo"},
         {"portfolio_model": " "},
@@ -129,10 +128,11 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
         response = client.post(url + "/connections/models", data=form | bad, headers={"Origin": url})
         assert response.status_code == 400 and "模型配置无效" in response.text
         assert json.loads((tmp_path / "models.json").read_text()) == saved
-    assert client.post(url + "/connections/models", data={"csrf": csrf}, headers={"Origin": url}).status_code == 400
-    assert client.post(url + "/connections/models", data={"csrf": csrf, "revoke": "unknown"}, headers={"Origin": url}).status_code == 400
+    assert client.post(url + "/connections/models", data=current, headers={"Origin": url}).status_code == 400
+    assert client.post(url + "/connections/models", data=current | {"revoke": "unknown"}, headers={"Origin": url}).status_code == 400
     assert json.loads((tmp_path / "models.json").read_text()) == saved
-    client.post(url + "/connections/models", data={"csrf": csrf, "action": "reset"}, headers={"Origin": url})
+    assert client.post(url + "/connections/models", data=current | {"action": "reset"},
+                       headers={"Origin": url}).status_code == 303
     assert not (tmp_path / "models.json").exists()
 
 
@@ -141,10 +141,8 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
     from dataclasses import replace
     import json
     import os
-    import re
 
-    from fastapi.testclient import TestClient
-    from a_share_research import api_keys, worker
+    from a_share_research import worker
 
     isolated_dir = tmp_path / "isolated-web"
     isolated_dir.mkdir()
@@ -160,19 +158,10 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
                             base_url=settings.base_url, follow_redirects=False) as client:
                 assert client.post("/auth/dev", headers=origin).status_code == 303
                 page = client.get("/connections")
-                csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
-
-                form1 = {
-                    "csrf": csrf,
+                form1 = models_form(page) | {
                     "author_provider": "openai-codex", "author_model": "isolated-author-v1",
                     "author_reasoning": "high", "author_max_tokens": "32000",
-                    "reviewer_provider": "openai-codex", "reviewer_model": "isolated-reviewer-v1",
-                    "reviewer_reasoning": "medium", "reviewer_max_tokens": "24000",
-                    "portfolio_provider": "openai", "portfolio_model": "isolated-portfolio-v1",
-                    "portfolio_reasoning": "low", "portfolio_max_tokens": "12000",
                 }
-                form1.update({f"capital_{key}": str(value)
-                              for key, value in model_profile.PROFILE.roles["capital"].model_dump().items()})
                 res = client.post("/connections/models", data=form1, headers=origin)
                 assert res.status_code == 303
                 local_models = isolated_dir / "models.json"
@@ -186,7 +175,9 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
 
                 # Running run blocks both save and reset with 409 and echoes new provider/model in inputs & datalists.
                 run_id = db.create_run(isolated, "600519", request_id="web-lock-run", status="running")
+                saved_revision = models_form(loaded_page)["models_revision"]
                 form_409 = form1 | {
+                    "models_revision": saved_revision,
                     "author_provider": "custom-echo-provider",
                     "author_model": "custom-echo-model-409",
                 }
@@ -198,28 +189,20 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
                 assert '<option value="custom-echo-provider">' in conflict.text
                 assert local_models.read_bytes() == saved_bytes
 
-                reset_conflict = client.post("/connections/models", data={"csrf": csrf, "action": "reset"}, headers=origin)
-                assert reset_conflict.status_code == 409 and local_models.read_bytes() == saved_bytes
+                reset_conflict = client.post("/connections/models", headers=origin, data={
+                    "csrf": form1["csrf"], "models_revision": saved_revision, "action": "reset"})
+                assert reset_conflict.status_code == 409 and "暂不能切换模型" in reset_conflict.text
+                assert local_models.read_bytes() == saved_bytes
 
                 # Single-resume queued run (queued + step='resumed') also blocks model switching with 409.
                 worker.recover(isolated, "slow")
                 resumed_conflict = client.post("/connections/models", data=form_409, headers=origin)
                 assert resumed_conflict.status_code == 409 and local_models.read_bytes() == saved_bytes
 
-                # Running capital decision task also returns 409.
                 db.update_run(isolated, run_id, status="done", step=None)
-                key_id = api_keys.authenticate(isolated, api_keys.create(isolated, "cap-web")).key_id
-                isolated.execute(
-                    "INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
-                    "VALUES('capital:scope:2026-12-09', ?, ?, 'running', '[]')",
-                    (key_id, db.now()),
-                )
-                cap_conflict = client.post("/connections/models", data=form_409, headers=origin)
-                assert cap_conflict.status_code == 409 and "资金决定" in cap_conflict.text
-                isolated.execute("UPDATE capital_decision_tasks SET status='done'")
 
                 # Once idle, saving new models creates a 0600 backup and writes 0600 models.json.
-                form2 = form1 | {"author_model": "isolated-author-v2"}
+                form2 = form1 | {"models_revision": saved_revision, "author_model": "isolated-author-v2"}
                 assert client.post("/connections/models", data=form2, headers=origin).status_code == 303
                 backup, = isolated_dir.glob("models-backup-*.json")
                 assert (backup.stat().st_mode & 0o777) == 0o600 and backup.read_bytes() == saved_bytes

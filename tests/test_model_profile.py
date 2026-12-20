@@ -16,11 +16,21 @@ from a_share_research.model_profile import PROFILE, PROFILE_PATH
 _DEFAULT_SHA256 = hashlib.sha256(PROFILE_PATH.read_bytes()).hexdigest()
 from support import memos
 from support.reports import MATERIAL
+from support.web import models_form
 
 
 def _override_file() -> Path:
     db.DATA.mkdir(parents=True, exist_ok=True)
     return db.DATA / "models.json"
+
+
+def _models_form(client):
+    return models_form(client.get("/connections"))
+
+
+def _revoke(client, target: str) -> dict:
+    form = _models_form(client)
+    return {"csrf": form["csrf"], "models_revision": form["models_revision"], "revoke": target}
 
 
 def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tmp_path, monkeypatch):
@@ -266,18 +276,6 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
     target = _override_file()
     target.write_bytes(cand.read_bytes())
 
-    def web_form():
-        page = client.get("/connections")
-        assert page.status_code == 200
-        soup = BeautifulSoup(page.text, "html.parser")
-        form = soup.select_one('form[action="/connections/models"]')
-        text = form.get_text()
-        for label in ("研究作者", "公告标题标注", "引文支持分类", "复核问题分类", "资金决定"):
-            assert label in text
-        values = {e["name"]: e["value"] for e in form.select("input[name]")}
-        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
-        return values
-
     script = (
         "import { loadPi } from './agent-runner/runtime.ts';"
         "import { readProfile } from './agent-runner/profile.ts';"
@@ -290,7 +288,7 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
     def assert_profile(path, expected_roles, expected_by_stage, expected_clf, label_overridden):
         import os
 
-        form = web_form()
+        form = _models_form(client)
         model_profile.main(["--file", str(path)])
         cli = json.loads(capsys.readouterr().out)
         for role, model in expected_roles.items():
@@ -324,7 +322,7 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
 
     assert_profile(cand, expected, expected_stages, expected_classifiers, expected_label_overridden)
     if "capital" in patch:
-        form = web_form()
+        form = _models_form(client)
         form.update({f"capital_{key}": str(value) for key, value in roles["capital"].items()})
         assert client.post("/connections/models", data=form, headers=origin).status_code == 303
         assert not target.exists()
@@ -332,16 +330,14 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         cand.write_text(json.dumps({"capital": roles["capital"]}), encoding="utf-8")
         assert_profile(cand, roles, expected_stages | {"capital_decide": roles["capital"]}, default_classifiers, False)
     elif "announcement_label" in patch:
-        form = web_form()
-        assert client.post("/connections/models", data={"csrf": form["csrf"], "revoke": "announcement_label"}, headers=origin).status_code == 303
+        assert client.post("/connections/models", data=_revoke(client, "announcement_label"), headers=origin).status_code == 303
         assert not target.exists()
         assert model_profile.load_active().sha256 == _DEFAULT_SHA256
         cand.write_text(json.dumps({"author": roles["author"]}), encoding="utf-8")
         assert_profile(cand, roles, expected_stages | {"announcement_label": roles["author"]}, default_classifiers, False)
     elif "classifiers" in patch:
         purpose, = patch["classifiers"].keys()
-        form = web_form()
-        assert client.post("/connections/models", data={"csrf": form["csrf"], "revoke": f"classifier:{purpose}"}, headers=origin).status_code == 303
+        assert client.post("/connections/models", data=_revoke(client, f"classifier:{purpose}"), headers=origin).status_code == 303
         assert not target.exists()
         assert model_profile.load_active().sha256 == _DEFAULT_SHA256
         cand.write_text(json.dumps({"classifiers": {purpose: default_classifiers[purpose]}}), encoding="utf-8")
@@ -562,7 +558,7 @@ def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatc
     assert not _override_file().exists()
 
 
-def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_path):
+def test_publish_override_locked_permissions_revision_and_backup(tmp_path):
     import os
 
     conn = db.migrate_database(tmp_path / "isolated.db")
@@ -595,35 +591,6 @@ def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_pa
         backup1, = tmp_path.glob("models-backup-*.json")
         assert (backup1.stat().st_mode & 0o777) == 0o600 and backup1.read_bytes() == raw1
 
-        # Plain queued run (step=None) does NOT block switching; running and queued+resumed runs DO block.
-        plain_queued = db.create_run(conn, MATERIAL.code, request_id="plain-q", status="queued")
-        assert model_profile.publish_override_locked(conn, raw2, target=target) == active2
-        db.update_run(conn, plain_queued, status="done")
-
-        guarded_run = db.create_run(conn, MATERIAL.code, request_id="in-flight", status="running")
-        with pytest.raises(model_profile.InFlightTaskError, match="running"):
-            model_profile.publish_override_locked(conn, raw1, target=target)
-        assert target.read_bytes() == raw2
-
-        db.update_run(conn, guarded_run, status="queued", step="resumed")
-        with pytest.raises(model_profile.InFlightTaskError):
-            model_profile.publish_override_locked(conn, raw1, target=target)
-        with pytest.raises(model_profile.InFlightTaskError):
-            model_profile.publish_override_locked(conn, None, target=target)
-        assert target.read_bytes() == raw2
-        assert len(list(tmp_path.glob("models-backup-*.json"))) == 1
-        assert list(tmp_path.glob(".models-*")) == []
-        db.update_run(conn, guarded_run, status="done", step=None)
-
-        # Running capital decision task also blocks both update and reset.
-        key_id = conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('cap','cap','now')").lastrowid
-        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
-                     "VALUES('cap-lock',?,'now','running','[]')", (key_id,))
-        with pytest.raises(model_profile.InFlightTaskError, match="资金决定"):
-            model_profile.publish_override_locked(conn, None, target=target)
-        assert target.read_bytes() == raw2
-        conn.execute("UPDATE capital_decision_tasks SET status='done'")
-
         # Reset (raw_bytes=None) backs up raw2 at 0600 before unlinking models.json.
         reset_active = model_profile.publish_override_locked(conn, None, target=target)
         assert reset_active.override_used is False and not target.exists()
@@ -635,6 +602,48 @@ def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_pa
     finally:
         os.umask(old_umask)
         conn.close()
+
+
+@pytest.mark.parametrize(("kind", "phrase"), [
+    ("scan", "披露扫描"), ("research", "研究任务"), ("resumed", "研究任务"),
+    ("capital", "资金决定"), ("portfolio", "持仓分析"),
+])
+def test_publish_refuses_running_or_recovering_task_but_allows_queued(scan_db, tmp_path, kind, phrase):
+    """Every activation path (Web save/revoke/reset, CLI apply) ends in this one locked guard."""
+    from a_share_research import api_keys, portfolio_analysis, scans
+    from support.policy import bind_empty_ledger
+
+    conn = scan_db
+    target = tmp_path / "models.json"
+    raw1 = json.dumps({"author": PROFILE.roles["author"].model_dump() | {"reasoning": "high"}}).encode()
+    raw2 = json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "low"}}).encode()
+    assistant = api_keys.authenticate(conn, api_keys.create(conn, "guard-assistant"))
+    if kind == "scan":
+        task = scans.submit_request(conn, f"key:{assistant.key_id}", "guard-scan")
+        claim = ("UPDATE scans SET status='running', started_at='2026-10-30T20:37:00+08:00' WHERE id=?", (task,))
+    elif kind in ("research", "resumed"):
+        task = db.create_run(conn, MATERIAL.code, request_id="guard-run", status="queued")
+        claim = ("UPDATE runs SET status='running' WHERE id=?" if kind == "research"
+                 else "UPDATE runs SET step='resumed' WHERE id=?", (task,))
+    elif kind == "capital":
+        task = conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
+                            "VALUES('guard-cap',?,?,'queued','[]')", (assistant.key_id, db.now())).lastrowid
+        claim = ("UPDATE capital_decision_tasks SET status='running' WHERE id=?", (task,))
+    else:
+        owner = api_keys.authenticate(conn, api_keys.create(conn, "guard-owner", role="owner"))
+        bind_empty_ledger(conn, owner, tmp_path)
+        task = portfolio_analysis.request(conn, assistant, request_id="guard-portfolio")["task_id"]
+        claim = ("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=?", (task,))
+    # A plain queued task has not frozen a profile yet, so switching is allowed.
+    model_profile.publish_override_locked(conn, raw1, target=target)
+    assert target.read_bytes() == raw1
+    conn.execute(*claim)
+    for raw in (raw2, None):
+        with pytest.raises(model_profile.InFlightTaskError, match=phrase):
+            model_profile.publish_override_locked(conn, raw, target=target)
+    assert target.read_bytes() == raw1
+    assert not list(tmp_path.glob("models-backup-*"))
+    assert not list(tmp_path.glob(".models-*"))
 
 
 def test_selection_pins_check_and_launch_until_next_task(pi_pointer, monkeypatch):
@@ -711,7 +720,7 @@ def test_legacy_profile_and_typed_overrides():
             model_profile.resolve_override(json.dumps(invalid).encode())
 
 
-def test_cross_entrypoint_cli_to_web_and_legacy_forms_never_drop_unsubmitted_overrides(server, monkeypatch, tmp_path):
+def test_cli_overrides_survive_partial_web_saves_and_purpose_revokes(server, monkeypatch, tmp_path):
     # Web runs without Pi mounted (PI_AGENT_DIR="").
     monkeypatch.setenv("PI_AGENT_DIR", "")
     _, client, url = server
@@ -727,83 +736,115 @@ def test_cross_entrypoint_cli_to_web_and_legacy_forms_never_drop_unsubmitted_ove
         "announcement_label": cli_label,
         "classifiers": {"support": cli_support, "issues": cli_issues},
     }), encoding="utf-8")
-
-    def scrape():
-        page = client.get("/connections")
-        assert page.status_code == 200
-        soup = BeautifulSoup(page.text, "html.parser")
-        form = soup.select_one('form[action="/connections/models"]')
-        values = {e["name"]: e["value"] for e in form.select("input[name]")}
-        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
-        return values, page.text
-
-    stale, _ = scrape()
     monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
     runner_process.main(["--apply", str(candidate)])
     assert target.read_bytes() == candidate.read_bytes()
-    stale["portfolio_model"] = "stale"
-    assert client.post("/connections/models", data=stale, headers=origin).status_code == 409
-    assert target.read_bytes() == candidate.read_bytes()
 
-    form, html = scrape()
-    assert all(m["model"] in html for m in (cli_support, cli_issues, cli_label))
+    form = _models_form(client)
+    assert (form["announcement_label_model"], form["classifier_support_model"], form["classifier_issues_model"]) == (
+        cli_label["model"], cli_support["model"], cli_issues["model"])
     form["portfolio_model"] = "web-portfolio-v1"
     assert client.post("/connections/models", data=form, headers=origin).status_code == 303
 
+    def assert_cli_kept(profile, label=True, support=True):
+        if label:
+            assert profile.stage_model("announcement_label").model_dump() == cli_label
+        assert profile.classifiers["support"] == (model_profile.ClassifierModel(**cli_support) if support
+                                                  else PROFILE.classifiers["support"])
+        assert profile.classifiers["issues"].model_dump() == cli_issues
+
     active = model_profile.load_active()
     assert active.profile.roles["portfolio"].model == "web-portfolio-v1"
-    assert active.profile.stage_model("announcement_label").model_dump() == cli_label
-    assert active.profile.classifiers["support"].model_dump() == cli_support
-    assert active.profile.classifiers["issues"].model_dump() == cli_issues
+    assert_cli_kept(active.profile)
 
-    # 2. Old 4-role form (missing announcement_label_* and classifier_* fields) edits capital + author;
-    #    CLI's announcement_label and classifier overrides must NOT be silently overwritten.
-    legacy_form = {"csrf": form["csrf"]}
-    for role in ("author", "reviewer", "capital", "portfolio"):
-        current = active.profile.roles[role].model_dump()
-        if role == "capital":
-            current["model"] = "legacy-form-capital"
-        if role == "author":
-            current["model"] = "legacy-form-author"
-        legacy_form.update({f"{role}_{k}": str(v) for k, v in current.items()})
-    assert client.post("/connections/models", data=legacy_form, headers=origin).status_code == 303
+    # A current form that submits only the four generator roles leaves unsubmitted purposes untouched.
+    fresh = _models_form(client)
+    partial = {k: v for k, v in fresh.items() if not k.startswith(("classifier_", "announcement_label_"))}
+    partial.update(author_model="partial-author", capital_model="partial-capital")
+    assert client.post("/connections/models", data=partial, headers=origin).status_code == 303
+    partial_saved = model_profile.load_active().profile
+    assert [partial_saved.roles[r].model for r in ("author", "capital", "portfolio")] == [
+        "partial-author", "partial-capital", "web-portfolio-v1"]
+    assert_cli_kept(partial_saved)
 
-    after_legacy = model_profile.load_active()
-    assert after_legacy.profile.roles["capital"].model == "legacy-form-capital"
-    assert after_legacy.profile.roles["author"].model == "legacy-form-author"
-    assert after_legacy.profile.roles["portfolio"].model == "web-portfolio-v1"
-    assert after_legacy.profile.stage_model("announcement_label").model_dump() == cli_label
-    assert after_legacy.profile.classifiers["support"].model_dump() == cli_support
-    assert after_legacy.profile.classifiers["issues"].model_dump() == cli_issues
+    # Revoking the label restores following the current author; other purposes stay.
+    assert client.post("/connections/models", data=_revoke(client, "announcement_label"), headers=origin).status_code == 303
+    after_label_revoke = model_profile.load_active().profile
+    assert after_label_revoke.announcement_label_overridden is False
+    assert after_label_revoke.stage_model("announcement_label").model == "partial-author"
+    assert_cli_kept(after_label_revoke, label=False)
 
-    # 3. Revoking announcement_label alone restores following the currently overridden author ("legacy-form-author").
-    assert client.post(
-        "/connections/models", data={"csrf": form["csrf"], "revoke": "announcement_label"}, headers=origin,
-    ).status_code == 303
-    after_label_revoke = model_profile.load_active()
-    assert after_label_revoke.profile.announcement_label_overridden is False
-    assert after_label_revoke.profile.stage_model("announcement_label").model == "legacy-form-author"
-    assert after_label_revoke.profile.classifiers["support"].model_dump() == cli_support
-    assert after_label_revoke.profile.classifiers["issues"].model_dump() == cli_issues
-
-    # 4. Revoking support classifier alone restores built-in support default while keeping issues override.
-    assert client.post(
-        "/connections/models", data={"csrf": form["csrf"], "revoke": "classifier:support"}, headers=origin,
-    ).status_code == 303
-    after_support_revoke = model_profile.load_active()
-    assert after_support_revoke.profile.classifiers["support"] == PROFILE.classifiers["support"]
-    assert after_support_revoke.profile.classifiers["issues"].model_dump() == cli_issues
-
+    # Revoking one classifier restores only its built-in default.
+    assert client.post("/connections/models", data=_revoke(client, "classifier:support"), headers=origin).status_code == 303
+    assert_cli_kept(model_profile.load_active().profile, label=False, support=False)
 
     # An explicit label can match the current author; that does not mean "follow".
-    form, _ = scrape()
-    form["announcement_label_mode"] = "custom"
+    form = _models_form(client) | {"announcement_label_mode": "custom"}
     assert client.post("/connections/models", data=form, headers=origin).status_code == 303
-    update = {"csrf": form["csrf"], "revoke": "author"}
-    assert client.post("/connections/models", data=update, headers=origin).status_code == 303
+    assert client.post("/connections/models", data=_revoke(client, "author"), headers=origin).status_code == 303
     profile = model_profile.load_active().profile
     assert profile.stage_model("author") == PROFILE.roles["author"]
-    assert profile.stage_model("announcement_label").model == "legacy-form-author"
+    assert profile.stage_model("announcement_label").model == "partial-author"
+
+
+@pytest.mark.parametrize("submission", ["stale-form", "no-revision-roles", "no-revision-revoke", "no-revision-reset"])
+def test_web_refuses_missing_or_stale_revision_without_writing(server, monkeypatch, tmp_path, submission):
+    """Simulates a form opened before another entry changed models.json, including pre-revision callers."""
+    monkeypatch.setenv("PI_AGENT_DIR", "")
+    _, client, url = server
+    origin = {"Origin": url}
+    assert client.post("/auth/dev", headers=origin).status_code == 303
+    target = _override_file()
+    opened = _models_form(client)
+
+    # Another entry updates the author and the support classifier after the page was opened.
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({
+        "author": PROFILE.roles["author"].model_dump() | {"model": "other-entry-author"},
+        "classifiers": {"support": {"provider": "openrouter", "model": "other-entry-support"}},
+    }), encoding="utf-8")
+    monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
+    runner_process.main(["--apply", str(other)])
+    latest = target.read_bytes()
+
+    roles = {k: v for k, v in opened.items() if k.split("_")[0] in ("author", "reviewer", "capital", "portfolio")}
+    data = {
+        "stale-form": opened | {"portfolio_model": "stale-edit"},
+        "no-revision-roles": {"csrf": opened["csrf"], **roles, "capital_model": "stale-capital"},
+        "no-revision-revoke": {"csrf": opened["csrf"], "revoke": "classifier:support"},
+        "no-revision-reset": {"csrf": opened["csrf"], "action": "reset"},
+    }[submission]
+    response = client.post("/connections/models", data=data, headers=origin)
+
+    assert response.status_code == 409
+    soup = BeautifulSoup(response.text, "html.parser")
+    assert "刷新" in soup.select_one('[role="alert"]').get_text()
+    # The response shows the latest settings and a revision that matches them.
+    assert soup.select_one("#author-model")["value"] == "other-entry-author"
+    assert soup.select_one('input[name="models_revision"]')["value"] == model_profile.override_revision(latest)
+    assert target.read_bytes() == latest
+    assert list(target.parent.glob("models-backup-*")) == []
+    assert list(target.parent.glob(".models-*")) == []
+
+
+def test_invalid_models_file_resets_with_the_revision_the_page_shows(server, monkeypatch):
+    monkeypatch.setenv("PI_AGENT_DIR", "")
+    _, client, url = server
+    origin = {"Origin": url}
+    assert client.post("/auth/dev", headers=origin).status_code == 303
+    target = _override_file()
+    target.write_text("{broken json", encoding="utf-8")
+    form = _models_form(client)
+    assert form["models_revision"] == model_profile.override_revision(target.read_bytes())
+    reset = {"csrf": form["csrf"], "action": "reset"}
+    assert client.post("/connections/models", data=reset, headers=origin).status_code == 409
+    assert target.read_text(encoding="utf-8") == "{broken json"
+    assert list(target.parent.glob("models-backup-*")) == []
+    reset["models_revision"] = form["models_revision"]
+    assert client.post("/connections/models", data=reset, headers=origin).status_code == 303
+    assert not target.exists()
+    backup, = target.parent.glob("models-backup-*.json")
+    assert backup.read_text(encoding="utf-8") == "{broken json"
 
 
 def test_label_pin_equal_to_default_is_not_a_noop():
@@ -965,9 +1006,8 @@ def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_pu
     conn.close()
 
 
-def test_running_scan_and_all_inflight_tasks_refuse_web_and_cli_swap_while_queued_and_recovered_allow(
-    server, monkeypatch, tmp_path, capsys,
-):
+def test_running_scan_refuses_web_and_cli_swap_until_recovery(server, monkeypatch, tmp_path, capsys):
+    """End-to-end through both entries; the per-task-kind matrix lives at publish_override_locked."""
     from a_share_research import api_keys, scans
 
     # Web runs without Pi mounted; CLI runs check_profile then shares the exact same SQLite write lock.
@@ -976,118 +1016,55 @@ def test_running_scan_and_all_inflight_tasks_refuse_web_and_cli_swap_while_queue
     origin = {"Origin": url}
     assert client.post("/auth/dev", headers=origin).status_code == 303
     target = _override_file()
-
-    def scrape():
-        page = client.get("/connections")
-        assert page.status_code == 200
-        soup = BeautifulSoup(page.text, "html.parser")
-        form = soup.select_one('form[action="/connections/models"]')
-        values = {e["name"]: e["value"] for e in form.select("input[name]")}
-        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
-        return values, soup
-
-    # Seed an initial announcement_label override so save, purpose revoke and full reset are all exercised.
-    initial_label = PROFILE.roles["author"].model_dump() | {"model": "label-v1", "reasoning": "low"}
+    label = PROFILE.roles["author"].model_dump() | {"model": "label-v1", "reasoning": "low"}
     cli_candidate = tmp_path / "cli-v2.json"
-    cli_candidate.write_text(
-        json.dumps({"announcement_label": initial_label | {"model": "label-v2"}}), encoding="utf-8",
-    )
+    cli_candidate.write_text(json.dumps({"announcement_label": label | {"model": "label-v2"}}), encoding="utf-8")
     monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
 
-    # Plain queued tasks (scan, research, capital, portfolio) do NOT block hot-swap on either Web or CLI.
-    from a_share_research import portfolio_analysis
-    from support.policy import bind_empty_ledger
-
-    owner = api_keys.authenticate(conn, api_keys.create(conn, "inflight-owner", role="owner"))
-    bind_empty_ledger(conn, owner, tmp_path)
-    assistant = api_keys.authenticate(conn, api_keys.create(conn, "inflight-guard"))
-    key_id = assistant.key_id
-    scan_id = scans.submit_request(conn, f"key:{key_id}", "queued-scan-allows-swap")
-    queued_run = db.create_run(conn, MATERIAL.code, request_id="queued-research", status="queued")
-    cap_id = conn.execute(
-        "INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
-        "VALUES('cap-q',?,'2026-10-30T18:00:00+08:00','queued','[]')",
-        (key_id,),
-    ).lastrowid
-    port_id = portfolio_analysis.request(conn, assistant, request_id="port-q")["task_id"]
-
-    form, _ = scrape()
-    form["announcement_label_mode"] = "custom"
-    form["announcement_label_model"] = "label-v1"
-    form["announcement_label_reasoning"] = "low"
+    # Seed a label override so save, purpose revoke and full reset all have something to change.
+    form = _models_form(client) | {"announcement_label_mode": "custom", "announcement_label_model": "label-v1",
+                                   "announcement_label_reasoning": "low"}
     assert client.post("/connections/models", data=form, headers=origin).status_code == 303
     saved_v1 = target.read_bytes()
-    assert model_profile.load_active().profile.stage_model("announcement_label").model == "label-v1"
 
-    def assert_refused(expected_phrase: str):
-        backups_before = set(target.parent.glob("models-backup-*"))
-        cur_form, _ = scrape()
-        cur_form["announcement_label_mode"] = "custom"
-        cur_form["announcement_label_model"] = "blocked-web-edit"
-        res = client.post("/connections/models", data=cur_form, headers=origin)
-        assert res.status_code == 409
-        soup = BeautifulSoup(res.text, "html.parser")
-        alert = soup.select_one('[role="alert"]').get_text()
-        assert "暂不能切换模型" in alert and expected_phrase in alert
-        # Unsaved edit stays in the pending form inputs while the active summary and disk file remain untouched.
-        assert soup.select_one("#announcement_label-model")["value"] == "blocked-web-edit"
-        assert "label-v1" in soup.select_one("dl.model-summary").get_text()
-
-        # Revoke and full reset are refused under the same lock.
-        for payload in (
-            {"csrf": cur_form["csrf"], "models_revision": cur_form["models_revision"], "revoke": "announcement_label"},
-            {"csrf": cur_form["csrf"], "models_revision": cur_form["models_revision"], "action": "reset"},
-        ):
-            r = client.post("/connections/models", data=payload, headers=origin)
-            assert r.status_code == 409 and expected_phrase in r.text
-
-        # CLI --apply refuses identically and exits 1 without replacing or backing up models.json.
-        with pytest.raises(SystemExit) as exc:
-            runner_process.main(["--apply", str(cli_candidate)])
-        assert exc.value.code == 1
-        err = capsys.readouterr().err
-        assert "暂不能切换模型" in err and expected_phrase in err
-        assert target.read_bytes() == saved_v1
-        assert set(target.parent.glob("models-backup-*")) == backups_before
-        assert list(target.parent.glob(".models-*")) == []
-
-    # 1. Running disclosure scan blocks Web and CLI; worker recovery (running -> failed) unblocks switching.
+    key_id = api_keys.authenticate(conn, api_keys.create(conn, "inflight-guard")).key_id
+    scan_id = scans.submit_request(conn, f"key:{key_id}", "running-scan")
     conn.execute("UPDATE scans SET status='running', started_at='2026-10-30T20:37:00+08:00' WHERE id=?", (scan_id,))
-    assert_refused("披露扫描")
+    backups_before = set(target.parent.glob("models-backup-*"))
 
-    # 2. Running research and pending-recovery research (queued + step='resumed') both block.
-    conn.execute("UPDATE scans SET status='queued', started_at=NULL WHERE id=?", (scan_id,))
-    db.update_run(conn, queued_run, status="running")
-    assert_refused("研究任务")
-    db.update_run(conn, queued_run, status="queued", step="resumed")
-    assert_refused("研究任务")
-    db.update_run(conn, queued_run, status="queued", step=None)
+    current = _models_form(client)
+    edit = current | {"announcement_label_mode": "custom", "announcement_label_model": "blocked-web-edit"}
+    res = client.post("/connections/models", data=edit, headers=origin)
+    assert res.status_code == 409
+    soup = BeautifulSoup(res.text, "html.parser")
+    alert = soup.select_one('[role="alert"]').get_text()
+    assert "暂不能切换模型" in alert and "披露扫描" in alert
+    # The unsaved edit stays in the form while the active summary still shows what is on disk.
+    assert soup.select_one("#announcement_label-model")["value"] == "blocked-web-edit"
+    assert "label-v1" in soup.select_one("dl.model-summary").get_text()
+    for action in ({"revoke": "announcement_label"}, {"action": "reset"}):
+        payload = {"csrf": current["csrf"], "models_revision": current["models_revision"]} | action
+        refused = client.post("/connections/models", data=payload, headers=origin)
+        assert refused.status_code == 409 and "披露扫描" in refused.text
 
-    # 3. Running fast-lane tasks (capital and portfolio) both block.
-    conn.execute("UPDATE capital_decision_tasks SET status='running' WHERE id=?", (cap_id,))
-    assert_refused("资金决定")
-    conn.execute("UPDATE capital_decision_tasks SET status='queued' WHERE id=?", (cap_id,))
-    conn.execute("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=?", (port_id,))
-    assert_refused("持仓分析")
-    conn.execute("UPDATE portfolio_analysis_tasks SET status='queued' WHERE id=?", (port_id,))
+    with pytest.raises(SystemExit) as exc:
+        runner_process.main(["--apply", str(cli_candidate)])
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "暂不能切换模型" in err and "披露扫描" in err
+    assert target.read_bytes() == saved_v1
+    assert set(target.parent.glob("models-backup-*")) == backups_before
+    assert list(target.parent.glob(".models-*")) == []
 
-    # 4. Recovering an interrupted running scan marks it failed and immediately restores CLI and Web switching.
-    conn.execute("UPDATE scans SET status='running', started_at='2026-10-30T20:38:00+08:00' WHERE id=?", (scan_id,))
-    assert_refused("披露扫描")
+    # Recovering the interrupted scan marks it failed and immediately restores switching.
     worker.recover(conn, "slow")
     assert conn.execute("SELECT status FROM scans WHERE id=?", (scan_id,)).fetchone()[0] == "failed"
-
     runner_process.main(["--apply", str(cli_candidate)])
     assert json.loads(capsys.readouterr().out)["announcement_label"]["model"] == "label-v2"
-    assert model_profile.load_active().profile.stage_model("announcement_label").model == "label-v2"
 
-    # A freshly queued scan still allows Web switching before worker claim.
-    next_scan = scans.submit_request(conn, f"key:{key_id}", "queued-scan-after-recovery")
-    assert conn.execute("SELECT status FROM scans WHERE id=?", (next_scan,)).fetchone()[0] == "queued"
-    form, _ = scrape()
-    assert client.post(
-        "/connections/models",
-        data={"csrf": form["csrf"], "models_revision": form["models_revision"], "action": "reset"},
-        headers=origin,
-    ).status_code == 303
+    # A freshly queued scan has not claimed a profile, so a current Web reset still goes through.
+    scans.submit_request(conn, f"key:{key_id}", "queued-scan-after-recovery")
+    current = _models_form(client)
+    reset = {"csrf": current["csrf"], "models_revision": current["models_revision"], "action": "reset"}
+    assert client.post("/connections/models", data=reset, headers=origin).status_code == 303
     assert not target.exists() and model_profile.load_active().override_used is False
