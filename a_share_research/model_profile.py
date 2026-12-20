@@ -5,10 +5,9 @@ import hashlib
 import json
 import os
 import platform
-import secrets
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
 from typing import Annotated, Literal, NamedTuple, get_args
@@ -20,9 +19,17 @@ from a_share_research.contract import JUDGMENT_CONTRACT
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer", "capital", "portfolio"]
+ROLES: tuple[Role, ...] = get_args(Role)
+GenerativePurpose = Literal[Role, "announcement_label"]
 Stage = Literal["author", "review", "capital_decide", "portfolio", "announcement_label"]
+ClassifierPurpose = Literal["support", "issues"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
-Text = Annotated[str, Field(min_length=1)]
+Text = Annotated[str, Field(pattern=r"\S")]
+_RAW_PROFILE = PROFILE_PATH.read_bytes()
+
+
+class StaleOverrideError(ValueError):
+    """Another owner saved a newer override since the settings form was opened."""
 
 
 class InFlightTaskError(ValueError):
@@ -37,7 +44,12 @@ class Model(ProfileFields):
     provider: Text
     model: Text
     reasoning: Reasoning
-    max_tokens: PositiveInt
+    max_tokens: PositiveInt = Field(le=2**53 - 1)
+
+
+class ClassifierModel(ProfileFields):
+    provider: Text
+    model: Text
 
 
 class RolesOverride(ProfileFields):
@@ -45,11 +57,13 @@ class RolesOverride(ProfileFields):
     reviewer: Model | None = None
     capital: Model | None = None
     portfolio: Model | None = None
+    announcement_label: Model | None = None
+    classifiers: dict[ClassifierPurpose, ClassifierModel] | None = Field(default=None, min_length=1)
 
     @model_validator(mode="after")
     def check_non_empty(self):
-        if not any(dict(self).values()):
-            raise ValueError("models.json must specify at least one model role")
+        if not any(value is not None for _, value in self):
+            raise ValueError("models.json must specify at least one model role or classifier")
         return self
 
 
@@ -63,20 +77,42 @@ class Limits(ProfileFields):
 
 
 class ModelProfile(ProfileFields):
-    roles: dict[Role, Model]
-    role_for: dict[Stage, Role]
+    roles: dict[GenerativePurpose, Model]
+    role_for: dict[Stage, GenerativePurpose]
+    # Legacy complete profiles predate typed classifiers. Overrides never supply these defaults.
+    classifiers: dict[ClassifierPurpose, ClassifierModel] = Field(
+        default_factory=lambda: json.loads(_RAW_PROFILE)["classifiers"], validate_default=True)
     limits: Limits
     rationale: dict[str, Text]
 
     @model_validator(mode="after")
     def check_keys(self):
+        base_roles = set(ROLES)
+        has_label_override = self.role_for.get("announcement_label") == "announcement_label"
+        required_roles = base_roles | ({"announcement_label"} if has_label_override else set())
         for name, actual, required in (
-            ("roles", self.roles, get_args(Role)), ("role_for", self.role_for, get_args(Stage)),
+            ("roles", self.roles, required_roles),
+            ("role_for", self.role_for, get_args(Stage)),
+            ("classifiers", self.classifiers, get_args(ClassifierPurpose)),
             ("rationale", self.rationale, Limits.model_fields),
         ):
             if difference := set(required) ^ actual.keys():
                 raise ValueError(f"{name}: missing or unexpected keys: {sorted(difference)}")
+        if self.role_for["announcement_label"] not in ("author", "announcement_label"):
+            raise ValueError("announcement_label must follow the author or use its own model")
+        for stage, target in self.role_for.items():
+            if stage != "announcement_label" and target not in base_roles:
+                raise ValueError(f"role_for.{stage}: unexpected role {target!r}")
+            if target not in self.roles:
+                raise ValueError(f"role_for.{stage}: missing role {target!r}")
         return self
+
+    @property
+    def announcement_label_overridden(self) -> bool:
+        return self.role_for["announcement_label"] == "announcement_label"
+
+    def stage_model(self, stage: Stage) -> Model:
+        return self.roles[self.role_for[stage]]
 
 
 class ActiveProfile(NamedTuple):
@@ -90,26 +126,45 @@ def override_path() -> Path:
     return db.DATA / "models.json"
 
 
-def load_active(*, override: Path | None = None) -> ActiveProfile:
-    raw = PROFILE_PATH.read_bytes()
-    base = ModelProfile.model_validate_json(raw)
-    base_sha = hashlib.sha256(raw).hexdigest()
-    target = override_path() if override is None else override
+PROFILE = ModelProfile.model_validate_json(_RAW_PROFILE)
+
+
+def read_override(path: Path) -> bytes | None:
     try:
-        override_raw = target.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
-        return ActiveProfile(base, base_sha, raw, False)
-    patch = RolesOverride.model_validate_json(override_raw)
-    roles = base.roles | {role: model for role, model in patch if model is not None}
-    if roles == base.roles:
-        return ActiveProfile(base, base_sha, raw, False)
-    merged = base.model_copy(update={"roles": roles})
+        return None
+
+
+def override_revision(raw: bytes | None) -> str:
+    """The settings form depends on both the shipped defaults and this exact override."""
+    return hashlib.sha256(_RAW_PROFILE + b"\x00" + (raw if raw is not None else b"-")).hexdigest()
+
+
+def resolve_override(raw: bytes | None) -> ActiveProfile:
+    base = ActiveProfile(PROFILE.model_copy(deep=True), hashlib.sha256(_RAW_PROFILE).hexdigest(), _RAW_PROFILE, False)
+    if raw is None:
+        return base
+    patch = RolesOverride.model_validate_json(raw)
+    roles = dict(PROFILE.roles)
+    for role in ROLES:
+        if (model := getattr(patch, role)) is not None:
+            roles[role] = model
+    classifiers = PROFILE.classifiers | (patch.classifiers or {})
+    role_for = dict(PROFILE.role_for)
+    # A pin and inheritance differ even if the two models happen to match today.
+    if patch.announcement_label is not None:
+        roles["announcement_label"] = patch.announcement_label
+        role_for["announcement_label"] = "announcement_label"
+    if roles == PROFILE.roles and role_for == PROFILE.role_for and classifiers == PROFILE.classifiers:
+        return base
+    merged = PROFILE.model_copy(update={"roles": roles, "role_for": role_for, "classifiers": classifiers})
     canonical = json.dumps(merged.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return ActiveProfile(merged, hashlib.sha256(canonical).hexdigest(), canonical, True)
 
 
-_RAW_PROFILE = PROFILE_PATH.read_bytes()
-PROFILE = ModelProfile.model_validate_json(_RAW_PROFILE)
+def load_active(*, override: Path | None = None) -> ActiveProfile:
+    return resolve_override(read_override(override_path() if override is None else override))
 
 
 def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | None = None,
@@ -121,8 +176,8 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
         active = load_active()
         profile, profile_sha256 = active.profile, active.sha256
     return {"contract": JUDGMENT_CONTRACT, "profile_sha256": profile_sha256,
-            "author": profile.roles[profile.role_for["author"]].model_dump(),
-            "reviewer": profile.roles[profile.role_for["review"]].model_dump()}
+            "author": profile.stage_model("author").model_dump(),
+            "reviewer": profile.stage_model("review").model_dump()}
 
 
 def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | None = None,
@@ -134,6 +189,7 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
             "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
             "pi_version": pi_version,
             **judgment_identity(profile=profile, profile_sha256=profile_sha256),
+            "classifiers": {purpose: model.model_dump() for purpose, model in profile.classifiers.items()},
             "effective_model_call_limit": effective_model_call_limit,
             "run_seconds": profile.limits.run_seconds, "model_call_seconds": profile.limits.model_call_seconds}
 
@@ -165,19 +221,13 @@ def _fsync_directory(directory: Path) -> None:
 
 
 def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *,
-                            target: Path | None = None) -> ActiveProfile:
+                            target: Path | None = None, expected_revision: str | None = None) -> ActiveProfile:
     """Atomically publish or remove models.json under BEGIN IMMEDIATE with 0600 backup."""
     destination = override_path() if target is None else target
-    staged: Path | None = None
+    active = resolve_override(raw_bytes)
+    publish_bytes = raw_bytes if active.override_used else None
+    staged = _write_private_temp(destination.parent, ".models-", ".json", publish_bytes) if publish_bytes else None
     try:
-        if raw_bytes is not None:
-            staged = _write_private_temp(destination.parent, ".models-", ".json", raw_bytes)
-            active = load_active(override=staged)
-            publish_bytes = raw_bytes if active.override_used else None
-        else:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            active = load_active(override=destination.parent / f".empty-{secrets.token_hex(6)}.json")
-            publish_bytes = None
         # Serialize the final check and replace with workers claiming queued runs or fast tasks.
         with db.transaction(conn):
             if conn.execute(
@@ -187,7 +237,9 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
             if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
                 kind = {"capital": "资金决定", "portfolio": "持仓分析"}.get(row[0], row[0])
                 raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")
-            existing = destination.read_bytes() if destination.exists() else None
+            existing = read_override(destination)
+            if expected_revision is not None and override_revision(existing) != expected_revision:
+                raise StaleOverrideError("模型设置已变更，请核对最新配置再保存。")
             if existing == publish_bytes:
                 return active
             if existing is not None:
@@ -205,27 +257,50 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
 
 
 def apply_override(candidate: Path, *, verify_runner: Callable[[ActiveProfile], dict]) -> ActiveProfile:
-    """Run in the worker environment; check and publish exactly the bytes that were staged."""
+    """Check and publish the same immutable bytes, even if the candidate is replaced."""
     target = override_path()
     raw = candidate.read_bytes()
-    staged = _write_private_temp(target.parent, ".models-", ".json", raw)
-    try:
-        active = load_active(override=staged)
-        check = verify_runner(active)
-        if not check["ok"]:
-            raise ValueError(f"模型预检失败：{check['error']}")
-    finally:
-        staged.unlink(missing_ok=True)
+    active = resolve_override(raw)
+    check = verify_runner(active)
+    if not check["ok"]:
+        raise ValueError(f"模型预检失败：{check['error']}")
     with closing(db.open()) as conn:
         return publish_override_locked(conn, raw if active.override_used else None, target=target)
 
 
+def encode_override(
+    *,
+    roles: Mapping[Role, Model],
+    announcement_label: Model | None,
+    classifiers: Mapping[ClassifierPurpose, ClassifierModel],
+) -> bytes | None:
+    changes: dict[str, object] = {
+        role: model.model_dump() for role, model in roles.items() if model != PROFILE.roles[role]
+    }
+    if announcement_label is not None:
+        changes["announcement_label"] = announcement_label.model_dump()
+    classifier_changes = {
+        purpose: model.model_dump()
+        for purpose, model in classifiers.items()
+        if model != PROFILE.classifiers[purpose]
+    }
+    if classifier_changes:
+        changes["classifiers"] = classifier_changes
+    if not changes:
+        return None
+    return (json.dumps(changes, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def profile_summary(active: ActiveProfile, target: Path) -> dict:
+    profile = active.profile
     return {
         "source": str(target) if active.override_used else str(PROFILE_PATH),
         "override_active": active.override_used,
         "profile_sha256": active.sha256,
-        **{role: model.model_dump() for role, model in active.profile.roles.items()},
+        **{role: profile.roles[role].model_dump() for role in ROLES},
+        "announcement_label": profile.stage_model("announcement_label").model_dump(),
+        "announcement_label_overridden": profile.announcement_label_overridden,
+        "classifiers": {purpose: model.model_dump() for purpose, model in profile.classifiers.items()},
     }
 
 

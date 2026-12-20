@@ -46,9 +46,9 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 **生产默认跟随宿主 Pi。** [worker](../a_share_research/runner_process.py) 在任务启动或预检时单点选定宿主 `install/current-version` 并交由 Node 核实实际加载版本，不再另选；已启动的进程继续使用原版本，中断的研究任务不跨 Pi 版本恢复。显式 `PI_RUNTIME` 会覆盖默认选择，目录不完整或版本不符均直接失败；排查版本不一致时先核对该项。回退业务镜像或模型覆写不会回退宿主 Pi。升级前后分别核对运行时版本；定位问题时区分 Pi、业务代码和模型档的变化。
 
-每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中预检角色模型、凭据配置与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
+每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中按模型类型预检生成角色与分类器目录、对应凭据与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
 
-「设置 → 模型设置」和 CLI 按[角色](../a_share_research/model_profile.json)覆写。`author` 用于研究与公告标题标注，`reviewer` 用于复核，`capital` 用于资金决定，`portfolio` 用于 Web 和对话端的独立持仓分析。各角色在未指定或撤销覆写时使用各自的内置默认值。研究中的[引文分类与复核问题分类](research.md#什么能发布)由代码指定，不随角色覆写。CLI 候选文件替换整个覆写，需保留的其他角色也要一并带上。
+「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写。`author`、`reviewer`、`capital`、`portfolio` 为四个生成角色；`announcement_label` 用于公告标题标注，未覆写或撤销覆写后跟随生效 `author`。研究中的[引文支持与复核问题分类](research.md#什么能发布)在 `classifiers` 下按 `support`、`issues` 分别配置分类器（仅 `provider` 与 `model`，不套用推理档位和输出上限），撤销后回到各自内置默认分类器。模型不存在或缺少对应凭据在推理前按出错用途报错停止，不走运行中分类兜底。Web 保存时保留未提交用途的既有覆写；页面打开后配置发生变化时，拒绝旧表单并展示最新设置。公告即使和作者暂时同款，单独指定仍保留，只有撤销才恢复跟随。CLI 候选文件替换整个 `models.json`，需保留的其他覆写也要一并带上。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 

@@ -6,7 +6,7 @@ import { attachSessionRecorder, auditedStream, sessionId } from "./calls.ts";
 import type { SessionRecorder } from "./calls.ts";
 import { RunnerError, safeInt } from "./profile.ts";
 import type { Profile } from "./profile.ts";
-import type { Models, Pi, ResolvedRole } from "./runtime.ts";
+import type { Classifiers, Models, Pi, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
 import { Confinement, FILE_TOOLS, workspaceTools } from "./workspace.ts";
 import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 
@@ -31,8 +31,8 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
 type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
 
 /** The model runtime's classifier entry points; classifier calls route checks and do not spend the model budget. */
-export type Classifier = Pick<CodingAgent.ModelRuntime, "getModelOfType" | "classify">;
-type ClassifyRequest = { model: { provider: string; model: string }; context: { state: JsonObject; questions: JsonObject } };
+export type Classifier = Pick<CodingAgent.ModelRuntime, "classify">;
+type ClassifyRequest = { context: { state: JsonObject; questions: JsonObject } };
 
 // pi's strict conversion closes an object that declares no properties to {}, and Codex rejects the request outright.
 export function researchSampling(schema: unknown): Pick<AgentTool, "constrainedSampling"> {
@@ -56,7 +56,7 @@ function terminalResult(payload: JsonObject): AgentToolResult {
 
 export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
                                   classifier: Classifier, runId: number, sessionDir: string,
-                                  shutdownSignal?: AbortSignal): Promise<RunOutcome> {
+                                  classifiers: Classifiers, shutdownSignal?: AbortSignal): Promise<RunOutcome> {
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
@@ -67,7 +67,6 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   if (!authorRole) throw new RunnerError(2, `Role ${profile.role_for.author} was not resolved for stage author`);
   const reviewRole = models[profile.role_for.review];
   if (!reviewRole) throw new RunnerError(2, `Role ${profile.role_for.review} was not resolved for stage review`);
-
   const limits = profile.limits;
   const remainingMs = Math.max(0, Math.min(start.remaining_ms, limits.run_seconds * 1000));
   const deadline = performance.now() + remainingMs;
@@ -128,26 +127,45 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       return { reply, data, result };
     }
 
-    async function classify(request: ClassifyRequest, signal?: AbortSignal): Promise<JsonObject> {
+    async function classify(resolved: ResolvedClassifier, request: ClassifyRequest, signal?: AbortSignal): Promise<JsonObject> {
       const started = performance.now();
-      const identity = { provider: request.model.provider, model: request.model.model, pi_version: pi.version };
-      const failed = (error: string) => ({
-        answers: null, stop_reason: "error", error, usage: null, seconds: (performance.now() - started) / 1000, identity,
-      });
-      const model = classifier.getModelOfType("classifier", request.model.provider, request.model.model);
-      if (!model) return failed("classifier model not in catalog");
+      const requested = { provider: resolved.config.provider, model: resolved.config.model };
+      const baseIdentity = {
+        provider: requested.provider,
+        model: requested.model,
+        requested,
+        pi_version: pi.version,
+        node_version: process.version,
+        model_source: resolved.model_source,
+        extension: resolved.extension,
+      };
       try {
         const timeout = AbortSignal.timeout(limits.model_call_seconds * 1000);
-        const result = await classifier.classify(model, request.context as never, {
+        const result = await classifier.classify(resolved.model, request.context as never, {
           signal: AbortSignal.any([runAbort, timeout, ...(signal ? [signal] : [])]),
         });
+        const actual = result.provider && result.model ? { provider: result.provider, model: result.model } : null;
+        const identity = { ...baseIdentity, ...actual, actual };
+        const modelMatches = actual?.provider === requested.provider && actual.model === requested.model;
+        const ok = result.stopReason === "stop" && modelMatches;
+        const stopReason = modelMatches ? result.stopReason : "error";
         return {
-          answers: result.stopReason === "stop" ? result.answers as unknown as JsonObject : null,
-          stop_reason: result.stopReason, error: result.stopReason === "stop" ? null : "classifier did not finish",
-          usage: (result.usage ?? null) as JsonObject | null, seconds: (performance.now() - started) / 1000, identity,
+          answers: ok ? result.answers as unknown as JsonObject : null,
+          stop_reason: stopReason,
+          error: ok ? null : (!modelMatches ? "unexpected classifier model" : "classifier did not finish"),
+          usage: (result.usage ?? null) as JsonObject | null,
+          seconds: (performance.now() - started) / 1000,
+          identity,
         };
       } catch {
-        return failed("classifier request failed");
+        return {
+          answers: null,
+          stop_reason: "error",
+          error: "classifier request failed",
+          usage: null,
+          seconds: (performance.now() - started) / 1000,
+          identity: { ...baseIdentity, actual: null },
+        };
       }
     }
 
@@ -155,9 +173,14 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     async function callAndSettle(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
       let current = await callWorker(name, args, signal);
       while (!current.reply.isError && current.data?.status === "classify") {
+        const purpose = current.data.purpose;
+        if (purpose !== "support" && purpose !== "issues") throw new RunnerError(1, "Invalid worker control receipt");
+        const resolved = classifiers[purpose];
         const requests = current.data.requests as unknown as ClassifyRequest[];
-        if (!Array.isArray(requests) || !requests.length) throw new RunnerError(1, "Invalid worker control receipt");
-        const results = await Promise.all(requests.map(request => classify(request, signal)));
+        if (!Array.isArray(requests) || !requests.length || requests.some(r => typeof r?.context !== "object" || r.context === null)) {
+          throw new RunnerError(1, "Invalid worker control receipt");
+        }
+        const results = await Promise.all(requests.map(request => classify(resolved, request, signal)));
         current = await callWorker("classify_result", { results }, signal);
         if (current.reply.isError) throw new RunnerError(1, "classify_result failed");
       }

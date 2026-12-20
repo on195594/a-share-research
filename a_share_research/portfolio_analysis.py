@@ -118,6 +118,7 @@ class AnalysisSession:
     def __init__(self, conn, task, facts, active, *, pi_runtime: runner_process.PiRuntime | None = None):
         self.conn, self.task, self.task_id = conn, task, task['id']
         self.active_profile = active
+        self.role = active.profile.role_for[STAGE]
         self.system_prompt, instruction_sha256 = _load_instruction()
         self.pi_runtime = pi_runtime
         self.audit = {
@@ -139,7 +140,7 @@ class AnalysisSession:
 
     def _context(self):
         _check(self.conn, self.task)
-        return dict(task_id=self.task_id, role=self.active_profile.profile.role_for[STAGE], step=STAGE,
+        return dict(task_id=self.task_id, role=self.role, step=STAGE,
                     budget='portfolio_analysis_calls', submit=None,
                     profile_sha256=self.active_profile.sha256, max_attempts=self.limit,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
@@ -195,7 +196,10 @@ def run_one(conn) -> bool:
     if task is None:
         return False
     try:
-        active = model_profile.load_active()
+        try:
+            active = model_profile.load_active()
+        except (OSError, ValueError) as exc:
+            raise runner_process.RunnerError('model_error', '模型档无效', kind='model_config') from exc
         with db.transaction(conn, immediate=False):
             _check(conn, task)
             try:
@@ -228,8 +232,12 @@ def run_one(conn) -> bool:
         elif isinstance(exc, runner_process.RunnerError):
             log.warning('Portfolio analysis %s failed (%s/%s): %s', task['id'], exc.category, exc.kind,
                         market.redact_error(exc))
-            problem = ('持仓分析模型调用失败，请核对模型设置和凭据后重试。'
-                       if exc.category == 'model_error' else '未取得完整分析，请稍后重新发起')
+            if exc.kind == 'model_config':
+                problem = '持仓分析模型设置无效，请核对模型类型和凭据后重试。'
+            elif exc.category == 'model_error':
+                problem = '持仓分析模型调用失败，请核对模型设置和凭据后重试。'
+            else:
+                problem = '未取得完整分析，请稍后重新发起'
         else:
             log.warning('Portfolio analysis %s failed (%s): %s', task['id'], type(exc).__name__,
                         market.redact_error(exc))

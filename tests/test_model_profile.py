@@ -219,6 +219,9 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     pytest.param({"author": {"model": "gpt-4o", "reasoning": "high"}}, id="author-only"),
     pytest.param({"capital": {"model": "gpt-4o-mini", "reasoning": "low"}}, id="capital-only"),
     pytest.param({"reviewer": {"reasoning": "medium"}, "portfolio": {"reasoning": "low"}}, id="legacy"),
+    pytest.param({"announcement_label": {"provider": "openai", "model": "gpt-4.1-mini", "reasoning": "low", "max_tokens": 8000}}, id="announcement-label-only"),
+    pytest.param({"classifiers": {"support": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="support-classifier-only"),
+    pytest.param({"classifiers": {"issues": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="issues-classifier-only"),
 ])
 def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides, local_pi):
     root = Path(__file__).resolve().parents[1]
@@ -226,15 +229,28 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
     origin = {"Origin": url}
     assert client.post("/auth/dev", headers=origin).status_code == 303
     roles = {role: model.model_dump() for role, model in PROFILE.roles.items()}
+    default_classifiers = {k: v.model_dump() for k, v in PROFILE.classifiers.items()}
     assert roles["capital"] == roles["author"]
-    patch = {role: roles[role] | fields for role, fields in overrides.items()}
-    expected = roles | patch
+    patch: dict = {}
+    expected = dict(roles)
+    for key, fields in overrides.items():
+        if key in roles:
+            patch[key] = roles[key] | fields
+            expected[key] = patch[key]
+        elif key == "announcement_label":
+            patch[key] = roles["author"] | fields
+        elif key == "classifiers":
+            patch["classifiers"] = {p: default_classifiers[p] | c for p, c in fields.items()}
+    expected_classifiers = default_classifiers | patch.get("classifiers", {})
+    expected_label = patch.get("announcement_label", expected["author"])
+    expected_label_overridden = "announcement_label" in patch
     before_upgrade = {
         "author": "author", "review": "reviewer", "capital_decide": "author",
         "portfolio": "portfolio", "announcement_label": "author",
     }
     expected_stages = {stage: expected[role] for stage, role in before_upgrade.items()}
     expected_stages["capital_decide"] = expected["capital"]
+    expected_stages["announcement_label"] = expected_label
     if patch.keys() == {"reviewer", "portfolio"}:
         assert expected_stages == {stage: expected[role] for stage, role in before_upgrade.items()}
 
@@ -248,7 +264,9 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         assert page.status_code == 200
         soup = BeautifulSoup(page.text, "html.parser")
         form = soup.select_one('form[action="/connections/models"]')
-        assert "研究与披露标注" in form.get_text() and "资金决定" in form.get_text()
+        text = form.get_text()
+        for label in ("研究作者", "公告标题标注", "引文支持分类", "复核问题分类", "资金决定"):
+            assert label in text
         values = {e["name"]: e["value"] for e in form.select("input[name]")}
         values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
         return values
@@ -259,10 +277,10 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         "const pi = await loadPi();"
         "const p = await readProfile(process.argv[1], pi.schema);"
         "const stages = Object.fromEntries(Object.entries(p.role_for).map(([stage, role]) => [stage, p.roles[role]]));"
-        "console.log(JSON.stringify({ sha256: p.sha256, stages }));"
+        "console.log(JSON.stringify({ sha256: p.sha256, stages, classifiers: p.classifiers }));"
     )
 
-    def assert_profile(path, expected_roles, expected_by_stage):
+    def assert_profile(path, expected_roles, expected_by_stage, expected_clf, label_overridden):
         import os
 
         form = web_form()
@@ -271,17 +289,33 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         for role, model in expected_roles.items():
             assert cli[role] == model
             assert {key: form[f"{role}_{key}"] for key in model} == {key: str(value) for key, value in model.items()}
+        assert cli["announcement_label"] == expected_by_stage["announcement_label"]
+        assert cli["announcement_label_overridden"] is label_overridden
+        assert form["announcement_label_mode"] == ("custom" if label_overridden else "follow")
+        assert {key: form[f"announcement_label_{key}"] for key in expected_by_stage["announcement_label"]} == {
+            key: str(value) for key, value in expected_by_stage["announcement_label"].items()
+        }
+        assert cli["classifiers"] == expected_clf
+        for purpose, clf in expected_clf.items():
+            assert {
+                "provider": form[f"classifier_{purpose}_provider"],
+                "model": form[f"classifier_{purpose}_model"],
+            } == clf
+            assert f"classifier_{purpose}_reasoning" not in form
+            assert f"classifier_{purpose}_max_tokens" not in form
         if local_pi is None:
-            pytest.skip("local pi runtime unavailable in this environment")
+            return
         active = model_profile.load_active()
         with runner_process._profile_file(active.raw) as profile_path:
             proc = subprocess.run(["node", "--input-type=module", "-e", script, str(profile_path)],
                                   cwd=root, env=os.environ | {"PI_RUNTIME": local_pi.path, "PI_EXPECTED_VERSION": local_pi.version},
                                   capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
-        assert json.loads(proc.stdout) == {"sha256": cli["profile_sha256"], "stages": expected_by_stage}
+        assert json.loads(proc.stdout) == {
+            "sha256": cli["profile_sha256"], "stages": expected_by_stage, "classifiers": expected_clf,
+        }
 
-    assert_profile(cand, expected, expected_stages)
+    assert_profile(cand, expected, expected_stages, expected_classifiers, expected_label_overridden)
     if "capital" in patch:
         form = web_form()
         form.update({f"capital_{key}": str(value) for key, value in roles["capital"].items()})
@@ -289,15 +323,38 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         assert not target.exists()
         assert model_profile.load_active().sha256 == _DEFAULT_SHA256
         cand.write_text(json.dumps({"capital": roles["capital"]}), encoding="utf-8")
-        assert_profile(cand, roles, expected_stages | {"capital_decide": roles["capital"]})
+        assert_profile(cand, roles, expected_stages | {"capital_decide": roles["capital"]}, default_classifiers, False)
+    elif "announcement_label" in patch:
+        form = web_form()
+        assert client.post("/connections/models", data={"csrf": form["csrf"], "revoke": "announcement_label"}, headers=origin).status_code == 303
+        assert not target.exists()
+        assert model_profile.load_active().sha256 == _DEFAULT_SHA256
+        cand.write_text(json.dumps({"author": roles["author"]}), encoding="utf-8")
+        assert_profile(cand, roles, expected_stages | {"announcement_label": roles["author"]}, default_classifiers, False)
+    elif "classifiers" in patch:
+        purpose, = patch["classifiers"].keys()
+        form = web_form()
+        assert client.post("/connections/models", data={"csrf": form["csrf"], "revoke": f"classifier:{purpose}"}, headers=origin).status_code == 303
+        assert not target.exists()
+        assert model_profile.load_active().sha256 == _DEFAULT_SHA256
+        cand.write_text(json.dumps({"classifiers": {purpose: default_classifiers[purpose]}}), encoding="utf-8")
+        assert_profile(cand, roles, expected_stages, default_classifiers, False)
+    if local_pi is None:
+        pytest.skip("local pi runtime unavailable in this environment")
 
 
 def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch, local_pi):
-    # Deterministic exit-code mapping carries the runner's stderr detail instead of a bare pi_runtime.
-    with pytest.raises(runner_process.RunnerError) as exc:
-        runner_process._check_exit(2, None, "(node:1) ExperimentalWarning: strip\nCannot resolve author model openai/missing in pi catalog or PI_EXTENSION\n")
-    assert exc.value.category == "model_error"
-    assert "author" in str(exc.value) and "openai/missing" in str(exc.value) and "pi_runtime" not in str(exc.value)
+    # Deterministic exit-code mapping carries the runner's stderr detail and marks model_config instead of pi_runtime.
+    for detail, expected_text in (
+        ("Cannot resolve author model openai/missing in pi catalog or PI_EXTENSION", "openai/missing"),
+        ("Cannot resolve support classifier model openai/gpt-4o in pi classifier catalog or PI_EXTENSION", "support classifier"),
+        ("No configured credentials for issues classifier (openai/gpt-6-luna)", "issues classifier"),
+        ("No configured credentials for announcement_label (openai/gpt-4o-mini)", "announcement_label"),
+    ):
+        with pytest.raises(runner_process.RunnerError) as exc:
+            runner_process._check_exit(2, None, f"(node:1) ExperimentalWarning: strip\n{detail}\n")
+        assert exc.value.category == "model_error" and exc.value.kind == "model_config"
+        assert expected_text in str(exc.value) and "pi_runtime" not in str(exc.value)
 
     # End-to-end against the real agent-runner (skips only if local pi runtime is absent).
     if local_pi is None:
@@ -331,6 +388,21 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
         row = conn.execute("SELECT status, error FROM runs WHERE id=?", (no_cred_run,)).fetchone()
         assert row["status"] == "failed"
         assert "author" in row["error"] and "openai/gpt-4o" in row["error"] and "No configured credentials" in row["error"]
+
+        # 3. Generative LLM model configured in support classifier slot fails preflight before author inference.
+        monkeypatch.setenv("OPENAI_API_KEY", "offline-test")
+        openai_role = PROFILE.roles["author"].model_dump() | {"provider": "openai", "model": "gpt-4o"}
+        override.write_text(json.dumps({
+            "author": openai_role,
+            "reviewer": openai_role,
+            "classifiers": {"support": {"provider": "openai", "model": "gpt-4o"}},
+        }), encoding="utf-8")
+        bad_clf_run = db.create_run(conn, MATERIAL.code)
+        research.execute(conn, bad_clf_run)
+        row = conn.execute("SELECT status, error FROM runs WHERE id=?", (bad_clf_run,)).fetchone()
+        assert row["status"] == "failed"
+        assert "support classifier" in row["error"] and "openai/gpt-4o" in row["error"]
+        assert conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (bad_clf_run,)).fetchone()[0] == 0
     finally:
         conn.close()
 
@@ -500,6 +572,11 @@ def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_pa
         assert list(tmp_path.glob("models-backup-*.json")) == []
         assert list(tmp_path.glob(".models-*")) == []
 
+        # The final revision check runs under the same lock as activation, including a reset.
+        with pytest.raises(model_profile.StaleOverrideError):
+            model_profile.publish_override_locked(conn, None, target=target, expected_revision=model_profile.override_revision(None))
+        assert target.read_bytes() == raw1
+
         # Idempotent publish of identical bytes produces no redundant backup.
         assert model_profile.publish_override_locked(conn, raw1, target=target) == active1
         assert list(tmp_path.glob("models-backup-*.json")) == []
@@ -607,3 +684,275 @@ def test_unverifiable_pi_refuses_before_research_or_fallback(conn, pi_pointer, m
     research.execute(conn, run)
     status, raw = conn.execute("SELECT status,identity FROM runs WHERE id=?", (run,)).fetchone()
     assert status == "failed" and json.loads(raw)["failure"]["kind"] == "pi_runtime"
+
+
+def test_legacy_profile_and_typed_overrides():
+    legacy = json.loads(PROFILE_PATH.read_bytes())
+    del legacy["classifiers"]
+    assert model_profile.ModelProfile.model_validate(legacy) == PROFILE
+    classifier = PROFILE.classifiers["support"].model_dump()
+    for invalid in (
+        {"classifiers": {}},
+        {"classifiers": {"unknown": classifier}},
+        {"classifiers": {"support": classifier | {"reasoning": "low"}}},
+        {"classifiers": {"issues": classifier | {"max_tokens": 2048}}},
+        {"classifiers": {"issues": classifier | {"provider": "  "}}},
+        {"announcement_label": classifier},
+        {"announcement_label": PROFILE.roles["author"].model_dump() | {"max_tokens": 2**53}},
+    ):
+        with pytest.raises(ValidationError):
+            model_profile.resolve_override(json.dumps(invalid).encode())
+
+
+def test_cross_entrypoint_cli_to_web_and_legacy_forms_never_drop_unsubmitted_overrides(server, monkeypatch, tmp_path):
+    # Web runs without Pi mounted (PI_AGENT_DIR="").
+    monkeypatch.setenv("PI_AGENT_DIR", "")
+    _, client, url = server
+    origin = {"Origin": url}
+    assert client.post("/auth/dev", headers=origin).status_code == 303
+
+    target = _override_file()
+    cli_support = {"provider": "openrouter", "model": "~liquid/d1-latest"}
+    cli_issues = {"provider": "openrouter", "model": "baseten/bison-1"}
+    cli_label = PROFILE.roles["author"].model_dump() | {"provider": "openai", "model": "gpt-4o", "reasoning": "low"}
+    candidate = tmp_path / "cli.json"
+    candidate.write_text(json.dumps({
+        "announcement_label": cli_label,
+        "classifiers": {"support": cli_support, "issues": cli_issues},
+    }), encoding="utf-8")
+
+    def scrape():
+        page = client.get("/connections")
+        assert page.status_code == 200
+        soup = BeautifulSoup(page.text, "html.parser")
+        form = soup.select_one('form[action="/connections/models"]')
+        values = {e["name"]: e["value"] for e in form.select("input[name]")}
+        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
+        return values, page.text
+
+    stale, _ = scrape()
+    monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
+    runner_process.main(["--apply", str(candidate)])
+    assert target.read_bytes() == candidate.read_bytes()
+    stale["portfolio_model"] = "stale"
+    assert client.post("/connections/models", data=stale, headers=origin).status_code == 409
+    assert target.read_bytes() == candidate.read_bytes()
+
+    form, html = scrape()
+    assert all(m["model"] in html for m in (cli_support, cli_issues, cli_label))
+    form["portfolio_model"] = "web-portfolio-v1"
+    assert client.post("/connections/models", data=form, headers=origin).status_code == 303
+
+    active = model_profile.load_active()
+    assert active.profile.roles["portfolio"].model == "web-portfolio-v1"
+    assert active.profile.stage_model("announcement_label").model_dump() == cli_label
+    assert active.profile.classifiers["support"].model_dump() == cli_support
+    assert active.profile.classifiers["issues"].model_dump() == cli_issues
+
+    # 2. Old 4-role form (missing announcement_label_* and classifier_* fields) edits capital + author;
+    #    CLI's announcement_label and classifier overrides must NOT be silently overwritten.
+    legacy_form = {"csrf": form["csrf"]}
+    for role in ("author", "reviewer", "capital", "portfolio"):
+        current = active.profile.roles[role].model_dump()
+        if role == "capital":
+            current["model"] = "legacy-form-capital"
+        if role == "author":
+            current["model"] = "legacy-form-author"
+        legacy_form.update({f"{role}_{k}": str(v) for k, v in current.items()})
+    assert client.post("/connections/models", data=legacy_form, headers=origin).status_code == 303
+
+    after_legacy = model_profile.load_active()
+    assert after_legacy.profile.roles["capital"].model == "legacy-form-capital"
+    assert after_legacy.profile.roles["author"].model == "legacy-form-author"
+    assert after_legacy.profile.roles["portfolio"].model == "web-portfolio-v1"
+    assert after_legacy.profile.stage_model("announcement_label").model_dump() == cli_label
+    assert after_legacy.profile.classifiers["support"].model_dump() == cli_support
+    assert after_legacy.profile.classifiers["issues"].model_dump() == cli_issues
+
+    # 3. Revoking announcement_label alone restores following the currently overridden author ("legacy-form-author").
+    assert client.post(
+        "/connections/models", data={"csrf": form["csrf"], "revoke": "announcement_label"}, headers=origin,
+    ).status_code == 303
+    after_label_revoke = model_profile.load_active()
+    assert after_label_revoke.profile.announcement_label_overridden is False
+    assert after_label_revoke.profile.stage_model("announcement_label").model == "legacy-form-author"
+    assert after_label_revoke.profile.classifiers["support"].model_dump() == cli_support
+    assert after_label_revoke.profile.classifiers["issues"].model_dump() == cli_issues
+
+    # 4. Revoking support classifier alone restores built-in support default while keeping issues override.
+    assert client.post(
+        "/connections/models", data={"csrf": form["csrf"], "revoke": "classifier:support"}, headers=origin,
+    ).status_code == 303
+    after_support_revoke = model_profile.load_active()
+    assert after_support_revoke.profile.classifiers["support"] == PROFILE.classifiers["support"]
+    assert after_support_revoke.profile.classifiers["issues"].model_dump() == cli_issues
+
+
+    # An explicit label can match the current author; that does not mean "follow".
+    form, _ = scrape()
+    form["announcement_label_mode"] = "custom"
+    assert client.post("/connections/models", data=form, headers=origin).status_code == 303
+    update = {"csrf": form["csrf"], "revoke": "author"}
+    assert client.post("/connections/models", data=update, headers=origin).status_code == 303
+    profile = model_profile.load_active().profile
+    assert profile.stage_model("author") == PROFILE.roles["author"]
+    assert profile.stage_model("announcement_label").model == "legacy-form-author"
+
+
+def test_label_pin_equal_to_default_is_not_a_noop():
+    author = PROFILE.roles["author"]
+    raw = model_profile.encode_override(roles={}, announcement_label=author, classifiers={})
+    pinned = model_profile.resolve_override(raw)
+    assert pinned.override_used and pinned.profile.announcement_label_overridden
+    assert pinned.sha256 != _DEFAULT_SHA256
+
+
+def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
+    from types import SimpleNamespace
+    from a_share_research import announcement_labels
+
+    override = _override_file()
+    base = PROFILE.roles["author"].model_dump()
+    override.write_text(json.dumps({
+        "author": base | {"provider": "openai-codex"},
+        "reviewer": base | {"provider": "reviewer-prov"},
+        "capital": base | {"provider": "capital-prov"},
+        "portfolio": base | {"provider": "portfolio-prov"},
+        "announcement_label": base | {"provider": "label-prov"},
+        "classifiers": {
+            "support": {"provider": "support-prov", "model": "s1"},
+            "issues": {"provider": "issues-prov", "model": "i1"},
+        },
+    }), encoding="utf-8")
+    active = model_profile.load_active()
+    runtime = runner_process.resolve_pi_runtime()
+
+    all_keys = (
+        "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "CAPITAL_PROV_API_KEY",
+        "PORTFOLIO_PROV_API_KEY", "LABEL_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
+    )
+    for key in (*all_keys, "TUSHARE_TOKEN", "SESSION_SECRET"):
+        monkeypatch.setenv(key, f"synthetic-{key.lower()}")
+
+    # Full check_profile env includes all configured generative + classifier provider keys, never service secrets.
+    full_env = runner_process._env(active.profile, runtime)
+    assert {k for k in full_env if k.endswith("_API_KEY")} == set(all_keys)
+    assert "TUSHARE_TOKEN" not in full_env and "SESSION_SECRET" not in full_env
+
+    captured_envs: list[set[str]] = []
+
+    def fake_serve(args, session, deadline, *, profile, profile_bytes):
+        providers = runner_process._task_providers(args[0], session, profile)
+        env = runner_process._env(profile, session.pi_runtime, providers=providers)
+        assert "TUSHARE_TOKEN" not in env and "SESSION_SECRET" not in env
+        captured_envs.append({k for k in env if k.endswith("_API_KEY")})
+
+    monkeypatch.setattr(runner_process, "_serve_process", fake_serve)
+
+    runner_process.run_research(SimpleNamespace(run_id=1, deadline=10.0, active_profile=active, pi_runtime=runtime))
+    assert captured_envs.pop() == {
+        "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
+    }
+
+    runner_process.run_fast(SimpleNamespace(task_id=1, role="capital", deadline=10.0, active_profile=active, pi_runtime=runtime))
+    assert captured_envs.pop() == {"CAPITAL_PROV_API_KEY"}
+
+    runner_process.run_fast(SimpleNamespace(task_id=2, role="portfolio", deadline=10.0, active_profile=active, pi_runtime=runtime))
+    assert captured_envs.pop() == {"PORTFOLIO_PROV_API_KEY"}
+
+    label_session = announcement_labels.LabelSession(1, ["标题"], active, [], pi_runtime=runtime)
+    runner_process.run_labels(label_session)
+    assert captured_envs.pop() == {"LABEL_PROV_API_KEY"}
+
+
+def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_purpose_changes(tmp_path, monkeypatch):
+    from a_share_research import research_mcp, service
+    from scripts import research_cohorts
+
+    monkeypatch.setenv("GIT_COMMIT", "fixed-build")
+    conn = db.migrate_database(tmp_path / "cohorts-audit.db")
+    override = _override_file()
+    override.write_text(json.dumps({
+        "classifiers": {
+            "support": {"provider": "openai", "model": "support-clf-a"},
+            "issues": {"provider": "openai", "model": "issues-clf-b"},
+        },
+    }), encoding="utf-8")
+    active1 = model_profile.load_active()
+    summary1 = model_profile.profile_summary(active1, override)
+    assert summary1["classifiers"] == {
+        "support": {"provider": "openai", "model": "support-clf-a"},
+        "issues": {"provider": "openai", "model": "issues-clf-b"},
+    }
+    assert summary1["announcement_label"] == PROFILE.roles["author"].model_dump()
+    assert summary1["announcement_label_overridden"] is False
+
+    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
+
+    def complete_with_audited_classifiers(session: research_mcp.ResearchSession):
+        def logged(step):
+            role = active1.profile.stage_model(step)
+            ref = {"provider": role.provider, "model": role.model}
+            db.log_call(conn, session.run_id, step, usage={"input": 10}, seconds=0.2, identity={
+                "requested": ref, "actual": ref, "pi_version": session.pi_runtime.version, "stop_reason": "toolUse",
+            })
+
+        def classify(receipt, purpose):
+            assert receipt["status"] == "classify" and receipt["purpose"] == purpose
+            reply = memos.classified(receipt, "gap")
+            ref = active1.profile.classifiers[purpose].model_dump()
+            for item in reply["results"]:
+                item["identity"] = ref | {"requested": ref, "actual": ref, "pi_version": session.pi_runtime.version}
+            return session._classify_result(reply)["status"]
+
+        logged("author")
+        memos.write(session)
+        assert classify(session._submit({}), "support") == "review"
+        logged("review")
+        receipt = session._review(memos.APPROVE | {"issues": [{"text": "可补充现金流拆分", "evidence": ""}]})
+        assert classify(receipt, "issues") == "complete"
+
+    monkeypatch.setattr(research.runner_process, "run_research", complete_with_audited_classifiers)
+    run1 = db.create_run(conn, MATERIAL.code)
+    research.execute(conn, run1)
+    rep1_id, rep1_raw = conn.execute("SELECT id, body FROM reports WHERE run_id=?", (run1,)).fetchone()
+    rep1_body = json.loads(rep1_raw)
+    view1 = service.report_view(conn, rep1_id)
+
+    # Run identity, report_view, call audit and profile_summary all agree on author, reviewer, and classifiers.
+    assert view1["identity"]["profile_sha256"] == summary1["profile_sha256"]
+    assert view1["identity"]["classifiers"] == summary1["classifiers"]
+    classify_calls = [c for c in view1["model_calls"] if c and "purpose" in c]
+    assert {(c["purpose"], c["provider"], c["model"]) for c in classify_calls} == {
+        ("support", "openai", "support-clf-a"),
+        ("issues", "openai", "issues-clf-b"),
+    }
+
+    # Changing only the support classifier changes profile_sha256:
+    # 1) Historical cohort key (author + reviewer) stays identical so past reports are NOT split.
+    override.write_text(json.dumps({
+        "classifiers": {
+            "support": {"provider": "openai", "model": "support-clf-c"},
+            "issues": {"provider": "openai", "model": "issues-clf-b"},
+        },
+    }), encoding="utf-8")
+    active2 = model_profile.load_active()
+    assert active2.sha256 != active1.sha256
+    rep2_judgment = model_profile.judgment_identity(profile=active2.profile, profile_sha256=active2.sha256)
+    key1 = research_cohorts.role_key(research_cohorts.model_roles({"judgment": rep1_body["judgment"]}), active1.sha256)
+    key2 = research_cohorts.role_key(research_cohorts.model_roles({"judgment": rep2_judgment}), active2.sha256)
+    assert key1 == key2
+
+    # 2) Same cohort key does NOT allow resuming across a classifier change.
+    interrupted = db.create_run(conn, MATERIAL.code, status="running")
+    prior_id = model_profile.run_identity(
+        active1.profile.limits.model_calls, profile=active1.profile, profile_sha256=active1.sha256, pi_version="1.9.1",
+    ) | {"replay_of": None}
+    db.update_run(conn, interrupted, started_at=db.now(), identity=json.dumps(prior_id))
+    db.log_call(conn, interrupted, "author", identity={"pi_version": "1.9.1"})
+    worker.recover(conn, "slow")
+    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must refuse resume before gather"))
+    research.execute(conn, interrupted)
+    status, error = conn.execute("SELECT status, error FROM runs WHERE id=?", (interrupted,)).fetchone()
+    assert status == "failed" and "模型配置已变更" in error
+    conn.close()

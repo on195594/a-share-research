@@ -257,8 +257,13 @@ def _execution(conn, run, config, identity) -> tuple[dict, str | None]:
                 seen.setdefault('pi_version', []).append(call.get('pi_version'))
             purpose = call.get('purpose')
             if purpose in ('support', 'issues'):
-                spec = {k: call.get(k) for k in ('provider', 'model')}
-                seen.setdefault(f'classifier.{purpose}', []).append(spec if all(spec.values()) else None)
+                # Old calls stored the model directly. A new failed call with actual=null is not an observation.
+                actual = call.get('actual', call) or {}
+                spec = {k: actual.get(k) for k in ('provider', 'model')}
+                observed = seen.setdefault(f'classifier.{purpose}', [])
+                observed.append(spec if all(spec.values()) else None)
+                if requested := call.get('requested'):
+                    observed.append(requested)
             else:
                 # A legacy classifier call with no purpose cannot be assigned to either one.
                 for purpose in ('support', 'issues'):

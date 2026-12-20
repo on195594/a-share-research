@@ -125,7 +125,6 @@ class ReviewInput(Input):
     issues: list[ReviewIssue]
 
 
-CLASSIFIER = {"provider": "openai", "model": "gpt-6-luna"}
 # The classifier only points the reviewer at sentences to check. It has no authority to return a draft: on fresh reports
 # (2026-12-18) all six sentences it was most sure about were correct. Batches of 16 blur the per-sentence answer.
 DOUBT_AT, ABSENT_AT = 0.4, 0.5
@@ -234,7 +233,7 @@ def review_prompt(material: Material, submission: Submission, *, valuation: str,
 def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
     """Classifier requests of at most CLASSIFY_BATCH questions, each with only its own state keys."""
     keys = list(questions)
-    return [{"model": CLASSIFIER, "context": {
+    return [{"context": {
         "state": {name: {k: v for k, v in part.items() if k in chunk} for name, part in state.items()},
         "questions": {k: questions[k] for k in chunk}}}
         for chunk in (keys[i:i + CLASSIFY_BATCH] for i in range(0, len(keys), CLASSIFY_BATCH))]
@@ -267,7 +266,7 @@ def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
                                     "instructions": render_prompt("classify_issue_category.j2", index=i).rstrip("\n")}
                  for i in range(len(issues))}
     # Each request carries the whole memo: the category depends on what the report actually says.
-    return [{"model": CLASSIFIER, "context": {"state": {"report": memo_text, "issues": {
+    return [{"context": {"state": {"report": memo_text, "issues": {
         k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},
         "questions": {k: questions[k] for k in chunk}}}
         for chunk in (list(questions)[i:i + CLASSIFY_BATCH] for i in range(0, len(questions), CLASSIFY_BATCH))]
@@ -422,7 +421,7 @@ class ResearchSession:
         if not cited and not uncited:
             return self._start_review([])
         self._pending = ("support", (cited, uncited))
-        return {"status": "classify", "requests": _support_questions(cited, uncited, self.material)}
+        return {"status": "classify", "purpose": "support", "requests": _support_questions(cited, uncited, self.material)}
 
     def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
         if answers is None or not _support_answered(answers, cited, uncited):
@@ -474,7 +473,7 @@ class ResearchSession:
         if not issues:
             return self._settle_review([])
         self._pending = ("issues", issues)
-        return {"status": "classify", "requests": _issue_questions(
+        return {"status": "classify", "purpose": "issues", "requests": _issue_questions(
             [{"text": i["text"], "evidence": i["evidence_text"]} for i in issues], self.submission.memo)}
 
     def _issue_result(self, issues: list[dict], answers) -> dict:

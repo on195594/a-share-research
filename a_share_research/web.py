@@ -154,21 +154,30 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
     device = auth.active_device(request)
     device_until = datetime.fromtimestamp(device["expires_at"], db.SHANGHAI).strftime("%Y-%m-%d %H:%M") if device else ""
     from a_share_research import model_profile
-    defaults = model_profile.PROFILE.roles
+    defaults = model_profile.PROFILE
+    revision = None
     try:
-        active = model_profile.load_active(override=_models_path(request))
-        roles, override = active.profile.roles, active.override_used
-    except (OSError, ValueError) as exc:
-        roles, override = defaults, True
-        fields.setdefault("model_error", f"当前 models.json 无效，模型任务会失败：{exc}")
-    display_roles = fields.pop("model_roles", None) or roles
-    candidates = {role: sorted({defaults[role].model, display_roles[role].model, *(m.model for m in defaults.values())})
-                  for role in defaults}
+        raw = model_profile.read_override(_models_path(request))
+        revision = model_profile.override_revision(raw)
+        active = model_profile.resolve_override(raw)
+        current, override = active.profile, active.override_used
+    except (OSError, ValueError):
+        current, override = defaults, True
+        fields.setdefault("model_error", "当前 models.json 无效，请核对配置文件或全部恢复默认。")
+    pending = fields.pop("pending_profile", None)
+    edited = pending if fields.pop("pending_revision", None) == revision and pending else current
+    label = edited.stage_model("announcement_label")
+    generators = (*defaults.roles.values(), *edited.roles.values())
+    classifiers = (*defaults.classifiers.values(), *edited.classifiers.values())
     return render(request, "connections.html", session, status, clients=oauth_store.clients(conn),
                   grants=oauth_store.mcp_grants(conn), resource=settings.base_url + "/mcp",
-                  device_until=device_until, roles=display_roles, defaults=defaults,
-                  override=override, candidates=candidates,
-                  providers=sorted({m.provider for m in (*defaults.values(), *display_roles.values())}),
+                  device_until=device_until, active_profile=current, models_revision=revision,
+                  roles=edited.roles, defaults=defaults.roles, announcement_label=label,
+                  announcement_label_overridden=edited.announcement_label_overridden,
+                  classifiers=edited.classifiers, default_classifiers=defaults.classifiers, override=override,
+                  candidates=sorted({m.model for m in generators}),
+                  classifier_candidates=sorted({m.model for m in classifiers}),
+                  providers=sorted({m.provider for m in (*generators, *classifiers)}),
                   reasoning_levels=get_args(model_profile.Reasoning), **fields)
 
 
@@ -178,6 +187,52 @@ def connections(request: Request):
     return connections_page(request, session) if session else login_required()
 
 
+def _model_edits(form, current) -> bytes | None:
+    """Merge only submitted purposes. A revoke button always edits just its named purpose."""
+    from a_share_research import model_profile as mp
+
+    roles = {role: current.roles[role] for role in mp.ROLES}
+    label = current.roles.get("announcement_label")
+    classifiers = dict(current.classifiers)
+    revoke = form.get("revoke")
+    if revoke:
+        if revoke in roles:
+            roles[revoke] = mp.PROFILE.roles[revoke]
+        elif revoke == "announcement_label":
+            label = None
+        elif revoke in {f"classifier:{key}" for key in classifiers}:
+            purpose = revoke.split(":")[1]
+            classifiers[purpose] = mp.PROFILE.classifiers[purpose]
+        else:
+            raise ValueError("未知撤销目标")
+    else:
+        def read(prefix, cls):
+            keys = {f"{prefix}_{key}": key for key in cls.model_fields}
+            values = {key: str(form[k]).strip() for k, key in keys.items() if k in form}
+            if "max_tokens" in values:
+                return cls.model_validate(values | {"max_tokens": int(values["max_tokens"])})
+            return cls.model_validate(values)
+
+        submitted = set(form) - {"csrf", "models_revision", "action"}
+        allowed = {f"{role}_{key}" for role in (*roles, "announcement_label") for key in mp.Model.model_fields}
+        allowed.update(f"classifier_{p}_{key}" for p in classifiers for key in mp.ClassifierModel.model_fields)
+        if not submitted or submitted - allowed - {"announcement_label_mode"}:
+            raise ValueError("请只提交对应模型类型支持的字段")
+        for role in roles:
+            if any(k.startswith(role + "_") for k in submitted):
+                roles[role] = read(role, mp.Model)
+        for purpose in classifiers:
+            prefix = f"classifier_{purpose}"
+            if any(k.startswith(prefix + "_") for k in submitted):
+                classifiers[purpose] = read(prefix, mp.ClassifierModel)
+        if any(k.startswith("announcement_label_") for k in submitted):
+            mode = form.get("announcement_label_mode", "custom")
+            if mode not in ("follow", "custom"):
+                raise ValueError("未知公告标注选模方式")
+            label = read("announcement_label", mp.Model) if mode == "custom" else None
+    return mp.encode_override(roles=roles, announcement_label=label, classifiers=classifiers)
+
+
 @pages.post("/connections/models")
 async def save_models(request: Request):
     from a_share_research import model_profile
@@ -185,25 +240,28 @@ async def save_models(request: Request):
     session = current_session(request)
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
         return error
+    assert session is not None  # owner_form_error rejects unauthenticated requests
     conn = _page_conn(request)
     path = _models_path(request)
-    if form.get("action") == "reset":
-        roles = None
-        raw_bytes = None
-    else:
-        submitted = {role: {key: str(form.get(f"{role}_{key}", "")).strip() for key in ("provider", "model", "reasoning", "max_tokens")}
-                     for role in model_profile.PROFILE.roles}
-        try:
-            roles = {role: model_profile.Model(**values | {"max_tokens": int(values["max_tokens"] or 0)})
-                     for role, values in submitted.items()}
-        except ValueError as exc:
-            return connections_page(request, session, 400, model_error=f"模型配置无效：{exc}")
-        changes = {role: model.model_dump() for role, model in roles.items() if model != model_profile.PROFILE.roles[role]}
-        raw_bytes = (json.dumps(changes, ensure_ascii=False, indent=2) + "\n").encode("utf-8") if changes else None
+    candidate = None
     try:
-        model_profile.publish_override_locked(conn, raw_bytes, target=path)
+        raw = model_profile.read_override(path)
+        revision = model_profile.override_revision(raw)
+        # Older four-role forms have no revision. Still guard the read-to-write window.
+        if form.get("models_revision", revision) != revision:
+            raise model_profile.StaleOverrideError("模型设置已变更，请核对最新配置再保存。")
+        if form.get("action") != "reset":
+            current = model_profile.resolve_override(raw).profile
+            candidate = _model_edits(form, current)
+        model_profile.publish_override_locked(conn, candidate, target=path, expected_revision=revision)
+    except model_profile.StaleOverrideError as exc:
+        return connections_page(request, session, 409, model_error=str(exc))
     except model_profile.InFlightTaskError as exc:
-        return connections_page(request, session, 409, model_error=f"暂不能切换模型：{exc}", model_roles=roles)
+        return connections_page(request, session, 409, model_error=f"暂不能切换模型：{exc}",
+                                pending_revision=revision,
+                                pending_profile=model_profile.resolve_override(candidate).profile if candidate else None)
+    except (OSError, ValueError):
+        return connections_page(request, session, 400, model_error="模型配置无效：请核对各用途的模型类型、参数和当前配置文件。")
     return RedirectResponse("/connections#models-heading", status_code=303)
 
 

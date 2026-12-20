@@ -96,6 +96,7 @@ class CapitalSession:
         self.candidate_codes = {c['code'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.active_profile = active_profile
+        self.role = active_profile.profile.role_for[STAGE]
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
         self.deadline = time.monotonic() + limits.run_seconds
@@ -107,7 +108,7 @@ class CapitalSession:
         self.last_error_kind: str | None = None
 
     def _context(self):
-        return dict(task_id=self.task_id, step=STAGE, role=self.active_profile.profile.role_for[STAGE],
+        return dict(task_id=self.task_id, step=STAGE, role=self.role,
                     budget='capital_decision_attempts', submit='submit_proposal', max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=render_capital_system_prompt(self.active_profile),

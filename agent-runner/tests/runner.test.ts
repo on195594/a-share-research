@@ -22,7 +22,7 @@ import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { researchSampling, runResearch } from "../research.ts";
 import type { Classifier } from "../research.ts";
-import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
+import { createRuntime, loadPi, resolveModels, resolveClassifiers } from "../runtime.ts";
 import { Confinement } from "../workspace.ts";
 
 const selected = JSON.parse(execFileSync(
@@ -53,6 +53,7 @@ await writeFile(profilePath, JSON.stringify({
 const profile = await readProfile(profilePath, pi.schema);
 const runtime = await createRuntime({ ...pi, agentDir: dir });
 const models = await resolveModels(pi, runtime, profile);
+const defaultClassifiers = await resolveClassifiers(pi, runtime, profile, { checkAuth: false });
 after(() => runtime.settleCredentialWrites());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
@@ -75,7 +76,6 @@ const researchTools = {
 const fullAuthor = [...evidence, ...fileTools, "submit"].sort();
 const fullReview = ["grep", "read", "review_submit"];
 const unusedClassifier: Classifier = {
-  getModelOfType: () => undefined,
   classify: async () => { throw Error("Unexpected classifier request"); },
 };
 const review = { status: "review",
@@ -222,8 +222,12 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
       return reply(name, args);
     },
   });
-  const research = (client: McpClient) => runResearch(client, pi, models, options.profile ?? profile,
-    fakeStream(turns, requests), options.classifier ?? unusedClassifier, 1, sessionDir);
+  const research = async (client: McpClient) => {
+    const frozen = options.profile ?? profile;
+    const classifiers = await resolveClassifiers(pi, runtime, frozen, { checkAuth: false });
+    return runResearch(client, pi, models, frozen, fakeStream(turns, requests), options.classifier ?? unusedClassifier,
+      1, sessionDir, classifiers);
+  };
   async function inMemory() {
     const pair = mcpTesting.createInMemoryTransportPair();
     let closed = false;
@@ -252,6 +256,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
   const shipped = await readProfile("a_share_research/model_profile.json", pi.schema);
   assert.ok(shipped.rationale.model_calls);
+  assert.deepEqual(profile.classifiers, shipped.classifiers, "legacy profile inherits both shipped classifiers");
   assert.deepEqual(Object.keys(shipped.limits).sort(),
     ["capital_decision_attempts", "model_call_seconds", "model_calls",
       "portfolio_analysis_calls", "portfolio_run_seconds", "run_seconds"]);
@@ -268,6 +273,16 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
       await rm(variant);
     }
   };
+  const withOverrides = await read((p: any) => {
+    p.roles.announcement_label = { ...config, model: "gpt-4.1-mini", reasoning: "low", max_tokens: 8000 };
+    p.role_for.announcement_label = "announcement_label";
+    p.classifiers = {
+      support: { provider: "openai", model: "gpt-6-luna" },
+      issues: { provider: "openai", model: "gpt-6-luna" },
+    };
+  });
+  assert.equal(withOverrides.role_for.announcement_label, "announcement_label");
+  assert.equal(withOverrides.roles.announcement_label?.model, "gpt-4.1-mini");
   for (const edit of [
     (p: any) => { p.limits.model_calls = Number.MAX_SAFE_INTEGER + 1; },
     (p: any) => { p.limits.model_calls = 0; },
@@ -275,8 +290,34 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
     (p: any) => { p.roles.author.max_tokens = 1.5; },
     (p: any) => { p.roles.reviewer.reasoning = "extreme"; },
     (p: any) => { delete p.roles.portfolio; },
+    (p: any) => { p.roles.announcement_label = { ...config }; },
+    (p: any) => { p.role_for.announcement_label = "announcement_label"; },
+    (p: any) => { p.roles.announcement_label = { ...config }; p.role_for.announcement_label = "announcement_label"; p.role_for.author = "announcement_label"; },
     (p: any) => { p.role_for.review = "owner"; },
+    (p: any) => { p.role_for.announcement_label = "capital"; },
+    (p: any) => { p.roles.author.model = " "; },
     (p: any) => { p.role_for.explore = "author"; },
+    (p: any) => { p.classifiers = null; },
+    (p: any) => { p.classifiers = {}; },
+    (p: any) => { p.classifiers = { support: { provider: "openai", model: "gpt-6-luna" } }; },
+    (p: any) => {
+      p.classifiers = {
+        support: { provider: "openai", model: "gpt-6-luna", reasoning: "low" },
+        issues: { provider: "openai", model: "gpt-6-luna" },
+      };
+    },
+    (p: any) => {
+      p.classifiers = {
+        support: { provider: "openai", model: "gpt-6-luna" },
+        issues: { provider: "openai", model: "gpt-6-luna", max_tokens: 1024 },
+      };
+    },
+    (p: any) => {
+      p.classifiers = {
+        support: { provider: "", model: "gpt-6-luna" },
+        issues: { provider: "openai", model: "gpt-6-luna" },
+      };
+    },
     (p: any) => { p.rationale = { ...p.rationale, model_calls: "" }; },
     (p: any) => { delete p.rationale; },
     (p: any) => { delete p.rationale.model_calls; },
@@ -442,19 +483,20 @@ test("workspace confinement refuses escapes, links and writes outside the writab
   assert.match(reviewer.check("write", { path: "secret.md" }) ?? "", /只能写/);
 });
 
-test("classify receipts go to the classifier and answers or failures go back to classify_result", async () => {
-  const request = { model: { provider: "openai", model: "luna" },
-    context: { state: { sentence: "s" }, questions: { c0: { type: "bool", question: "supported?" } } } };
-  const receipt = { status: "classify", requests: [request] };
-  const seen: JsonObject[] = [];
-  let classified = 0;
+test("classify receipts route by purpose, audit actual identity, and reject unresolvable classifiers before inference", async () => {
+  const supportContext = { state: { sentence: "s" }, questions: { c0: { type: "bool", question: "supported?" } } };
+  const issuesContext = { state: { report: "r" }, questions: { i0_category: { type: "choice", question: "category?" } } };
+  const supportReceipt = { status: "classify", purpose: "support", requests: [{ context: supportContext }] };
+  const issuesReceipt = { status: "classify", purpose: "issues", requests: [{ context: issuesContext }] };
+  const support = { provider: "openai", model: "gpt-6-luna" };
+  const issues = { provider: "openrouter", model: "~liquid/d1-latest" };
+  const classifiedProfile = { ...profile, classifiers: { support, issues } };
+  const seen: Array<{ model: string; context: JsonObject }> = [];
   const classifier: Classifier = {
-    getModelOfType: (type, provider, id) => (type === "classifier" && provider === "openai" && id === "luna"
-      ? { id } : undefined) as never,
-    classify: async (_model, context) => {
-      seen.push(context as unknown as JsonObject);
-      if (++classified > 1) throw Error("vendor detail");
-      return { stopReason: "stop", answers: { c0: { type: "bool", probability: 0.9 } }, usage: { input: 3 } } as never;
+    classify: async (model, context) => {
+      seen.push({ model: model.id, context: context as unknown as JsonObject });
+      if (model.id === issues.model) throw Error("vendor detail");
+      return { ...support, stopReason: "stop", answers: { c0: { type: "bool", probability: 0.9 } }, usage: { input: 3 } } as never;
     },
   };
   const back: JsonObject[] = [];
@@ -464,15 +506,21 @@ test("classify receipts go to the classifier and answers or failures go back to 
       back.push(args);
       return back.length === 1 ? review : done;
     }
-    if (name === "submit") return submits++ ? review : receipt;
-    return reviews++ ? done : receipt;
-  }, { classifier, memory: true });
+    if (name === "submit") return submits++ ? review : supportReceipt;
+    return reviews++ ? done : issuesReceipt;
+  }, { classifier, profile: classifiedProfile, memory: true });
   assert.deepEqual(await w.run(), { status: "complete" });
-  assert.deepEqual(seen, [request.context, request.context]);
+  assert.deepEqual(seen, [
+    { model: support.model, context: supportContext },
+    { model: issues.model, context: issuesContext },
+  ]);
   const [ok, failed] = back.map(b => (b.results as JsonObject[])[0]);
-  assert.deepEqual([ok.answers, ok.stop_reason, ok.usage, ok.identity],
-    [{ c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 }, { provider: "openai", model: "luna", pi_version: pi.version }]);
-  assert.deepEqual(failed.identity, ok.identity);
+  assert.deepEqual([ok.answers, ok.stop_reason, ok.usage], [
+    { c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 },
+  ]);
+  const runtimeIdentity = { pi_version: pi.version, node_version: process.version, model_source: "catalog", extension: null };
+  assert.deepEqual(ok.identity, { ...support, requested: support, actual: support, ...runtimeIdentity });
+  assert.deepEqual(failed.identity, { ...issues, requested: issues, actual: null, ...runtimeIdentity });
   assert.deepEqual([failed.answers, failed.stop_reason, failed.error], [null, "error", "classifier request failed"]);
   assert.doesNotMatch(JSON.stringify(back), /vendor detail/);
   // Classifier calls are not model turns: two audited calls for two turns.
@@ -480,15 +528,12 @@ test("classify receipts go to the classifier and answers or failures go back to 
   assert.deepEqual(w.events.filter(x => !["record_call", "audit settled"].includes(x)),
     ["submit", "classify_result", "review_submit", "classify_result", "closed"]);
 
-  const missing = worker([["submit"], ["review_submit"]], (name, args) => {
-    if (name === "classify_result") {
-      back.push(args);
-      return review;
-    }
-    return name === "submit" ? receipt : done;
-  }, { memory: true });
-  await missing.run();
-  assert.equal((back.at(-1)!.results as JsonObject[])[0].error, "classifier model not in catalog");
+  for (const purpose of ["support", "issues"] as const) {
+    const classifiers = { support, issues, [purpose]: { ...support, model: "missing" } };
+    const missing = worker([["submit"]], () => supportReceipt, { profile: { ...profile, classifiers }, memory: true });
+    await assert.rejects(missing.run, { code: 2, message: new RegExp(`Cannot resolve ${purpose} classifier`) });
+    assert.equal(missing.requests.length, 0);
+  }
 });
 
 test("source_input failure terminates immediately without waking review", async () => {
@@ -1025,6 +1070,7 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
   assert.equal(resolved.author!.model.id, models.author!.model.id);
   assert.equal(resolved.author!.model_source, "catalog");
   assert.equal(resolved.author!.extension, null);
+  const extClassifiers = await resolveClassifiers(isolatedPi, extRuntime, extProfile);
   assert.equal(resolved.reviewer!.model.id, "offline-review");
   assert.equal(resolved.reviewer!.model_source, "extension");
   assert.deepEqual(resolved.reviewer!.extension, { path: extension });
@@ -1043,7 +1089,7 @@ test("model resolution ignores agentDir/extensions and audits the explicitly loa
     onToolCall: (name, args) => name === "record_call" ? (audits.push(args), { call_id: audits.length })
       : name === "submit" ? review : done,
   }), client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit"], ["review_submit"]], requests),
-    unusedClassifier, 1, join(extDir, "sessions")), events);
+    unusedClassifier, 1, join(extDir, "sessions"), extClassifiers), events);
   const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
   assert.equal(reviewAudit.identity.model_source, "extension");
   assert.deepEqual(reviewAudit.identity.extension, { path: extension });
@@ -1139,6 +1185,7 @@ test("check resolves all roles with credentials and reports pi version and profi
   assert.equal(ok.code, 0, ok.stderr);
   assert.deepEqual(JSON.parse(ok.stdout), {
     pi_version: pi.version, profile_sha256: profile.sha256,
+    classifiers: Object.fromEntries(Object.entries(profile.classifiers).map(([k, v]) => [k, { ...v, model_source: "catalog", extension: null }])),
     roles: {
       author: { provider: "openai", model: "gpt-4o", reasoning: "medium", model_source: "catalog", extension: null },
       reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium", model_source: "catalog", extension: null },
@@ -1160,6 +1207,90 @@ test("check resolves all roles with credentials and reports pi version and profi
   assert.equal(badModel.code, 2);
   assert.match(badModel.stderr, /reviewer/);
   assert.match(badModel.stderr, /broken-provider\/no-such-reviewer/);
+
+  // Full purpose check: overridden announcement_label + support/issues classifiers resolve against their typed catalogs.
+  const fullPath = join(checkDir, "full-purpose.json");
+  const fullConfig = JSON.parse(await readFile(profilePath, "utf8"));
+  fullConfig.roles.announcement_label = { ...config, model: "gpt-4o-mini", reasoning: "low", max_tokens: 4000 };
+  fullConfig.role_for.announcement_label = "announcement_label";
+  fullConfig.classifiers = {
+    support: { provider: "openai", model: "gpt-6-luna" },
+    issues: { provider: "openai", model: "gpt-6-luna" },
+  };
+  await writeFile(fullPath, JSON.stringify(fullConfig));
+  const fullOk = await runCheck(fullPath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
+  assert.equal(fullOk.code, 0, fullOk.stderr);
+  const fullParsed = JSON.parse(fullOk.stdout);
+  assert.equal(fullParsed.roles.announcement_label.model, "gpt-4o-mini");
+  assert.deepEqual(fullParsed.classifiers, {
+    support: { provider: "openai", model: "gpt-6-luna", model_source: "catalog", extension: null },
+    issues: { provider: "openai", model: "gpt-6-luna", model_source: "catalog", extension: null },
+  });
+
+  // Putting an LLM model into a classifier slot fails preflight naming the classifier purpose.
+  const llmInClassifierPath = join(checkDir, "llm-in-classifier.json");
+  const llmInClassifier = structuredClone(fullConfig);
+  llmInClassifier.classifiers.support = { provider: "openai", model: "gpt-4o" };
+  await writeFile(llmInClassifierPath, JSON.stringify(llmInClassifier));
+  const badClassifierType = await runCheck(llmInClassifierPath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
+  assert.equal(badClassifierType.code, 2);
+  assert.match(badClassifierType.stderr, /support classifier/);
+  assert.match(badClassifierType.stderr, /openai\/gpt-4o/);
+
+  // Putting a classifier model into announcement_label fails check and label mode naming announcement_label,
+  // while research run mode ignores the broken announcement_label override.
+  const badLabelPath = join(checkDir, "bad-label.json");
+  const badLabel = structuredClone(fullConfig);
+  // gpt-6-luna exists as both chat and classifier; use a classifier-only catalog entry.
+  badLabel.roles.announcement_label = { ...config, provider: "openrouter", model: "~liquid/d1-latest" };
+  await writeFile(badLabelPath, JSON.stringify(badLabel));
+  const badLabelCheck = await runCheck(badLabelPath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
+  assert.equal(badLabelCheck.code, 2);
+  assert.match(badLabelCheck.stderr, /announcement_label/);
+  assert.match(badLabelCheck.stderr, /openrouter\/~liquid\/d1-latest/);
+
+  const labelCliBad = await runCliWithMcp(
+    ["label", "--scan-id", "1", "--profile", badLabelPath],
+    { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" },
+    mockMcpResponder({
+      contextUri: labelContext,
+      context: { ...batch, profile_sha256: sha256(JSON.stringify(badLabel)) },
+      toolNames: ["record_call", "submit_labels"],
+      onToolCall: method => assert.fail(`Unexpected label request ${method}`),
+    }),
+  );
+  assert.equal(labelCliBad.code, 2);
+  assert.match(labelCliBad.stderr, /announcement_label/);
+  assert.match(labelCliBad.stderr, /openrouter\/~liquid\/d1-latest/);
+
+  // Research run mode ignores broken announcement_label (passes model/classifier preflight and reaches context validation).
+  const researchIgnoresLabel = await runCliWithMcp(
+    ["run", "--run-id", "1", "--session-dir", join(checkDir, "sessions"), "--profile", badLabelPath],
+    { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" },
+    mockMcpResponder({
+      contextUri: "research://run/context",
+      context: { run_id: 2 },
+      toolNames: [...controls, ...evidence],
+      onToolCall: method => assert.fail(`Unexpected research request ${method}`),
+    }),
+  );
+  assert.equal(researchIgnoresLabel.code, 2);
+  assert.match(researchIgnoresLabel.stderr, /Research context or frozen profile mismatch/);
+
+  // Missing credentials specifically for the issues classifier fails preflight naming `issues classifier`.
+  const missingClassifierCredsPath = join(checkDir, "missing-clf-creds.json");
+  fullConfig.classifiers.issues = { provider: "openrouter", model: "~liquid/d1-latest" };
+  await writeFile(missingClassifierCredsPath, JSON.stringify(fullConfig));
+  const env = { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" };
+  const checkFail = await runCheck(missingClassifierCredsPath, env);
+  const taskFail = await runCliWithMcp(
+    ["run", "--run-id", "1", "--session-dir", join(checkDir, "sessions"), "--profile", missingClassifierCredsPath],
+    env, mockMcpResponder({ context: {}, toolNames: [], onToolCall: method => assert.fail(method) }),
+  );
+  for (const failed of [checkFail, taskFail]) {
+    assert.equal(failed.code, 2);
+    assert.match(failed.stderr, /No configured credentials for issues classifier \(openrouter\/~liquid\/d1-latest\)/);
+  }
 });
 
 test("check names the pi version and missing symbol when an internal build module moves", async (t) => {
@@ -1343,7 +1474,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains settleCredential
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false } };
     return { jsonrpc: "2.0", id, result: {} };
   }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests),
-    unusedClassifier, 1, join(dir, "sessions-sigterm-mem"), researchAbort.signal), rEvents);
+    unusedClassifier, 1, join(dir, "sessions-sigterm-mem"), defaultClassifiers, researchAbort.signal), rEvents);
   while (rRequests.length === 0) await setImmediate();
   researchAbort.abort();
   await assert.rejects(researchRun, { code: 143, message: "SIGTERM" });

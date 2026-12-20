@@ -2,15 +2,27 @@
 {% block title %}设置 · 个股研究{% endblock %}
 {% block main %}
 <h1 class="page-title">设置</h1>
-{% set role_labels = [('author', '研究与披露标注'), ('reviewer', '复核'), ('capital', '资金决定'), ('portfolio', 'AI 持仓分析')] %}
+{% set role_labels = [('author', '研究作者'), ('reviewer', '复核'), ('capital', '资金决定'), ('portfolio', 'AI 持仓分析')] %}
+{% set classifier_labels = [('support', '引文支持分类'), ('issues', '复核问题分类')] %}
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">模型设置</h2>
   <dl class="model-summary">
-    {% for role, label in role_labels %}{% set current = roles[role] %}
+    {% for role, label in role_labels %}{% set current = active_profile.roles[role] %}
     <div><dt>{{ label }}</dt>
       <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
         {% set d = defaults[role] %}{% set diffs = [] %}
         {% for key, name in [('model', ''), ('reasoning', '推理 '), ('max_tokens', '输出上限 '), ('provider', '提供方 ')] if current[key] != d[key] %}{% set _ = diffs.append(name ~ d[key]) %}{% endfor %}
+        {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
+    {% endfor %}
+    {% set current = active_profile.stage_model("announcement_label") %}
+    <div><dt>公告标题标注</dt>
+      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
+        <span class="small muted">{% if active_profile.announcement_label_overridden %}（单独指定；撤销后跟随研究作者）{% else %}（跟随研究作者）{% endif %}</span></dd></div>
+    {% for purpose, label in classifier_labels %}{% set current = active_profile.classifiers[purpose] %}
+    <div><dt>{{ label }}</dt>
+      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· 分类器 · {{ current.provider }}</span>
+        {% set d = default_classifiers[purpose] %}{% set diffs = [] %}
+        {% for key, name in [('model', ''), ('provider', '提供方 ')] if current[key] != d[key] %}{% set _ = diffs.append(name ~ d[key]) %}{% endfor %}
         {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
     {% endfor %}
   </dl>
@@ -20,24 +32,50 @@
   <summary>修改模型</summary>
   <form method="post" action="/connections/models" class="search narrow">
     <input type="hidden" name="csrf" value="{{ csrf }}">
-    <p class="hint">各角色可独立配置。保存前请核对模型和凭据，网页不会预检；配置有误时，对应任务会失败。</p>
-    {% for role, label in role_labels %}
-    {% set current = roles[role] %}
+    <input type="hidden" name="models_revision" value="{{ models_revision }}">
+    <p class="hint">各用途可独立配置。保存前请核对模型类型和凭据，网页不会预检；配置有误时，对应任务会在推理前报错停止。</p>
+    {% for role, label in role_labels + [('announcement_label', '公告标题标注')] %}
+    {% set custom_label = role == 'announcement_label' %}
+    {% set current = announcement_label if custom_label else roles[role] %}
     <fieldset class="model-role">
       <legend>{{ label }}</legend>
+      {% if custom_label %}
+      <div><label for="announcement_label-mode">配置方式</label>
+        <div class="row"><select id="announcement_label-mode" name="announcement_label_mode">
+          <option value="follow"{% if not announcement_label_overridden %} selected{% endif %}>跟随研究作者</option>
+          <option value="custom"{% if announcement_label_overridden %} selected{% endif %}>单独指定</option>
+        </select></div></div>
+      <p class="hint">跟随时以作者设置为准，以下参数仅在单独指定时生效。</p>
+      {% endif %}
       <div class="field-pair">
         <div><label for="{{ role }}-model">模型</label>
           <div class="row"><input id="{{ role }}-model" name="{{ role }}_model" value="{{ current.model }}" list="{{ role }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
         <div><label for="{{ role }}-reasoning">推理档位</label>
           <div class="row"><select id="{{ role }}-reasoning" name="{{ role }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div></div>
       </div>
-      <datalist id="{{ role }}-models">{% for name in candidates[role] %}<option value="{{ name }}">{% endfor %}</datalist>
+      <datalist id="{{ role }}-models">{% for name in candidates %}<option value="{{ name }}">{% endfor %}</datalist>
       <div class="field-pair">
         <div><label for="{{ role }}-provider">提供方</label>
           <div class="row"><input id="{{ role }}-provider" name="{{ role }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
         <div><label for="{{ role }}-max-tokens">输出上限（tokens）</label>
           <div class="row"><input id="{{ role }}-max-tokens" name="{{ role }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric" pattern="[0-9]+" required></div></div>
       </div>
+      {% if custom_label and announcement_label_overridden %}<div class="actions"><button class="link" type="submit" name="revoke" value="announcement_label" formnovalidate>恢复跟随研究作者</button></div>
+      {% elif not custom_label and current != defaults[role] %}<div class="actions"><button class="link" type="submit" name="revoke" value="{{ role }}" formnovalidate>恢复默认</button></div>{% endif %}
+    </fieldset>
+    {% endfor %}
+    {% for purpose, label in classifier_labels %}
+    {% set current = classifiers[purpose] %}
+    <fieldset class="model-role">
+      <legend>{{ label }}（分类器）</legend>
+      <div class="field-pair">
+        <div><label for="classifier-{{ purpose }}-model">分类器型号</label>
+          <div class="row"><input id="classifier-{{ purpose }}-model" name="classifier_{{ purpose }}_model" value="{{ current.model }}" list="classifier-{{ purpose }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
+        <div><label for="classifier-{{ purpose }}-provider">提供方</label>
+          <div class="row"><input id="classifier-{{ purpose }}-provider" name="classifier_{{ purpose }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
+      </div>
+      <datalist id="classifier-{{ purpose }}-models">{% for name in classifier_candidates %}<option value="{{ name }}">{% endfor %}</datalist>
+      {% if current != default_classifiers[purpose] %}<div class="actions"><button class="link" type="submit" name="revoke" value="classifier:{{ purpose }}" formnovalidate>恢复默认分类器</button></div>{% endif %}
     </fieldset>
     {% endfor %}
     <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>

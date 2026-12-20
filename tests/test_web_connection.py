@@ -102,7 +102,8 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     page = client.get(url + "/connections")
     assert "模型设置" in page.text and "使用内置默认模型" in page.text and "网页不会预检" in page.text
     assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
-    assert "研究与披露标注" in page.text and '<legend>资金决定</legend>' in page.text
+    assert "研究作者" in page.text and "公告标题标注" in page.text and '<legend>资金决定</legend>' in page.text
+    assert "引文支持分类" in page.text and "复核问题分类" in page.text
     csrf = re.search(r'name="csrf" value="([a-f0-9]+)"', page.text)[1]
     form = {"csrf": csrf, "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
             "author_max_tokens": "32000", "reviewer_provider": "openai-codex", "reviewer_model": "gpt-6.1-sol",
@@ -116,10 +117,21 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     assert saved["portfolio"] == {"provider": "openai", "model": "independent-model", "reasoning": "low", "max_tokens": 16000}
     loaded = client.get(url + "/connections").text
     assert "已改用自定义模型" in loaded and 'value="independent-model"' in loaded
-    for bad in ({"author_reasoning": "turbo"}, {"portfolio_model": " "}, {"portfolio_max_tokens": "0"}):
+    for bad in (
+        {"author_reasoning": "turbo"},
+        {"portfolio_model": " "},
+        {"portfolio_max_tokens": "0"},
+        {"classifier_support_model": " "},
+        {"classifier_support_reasoning": "low"},
+        {"classifier_issues_max_tokens": "1000"},
+        {"announcement_label_mode": "unknown"},
+    ):
         response = client.post(url + "/connections/models", data=form | bad, headers={"Origin": url})
         assert response.status_code == 400 and "模型配置无效" in response.text
         assert json.loads((tmp_path / "models.json").read_text()) == saved
+    assert client.post(url + "/connections/models", data={"csrf": csrf}, headers={"Origin": url}).status_code == 400
+    assert client.post(url + "/connections/models", data={"csrf": csrf, "revoke": "unknown"}, headers={"Origin": url}).status_code == 400
+    assert json.loads((tmp_path / "models.json").read_text()) == saved
     client.post(url + "/connections/models", data={"csrf": csrf, "action": "reset"}, headers={"Origin": url})
     assert not (tmp_path / "models.json").exists()
 

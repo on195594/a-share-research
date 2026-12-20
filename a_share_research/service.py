@@ -331,8 +331,9 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
         result["evidence"] = {"table": body["table"], **snapshot, "methods_used": methods_used,
                               "sources": projection(sources, raw=True), "source_error": source_view["error"]}
         result["identity"] = json.loads(row["identity"] or "null")
-        fields = ("requested", "actual", "pi_version", "node_version", "model_source", "extension",
-                  "request_parameters", "parameters", "stop_reason", "profile_sha256", "code_commit")
+        fields = ("purpose", "provider", "model", "requested", "actual", "pi_version", "node_version",
+                  "model_source", "extension", "request_parameters", "parameters", "stop_reason",
+                  "profile_sha256", "code_commit")
         result["model_calls"] = [
             {key: identity[key] for key in fields if key in identity} if (identity := json.loads(value or "null")) else None
             for value in json.loads(row["call_identities"])

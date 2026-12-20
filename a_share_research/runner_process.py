@@ -8,7 +8,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
@@ -125,12 +125,14 @@ def resolve_pi_runtime() -> PiRuntime:
     return PiRuntime(path=str(package), version=version)
 
 
-def _env(profile: ModelProfile, runtime: PiRuntime) -> dict[str, str]:
-    # The worker also has market and service credentials. Pass only pi's environment.
+def _env(profile: ModelProfile, runtime: PiRuntime, *, providers: Iterable[str] | None = None) -> dict[str, str]:
+    # The worker also has market and service credentials. Pass only pi's environment for the active purpose(s).
     names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_EXTENSION",
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
-    for role in profile.roles.values():
-        names.add(role.provider.upper().replace("-", "_") + "_API_KEY")
+    selected = ({m.provider for m in (*profile.roles.values(), *profile.classifiers.values())}
+                if providers is None else set(providers))
+    for provider in selected:
+        names.add(provider.upper().replace("-", "_") + "_API_KEY")
     return {key: os.environ[key] for key in names if key in os.environ} | {
         "PI_OFFLINE": "1", "PI_RUNTIME": runtime.path, "PI_EXPECTED_VERSION": runtime.version,
     }
@@ -222,26 +224,41 @@ def check_profile(active: ActiveProfile) -> dict:
     return value | dict(ok=True, override_active=active.override_used)
 
 
-def _check_exit(code: int, model_error: str | None = None, stderr: str = ""):
+def _check_exit(code: int, model_error: str | None = None, stderr: str = "") -> None:
     if code == 0:
         return
-    if code in (2, 3):
-        kind = model_error or "pi_runtime"
-        if code == 2 and (detail := _stderr_detail(stderr)):
+    if code == 2:
+        kind = model_error or "model_config"
+        if detail := _stderr_detail(stderr):
             raise RunnerError("model_error", f"模型配置或运行时错误：{detail}", kind=kind)
+        raise RunnerError("model_error", "模型配置或运行时错误；请核对模型配置与凭据。", kind=kind)
+    if code == 3:
+        kind = model_error or "pi_runtime"
         raise RunnerError("model_error", f"研究阶段未能完成（{kind}）；请核对模型配置与调用记录。", kind=kind)
     if code == 4:
         raise RunnerError("run_limit", "模型调用次数或研究时限已达上限")
     raise RunnerError("pipeline_error", f"runner 通信中断（退出码 {code}）；请核对阶段记录。")
 
 
+def _task_providers(mode: str, session, profile: ModelProfile) -> tuple[str, ...]:
+    if mode == "run":
+        return (profile.stage_model("author").provider, profile.stage_model("review").provider,
+                *(model.provider for model in profile.classifiers.values()))
+    if mode == "fast":
+        return (profile.roles[session.role].provider,)
+    if mode == "label":
+        return (profile.stage_model("announcement_label").provider,)
+    raise ValueError(f"未知 runner 用途：{mode}")
+
+
 def _serve_process(args: list[str], session, deadline: float, *, profile: ModelProfile, profile_bytes: bytes) -> None:
     """Serve `session` over the runner's stdio MCP until it exits; the session's own failure outranks the exit code."""
     global _active_proc
     deadline_expired = False
+    providers = _task_providers(args[0], session, profile)
     with _profile_file(profile_bytes) as profile_path, tempfile.TemporaryFile(mode="w+b") as stderr_file:
         cmd = _command(*args, profile_path=profile_path)
-        env = _env(profile, session.pi_runtime)
+        env = _env(profile, session.pi_runtime, providers=providers)
         with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=stderr_file, env=env) as proc:
             _active_proc = proc

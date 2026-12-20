@@ -548,7 +548,7 @@ def test_active_compare_allows_declared_single_classifier_and_retains_both_arms(
     assert stability.experiment([(base_a, 500)])['summary']['requested'] == 1
 
 
-@pytest.mark.parametrize('change', ['partial', 'tokens', 'second_variable'])
+@pytest.mark.parametrize('change', ['partial', 'tokens', 'second_variable', 'no_actual', 'wrong_actual'])
 def test_single_change_needs_evidence_for_every_run(tmp_path, change):
     stability = _load()
     path = tmp_path / 'compare.db'
@@ -557,6 +557,11 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
     _recorded_trial(conn, 2, SAMPLES[116], **({'issues_classifier': None} if change == 'partial' else {}))
     _recorded_trial(conn, 3, SAMPLES[116], support_classifier={'provider': 'openai', 'model': 'other'},
                     pi_version='1.9.0' if change == 'second_variable' else '1.8.0')
+    if change in ('no_actual', 'wrong_actual'):
+        actual = None if change == 'no_actual' else {'provider': 'openai', 'model': 'not-requested'}
+        conn.execute("""UPDATE calls SET identity=json_set(identity, '$.requested', json(?), '$.actual', json(?))
+                        WHERE run_id=3 AND json_extract(identity, '$.purpose')='support'""",
+                     (json.dumps({'provider': 'openai', 'model': 'other'}), json.dumps(actual)))
     if change == 'tokens':
         conn.execute("""UPDATE calls SET identity=json_set(identity,'$.request_parameters.max_tokens',1)
                         WHERE run_id=3 AND step='author'""")
@@ -568,6 +573,8 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
     assert not result['attributable']
     if change == 'partial':
         assert 'classifier.issues' in result['missing_conditions']
+    elif change in ('no_actual', 'wrong_actual'):
+        assert 'classifier.support' in result['missing_conditions']
     elif change == 'tokens':
         assert 'author' in result['missing_conditions']
     else:

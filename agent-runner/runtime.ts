@@ -7,8 +7,10 @@ import type * as Ai from "@earendil-works/pi-ai";
 import type * as Mcp from "@earendil-works/pi-mcp";
 import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 import type * as Schema from "@earendil-works/pi-schema";
-import { roles as allRoles, RunnerError } from "./profile.ts";
-import type { ModelConfig, Profile, Role } from "./profile.ts";
+import { classifierPurposes, RunnerError } from "./profile.ts";
+import type {
+  ClassifierConfig, ClassifierPurpose, GenerativePurpose, ModelConfig, Profile,
+} from "./profile.ts";
 
 const load = (path: string) => import(pathToFileURL(path).href);
 const PI_PACKAGES = ["pi-coding-agent", "pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"] as const;
@@ -84,6 +86,8 @@ export async function loadPi() {
   }
   const required = {
     create: codingAgent.ModelRuntime?.create, Agent: core.Agent, compile: schema.compile,
+    getModelOfType: codingAgent.ModelRuntime?.prototype?.getModelOfType,
+    checkAuth: codingAgent.ModelRuntime?.prototype?.checkAuth,
     McpClient: mcp.McpClient, PipeTransport: mcp.PipeTransport, toLlmContent: mcp.toLlmContent,
     retryAssistantCall: ai.retryAssistantCall, createAssistantMessageEventStream: ai.createAssistantMessageEventStream,
     toToolDeclaration: ai.toToolDeclaration, getCurrentTools: ai.getCurrentTools, cleanupSessionResources: ai.cleanupSessionResources,
@@ -117,52 +121,107 @@ export interface ResolvedRole {
   model_source: "catalog" | "extension";
   extension: { path: string } | null;
 }
-export type Models = Partial<Record<Role, ResolvedRole>>;
+export type Models = Partial<Record<GenerativePurpose, ResolvedRole>>;
+
+export interface ResolvedClassifier {
+  config: ClassifierConfig;
+  model: Ai.ClassifierModel<Ai.ClassifierApi>;
+  model_source: "catalog" | "extension";
+  extension: { path: string } | null;
+}
+export type Classifiers = Record<ClassifierPurpose, ResolvedClassifier>;
+
+const runtimeExtensions = new WeakMap<CodingAgent.ModelRuntime, Map<string, { path: string }>>();
+
+function extensionsFor(runtime: CodingAgent.ModelRuntime): Map<string, { path: string }> {
+  let map = runtimeExtensions.get(runtime);
+  if (!map) {
+    map = new Map();
+    runtimeExtensions.set(runtime, map);
+  }
+  return map;
+}
+
+async function registerExtensionProvider(
+  pi: Pi,
+  runtime: CodingAgent.ModelRuntime,
+  provider: string,
+  purpose: string,
+  label: string,
+  extensions: Map<string, { path: string }>,
+) {
+  if (!process.env.PI_EXTENSION || extensions.has(provider)) return;
+  const loaded = await (await pi.loadExtensions())([process.env.PI_EXTENSION], pi.base);
+  if (loaded.errors.length || loaded.extensions.some((ext: { tools: Map<string, unknown> }) => ext.tools.size)) {
+    throw new RunnerError(2, `Cannot load PI_EXTENSION for ${purpose} (${label}) as a provider-only extension`);
+  }
+  for (const entry of loaded.runtime.pendingProviderRegistrations) {
+    if (entry.name !== provider) continue;
+    runtime.registerProvider(provider, entry.config);
+    const path = loaded.extensions[0].resolvedPath;
+    extensions.set(provider, { path });
+  }
+}
+
+async function resolvePurpose<T extends "chat" | "classifier">(
+  pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile, purpose: string, type: T,
+  { provider, model: id }: ClassifierConfig, checkAuth: boolean,
+) {
+  const label = `${provider}/${id}`;
+  const signal = AbortSignal.timeout(profile.limits.model_call_seconds * 1000);
+  const extensions = extensionsFor(runtime);
+  async function lookup() {
+    const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
+    if (result.aborted || result.errors.has(provider)) {
+      throw new RunnerError(2, `Cannot refresh ${purpose} model catalog (${label})`);
+    }
+    return runtime.getModelOfType(type, provider, id);
+  }
+  let model = await lookup();
+  if (!model && process.env.PI_EXTENSION) {
+    await registerExtensionProvider(pi, runtime, provider, purpose, label, extensions);
+    model = await lookup();
+  }
+  if (!model) throw new RunnerError(2, `Cannot resolve ${purpose} model ${label} in pi catalog or PI_EXTENSION`);
+  if (checkAuth && !await runtime.checkAuth(provider, { signal })) {
+    throw new RunnerError(2, `No configured credentials for ${purpose} (${label})`);
+  }
+  const extension = extensions.get(provider) ?? null;
+  return { model, model_source: extension ? "extension" as const : "catalog" as const, extension };
+}
 
 export async function resolveModels(
   pi: Pi,
   runtime: CodingAgent.ModelRuntime,
   profile: Profile,
-  { roles = allRoles, checkAuth = false }: {
-    roles?: readonly Role[];
+  { roles, checkAuth = false, purposeNames = {} }: {
+    roles?: readonly GenerativePurpose[];
     checkAuth?: boolean;
+    purposeNames?: Partial<Record<GenerativePurpose, string>>;
   } = {},
 ): Promise<Models> {
+  const selected = roles ?? (Object.keys(profile.roles) as GenerativePurpose[]);
   const models: Models = {};
-  const extensions = new Map<string, NonNullable<ResolvedRole["extension"]>>();
-  for (const role of new Set(roles)) {
+  for (const role of new Set(selected)) {
+    const purpose = purposeNames[role] ?? role;
     const config = profile.roles[role];
-    const { provider } = config;
-    const label = `${provider}/${config.model}`;
-    const signal = AbortSignal.timeout(profile.limits.model_call_seconds * 1000);
-    async function refresh() {
-      const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
-      if (result.aborted || result.errors.has(provider)) {
-        throw new RunnerError(2, `Cannot refresh ${role} model catalog (${label})`);
-      }
-    }
-    await refresh();
-    let model = runtime.getModel(provider, config.model);
-    if (!model && process.env.PI_EXTENSION) {
-      const loaded = await (await pi.loadExtensions())([process.env.PI_EXTENSION], pi.base);
-      if (loaded.errors.length || loaded.extensions.some((ext: { tools: Map<string, unknown> }) => ext.tools.size)) {
-        throw new RunnerError(2, `Cannot load PI_EXTENSION for ${role} (${label}) as a provider-only extension`);
-      }
-      for (const entry of loaded.runtime.pendingProviderRegistrations) {
-        if (entry.name !== provider) continue;
-        runtime.registerProvider(provider, entry.config);
-        const path = loaded.extensions[0].resolvedPath;
-        extensions.set(provider, { path });
-      }
-      await refresh();
-      model = runtime.getModel(provider, config.model);
-    }
-    if (!model) throw new RunnerError(2, `Cannot resolve ${role} model ${label} in pi catalog or PI_EXTENSION`);
-    if (checkAuth && !await runtime.checkAuth(provider, { signal })) {
-      throw new RunnerError(2, `No configured credentials for ${role} (${label})`);
-    }
-    const extension = extensions.get(provider) ?? null;
-    models[role] = { config, model, model_source: extension ? "extension" : "catalog", extension };
+    if (!config) throw new RunnerError(2, `Unconfigured model role: ${purpose}`);
+    models[role] = { config, ...await resolvePurpose(pi, runtime, profile, purpose, "chat", config, checkAuth) };
   }
   return models;
+}
+
+export async function resolveClassifiers(
+  pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile, { checkAuth = true } = {},
+): Promise<Classifiers> {
+  if (typeof runtime.classify !== "function") {
+    throw new RunnerError(2, `Incompatible pi ${pi.version}: missing classifier runtime`);
+  }
+  const classifiers = {} as Classifiers;
+  for (const purpose of classifierPurposes) {
+    const config = profile.classifiers[purpose];
+    const resolved = await resolvePurpose(pi, runtime, profile, `${purpose} classifier`, "classifier", config, checkAuth);
+    classifiers[purpose] = { config, ...resolved };
+  }
+  return classifiers;
 }

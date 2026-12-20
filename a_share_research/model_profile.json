@@ -12,6 +12,10 @@
     "portfolio": "portfolio",
     "announcement_label": "author"
   },
+  "classifiers": {
+    "support": {"provider": "openai", "model": "gpt-6-luna"},
+    "issues": {"provider": "openai", "model": "gpt-6-luna"}
+  },
   "limits": {
     "model_calls": 40,
     "run_seconds": 1800,
