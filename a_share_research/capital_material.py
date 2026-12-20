@@ -552,17 +552,6 @@ def _summary(conn: sqlite3.Connection, card: dict[str, Any] | None, *,
     return summary
 
 
-def _add_threshold(card: dict[str, Any], day: date) -> float | None:
-    """The latest valid blind card's buy threshold an add must reach.
-
-    A held position already passed the paired-card opening gate, so an add reads only the current card; the
-    threshold is the same stance.card_threshold a new position's cards use.
-    """
-    if card['status'] != '有效' or (card.get('stance_calc') or {}).get('action') not in ('等价格', '现在分批'):
-        return None
-    return stance.card_threshold(card, day)
-
-
 def _benchmark_sale_terms(snapshot: Snapshot, slippage: Decimal) -> tuple[int, Decimal]:
     sleeve = snapshot.holdings.get(BENCHMARK)
     if sleeve is None or sleeve.suspended is not False:
@@ -1249,7 +1238,7 @@ def prepare_session(
         for code, summary in held.items():
             card = held_cards[code]
             if summary is not None and card is not None:
-                threshold = _add_threshold(card, snapshot.as_of.date())
+                threshold = stance.add_threshold(card, snapshot.as_of.date())
                 summary |= dict(add_threshold=threshold, add_ready=threshold is not None and stance.within_distance(
                     snapshot.holdings[code].close, threshold, Decimal(0)))
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]

@@ -67,6 +67,17 @@ def card_threshold(card: dict, day: date) -> float | None:
     return buy_threshold(stance_summary(card, {}), hurdle_price(card), day)
 
 
+def add_threshold(card: Mapping, day: date) -> float | None:
+    """The latest valid blind card's buy threshold an add must reach.
+
+    A held position already passed the paired-card opening gate, so an add reads only the current card; the
+    threshold is the same one a new position's cards use.
+    """
+    if card['status'] != '有效' or (card.get('stance_calc') or {}).get('action') not in ('等价格', '现在分批'):
+        return None
+    return card_threshold(card, day)
+
+
 def within_distance(close, threshold, distance: Decimal) -> bool:
     """Whether the close is at or below the threshold plus the allowed distance."""
     price = valuation.finite_number(close)

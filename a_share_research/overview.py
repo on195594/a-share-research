@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, db, reading, report, research_queries
+from a_share_research import capital_recommendations, db, reading, report, research_queries, stance
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store
 from a_share_research.account.reconciliation import money
@@ -636,13 +636,19 @@ def _policy(saved, holding=None, *, current=False, stale_reason=None):
     if not current:
         return reference | {'stop_risk_pct': None, 'weight_pct': None, 'gain_pct': None,
                             'market_value': None, 'price': None, 'gain': None,
+                            'stop_price': None, 'stop_distance_pct': None,
                             'escalations': [], 'data_gaps': []}
     value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
     basis = shares * Decimal(str(cost)) if None not in (shares, cost) and cost else None
+    price = Decimal(str(value)) / shares if value is not None and shares else None
+    # A zero line is the benchmark sleeve's placeholder, not a price to watch.
+    stop = Decimal(str(captured.get('stop_loss_15') or 0)) or None
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
                         'weight_pct': captured['portfolio_weight_pct'],
                         'market_value': value,
-                        'price': Decimal(str(value)) / shares if value is not None and shares else None,
+                        'price': price,
+                        'stop_price': stop,
+                        'stop_distance_pct': _pct(price, stop) - 100 if price and stop else None,
                         'gain': Decimal(str(value)) - basis if value is not None and basis is not None else None,
                         'gain_pct': _pct(value, basis) - 100 if value is not None and basis is not None else None,
                         **issues(captured['code'])}
@@ -723,6 +729,12 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
         gaps.append(failure['reason'])
 
     policy = _policy(saved, position, current=monitor_current, stale_reason=stale_reason) if position else None
+    if research:
+        # The evaluation's price keeps both distances on one quote; the line is the one an add must reach.
+        threshold = stance.add_threshold(card, date.fromisoformat(db.now()[:10]))
+        price = policy and policy.get('price')
+        research.update(add_threshold=threshold,
+                        add_distance_pct=_pct(price, threshold) - 100 if price and threshold else None)
     if position and not position['theses'] and not benchmark:
         gaps.append('本次持仓周期缺少在仓论点')
     if held and policy is None and not benchmark:

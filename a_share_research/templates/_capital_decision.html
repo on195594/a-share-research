@@ -1,36 +1,71 @@
-{% from "_capital_ruling.html" import capital_change, review_items, ruling %}
-<section class="decision-sheet" aria-labelledby="decision-title">
-  <h2 id="decision-title">资金决定</h2>
-  {% if recommendation %}
-  <p class="card-meta"><span class="date">{% if task %}上次建议 · {% endif %}{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span>
-    <a href="/capital/{{ recommendation.id }}">查看原建议与执行情况</a></p>
-  {% endif %}
-  {% if task %}
-  <p class="{{ 'notice caution' if task.status == 'failed' else 'hint' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
-  {% endif %}
-  {% if recommendation %}
-    {% set applicability = recommendation.applicability %}
-    {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
-    {% if applicability.status == 'current' %}
-    {{ ruling(recommendation, recommendation.changes, '本建议') }}
-    {{ review_items(view.remaining_review_items) }}
-    {% elif applicability.status == 'partially_expired' %}
-    {% for change in recommendation.changes if not change.expired %}{{ capital_change(change) }}{% endfor %}
-    <details class="card-fold">
-      <summary>{{ applicability.reason }}查看当时的裁决</summary>
-      {{ ruling(recommendation, recommendation.changes | selectattr('expired') | list, '当时的建议') }}
-    </details>
-    {{ review_items(view.remaining_review_items) }}
-    {% else %}
-    <h3 class="keep-title">这份建议已不适用</h3>
-    <p>{{ applicability.reason }}</p>
-    <details class="card-fold">
-      <summary>当时的建议</summary>
-      {{ ruling(recommendation, recommendation.changes, '当时的建议') }}
-    </details>
-    {{ review_items(view.remaining_review_items, '当时的待复查项与回应') }}
+{% from "_capital_ruling.html" import capital_change, leg_title, review_items, ruling, ruling_notes %}
+{% set applicability = recommendation.applicability if recommendation else none %}
+{% set live = applicability and applicability.status in ('current', 'partially_expired') %}
+{% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
+{% set whole = applicability and applicability.status == 'current' %}
+{% set plan = recommendation.comparison.proposed if whole and changes and recommendation.comparison else none %}
+{# The stop risk before the ruling is not frozen with it; the evaluation's figure fits only when priced at the same close. #}
+{% set priced = f.priced_at | shanghai_minute if f and f.priced_at else '' %}
+{% set risk_before = f.stop_risk_pct if whole and priced[:10] == recommendation.close_day and priced[11:] >= '15:00' else none %}
+{% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}{{ after | decimal_format(spec) }}{% if unit == '%' %}%{% else %}<small>{{ unit }}</small>{% endif %}{% endmacro %}
+<section class="decision" aria-labelledby="decision-title">
+<div class="decision-head{% if live %} live{% endif %}">
+  <div class="decision-meta">
+    <h2 id="decision-title">资金决定</h2>
+    {% if recommendation %}
+    <p>{% if task %}上次建议 · {% endif %}<span class="date">{{ recommendation.close_day }} 收盘</span>
+      <a href="/capital/{{ recommendation.id }}">查看原建议与执行情况</a></p>
     {% endif %}
-  {% elif not task %}
-  <p class="muted">收盘建议尚未生成。</p>
+  </div>
+  {% if task %}
+  <p class="{{ 'notice caution' if task.status == 'failed' else 'decision-note' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
   {% endif %}
+  {% if recommendation and recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
+  {% if live and recommendation.decision == 'keep' %}
+  <p class="decision-call">维持现状</p>
+  {% elif live %}
+  <ul class="decision-calls">
+    {% for change in changes %}{% for leg in change.legs %}<li class="decision-call">{{ leg_title(leg) }}</li>{% endfor %}{% endfor %}
+  </ul>
+  {% if whole %}
+  <dl class="decision-figures">
+    <div><dt>裁决后现金</dt><dd>{{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</dd></div>
+    <div><dt>裁决后组合止损风险</dt><dd>{{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</dd></div>
+    {% if plan and plan.comparable and plan.horizon_years %}
+    <div><dt>扣费后预期，比不动</dt><dd>{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}<small>元</small></dd>
+      <dd class="aside">{{ plan.horizon_years | decimal_format('.1f') }} 年合计，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}</dd></div>
+    <div><dt>保守情景，比不动</dt><dd>{% if plan.conservative_net_diff_yuan is not none %}{{ plan.conservative_net_diff_yuan | decimal_format('+,.0f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
+    {% endif %}
+  </dl>
+  {% endif %}
+  {% elif recommendation %}
+  <p class="decision-call">这份建议已不适用</p>
+  <p class="decision-note">{{ applicability.reason }}</p>
+  {% elif not task %}
+  <p class="decision-note">收盘建议尚未生成。</p>
+  {% endif %}
+</div>
+{% if recommendation %}
+<div class="decision-body">
+  {% if whole %}
+  {% if recommendation.decision == 'keep' %}<p>{{ recommendation.keep_reason }}</p>{% endif %}
+  {% for change in changes %}{{ capital_change(change, recommendation.holdings, titled=changes|length > 1) }}{% endfor %}
+  {{ ruling_notes(recommendation, '本建议') }}
+  {{ review_items(view.remaining_review_items) }}
+  {% elif live %}
+  {% for change in changes %}{{ capital_change(change, recommendation.holdings, titled=changes|length > 1) }}{% endfor %}
+  <details class="card-fold">
+    <summary>{{ applicability.reason }}查看当时的裁决</summary>
+    {{ ruling(recommendation, recommendation.changes | selectattr('expired') | list, '当时的建议') }}
+  </details>
+  {{ review_items(view.remaining_review_items) }}
+  {% else %}
+  <details class="card-fold">
+    <summary>当时的建议</summary>
+    {{ ruling(recommendation, recommendation.changes, '当时的建议') }}
+  </details>
+  {{ review_items(view.remaining_review_items, '当时的待复查项与回应') }}
+  {% endif %}
+</div>
+{% endif %}
 </section>

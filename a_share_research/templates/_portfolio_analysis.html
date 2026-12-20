@@ -12,7 +12,7 @@
     <form action="/portfolio/analysis" method="post">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="request_id" value="{{ analysis_request }}">
-      <button class="btn" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
+      <button class="btn secondary" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
     </form>
     {% endif %}
   </div>

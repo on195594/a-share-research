@@ -395,7 +395,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     response = web.home(owner_request('/'))
     assert response.context['recommendation'] == rec
     html = BeautifulSoup(response.body, 'html.parser')
-    panel = html.find('h2', string='资金决定').parent
+    panel = html.find('section', attrs={'aria-labelledby': 'decision-title'})
     text = panel.get_text(' ', strip=True)
     assert '买入 丙公司 10000 股（已拒绝）' in text
     assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
@@ -422,7 +422,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert 'risk_advisories' not in read['recommendation']
 
     api_keys.enable_web_proxy(conn)
-    proxy_panel = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent
+    proxy_panel = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
     assert proxy_panel.find('form', action='/capital/decision') is None
 
     later_snapshot = replace(snapshot, as_of=datetime.fromisoformat('2026-11-30T15:00:00+08:00'))
@@ -459,7 +459,7 @@ def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadl
     page = web.home(owner_request('/'))
     rec = page.context['recommendation']
     assert rec['applicability']['status'] == status
-    panel = BeautifulSoup(page.body, 'html.parser').find('h2', string='资金决定').parent
+    panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
     for fold in panel.find_all('details'):
         fold.decompose()
     visible = panel.get_text(' ', strip=True)
@@ -487,7 +487,7 @@ def test_published_change_requires_its_effective_activation(bound_snapshot, web,
         registry.activate(conn, identity, expected_id=snapshot.activation_id, request_id='change', reason='fixture')
 
     page = web.home(owner_request('/'))
-    panel = BeautifulSoup(page.body, 'html.parser').find('h2', string='资金决定').parent
+    panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
     history = panel.find('summary', string='当时的建议').parent
     assert '买入 丙公司 100 股' in history.get_text(' ', strip=True)
     history.decompose()
@@ -550,7 +550,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
 
     response = web.home(owner_request('/'))
     html = BeautifulSoup(response.body, 'html.parser')
-    panel = html.find('h2', string='资金决定').parent
+    panel = html.find('section', attrs={'aria-labelledby': 'decision-title'})
     text = panel.get_text(' ', strip=True)
     assert [p.find('p').get_text(' ', strip=True) for p in panel.find_all('div', class_='plan')] == [
         '本建议', '仅卖留现 （同样卖出，不买入）', '卖出 甲公司 100 股', '卖出 乙公司 100 股']
@@ -570,6 +570,11 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
         detail.decompose()
     visible = panel.get_text(' ', strip=True)
     assert '裁决后现金' in visible and '裁决后组合止损风险' in visible and '推翻证据' in visible
+    # The head sets the ruled cash against keeping everything, and the body opens with why these stocks.
+    before = ruled['comparison']['keep']['cash_yuan']
+    assert re.search(rf'{before:,.0f}% 变为 → {ruled["cash_after"]:,.0f} 元'.replace('%', ''), visible)
+    assert f"{proposed['expected_net_diff_yuan']:+,.0f} 元" in visible
+    assert proposal['holdings']['600981']['reason'] in visible
     assert '维持 1 只' in text and '测算口径与未知项' in text
 
     halted_snapshot = replace(snapshot, pool_high_water=snapshot.total_assets + Decimal('15000'),
@@ -587,7 +592,7 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     notice = halted_read['recommendation']['policy_notice']
     assert notice is not None and '停买线' in notice and '禁止新增买入' in notice and '不强迫卖出' in notice
     assert tool_data(mcp_http[0], token, 'capital_recommendation')['data'] == halted_read
-    halted_text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent.get_text(' ', strip=True)
+    halted_text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'}).get_text(' ', strip=True)
     assert notice in halted_text and '维持现状' in halted_text
     # A keep shows the alternatives the author weighed but not the per-holding reasons or the ruled cash line.
     assert '比较过而未采纳的方案 · 1 个' in halted_text and '未采纳 · 留现预期少于持有' in halted_text
@@ -782,7 +787,7 @@ def test_home_and_mcp_show_add_trigger_reference_and_benchmark_breakeven_with_le
     breakeven = rec['comparison']['proposed']['benchmark_breakeven_annual_return']
     assert breakeven is not None and breakeven > 0
 
-    text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('h2', string='资金决定').parent.get_text(' ', strip=True)
+    text = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'}).get_text(' ', strip=True)
     assert '检查点参考 · 冻结检查点：2026-12-31 经营现金流 ≥ 200 亿元（已披露未达标' in text
     assert '按政策定仓指南，检查点不阻止首批开仓' in text
     assert f'基准盈亏平衡年化 {breakeven * 100:+.2f}%' in text and '515800 低于此值本方案预期跑赢维持' in text

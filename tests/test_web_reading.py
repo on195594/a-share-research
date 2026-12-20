@@ -667,19 +667,19 @@ def test_home_separates_missing_monitor_from_unvalued_portfolio():
     policy = dict(current=True, path='/policy/evaluations/1', as_of='2026-12-07T15:00:00+08:00', figures=figures)
     view.update(policy=policy, gaps=[], attention=dict(urgent=[], review=[], watch=[]))
     html = render('home.html', view=view)
-    assert '缺少总资产估值' in html and '现金占比' not in html
+    assert '缺少总资产估值' in html and 'id="portfolio-assets"' not in html
     view['attention'].update(urgent=[dict(who='华东医药', text='跌破止损线')], review=[dict(who='新乳业', text='需要复核')],
                              watch=[dict(who='观察公司', text='持续观察')])
     figures.update(total_assets=Decimal('1234567.8'), stock_value=976567.8, stock_pct=79.1, cash=258000, cash_pct=20.9,
                    stop_risk_pct=Decimal('3.25'), stop_risk_limit_pct=18, stop_risk=40123)
     html = render('home.html', view=view)
-    assert html.index('总资产') < html.index('跌破止损线') < html.index('需要复核') < html.index('资金决定')
+    assert html.index('总资产') < html.index('资金决定') < html.index('跌破止损线') < html.index('需要复核')
     assert html.index('<details class="watch-list">') < html.index('持续观察') < html.index('</details>')
     assert html.count('评估于') == 1 and html.count('1,234,568<small>元</small>') == 1
-    assert '仓位 79.1%' in html and '3.2<small>%</small>' in html and '评估于 2026-12-07 15:00' in html
+    assert '<span>79.1%</span>' in html and '<dd>3.2%' in html and '评估于 2026-12-07 15:00' in html
     figures.update(cash=None, cash_pct=None, stop_risk=None, stop_risk_limit_pct=None)
     legacy = render('home.html', view=view)
-    assert '现金余额</dt><dd>未记录' in legacy and '现金占比' not in legacy and '上限' not in legacy
+    assert '现金</dt><dd>未记录</dd>' in legacy and '上限' not in legacy
 
 
 def test_medium_width_layout_and_signed_excess_on_portfolio_subpages():

@@ -471,6 +471,12 @@ def test_held_company_without_research_links_to_saved_records_and_evidence(ledge
     assert latest['status_text'] == '对账冲突' and view['attention'].keys() == {'urgent', 'review', 'watch'}
     assert view['policy']['status_text'] == models.monitor_status(models.MonitorSnapshot.model_validate(evaluation['result']))
     assert view['policy']['path'] == evaluation_path
+    # The fixture evaluation is unpriced: the stop line shows without a distance until a quote values the holding.
+    assert holding['policy']['stop_distance_pct'] is None
+    captured = evaluation['result']['holdings'][0]
+    priced = evaluation | {'result': evaluation['result'] | {'holdings': [
+        captured | {'market_value': captured['shares'] * 24, 'stop_loss_15': '25'}]}}
+    assert overview._policy(priced, holding['position'], current=True)['stop_distance_pct'] == pytest.approx(-4)
 
     for endpoint, path, args, data in (
         (web.home, '/', (), view),
@@ -592,15 +598,19 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     policy = {'path': '/policy/evaluations/1433', 'as_of': '2026-12-07T10:29:12+08:00', 'account_version': 5,
               'current': True, 'stale_reason': None, 'escalations': [], 'data_gaps': []}
     held = {'policy': None, 'research': None, 'held': True, 'position': None, 'gaps': [], 'announcements': []}
-    view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | {'stop_risk_pct': None}},
+    lines = {'stop_risk_pct': None, 'stop_price': 24.824, 'stop_distance_pct': -3.08}
+    view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | lines,
+                                 'research': {'add_threshold': 23.2, 'add_distance_pct': 3.71}},
                          held | {'code': '601899', 'name': '紫金矿业', 'policy': policy | {'stop_risk_pct': None}}],
             'policy': policy, 'attention': alerts, 'account': None, 'gaps': []}
     page = re.sub(r'\s+', ' ', unescape(render_template('home.html', view=view, session=None)))
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
     todo = page.index('>待处理')
     holdings = page.index('>持仓 <span class="small muted">2 家')
-    assert page.index('复盘') < todo < page.index('华东医药 · ') < page.index('紫金矿业 · ') < holdings
-    assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业 · ')
+    assert page.index('投资政策') < todo < page.index('华东医药</strong> · ') < page.index('紫金矿业</strong> · ') < holdings
+    assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业</strong> · ')
+    # A price under its stop line is flagged; the add threshold reads as a distance, not as a signal.
+    assert re.search(r'class="num flag">-3\.1%<small>24\.82</small>', page) and '+3.7%<small>23.20</small>' in page
     # Stale monitor (newer ledger or switched policy activation) hides figures, metrics, alerts, and link flags.
     ledger_ref = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
                   'latest_receipt': None, 'last_receipt': None}
