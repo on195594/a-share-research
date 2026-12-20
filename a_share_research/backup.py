@@ -111,6 +111,19 @@ def _copy(source, target=None):
     return dict(sha256=digest.hexdigest(), size=size)
 
 
+def _link(source, target):
+    """Originals are named by content and only ever replaced whole, so bundles on one filesystem share them."""
+    try:
+        os.link(source, target, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        return _copy(source, target)
+    digest = _copy(target)
+    os.chmod(target, 0o600)
+    return digest
+
+
 def _metadata(database):
     with _regular(database) as stream:
         if stream.read(20)[18:20] != b'\x01\x01':
@@ -190,7 +203,7 @@ def _populate_originals_dir(
                     files[rel] = dict(staged_meta)
                     continue
             dest.unlink(missing_ok=True)
-            copied = _copy(path, dest)
+            copied = _link(path, dest)
             if copied['sha256'] != sha:
                 raise BackupError(f'{name} 文件与内容哈希不一致')
             files[rel] = copied
@@ -203,7 +216,7 @@ def _populate_originals_dir(
 
 @_operation
 def stage_originals(data_dir: Path, staging_dir: Path) -> dict[str, dict]:
-    """Copy and hash immutable originals before stopping services to shrink release downtime."""
+    """Link and hash immutable originals before stopping services to shrink release downtime."""
     data_dir = _safe(data_dir)
     originals = {name: _safe(data_dir / name) for name in ('pdf', 'account-evidence')}
     target = _new(staging_dir)

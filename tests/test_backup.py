@@ -8,7 +8,7 @@ import stat
 
 import pytest
 
-from a_share_research import backup, db
+from a_share_research import backup, db, sources
 from a_share_research.account import evidence, ledger
 from support.backup import PDF, SHA, database_rows
 from support.reports import MATERIAL, report
@@ -173,6 +173,11 @@ def test_required_real_pdf_bytes_roundtrip_and_cache_is_excluded(backup_source, 
     restored = tmp_path / 'restored'
     backup.restore(bundle, restored)
     assert (restored / 'pdf' / pdf.name).read_bytes() == PDF.read_bytes()
+    # A bundle shares the original's storage; replacing the live file leaves it whole, and a restored copy is separate.
+    assert (bundle / 'pdf' / pdf.name).samefile(pdf)
+    assert not (restored / 'pdf' / pdf.name).samefile(pdf)
+    sources._write_atomic(pdf, b'replaced')
+    assert backup.verify(bundle)['ok']
 
 
 @pytest.mark.parametrize('damage', ['missing', 'tampered'])
