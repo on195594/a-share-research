@@ -20,6 +20,7 @@ from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
+INSTRUCTION_TEMPLATE = f'{STAGE}_system.j2'
 MAX_EVALUATIONS = 12
 AUDIT = tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
     'step': {'enum': [STAGE]},
@@ -47,7 +48,7 @@ EVALUATE_LEGS = types.Tool(
 
 def render_capital_system_prompt(active_profile: model_profile.ActiveProfile) -> str:
     return render_prompt(
-        'capital_decide_system.j2',
+        INSTRUCTION_TEMPLATE,
         limits=active_profile.profile.limits,
         max_alternatives=capital_recommendations.MAX_ALTERNATIVES,
         keep_reason_chars=capital_recommendations.KEEP_REASON_CHARS,
@@ -97,6 +98,10 @@ class CapitalSession:
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.active_profile = active_profile
         self.role = active_profile.profile.role_for[STAGE]
+        self.system_prompt = render_capital_system_prompt(active_profile)
+        self.audit = active_profile.instruction_audit(
+            f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}', 'capital-decide-v1', self.system_prompt,
+        )
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
         self.deadline = time.monotonic() + limits.run_seconds
@@ -111,15 +116,16 @@ class CapitalSession:
         return dict(task_id=self.task_id, step=STAGE, role=self.role,
                     budget='capital_decision_attempts', submit='submit_proposal', max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=render_capital_system_prompt(self.active_profile),
+                    system_prompt=self.system_prompt,
                     prompt=render_prompt('capital_decide.j2', material=gate.canonical(self.material)))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)
         if self.finished or self.attempt >= self.limit:
             raise ValueError('资金决定调用已达上限或已冻结')
+        recorded = call | {'identity': call['identity'] | self.audit}
         self.conn.execute("UPDATE capital_decision_tasks SET calls=json_insert(calls,'$[#]',json(?)) WHERE id=?",
-                          (gate.canonical(call), self.task_id))
+                          (gate.canonical(recorded), self.task_id))
         if self.pi_runtime is not None:
             self.pi_runtime.verify(call['identity'])
         self.attempt += 1

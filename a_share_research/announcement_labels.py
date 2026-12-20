@@ -1,7 +1,5 @@
 """Model labels for announcement-title semantics, validated against the frozen title batch."""
-import hashlib
 import json
-import os
 import time
 from collections.abc import Callable
 
@@ -17,7 +15,8 @@ from a_share_research.prompts import render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
 STAGE = 'announcement_label'
-INSTRUCTION_SOURCE = 'a_share_research/prompts/announcement_label_system.j2'
+INSTRUCTION_TEMPLATE = f'{STAGE}_system.j2'
+INSTRUCTION_SOURCE = f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}'
 INSTRUCTION_VERSION = 'announcement-label-v1'
 CONTEXT_URI = 'announcements://batch/context'
 # Bounds one provider request; a first pass over a new scope (30 days) spans several batches.
@@ -66,16 +65,8 @@ class LabelSession:
         self.scan_id, self.titles, self.active_profile = scan_id, titles, active_profile
         self.record_call = record_call
         self.pi_runtime = pi_runtime
-        self.system_prompt = render_prompt(f'{STAGE}_system.j2')
-        self.audit = {
-            'profile_sha256': active_profile.sha256,
-            'code_commit': os.environ.get('GIT_COMMIT') or None,
-            'instruction': {
-                'source': INSTRUCTION_SOURCE,
-                'version': INSTRUCTION_VERSION,
-                'sha256': hashlib.sha256(self.system_prompt.encode('utf-8')).hexdigest(),
-            },
-        }
+        self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
+        self.audit = active_profile.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
         self.deadline = time.monotonic() + active_profile.profile.limits.model_call_seconds + 60
         self.labels: list[str] | None = None

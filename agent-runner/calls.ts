@@ -52,6 +52,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
   let response: AssistantMessage | null = null;
   let error_kind: ErrorKind | null;
   const started = performance.now();
+  const request_started_at = new Date().toISOString();
   try {
     const events = await stream(role.model, context, {
       ...options, ...parameters, reasoning: reasoning === "off" ? undefined : reasoning,
@@ -70,7 +71,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
     error_kind, stop_reason, usage: response?.usage ?? null,
     seconds: (performance.now() - started) / 1000,
     identity: {
-      requested: { provider, model },
+      request_started_at, requested: { provider, model },
       actual: response?.provider === provider && response.model === model ? { provider, model } : null,
       pi_version: pi.version, node_version: process.version, model_source: role.model_source, extension: role.extension,
       request_parameters: { max_tokens, reasoning, session_id: sessionId, timeout },

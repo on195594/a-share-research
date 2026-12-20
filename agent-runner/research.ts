@@ -4,7 +4,7 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as Schema from "@earendil-works/pi-schema";
 import { attachSessionRecorder, auditedStream, sessionId } from "./calls.ts";
 import type { SessionRecorder } from "./calls.ts";
-import { RunnerError, safeInt } from "./profile.ts";
+import { RunnerError, safeInt, sha256 } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import type { Classifiers, Models, Pi, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
 import { Confinement, FILE_TOOLS, workspaceTools } from "./workspace.ts";
@@ -131,6 +131,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       const started = performance.now();
       const requested = { provider: resolved.config.provider, model: resolved.config.model };
       const baseIdentity = {
+        request_started_at: new Date().toISOString(),
+        questions_sha256: sha256(JSON.stringify(request.context.questions)),
         provider: requested.provider,
         model: requested.model,
         requested,
@@ -210,7 +212,9 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         pi, stream, role, context, options: { ...options, signal }, timeoutMs, abort: () => agent.abort(),
       }, async meta => {
         recorder.recordAttempt(meta);
-        const receipt = await client.callTool("record_call", { step, ...meta });
+        const receipt = await client.callTool("record_call", {
+          step, ...meta, identity: { ...meta.identity, system_sha256: sha256(agent.state.systemPrompt) },
+        });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");
       }, fail, {
         available: () => runAbort.aborted ? 0 : Math.max(0, callsLeft),

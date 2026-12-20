@@ -1,8 +1,6 @@
 """A bound-book report shared by the home page and the public account tool."""
-import hashlib
 import json
 import logging
-import os
 import time
 from contextlib import nullcontext
 from functools import partial
@@ -30,7 +28,7 @@ class InstructionError(ValueError):
     """A missing or corrupt shipped instruction must not silently change the task."""
 
 
-def _load_instruction() -> tuple[str, str]:
+def _load_instruction() -> str:
     path = ROOT / INSTRUCTION_SOURCE
     try:
         if not path.is_file() or path.resolve() != path:
@@ -41,7 +39,7 @@ def _load_instruction() -> tuple[str, str]:
         raise InstructionError('持仓分析指令文件不可读或编码损坏') from exc
     if '\x00' in text or not text.strip():
         raise InstructionError('持仓分析指令为空或损坏')
-    return text, hashlib.sha256(raw).hexdigest()
+    return text
 
 
 def _view(row, account, version):
@@ -119,17 +117,9 @@ class AnalysisSession:
         self.conn, self.task, self.task_id = conn, task, task['id']
         self.active_profile = active
         self.role = active.profile.role_for[STAGE]
-        self.system_prompt, instruction_sha256 = _load_instruction()
+        self.system_prompt = _load_instruction()
         self.pi_runtime = pi_runtime
-        self.audit = {
-            'profile_sha256': active.sha256,
-            'code_commit': os.environ.get('GIT_COMMIT') or None,
-            'instruction': {
-                'source': INSTRUCTION_SOURCE,
-                'version': INSTRUCTION_VERSION,
-                'sha256': instruction_sha256,
-            },
-        }
+        self.audit = active.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
         self.prompt = gate.canonical(facts.model_input())
         self.evidence = portfolio_evidence.Evidence(facts)
         self.reads = 0

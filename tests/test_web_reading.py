@@ -533,6 +533,25 @@ def test_report_wait_price_is_shown_once_and_validity_is_escaped():
     assert paired.get_text().count('123.45') == 1 and '123.45' in paired.select_one('dl').get_text()
 
 
+def test_model_usage_uses_request_start_instead_of_receipt_or_queue_month(scan_db):
+    from a_share_research import db, reading
+
+    run = db.create_run(scan_db, '600519.SH', status='running')
+    key = scan_db.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('usage','timing','now')").lastrowid
+    start = {'request_started_at': '2026-10-31T15:59:59Z'}
+    after = {'request_started_at': '2026-10-31T16:00:00Z'}
+    db.log_call(scan_db, run, 'author', identity=start, seconds=2)
+    db.log_call(scan_db, run, 'classify', identity=after, seconds=1)
+    scan_db.execute("UPDATE calls SET created_at='2026-11-01T00:00:02+08:00' WHERE run_id=?", (run,))
+    scan_db.execute("INSERT INTO capital_decision_tasks (request_id,created_by,created_at,status,calls) "
+                    "VALUES ('timing',?,'2026-10-31T23:58:00+08:00','failed',?)",
+                    (key, json.dumps([{'identity': after, 'seconds': 4}])))
+    nov, oct_ = reading.model_usage(scan_db)['months']
+    assert nov['month'] == '2026-11' and nov['purposes']['capital']['seconds'] == 4
+    assert nov['purposes']['research']['seconds'] == 1
+    assert oct_['month'] == '2026-10' and oct_['total']['seconds'] == 2
+
+
 def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request):
     from a_share_research import db
     run_id, month = web.conn.execute("SELECT run_id, substr(created_at, 1, 7) FROM reports WHERE id=37").fetchone()

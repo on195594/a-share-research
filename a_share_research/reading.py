@@ -813,12 +813,15 @@ def model_usage(conn, months: int = 6) -> dict:
     """Monthly model requests by purpose, newest month first, in Shanghai calendar months."""
     rows = conn.execute(f"""
         WITH research AS (
-            SELECT substr(c.created_at, 1, 7) AS month,
+            SELECT coalesce(strftime('%Y-%m', CASE WHEN json_valid(c.identity)
+                                    THEN c.identity ->> '$.request_started_at' END, '+8 hours'),
+                            substr(c.created_at, 1, 7)) AS month,
                    CASE WHEN r.intent IN ('batch_screen', 'discovery_screen') THEN 'screen' ELSE 'research' END AS purpose,
                    c.run_id, c.seconds, c.usage
             FROM calls c JOIN runs r ON r.id = c.run_id),
         fast AS (
-            SELECT substr(t.created_at, 1, 7) AS month, t.purpose, t.id AS run_id,
+            SELECT coalesce(strftime('%Y-%m', call.value ->> '$.identity.request_started_at', '+8 hours'),
+                            substr(t.created_at, 1, 7)) AS month, t.purpose, t.id AS run_id,
                    call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
             FROM (SELECT created_at,'capital' AS purpose,id,calls FROM capital_decision_tasks
                   UNION ALL SELECT created_at,'portfolio',id,calls FROM portfolio_analysis_tasks) t,

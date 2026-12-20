@@ -519,8 +519,14 @@ test("classify receipts route by purpose, audit actual identity, and reject unre
     { c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 },
   ]);
   const runtimeIdentity = { pi_version: pi.version, node_version: process.version, model_source: "catalog", extension: null };
-  assert.deepEqual(ok.identity, { ...support, requested: support, actual: support, ...runtimeIdentity });
-  assert.deepEqual(failed.identity, { ...issues, requested: issues, actual: null, ...runtimeIdentity });
+  for (const [receipt, model, context, actual] of [
+    [ok, support, supportContext, support], [failed, issues, issuesContext, null],
+  ] as const) {
+    const { request_started_at, questions_sha256, ...identity } = receipt.identity as JsonObject;
+    assert.ok(Number.isFinite(Date.parse(String(request_started_at))));
+    assert.equal(questions_sha256, sha256(JSON.stringify(context.questions)));
+    assert.deepEqual(identity, { ...model, requested: model, actual, ...runtimeIdentity });
+  }
   assert.deepEqual([failed.answers, failed.stop_reason, failed.error], [null, "error", "classifier request failed"]);
   assert.doesNotMatch(JSON.stringify(back), /vendor detail/);
   // Classifier calls are not model turns: two audited calls for two turns.
@@ -785,6 +791,9 @@ test("research session identity follows the initial system instructions and tool
     const w = worker([["submit"], ["review_submit"]], name => name === "submit" ? review : done,
       { budget, context: { system_prompt, prompt }, memory: true });
     await w.run();
+    const identity = w.audits[0].identity as JsonObject;
+    assert.equal(identity.system_sha256, sha256(system_prompt));
+    assert.ok(Number.isFinite(Date.parse(String(identity.request_started_at))));
     ids.push(auditedSessionId(w.audits[0]));
   }
   assert.match(ids[0], /^[a-f0-9]{32}$/);

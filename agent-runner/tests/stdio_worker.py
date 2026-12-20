@@ -121,6 +121,10 @@ async def main():
             assert len(calls) == 1
             assert isinstance(calls[0]["messages"], list) and isinstance(calls[0]["tools"], list)
             assert calls[0]["response"] is None
+            identity = calls[0]["identity"]
+            assert identity["profile_sha256"] == session.active_profile.sha256
+            assert identity["instruction"]["sha256"] == hashlib.sha256(session._context()["system_prompt"].encode()).hexdigest()
+            assert identity["request_started_at"].endswith("Z")
 
 
 if __name__ == "__main__":

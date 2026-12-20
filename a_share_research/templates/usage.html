@@ -6,7 +6,7 @@
 {% block main %}
 <section class="narrow">
   <h1 class="page-title">模型用量</h1>
-  <p>按上海自然月汇总每次实际模型请求，含失败与重试。公告按请求发起时间归月，缺少单笔时间的旧公告按扫描月份估算。快槽按任务创建月归集。输入不含缓存读取。{% if not view.priced %}当前模型档未登记单价，只列调用次数、耗时和 token。{% endif %}</p>
+  <p>按上海自然月汇总每次实际模型请求，含失败与重试。按请求发起时间归月。旧记录缺发起时间时，研究按记账月，资金与持仓按任务创建月，公告按扫描月估算。输入不含缓存读取。{% if not view.priced %}当前模型档未登记单价，只列调用次数、耗时和 token。{% endif %}</p>
   {% if view.months %}
   <div class="table-wrap" tabindex="0" role="region" aria-label="模型用量">
   <table class="stack-table">

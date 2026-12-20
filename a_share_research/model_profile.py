@@ -121,6 +121,15 @@ class ActiveProfile(NamedTuple):
     raw: bytes
     override_used: bool
 
+    def instruction_audit(self, source: str, version: str, system_prompt: str) -> dict:
+        """Host-owned fields for task receipts. Hash exactly what was sent, never the private material."""
+        return {
+            "profile_sha256": self.sha256,
+            "code_commit": os.environ.get("GIT_COMMIT") or None,
+            "instruction": {"source": source, "version": version,
+                            "sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()},
+        }
+
 
 def override_path() -> Path:
     return db.DATA / "models.json"
