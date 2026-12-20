@@ -4,6 +4,8 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as Schema from "@earendil-works/pi-schema";
 import { attachSessionRecorder, auditedStream, sessionId } from "./calls.ts";
 import type { SessionRecorder } from "./calls.ts";
+import { bindNotices } from "./notices.ts";
+import wording from "./prompts/research.json" with { type: "json" };
 import { RunnerError, safeInt, sha256 } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import type { Classifiers, Models, Pi, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
@@ -13,7 +15,7 @@ import type * as CodingAgent from "@earendil-works/pi-coding-agent";
 const WRAP_UP_CALLS = 4;
 const WRAP_UP_MS = 180_000;
 
-// The worker owns all prompt wording; the runner only forwards it to the role chosen by the profile.
+// Task prompts and stage tools come from the worker. Turn notices use live runner state.
 function runContextSchema(s: typeof Schema, runId: number, profileSha256: string) {
   const name = s.str({ minLength: 1 });
   return s.obj({
@@ -63,6 +65,9 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   const checked = pi.schema.compile(runContextSchema(pi.schema, runId, profile.sha256)).validate(JSON.parse(contents.text));
   if (!checked.ok) throw new RunnerError(2, "Research context or frozen profile mismatch");
   const start = checked.value;
+  const notice = bindNotices(pi.schema, wording, {
+    wrapUp: ["calls", "seconds", "submit"], author: ["submit"], review: ["submit"], closed: [],
+  });
   const authorRole = models[profile.role_for.author];
   if (!authorRole) throw new RunnerError(2, `Role ${profile.role_for.author} was not resolved for stage author`);
   const reviewRole = models[profile.role_for.review];
@@ -284,7 +289,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         toolExecution: "sequential",
         async beforeToolCall({ toolCall }) {
           if (sealed || fatal || tried) {
-            return { block: true, reason: "该次提交已处理，本批后续调用已关闭。", terminate: !!sealed || !!fatal };
+            return { block: true, reason: notice("closed"), terminate: !!sealed || !!fatal };
           }
           if (FILE_TOOLS.has(toolCall.name)) {
             const refused = files.check(toolCall.name, toolCall.arguments as Record<string, unknown>);
@@ -303,7 +308,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           return {
             messages: [{
               role: "user",
-              content: `预算提醒：剩余模型调用 ${callsLeft} 次、剩余时长约 ${Math.ceil(leftMs / 1000)} 秒，停止取材，按已有证据定稿并用 ${author.submit} 提交 report.md 与 decision.json。`,
+              content: notice("wrapUp", { calls: callsLeft, seconds: Math.ceil(leftMs / 1000), submit: author.submit }),
               timestamp: Date.now(),
             }],
           };
@@ -314,7 +319,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           if (!writing) canReturnDraft = true;
           if (budgetOut()) return { action: "end" };
           if (!toolResults.length) {
-            agent.steer({ role: "user", content: writing ? `请用 ${submit} 提交本轮结果。` : `请用 ${submit} 提交本轮复核。`, timestamp: Date.now() });
+            agent.steer({ role: "user", content: notice(step, { submit }), timestamp: Date.now() });
           }
           return { action: "continue" };
         },

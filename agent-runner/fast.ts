@@ -1,6 +1,8 @@
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import { auditedStream, sessionId } from "./calls.ts";
+import { bindNotices } from "./notices.ts";
+import wording from "./prompts/fast.json" with { type: "json" };
 import { roles, RunnerError, safeInt } from "./profile.ts";
 import type { Profile, Role } from "./profile.ts";
 import type { Models, Pi } from "./runtime.ts";
@@ -22,6 +24,9 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   const validated = s.compile(context).validate(JSON.parse(contents.text));
   if (!validated.ok) throw new RunnerError(1, "Invalid fast task or frozen profile mismatch");
   const task = validated.value;
+  const notice = bindNotices(s, wording, {
+    last: [], submit: ["submit"], finish: [], wrapUp: ["calls"], closed: [],
+  });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
   const resolved = (await resolve(task.role))[task.role];
   if (!resolved) throw new RunnerError(2, `Unresolved model role: ${task.role}`);
@@ -78,7 +83,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
     sessionId: sessionId(task.system_prompt, tools.map(pi.ai.toToolDeclaration)),
     ...(submit ? { toolExecution: "sequential" as const } : {}),
     async beforeToolCall() {
-      if (sealed) return { block: true, reason: "本轮已提交，后续调用已关闭。", terminate: true };
+      if (sealed) return { block: true, reason: notice("closed"), terminate: true };
       return undefined;
     },
     finishTurn({ toolResults, message }) {
@@ -86,16 +91,12 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
       if (callsLeft <= 0 || performance.now() >= deadline) return { action: "end" };
       if (!submit && message.stopReason === "stop") return { action: "end" };
       if (callsLeft === 1 || (submit && !toolResults.length)) {
-        const prefix = callsLeft === 1 ? "下一次为最后一次调用。" : "";
-        const action = submit ? `请直接调用 ${submit} 提交本轮结果。` : "请直接给出最终正文，不再调用工具。";
+        const prefix = callsLeft === 1 ? notice("last") : "";
+        const action = submit ? notice("submit", { submit }) : notice("finish");
         agent.steer({ role: "user", content: prefix + action, timestamp: Date.now() });
       } else if (!submit && !reminded && callsLeft === 2) {
         reminded = true;
-        agent.steer({
-          role: "user",
-          content: "剩余模型调用仅 2 次（含异常重试）。如主要证据已齐备请直接给出最终正文；若仍需补齐关键缺口，最多再做一轮取证。",
-          timestamp: Date.now(),
-        });
+        agent.steer({ role: "user", content: notice("wrapUp", { calls: callsLeft }), timestamp: Date.now() });
       }
       if (submit) return { action: "continue" };
     },

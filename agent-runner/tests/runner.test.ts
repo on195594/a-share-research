@@ -18,6 +18,9 @@ import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { runFast } from "../fast.ts";
 import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
+import { bindNotices } from "../notices.ts";
+import fastText from "../prompts/fast.json" with { type: "json" };
+import researchText from "../prompts/research.json" with { type: "json" };
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { researchSampling, runResearch } from "../research.ts";
@@ -360,9 +363,9 @@ test("single author session handles submit, mechanical rejection, continued revi
 
   // Author turn 3 saw the mechanical rejection AND blocked trailing macro; turn 4 saw reviewer rejection AND blocked trailing macro.
   assert.match(JSON.stringify(w.requests[2].messages.at(-2)), /数字找不到/);
-  assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /该次提交已处理/);
+  assert.ok(JSON.stringify(w.requests[2].messages.at(-1)).includes(researchText.closed));
   assert.match(JSON.stringify(w.requests[4].messages.at(-2)), /resolve this issue/);
-  assert.match(JSON.stringify(w.requests[4].messages.at(-1)), /该次提交已处理/);
+  assert.ok(JSON.stringify(w.requests[4].messages.at(-1)).includes(researchText.closed));
 
   // The first round starts the reviewer session with zero author history; the second continues it,
   // so the reviewer keeps its own decision and the material prefix.
@@ -416,7 +419,7 @@ test("file tools stay inside each role's workspace and a batch closes after subm
     ["edit", true], ["submit", true]]);
   assert.match(author[2]![2] as string, /不在工作区内/);
   assert.match(author[3]![2] as string, /只能写/);
-  assert.match(author[5]![2] as string, /该次提交已处理/);
+  assert.ok((author[5]![2] as string).includes(researchText.closed));
   const reviewer = results(w.requests[3]);
   assert.deepEqual(reviewer.map(r => r && r.slice(0, 2)), [["read", true], ["read", false], ["review_submit", true]]);
   assert.match(reviewer[0]![2] as string, /不在工作区内/);
@@ -611,13 +614,26 @@ test("timeout abort stops immediately and does not enter the next turn", async (
   assert.equal(afterRejectSlow.requests.length, 2);
 });
 
-test("wrap-up reminder injects plain text at <=4 calls or <=180s without stripping tools", async () => {
+test("runner notices accept only their declared slots and substitute literal values once", () => {
+  const slots = { hint: ["submit", "calls"] };
+  const notice = bindNotices(pi.schema, { hint: "{submit} / {calls}" }, slots);
+  assert.equal(notice("hint", { submit: "$&{calls}", calls: 2 }), "$&{calls} / 2");
+  for (const bad of [{}, { hint: " " }, { hint: "{submit}" }, { hint: "{calls}{submit}{other}" },
+    { hint: "{calls}{submit}", extra: "unused" }]) {
+    assert.throws(() => bindNotices(pi.schema, bad, slots), { code: 2 });
+  }
+});
+
+test("wrap-up reminder injects plain text at <=4 calls or <=180s without stripping tools", async t => {
+  t.mock.method(performance, "now", () => 1000);
+  const wrapUp = (calls: number, seconds: number) => researchText.wrapUp
+    .replaceAll("{calls}", String(calls)).replaceAll("{seconds}", String(seconds)).replaceAll("{submit}", "submit");
   // Plenty of budget (budget=10, remainingMs=600_000): no wrap-up reminder injected.
   const ample = worker([["peers"], ["submit"], ["review_submit"]], name =>
     name === "submit" ? review : name === "review_submit" ? done : { result: "ok" },
     { budget: 10, remainingMs: 600_000, memory: true });
   assert.deepEqual(await ample.run(), { status: "complete" });
-  assert.doesNotMatch(JSON.stringify(ample.requests[1].messages), /预算提醒/);
+  assert.equal(ample.requests[1].messages.at(-1)!.role, "toolResult");
   assert.deepEqual(ample.requests[1].tools, fullAuthor);
 
   // Low calls (budget=5 -> after turn 1, callsLeft=4 <= 4): reminder injected, all tools retained.
@@ -627,7 +643,7 @@ test("wrap-up reminder injects plain text at <=4 calls or <=180s without strippi
   assert.deepEqual(await lowCalls.run(), { status: "complete" });
   const reminderMsg = lowCalls.requests[1].messages.at(-1)!;
   assert.equal(reminderMsg.role, "user");
-  assert.match(String(reminderMsg.content), /预算提醒：剩余模型调用 4 次/);
+  assert.equal(reminderMsg.content, wrapUp(4, 600));
   assert.deepEqual(lowCalls.requests[1].tools, fullAuthor);
 
   // Low remaining time (remainingMs=120_000 <= 180_000, high callsLeft): reminder injected, all tools retained.
@@ -635,7 +651,7 @@ test("wrap-up reminder injects plain text at <=4 calls or <=180s without strippi
     name === "submit" ? review : name === "review_submit" ? done : { result: "ok" },
     { budget: 20, remainingMs: 120_000, memory: true });
   assert.deepEqual(await lowTime.run(), { status: "complete" });
-  assert.match(String(lowTime.requests[1].messages.at(-1)!.content), /预算提醒：剩余模型调用 19 次/);
+  assert.equal(lowTime.requests[1].messages.at(-1)!.content, wrapUp(19, 120));
   assert.deepEqual(lowTime.requests[1].tools, fullAuthor);
 });
 
@@ -668,6 +684,12 @@ test("worker-advertised tool names drive author and review tools and malformed c
   assert.deepEqual(await w.run(), { status: "complete" });
   const author = ["compute_fact", "fetch_fact", "send_draft", ...fileTools].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [author, author, ["compute_fact", "decide", "grep", "read"]]);
+
+  const nudged = worker([{ text: "draft" }, ["send_draft"], { text: "opinion" }, ["decide"]],
+    name => name === "send_draft" ? review : done, { toolNames, context: { stage_tools }, memory: true });
+  assert.deepEqual(await nudged.run(), { status: "complete" });
+  assert.equal(nudged.requests[1].messages.at(-1)!.content, researchText.author.replaceAll("{submit}", "send_draft"));
+  assert.equal(nudged.requests[3].messages.at(-1)!.content, researchText.review.replaceAll("{submit}", "decide"));
 
   const invalid: JsonObject[] = [
     { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], submit: 42 } } },
@@ -911,7 +933,7 @@ test("capital supports multi-turn evaluate_legs, error recovery, and seals on ac
   assert.equal(finalSteer.requests.length, 4);
   const lastTurnMsgs = finalSteer.requests[3].messages;
   assert.equal(lastTurnMsgs.at(-1)!.role, "user");
-  assert.match(String(lastTurnMsgs.at(-1)!.content), /下一次为最后一次调用.*submit_proposal/);
+  assert.equal(lastTurnMsgs.at(-1)!.content, fastText.last + fastText.submit.replaceAll("{submit}", "submit_proposal"));
 });
 
 test("capital stops with a protocol error on audit rejection or an invalid task", async () => {
@@ -943,6 +965,7 @@ test("fast text tasks deliver only the last complete answer and keep internal to
   await read.run();
   assert.deepEqual(read.requests.map(r => r.tools), [["evaluate_legs"], ["evaluate_legs"]]);
   assert.deepEqual(read.audits.map(a => a.step), ["portfolio", "portfolio"]);
+  assert.equal(read.requests[1].messages.at(-1)!.content, fastText.last + fastText.finish);
   assert.equal(read.events.at(-2), "finish_text");
   const retry = capitalWorker([{ error: "Connection closed." }, { text: "answer" }],
     { context: { ...text, max_attempts: 2 } });
@@ -955,7 +978,7 @@ test("fast text tasks deliver only the last complete answer and keep internal to
     { context: { ...text, max_attempts: 3 } },
   );
   await lowBudgetRetry.run();
-  assert.match(String(lowBudgetRetry.requests[1].messages.at(-1)?.content), /剩余模型调用仅 2 次/);
+  assert.equal(lowBudgetRetry.requests[1].messages.at(-1)?.content, fastText.wrapUp.replaceAll("{calls}", "2"));
   assert.equal(lowBudgetRetry.events.at(-2), "finish_text");
   for (const bad of [
     capitalWorker([{ truncated: "cut" }], { context: text }),
@@ -1359,6 +1382,11 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
         assert.ok(context.system_prompt && context.prompt);
         const declared = await client.listTools();
         const names = declared.map(tool => tool.name);
+        for (const tool of declared) {
+          if (!["record_call", "record_read", "classify_result", "finish_text"].includes(tool.name)) {
+            assert.ok(tool.description?.trim(), tool.name);
+          }
+        }
         const { convertResponsesTools }: typeof Responses = await import(
           pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/openai-responses-shared.js")).href);
         const strictOf = (tools: Parameters<typeof convertResponsesTools>[0]) => Object.fromEntries(
@@ -1451,9 +1479,18 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           }
           const submitWire = wireTools.find(tool => tool.name === "submit_proposal");
           assert.ok(submitWire?.type === "function");
-          const { holdings } = (submitWire.parameters as {
-            properties: { holdings: { required: string[]; additionalProperties: boolean } };
+          // Pi makes optional fields nullable on the strict wire. Check the actual non-null limits.
+          type Field = { type: string; maxItems?: number; description?: string };
+          const { holdings, alternatives, keep_reason } = (submitWire.parameters as {
+            properties: {
+              holdings: { required: string[]; additionalProperties: boolean };
+              alternatives: { anyOf: Field[] }; keep_reason: { anyOf: Field[] };
+            };
           }).properties;
+          const fields = declared.find(t => t.name === "submit_proposal")!.inputSchema.properties as Record<string, Field>;
+          assert.ok(fields.alternatives.maxItems && fields.keep_reason.description);
+          assert.equal(alternatives.anyOf.find(v => v.type === "array")?.maxItems, fields.alternatives.maxItems);
+          assert.equal(keep_reason.anyOf.find(v => v.type === "string")?.description, fields.keep_reason.description);
           assert.deepEqual([holdings.required, holdings.additionalProperties], [["600519"], false]);
         }
       }, 10_000);
