@@ -104,6 +104,27 @@ def highlight_terms(text: str, query: str) -> Markup:
                            for index, part in enumerate(parts))
 
 
+def plain_text(text: str) -> str:
+    """Model prose for a one-line preview: no emphasis or list marks, no gap left by a removed citation."""
+    text = re.sub(r'\*\*|^\s*(?:[-*]|#+)\s+', '', text or '', flags=re.MULTILINE)
+    return re.sub(r'\s+(?=[。，；：、）])|(?<=[。，；：、）])\s+', '', text).strip()
+
+
+def excerpt(text: str, query: str) -> str:
+    """The text around each matched term, so one hit stays a few lines; the link opens the full paragraph."""
+    text = plain_text(text)
+    found = (re.search(re.escape(term), text, re.IGNORECASE) for term in (query or '').split())
+    spans = []
+    for start, end in sorted((max(0, m.start() - 36), min(len(text), m.end() + 64)) for m in found if m):
+        if spans and start <= spans[-1][1]:
+            spans[-1][1] = max(end, spans[-1][1])
+        else:
+            spans.append([start, end])
+    spans = spans or [[0, min(len(text), 100)]]
+    pieces = '…'.join(text[start:end].lstrip('。，；：、）') for start, end in spans)
+    return f"{'…' if spans[0][0] else ''}{pieces}{'…' if spans[-1][1] < len(text) else ''}"
+
+
 def _table_cell(renderer, tokens, index, options, env):
     # Markdown-it emits inline alignment styles, which the site's CSP blocks.
     attrs = tokens[index].attrs
@@ -122,7 +143,7 @@ def analysis_markdown(body: str) -> Markup:
     return Markup(_MARKDOWN.render(body))
 
 
-FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, monitor_page=monitor_page, receipt_status=models.receipt_status,
+FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, plain_text=plain_text, excerpt=excerpt, monitor_page=monitor_page, receipt_status=models.receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
                monitor_lines=monitor_lines)

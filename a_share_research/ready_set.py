@@ -12,6 +12,8 @@ from a_share_research.core import stock_codes
 RERUN_DISTANCE = Decimal('0.10')
 # Older multi-card coverages require the owner's per-company approval; never sweep the backlog.
 AUTO_PAIR_FROM = '2026-12-15'
+# Stances that let a company open a position once its price and second check agree.
+OPENING_STANCES = ('等价格', '现在分批')
 
 
 def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_report_id: int, older_period: str) -> bool:
@@ -42,12 +44,12 @@ class PeriodEvidence:
 
     def is_ready(self, close) -> bool:
         return self.status == '已独立二检' and all(
-            c['stance_action'] in ('等价格', '现在分批') and stance.within_distance(close, c['threshold'], Decimal(0))
+            c['stance_action'] in OPENING_STANCES and stance.within_distance(close, c['threshold'], Decimal(0))
             for c in self.cards)
 
     def needs_check(self, close) -> bool:
         return (self.status in ('单卡待二检', '缺独立二检', '首卡未覆盖重大披露')
-                and self.cards[0]['stance_action'] in ('等价格', '现在分批')
+                and self.cards[0]['stance_action'] in OPENING_STANCES
                 and stance.within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
 
     def auto_check_key(self, conn: sqlite3.Connection, code: str, now: str) -> str | None:

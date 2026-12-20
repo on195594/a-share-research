@@ -9,13 +9,13 @@
 </a>
 {%- endmacro %}
 
-{% macro report_link(r, report_id=none) -%}
+{% macro report_link(r, report_id=none, year='') -%}
 {% if r %}
   {% set failed = not report_id and not r.passed %}
   {% set label = '复核未通过' if failed else (r.verdict or '查看报告') %}
-  <a class="library-verdict{% if failed %} flag{% endif %}" href="/reports/{{ report_id or r.id }}" aria-label="{{ r.name or r.code }} {{ r.created_at[:10] }} 的报告，{{ label }}">
+  <a class="library-verdict{% if failed or r.verdict not in (none, '值得继续研究') %} flag{% endif %}" href="/reports/{{ report_id or r.id }}" aria-label="{{ r.name or r.code }} {{ r.created_at[:10] }} 的报告，{{ label }}">
     <strong>{{ label }}</strong>
-    <time datetime="{{ r.created_at[:10] }}">{{ r.created_at[:10] }}</time>
+    <time datetime="{{ r.created_at[:10] }}">{{ r.created_at[5:10] if r.created_at[:4] == year else r.created_at[:10] }}</time>
   </a>
 {% else %}<span class="muted">暂无研究</span>{% endif %}
 {%- endmacro %}
@@ -51,6 +51,28 @@
 </form>
 {% endmacro %}
 
+{# One shared axis for every row: the line is the threshold, the bar runs to the close, and anything past +60% meets the edge. #}
+{% macro ruler(d) %}
+{% set at = [[20 + d * 133.3, 0]|max, 100]|min %}
+<svg class="ruler" aria-hidden="true" focusable="false"><line x1="20%" x2="20%" y1="0" y2="100%"/><rect x="{{ '%.2f'|format([at, 20]|min) }}%" y="50%" width="{{ '%.2f'|format((at - 20)|abs) }}%" height="4" transform="translate(0 -2)"/></svg>
+{% endmacro %}
+
+{% macro row(c) %}
+    <tr id="company-{{ c.code }}" class="{{ c.group }}{% if c.distance is none %} unpriced{% endif %}">
+      <th scope="row">
+        {{ company(c) }}
+        {% if c.held and recent %}<span class="library-status">持仓</span>{% endif %}
+        {% if c.ready %}<span class="library-status pos">开仓就绪</span>{% elif c.blocker %}<span class="library-status flag">{{ c.blocker }}</span>{% endif %}
+      </th>
+      <td class="report-cell">{{ report_link(c.report, year=year) }}
+        {% if c.report and c.report.coverage != coverage %}<small>财务至 {{ c.report.coverage or '未记录' }}</small>{% endif %}</td>
+      <td class="watch">{% if c.watch %}<a class="plain" href="{{ c.report.id|item_link('checkpoints[0]') }}">{{ c.watch|plain_text }}</a>{% endif %}</td>
+      <td class="num price"><span class="close">{{ c.close|decimal_format('.2f') if c.close is not none else '—' }}</span><span class="hurdle">{{ c.threshold|decimal_format('.2f') if c.threshold is not none else '—' }}</span>
+        {% if c.close is not none and c.close_date != close_date %}<small>{{ c.close_date or '收盘日未记录' }}</small>{% endif %}</td>
+      <td class="distance{% if c.ready %} pos{% endif %}">{% if c.distance is not none %}<strong class="num">{{ (c.distance * 100)|decimal_format('+.1f') }}%</strong>{{ ruler(c.distance|float) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+    </tr>
+{% endmacro %}
+
 {% block main %}
 <div class="page-head page-title">
   <h1>研究</h1>
@@ -64,7 +86,7 @@
     <button class="btn" type="submit">搜索</button>
   </div>
 </form>
-<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">搜索公司后可发起研究。用空格组合搜索，例如“紫金 现金流”。</p>
+<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">搜到公司即可发起研究，也能组合搜“紫金 现金流”。</p>
 {% if submission %}
   {% if submission.error %}<p class="notice caution" role="alert">{{ submission.error }}</p>{% endif %}
   {% if submission.recent %}
@@ -119,7 +141,7 @@
     <p class="notice caution small">最新正式报告 <a href="/reports/{{ hit.latest.id }}">{{ hit.latest.created_at[:10] }} · 复核未通过</a>。当前结果来自最近通过报告。</p>
     {% endif %}
     {% endif %}
-    <a class="hit-excerpt" href="{{ hit.url }}"><strong>{{ hit.label }}</strong>{{ hit.text | highlight_terms(q) }}</a>
+    <a class="hit-excerpt" href="{{ hit.url }}"><strong>{{ hit.label }}</strong>{{ hit.text | excerpt(q) | highlight_terms(q) }}</a>
   </li>
 {% endfor %}
 </ul>
@@ -135,6 +157,13 @@
 {% endif %}
 {% else %}
 {% for gap in gaps %}<p class="notice caution" role="status">{{ gap }}</p>{% endfor %}
+{% if rows and not gaps %}
+{% set ready = rows|selectattr('ready')|list %}
+<div class="library-lede">
+  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家开仓就绪</span>：{% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有开仓就绪的公司{% endif %}</strong></p>
+  {% if waiting %}<p>接近门槛的{{ '另外' if ready }} {{ waiting|sum(attribute=1) }} 家：{% for reason, n in waiting %}{{ n }} 家{{ reason }}{{ '，' if not loop.last }}{% endfor %}</p>{% endif %}
+</div>
+{% endif %}
 <div class="library-tools">
   <h2 id="results" tabindex="-1">全部公司 <span class="small muted">{{ rows|length }} 家</span></h2>
   {% if rows %}
@@ -145,30 +174,27 @@
   {% endif %}
 </div>
 {% if rows %}
+<p class="small muted library-asof">{% if close_date %}收盘 <time datetime="{{ close_date }}">{{ close_date }}</time>{% endif %}{% if coverage %}{{ ' · ' if close_date }}财务至 <time datetime="{{ coverage }}">{{ coverage }}</time>{% endif %} · 例外见行内</p>
 <table class="ledger-table library-table" aria-labelledby="results">
   <thead><tr>
-    <th scope="col">公司</th><th scope="col">最新报告</th><th scope="col">财务覆盖至</th>
-    <th scope="col" class="num">收盘价（元）</th><th scope="col" class="num">门槛价（元）</th><th scope="col" class="num">距门槛</th>
+    <th scope="col">公司</th><th scope="col">判断</th><th scope="col" class="watch">下期先看</th>
+    <th scope="col" class="num price"><span class="close">收盘</span><span class="hurdle">门槛（元）</span></th><th scope="col" class="distance">距门槛</th>
   </tr></thead>
-  <tbody>
-  {% for c in rows %}
-    <tr id="company-{{ c.code }}"{% if c.close is none and c.threshold is none %} class="unpriced"{% endif %}>
-      <th scope="row">
-        {{ company(c) }}
-        {% if c.held %}<strong class="library-status">已持仓</strong>{% elif c.ready %}<strong class="library-status pos">开仓就绪</strong>{% endif %}
-        {% if c.blocked_board %}<strong class="flag">{{ c.blocked_board }}不可交易</strong>{% endif %}
-      </th>
-      <td class="report-cell">{{ report_link(c.report) }}</td>
-      <td class="coverage" data-label="财务至">{{ (c.report.coverage or '未记录') if c.report else '—' }}</td>
-      <td class="num close" data-label="收盘">{{ c.close|decimal_format('.2f') if c.close is not none else '—' }}
-        {% if c.close is not none %}<small>{{ c.close_date or '日期未记录' }}</small>{% endif %}</td>
-      <td class="num hurdle" data-label="门槛">{{ c.threshold|decimal_format('.2f') if c.threshold is not none else '—' }}</td>
-      <td class="num distance{% if c.distance is not none and c.distance <= 0 %} pos{% endif %}" data-label="距门槛">{{ (c.distance * 100)|decimal_format('+.1f') ~ '%' if c.distance is not none else '—' }}</td>
-    </tr>
-  {% endfor %}
+  {% if recent %}
+  <tbody>{% for c in rows %}{{ row(c) }}{% endfor %}</tbody>
+  {% else %}
+  {% for key, label, note in [('held', '持仓', ''), ('near', '接近门槛', '已到价，或高出不到 10%'), ('far', '其余', '')] %}
+  {% set members = rows|selectattr('group', 'equalto', key)|list %}
+  {% if members %}
+  <tbody aria-labelledby="group-{{ key }}">
+    <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}">{{ label }} <span class="count">{{ members|length }}</span>{% if note %}<small>{{ note }}</small>{% endif %}<small class="axis" aria-hidden="true">收盘 / 门槛</small></th></tr>
+    {% for c in members %}{{ row(c) }}{% endfor %}
   </tbody>
+  {% endif %}
+  {% endfor %}
+  {% endif %}
 </table>
-<p class="small muted table-note">{% if not recent %}持仓在前，组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格。负数表示收盘价低于门槛，开仓资格看“开仓就绪”标记。</p>
+<p class="small muted table-note">{% if not recent %}组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“开仓就绪”。</p>
 {% else %}
 <p class="notice">还没有可查的研究记录。</p>
 {% endif %}

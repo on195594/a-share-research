@@ -381,10 +381,10 @@ def test_research_library_missing_verdict_keeps_clickable_report_text():
                    scope_company=None, more=False, previous_url='/research-library', next_url='/research-library')
     table = render('research_library.html', q='', page=1, gaps=[], rows=[dict(
         code='600519', name='贵州茅台', held=False, report=report, close=None, close_date=None,
-        threshold=None, distance=None, blocked_board=None, ready=False)])
+        threshold=None, distance=None, blocked_board=None, blocker=None, group='far', watch=None, ready=False)])
     for html in (found, table):
         link = BeautifulSoup(html, 'html.parser').select_one('a[href="/reports/7"]')
-        assert link and link.get_text(' ', strip=True) == '查看报告 2026-11-22'
+        assert link and link.get_text(' ', strip=True) == '查看报告 2026-11-22' and 'flag' not in link['class']
 
 
 def test_remember_device_control_is_on_connections(reading_server):
@@ -638,6 +638,15 @@ def test_highlight_terms_never_splits_html_entities():
     assert str(template_filters.highlight_terms("R&D 投入", "r&d")) == '<mark class="hit-mark">R&amp;D</mark> 投入'
 
 
+def test_excerpt_keeps_the_text_around_each_match_without_markdown():
+    text = "**现金流。** 前三季为 -4.23 亿元 。" + "甲" * 200 + "\n- 回款 - 弱于去年。" + "乙" * 200
+    assert template_filters.plain_text("- **净额。** 低于 -4 亿元 。") == "净额。低于 -4 亿元。"
+    shown = template_filters.excerpt(text, "现金流 回款")
+    assert shown.startswith("现金流。前三季为 -4.23 亿元。甲") and "回款 - 弱于去年。乙" in shown
+    assert "*" not in shown and shown.endswith("…") and len(shown) < 220
+    assert template_filters.excerpt("短句", "未命中") == "短句"
+
+
 def test_base_template_keeps_meta_refresh_and_applies_theme_before_paint(web):
     html = web.templates.get_template("base.html").render(
         refresh=4, refresh_key="running|gather|0|", csrf="", asset_version="test"
@@ -793,7 +802,14 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
 
     codes = [a['href'].split('/')[2] for a in page.select('main tbody th a')]
     assert codes[0] == '603606' and len(codes) == len(set(codes))
-    assert '已持仓' in row('603606').text and '暂无研究' in row('603606').text
+    assert '暂无研究' in row('603606').text
+    groups = {body.select_one('.group th').contents[0].strip(): [a['href'].split('/')[2] for a in body.select('th a')]
+              for body in page.select('main tbody')}
+    assert groups['持仓'] == ['603606'] and {'002946', '601899'} <= set(groups['接近门槛']) and '600519' in groups['其余']
+    # The lead names why each company near its threshold still cannot open.
+    lede = page.select_one('.library-lede').get_text(' ', strip=True)
+    assert '目前没有开仓就绪的公司' in lede and f"接近门槛的 {len(groups['接近门槛'])} 家" in lede
+    assert '缺研究立场' in row('002946').text and '1 家缺研究立场' in lede
     zijin_row = row('601899').get_text(' ', strip=True)
     for expected in ('29.25', '29.79', '-1.8%', repeat['verdict']):
         assert expected in zijin_row, expected
@@ -803,7 +819,12 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     assert '17.74' in row('002946').text and '开仓就绪' not in row('002946').text
     assert '科创板不可交易' in row('688578').text
     assert row('601899').select_one('time')['datetime'] == '2026-11-05'
-    assert zijin['body']['market_date'] in row('601899').select_one('.close').text
+    # The shared dates appear once above the table, so a row repeats only its own exception.
+    shared = [t['datetime'] for t in page.select('.library-asof time')]
+    assert zijin['body']['market_date'] == shared[0] and shared[0] not in row('601899').text
+    coverage = {r['code'][:6]: r['coverage'] for r in conn.execute('SELECT code, coverage FROM reports ORDER BY id')}
+    odd = [code for code in codes if code in coverage and coverage[code] != shared[1]]
+    assert odd and all(f'财务至 {coverage[code] or "未记录"}' in row(code).text for code in odd)
 
     # Research time wins over insertion order. Equal timestamps use the newest record first.
     conn.execute("UPDATE reports SET created_at='2026-11-05T16:01:00+08:00' WHERE id=?", (first_id,))
@@ -811,6 +832,7 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     assert recent.select_one('.library-sort [aria-current]')['href'] == '/research-library?recent=1'
     assert [a['href'].split('/')[2] for a in recent.select('main tbody th a')] == [
         '600519', '688578', '002946', '601899', '603606']
+    assert not recent.select('.group') and '持仓' in recent.select_one('#company-603606').text
     # The name and a risk paragraph both match. Keep the paragraph under one report link.
     matches = BeautifulSoup(client.get('/research-library', params={'q': '紫金'}).text, 'html.parser')
     assert len(matches.select(f'a[href="/reports/{report}"]')) == 1
@@ -820,7 +842,7 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('failed',?,?)", (db.now(), json.dumps({
         'failures': [dict(code='601899', stage='announcements', reason='scan incomplete')]})))
     page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
-    assert '开仓就绪' not in row('601899').text
+    assert '公告待核实' in row('601899').text and '开仓就绪' not in row('601899').text
 
 
 def test_research_library_never_marks_ready_from_older_cards_behind_a_pre_stance_report(reading_server, monkeypatch):
