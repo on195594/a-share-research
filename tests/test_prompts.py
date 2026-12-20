@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 
 from mcp import Client
+import pytest
 
 from a_share_research import db, drafts, model_profile, prompts, research, research_mcp, valuation
 from a_share_research.capital_decide import render_capital_system_prompt
@@ -132,6 +133,27 @@ def test_capital_prompt_uses_frozen_profile_limits():
     frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
     system = render_capital_system_prompt(frozen)
     assert "计入 7 轮" in system
+
+
+def test_classifier_text_cannot_redefine_options(tmp_path, monkeypatch):
+    keys = research_mcp.ISSUE_CATEGORIES
+    asset = tmp_path / "issues.json"
+    original = research_mcp.ISSUE_CRITERIA
+    revised = dict(reversed(original.items())) | {"fact": "核对已披露事实"}
+    asset.write_text(json.dumps(revised), encoding="utf-8")
+    with monkeypatch.context() as isolated:
+        isolated.setattr(research_mcp, "ISSUE_CRITERIA", prompts.load_texts(str(asset), *keys))
+        request, = research_mcp._issue_questions([{"text": "期间有误", "evidence": ""}], "报告")
+        criteria = request["context"]["questions"]["i0_category"]["criteria"]
+        assert tuple(criteria) == keys and criteria == revised
+    assert research_mcp.ISSUE_CRITERIA == original
+    for bad in (revised | {"extra": "越界"}, {"fact": "缺项"}, revised | {"gap": " "}, revised | {"gap": 1}):
+        asset.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            prompts.load_texts(str(asset), *keys)
+    asset.write_text('{"fact":"甲","fact":"乙"}', encoding="utf-8")
+    with pytest.raises(ValueError):
+        prompts.load_texts(str(asset), "fact")
 
 
 def test_material_block_boundaries():

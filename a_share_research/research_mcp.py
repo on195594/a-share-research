@@ -129,26 +129,14 @@ class ReviewInput(Input):
 # (2026-12-18) all six sentences it was most sure about were correct. Batches of 16 blur the per-sentence answer.
 DOUBT_AT, ABSENT_AT = 0.4, 0.5
 UNCITED_AT = 0.5
-SUPPORT_VERDICTS = {
-    "consistent": "援引的事实都与证据一致，或句中只有作者的假设、预测、条件与评价",
-    "contradicted": "至少一项援引的事实与证据冲突：数值、指标、主体、期间、单位或变动方向不同",
-    "absent": "没有冲突，但至少一项援引的具体事实在证据里找不到",
-}
-UNCITED_CRITERIA = {
-    "true": "断言了一件需要出处才能确认的具体往事",
-    "false": "标题、概括、说明、评价、假设、预测或条件",
-}
+SUPPORT_VERDICTS = ("consistent", "contradicted", "absent")
+SUPPORT_CRITERIA = load_texts("classify_support_claim.criteria.json", *SUPPORT_VERDICTS)
+UNCITED_CRITERIA = load_texts("classify_support_uncited.criteria.json", "true", "false")
 CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
-ISSUE_CATEGORIES = {
-    "fact": "事实错误：与所引原文、表格或计算不符，或数字错",
-    "basis": "口径错误：指标、主体、期间或单位用错",
-    "calculation": "计算或推算错误",
-    "omission": "重大遗漏或前后矛盾",
-    "judgment": "对未来利润、概率、合理倍数等前瞻判断的分歧，双方各有依据",
-    "gap": "一般缺口或补充建议",
-}
+ISSUE_CATEGORIES = ("fact", "basis", "calculation", "omission", "judgment", "gap")
+ISSUE_CRITERIA = load_texts("classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
 BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
 
 SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True)
@@ -242,7 +230,7 @@ def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
 
 
 def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.Entry], material: Material) -> list[dict]:
-    questions = {k: {"type": "choice", "criteria": SUPPORT_VERDICTS,
+    questions = {k: {"type": "choice", "criteria": SUPPORT_CRITERIA,
                      "instructions": render_prompt("classify_support_claim.j2", key=k).rstrip("\n")} for k in entries}
     questions |= {k: {"type": "bool",
                       "instructions": render_prompt("classify_support_uncited.j2", key=k).rstrip("\n"),
@@ -264,7 +252,7 @@ def _support_answered(answers: dict, cited: dict, uncited: dict) -> bool:
 
 
 def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
-    questions = {f"i{i}_category": {"type": "choice", "criteria": ISSUE_CATEGORIES,
+    questions = {f"i{i}_category": {"type": "choice", "criteria": ISSUE_CRITERIA,
                                     "instructions": render_prompt("classify_issue_category.j2", index=i).rstrip("\n")}
                  for i in range(len(issues))}
     # Each request carries the whole memo: the category depends on what the report actually says.
