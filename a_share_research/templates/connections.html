@@ -1,93 +1,108 @@
 {% extends "base.html" %}
 {% block title %}设置 · 个股研究{% endblock %}
+{% set classifier_labels = {'classifier_support': '引文支持分类', 'classifier_issues': '复核问题分类'} %}
+{% set model_groups = [
+  ('研究与公告', [('author', '研究作者'), ('reviewer', '复核')] + classifier_labels | items | list + [('announcement_label', '公告标题标注')]),
+  ('资金与持仓', [('capital', '资金决定'), ('portfolio', 'AI 持仓分析')]),
+] %}
+
+{# One purpose: the summary shows what is on disk, the form edits only this purpose.
+   The action's fragment survives the redirect, so saving returns to the same row. #}
+{% macro model_row(key, label) %}
+{% set classifier = key in classifier_labels %}{% set follows = key == 'announcement_label' %}
+{% set purpose = key | replace('classifier_', '') %}
+{% if classifier %}
+  {% set active, current, default = active_profile.classifiers[purpose], classifiers[purpose], default_classifiers[purpose] %}
+{% elif follows %}
+  {% set active, current, default = active_profile.stage_model(key), announcement_label, none %}
+{% else %}
+  {% set active, current, default = active_profile.roles[key], roles[key], defaults[key] %}
+{% endif %}
+{% set failed = model_error and model_purpose == key %}
+<li id="model-{{ key }}">
+  <details name="model"{% if failed %} open{% endif %}>
+    <summary>
+      <span><strong>{{ label }}</strong>
+        {% if follows %}<small>{{ '单独指定' if active_profile.announcement_label_overridden else '跟随研究作者' }}</small>
+        {% elif active != default %}{% set diffs = [] %}
+        {% for field, name in [('model', ''), ('reasoning', '推理 '), ('max_tokens', '输出上限 '), ('provider', '提供方 ')] if active[field] != default[field] %}{% set _ = diffs.append(name ~ default[field]) %}{% endfor %}
+        <small>默认 <bdi>{{ diffs | join('，') }}</bdi></small>{% endif %}</span>
+      <span class="setting-value"><bdi>{{ active.model }}</bdi>
+        <small>{% if not classifier %}{{ active.reasoning }} · {% endif %}{{ active.provider }}</small></span>
+    </summary>
+    <form method="post" action="/connections/models#model-{{ key }}" class="search">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="models_revision" value="{{ models_revision }}">
+      <input type="hidden" name="purpose" value="{{ key }}">
+      {% if failed %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
+      {% if follows %}
+      <label for="{{ key }}-mode">配置方式</label>
+      <select id="{{ key }}-mode" name="{{ key }}_mode">
+        <option value="follow"{% if not announcement_label_overridden %} selected{% endif %}>跟随研究作者</option>
+        <option value="custom"{% if announcement_label_overridden %} selected{% endif %}>单独指定</option>
+      </select>
+      {% endif %}
+      {# Following hides these fields, so the browser must not block on them; the server still validates. #}
+      <div class="field-pair model-fields">
+        <div><label for="{{ key }}-model">模型</label>
+          <div class="row"><input id="{{ key }}-model" name="{{ key }}_model" value="{{ current.model }}" list="{{ 'classifier' if classifier else 'generator' }}-models" dir="ltr" spellcheck="false" autocapitalize="none" autocomplete="off"{% if not follows %} required{% endif %}></div></div>
+        {% if not classifier %}
+        <div><label for="{{ key }}-reasoning">推理档位</label>
+          <div class="row"><select id="{{ key }}-reasoning" name="{{ key }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div></div>
+        {% endif %}
+        <div><label for="{{ key }}-provider">提供方</label>
+          <div class="row"><input id="{{ key }}-provider" name="{{ key }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocapitalize="none" autocomplete="off"{% if not follows %} required{% endif %}></div></div>
+        {% if not classifier %}
+        <div><label for="{{ key }}-max-tokens">输出上限（tokens）</label>
+          <div class="row"><input id="{{ key }}-max-tokens" name="{{ key }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric"{% if not follows %} pattern="[0-9]+" required{% endif %}></div></div>
+        {% endif %}
+      </div>
+      <div class="actions"><button class="btn" type="submit">保存</button>
+        {% if follows and active_profile.announcement_label_overridden %}<button class="link" type="submit" name="revoke" value="{{ key }}" formnovalidate>恢复跟随研究作者</button>
+        {% elif not follows and active != default %}<button class="link" type="submit" name="revoke" value="{{ 'classifier:' ~ purpose if classifier else key }}" formnovalidate>恢复默认</button>{% endif %}</div>
+    </form>
+  </details>
+</li>
+{% endmacro %}
+
+{% macro revoke_grant(grant, label) %}
+<form method="post" action="/connections/grants/{{ grant.id }}/revoke#connect-heading">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button class="btn secondary" type="submit" aria-label="{{ label }} {{ grant.name }} #{{ grant.id }}">{{ label }}</button>
+</form>
+{% endmacro %}
+{% macro day(value) %}<time datetime="{{ value }}">{{ value[:10] }}</time>{% endmacro %}
+
 {% block main %}
 <h1 class="page-title">设置</h1>
-{% set role_labels = [('author', '研究作者'), ('reviewer', '复核'), ('capital', '资金决定'), ('portfolio', 'AI 持仓分析')] %}
-{% set classifier_labels = [('support', '引文支持分类'), ('issues', '复核问题分类')] %}
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">模型设置</h2>
-  <dl class="model-summary">
-    {% for role, label in role_labels %}{% set current = active_profile.roles[role] %}
-    <div><dt>{{ label }}</dt>
-      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
-        {% set d = defaults[role] %}{% set diffs = [] %}
-        {% for key, name in [('model', ''), ('reasoning', '推理 '), ('max_tokens', '输出上限 '), ('provider', '提供方 ')] if current[key] != d[key] %}{% set _ = diffs.append(name ~ d[key]) %}{% endfor %}
-        {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
-    {% endfor %}
-    {% set current = active_profile.stage_model("announcement_label") %}
-    <div><dt>公告标题标注</dt>
-      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· {{ current.reasoning }} · {{ current.provider }}</span>
-        <span class="small muted">{% if active_profile.announcement_label_overridden %}（单独指定；撤销后跟随研究作者）{% else %}（跟随研究作者）{% endif %}</span></dd></div>
-    {% for purpose, label in classifier_labels %}{% set current = active_profile.classifiers[purpose] %}
-    <div><dt>{{ label }}</dt>
-      <dd><bdi>{{ current.model }}</bdi> <span class="muted">· 分类器 · {{ current.provider }}</span>
-        {% set d = default_classifiers[purpose] %}{% set diffs = [] %}
-        {% for key, name in [('model', ''), ('provider', '提供方 ')] if current[key] != d[key] %}{% set _ = diffs.append(name ~ d[key]) %}{% endfor %}
-        {% if diffs %}<span class="small muted">（默认 <bdi>{{ diffs | join('，') }}</bdi>）</span>{% endif %}</dd></div>
-    {% endfor %}
-  </dl>
-  <p class="small muted">{% if override %}已改用自定义模型{% else %}使用内置默认模型{% endif %}，下一个任务起生效。<a href="/usage">每月模型用量</a></p>
-  {% if model_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
-  <details class="block"{% if model_error %} open{% endif %}>
-  <summary>修改模型</summary>
-  <form method="post" action="/connections/models" class="search narrow">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="models_revision" value="{{ models_revision }}">
-    <p class="hint">各用途可独立配置。保存前请核对模型类型和凭据，网页不会预检；配置有误时，对应任务会在推理前报错停止。</p>
-    {% for role, label in role_labels + [('announcement_label', '公告标题标注')] %}
-    {% set custom_label = role == 'announcement_label' %}
-    {% set current = announcement_label if custom_label else roles[role] %}
-    <fieldset class="model-role">
-      <legend>{{ label }}</legend>
-      {% if custom_label %}
-      <div><label for="announcement_label-mode">配置方式</label>
-        <div class="row"><select id="announcement_label-mode" name="announcement_label_mode">
-          <option value="follow"{% if not announcement_label_overridden %} selected{% endif %}>跟随研究作者</option>
-          <option value="custom"{% if announcement_label_overridden %} selected{% endif %}>单独指定</option>
-        </select></div></div>
-      <p class="hint">跟随时以作者设置为准，以下参数仅在单独指定时生效。</p>
-      {% endif %}
-      <div class="field-pair">
-        <div><label for="{{ role }}-model">模型</label>
-          <div class="row"><input id="{{ role }}-model" name="{{ role }}_model" value="{{ current.model }}" list="{{ role }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
-        <div><label for="{{ role }}-reasoning">推理档位</label>
-          <div class="row"><select id="{{ role }}-reasoning" name="{{ role }}_reasoning">{% for level in reasoning_levels %}<option value="{{ level }}"{% if level == current.reasoning %} selected{% endif %}>{{ level }}</option>{% endfor %}</select></div></div>
-      </div>
-      <datalist id="{{ role }}-models">{% for name in candidates %}<option value="{{ name }}">{% endfor %}</datalist>
-      <div class="field-pair">
-        <div><label for="{{ role }}-provider">提供方</label>
-          <div class="row"><input id="{{ role }}-provider" name="{{ role }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
-        <div><label for="{{ role }}-max-tokens">输出上限（tokens）</label>
-          <div class="row"><input id="{{ role }}-max-tokens" name="{{ role }}_max_tokens" value="{{ current.max_tokens }}" inputmode="numeric" pattern="[0-9]+" required></div></div>
-      </div>
-      {% if custom_label and announcement_label_overridden %}<div class="actions"><button class="link" type="submit" name="revoke" value="announcement_label" formnovalidate>恢复跟随研究作者</button></div>
-      {% elif not custom_label and current != defaults[role] %}<div class="actions"><button class="link" type="submit" name="revoke" value="{{ role }}" formnovalidate>恢复默认</button></div>{% endif %}
-    </fieldset>
-    {% endfor %}
-    {% for purpose, label in classifier_labels %}
-    {% set current = classifiers[purpose] %}
-    <fieldset class="model-role">
-      <legend>{{ label }}（分类器）</legend>
-      <div class="field-pair">
-        <div><label for="classifier-{{ purpose }}-model">分类器型号</label>
-          <div class="row"><input id="classifier-{{ purpose }}-model" name="classifier_{{ purpose }}_model" value="{{ current.model }}" list="classifier-{{ purpose }}-models" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
-        <div><label for="classifier-{{ purpose }}-provider">提供方</label>
-          <div class="row"><input id="classifier-{{ purpose }}-provider" name="classifier_{{ purpose }}_provider" value="{{ current.provider }}" list="model-providers" dir="ltr" spellcheck="false" autocomplete="off" required></div></div>
-      </div>
-      <datalist id="classifier-{{ purpose }}-models">{% for name in classifier_candidates %}<option value="{{ name }}">{% endfor %}</datalist>
-      {% if current != default_classifiers[purpose] %}<div class="actions"><button class="link" type="submit" name="revoke" value="classifier:{{ purpose }}" formnovalidate>恢复默认分类器</button></div>{% endif %}
-    </fieldset>
-    {% endfor %}
-    <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>
-    <div class="actions"><button class="btn" type="submit">保存模型</button>
-      {% if override %}<button class="link" type="submit" name="action" value="reset" formnovalidate>全部恢复默认</button>{% endif %}</div>
-  </form>
+  <p class="small muted">改动从下一个任务起生效。保存时不检查模型和凭据，填错时对应任务会在推理前报错停止。<a href="/usage">每月模型用量</a></p>
+  {% set general_error = model_error and model_purpose not in model_groups | map(attribute=1) | sum(start=[]) | map(attribute=0) %}
+  {% if general_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
+  {% for title, rows in model_groups %}
+  <h3>{{ title }}</h3>
+  <ul class="setting-list">{% for key, label in rows %}{{ model_row(key, label) }}{% endfor %}</ul>
+  {% endfor %}
+  <datalist id="generator-models">{% for name in candidates %}<option value="{{ name }}">{% endfor %}</datalist>
+  <datalist id="classifier-models">{% for name in classifier_candidates %}<option value="{{ name }}">{% endfor %}</datalist>
+  <datalist id="model-providers">{% for name in providers %}<option value="{{ name }}">{% endfor %}</datalist>
+  {% if override %}
+  <details class="setting-reset"{% if general_error %} open{% endif %}>
+    <summary>全部恢复默认</summary>
+    <form method="post" action="/connections/models#models-heading">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="models_revision" value="{{ models_revision }}">
+      <p class="small muted">所有用途都改回内置默认模型，当前配置会先备份。</p>
+      <button class="btn secondary" type="submit" name="action" value="reset">确认恢复</button>
+    </form>
   </details>
+  {% endif %}
 </section>
 
 <section aria-labelledby="connect-heading">
   <h2 id="connect-heading">连接 AI 客户端</h2>
-  <div class="search">
+  <div class="search setting-address">
     <label for="mcp-address">MCP 地址</label>
     <div class="row">
       <input id="mcp-address" type="text" value="{{ resource }}" readonly dir="ltr">
@@ -96,69 +111,76 @@
     <p class="hint" id="copy-status" role="status"></p>
   </div>
 
-  <h3 id="grants-heading">有效授权{% if grants %} <small class="num muted">{{ grants | length }}</small>{% endif %}</h3>
-  {% if grants %}
-  <ul class="list connections-list">
-    {% for grant in grants %}
+  <ul class="setting-list">
+    {% for client in clients %}
+    {% set authorized = grants | selectattr('client', 'equalto', client.client_id) | list %}
     <li>
-      <div>
-        <strong>{{ grant.name }}</strong>
-        <p class="small muted">{{ 'OAuth' if grant.kind == 'oauth' else '个人访问令牌' }} · #{{ grant.id }} · <time datetime="{{ grant.created_at }}">{{ grant.created_at[:16]|replace('T', ' ') }}</time></p>
-      </div>
-      <form method="post" action="/connections/grants/{{ grant.id }}/revoke">
-        <input type="hidden" name="csrf" value="{{ csrf }}">
-        <button class="link" type="submit" aria-label="撤销 {{ grant.name }} 的授权 #{{ grant.id }}">撤销</button>
-      </form>
+      <details name="client">
+        <summary><span><strong>{{ client.name }}</strong>
+          <small>OAuth · {% if authorized %}{{ day(authorized[0].created_at) }} 授权{% else %}已登记，尚未授权{% endif %}</small></span></summary>
+        <div class="setting-detail">
+          <dl class="policy-facts policy-identities">
+            <div><dt>客户端 ID</dt><dd><bdi>{{ client.client_id }}</bdi></dd></div>
+            <div><dt>回调地址</dt><dd>{% for uri in client.redirect_uris %}<bdi class="block">{{ uri }}</bdi>{% endfor %}</dd></div>
+          </dl>
+          <p class="hint">撤销授权后须重新登录同意；移除客户端会同时断开授权，再用须重新登记。</p>
+          <div class="actions">
+            {% for grant in authorized %}{{ revoke_grant(grant, '撤销授权') }}{% endfor %}
+            <form method="post" action="/connections/clients/revoke#connect-heading">
+              <input type="hidden" name="client_id" value="{{ client.client_id }}">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button class="btn secondary" type="submit" aria-label="移除客户端 {{ client.name }}">移除客户端</button>
+            </form>
+          </div>
+        </div>
+      </details>
     </li>
     {% endfor %}
-  </ul>
-  {% else %}<p class="muted">暂无有效授权。从已登记的客户端连接 MCP，登录并同意后，授权会显示在这里。</p>{% endif %}
-
-  <details class="block" id="clients"{% if not clients or error %} open{% endif %}>
-    <summary>OAuth 客户端{% if clients %} · 已登记 {{ clients | length }} 个{% endif %}</summary>
-    {% if clients %}
-    <ul class="list connections-list">
-      {% for client in clients %}
-      <li>
-        <div>
-          <strong>{{ client.name }}</strong>
-          <p class="small muted">ID <bdi>{{ client.client_id }}</bdi></p>
-          {% for uri in client.redirect_uris %}<p class="small muted">回调 <bdi>{{ uri }}</bdi></p>{% endfor %}
+    {% for grant in grants if grant.kind != 'oauth' %}
+    <li>
+      <details name="client">
+        <summary><span><strong>{{ grant.name }}</strong><small>个人访问令牌 #{{ grant.id }} · {{ day(grant.created_at) }} 创建</small></span></summary>
+        <div class="setting-detail">
+          <p class="hint">撤销后，使用这个令牌的程序立即无法访问，且不能恢复。</p>
+          <div class="actions">{{ revoke_grant(grant, '撤销令牌') }}</div>
         </div>
-        <form method="post" action="/connections/clients/revoke">
-          <input type="hidden" name="client_id" value="{{ client.client_id }}">
+      </details>
+    </li>
+    {% endfor %}
+    <li id="register-client">
+      <details name="client"{% if error or not clients %} open{% endif %}>
+        <summary><span><strong>登记 OAuth 客户端</strong>{% if not clients %}<small>登记后从客户端连接上面的地址，登录并同意即可</small>{% endif %}</span></summary>
+        <form method="post" action="/connections/clients#register-client" class="search">
           <input type="hidden" name="csrf" value="{{ csrf }}">
-          <button class="link" type="submit" aria-label="撤销客户端 {{ client.name }}">撤销</button>
+          {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
+          <label for="client-name">客户端名称</label>
+          <div class="row"><input id="client-name" name="name" value="{{ client_name|default('') }}" autocomplete="off" required></div>
+          <label for="redirect-uris">回调地址（每行一个）</label>
+          <textarea id="redirect-uris" name="redirect_uris" rows="2" dir="ltr" spellcheck="false" autocapitalize="none" autocomplete="off" required aria-describedby="redirect-help">{{ redirect_uris|default('') }}</textarea>
+          <p class="hint" id="redirect-help">从客户端的 OAuth 设置复制完整回调地址。</p>
+          <div class="actions"><button class="btn" type="submit">登记客户端</button></div>
         </form>
-      </li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-    <form method="post" action="/connections/clients" class="search narrow">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <h3>登记客户端</h3>
-      {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
-      <label for="client-name">客户端名称</label>
-      <div class="row"><input id="client-name" name="name" value="{{ client_name|default('') }}" required></div>
-      <label for="redirect-uris">回调地址（每行一个）</label>
-      <textarea id="redirect-uris" name="redirect_uris" rows="2" dir="ltr" spellcheck="false" autocomplete="off" required aria-describedby="redirect-help">{{ redirect_uris|default('') }}</textarea>
-      <p class="hint" id="redirect-help">从客户端的 OAuth 设置复制完整回调地址。</p>
-      <div class="actions"><button class="btn" type="submit">登记客户端</button></div>
-    </form>
-  </details>
+      </details>
+    </li>
+  </ul>
 </section>
 
-<section class="device-preferences" aria-labelledby="device-heading">
+<section aria-labelledby="device-heading">
   <h2 id="device-heading">此设备</h2>
-  <div id="theme-switcher" class="theme-switcher" hidden>
-    <span class="theme-label">界面外观</span>
-    <div class="filter-group" role="group" aria-label="界面外观">
-      <button type="button" data-theme-choice="auto">跟随系统</button>
-      <button type="button" data-theme-choice="light">浅色</button>
-      <button type="button" data-theme-choice="dark">夜间案头</button>
-    </div>
-  </div>
-  {% if device_until %}<p>已记住此设备，至 {{ device_until }}（北京时间）；退出即取消。</p>
-  {% else %}<form method="post" action="/auth/remember-device"><input type="hidden" name="return_path" value="{{ request.url.path }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">记住此设备 30 天</button><span>仅在自己的设备启用</span></form>{% endif %}
+  <ul class="setting-list">
+    <li id="theme-switcher" class="setting-row" hidden>
+      <strong>界面外观</strong>
+      <div class="filter-group" role="group" aria-label="界面外观">
+        <button type="button" data-theme-choice="auto">跟随系统</button>
+        <button type="button" data-theme-choice="light">浅色</button>
+        <button type="button" data-theme-choice="dark">深色</button>
+      </div>
+    </li>
+    <li class="setting-row">
+      {% if device_until %}<span><strong>已记住此设备</strong><small>至 {{ device_until }}（北京时间），退出即取消</small></span>
+      {% else %}<span><strong>记住此设备 30 天</strong><small>期间免登录，仅在自己的设备启用</small></span>
+      <form method="post" action="/auth/remember-device"><input type="hidden" name="return_path" value="{{ request.url.path }}"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn secondary" type="submit" aria-label="启用：记住此设备 30 天">启用</button></form>{% endif %}
+    </li>
+  </ul>
 </section>
 {% endblock %}

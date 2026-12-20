@@ -10,11 +10,14 @@ from a_share_research import api_keys, db
 
 
 def models_form(page) -> dict:
-    """Read model settings and the CSRF and revision tokens from the same response."""
+    """Merge every purpose's form from one response, with its CSRF and revision tokens.
+
+    The page submits one purpose at a time; posting the merge also covers a multi-purpose submission."""
     assert page.status_code == 200
-    form = BeautifulSoup(page.text, "html.parser").select_one('form[action="/connections/models"]')
-    values = {e["name"]: e["value"] for e in form.select("input[name]")}
-    values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
+    soup = BeautifulSoup(page.text, "html.parser")
+    form = 'form[action^="/connections/models#"]'
+    values = {e["name"]: e["value"] for e in soup.select(f"{form} input[name]")}
+    values.update({e["name"]: e.select_one("option[selected]")["value"] for e in soup.select(f"{form} select")})
     return values
 
 

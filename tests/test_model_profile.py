@@ -1038,7 +1038,7 @@ def test_running_scan_refuses_web_and_cli_swap_until_recovery(server, monkeypatc
     assert "暂不能切换模型" in alert and "披露扫描" in alert
     # The unsaved edit stays in the form while the active summary still shows what is on disk.
     assert soup.select_one("#announcement_label-model")["value"] == "blocked-web-edit"
-    assert "label-v1" in soup.select_one("dl.model-summary").get_text()
+    assert "label-v1" in soup.select_one("#model-announcement_label summary").get_text()
     for action in ({"revoke": "announcement_label"}, {"action": "reset"}):
         payload = {"csrf": current["csrf"], "models_revision": current["models_revision"]} | action
         refused = client.post("/connections/models", data=payload, headers=origin)

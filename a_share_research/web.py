@@ -213,7 +213,7 @@ def _model_edits(form, current) -> bytes | None:
                 return cls.model_validate(values | {"max_tokens": int(values["max_tokens"])})
             return cls.model_validate(values)
 
-        submitted = set(form) - {"csrf", "models_revision", "action"}
+        submitted = set(form) - {"csrf", "models_revision", "action", "purpose"}
         allowed = {f"{role}_{key}" for role in (*roles, "announcement_label") for key in mp.Model.model_fields}
         allowed.update(f"classifier_{p}_{key}" for p in classifiers for key in mp.ClassifierModel.model_fields)
         if not submitted or submitted - allowed - {"announcement_label_mode"}:
@@ -244,6 +244,7 @@ async def save_models(request: Request):
     conn = _page_conn(request)
     path = _models_path(request)
     candidate = None
+    purpose = form.get("purpose")  # Names the settings row that should show an error; never selects what is written.
     try:
         raw = model_profile.read_override(path)
         revision = model_profile.override_revision(raw)
@@ -255,14 +256,15 @@ async def save_models(request: Request):
             candidate = _model_edits(form, current)
         model_profile.publish_override_locked(conn, candidate, target=path, expected_revision=revision)
     except model_profile.StaleOverrideError as exc:
-        return connections_page(request, session, 409, model_error=str(exc))
+        return connections_page(request, session, 409, model_error=str(exc), model_purpose=purpose)
     except model_profile.InFlightTaskError as exc:
-        return connections_page(request, session, 409, model_error=f"暂不能切换模型：{exc}",
+        return connections_page(request, session, 409, model_error=f"暂不能切换模型：{exc}", model_purpose=purpose,
                                 pending_revision=revision,
                                 pending_profile=model_profile.resolve_override(candidate).profile if candidate else None)
     except (OSError, ValueError):
-        return connections_page(request, session, 400, model_error="模型配置无效：请核对各用途的模型类型、参数和当前配置文件。")
-    return RedirectResponse("/connections#models-heading", status_code=303)
+        return connections_page(request, session, 400, model_purpose=purpose,
+                                model_error="模型配置无效：请核对各用途的模型类型、参数和当前配置文件。")
+    return RedirectResponse("/connections", status_code=303)
 
 
 auth = web_auth.AuthRouter(_page_conn, _page_settings, render, connections_page, asset_version=ASSET_VERSION)

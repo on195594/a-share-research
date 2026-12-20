@@ -99,9 +99,9 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     _, client, url = server
     client.post(url + "/auth/dev", headers={"Origin": url})
     page = client.get(url + "/connections")
-    assert "模型设置" in page.text and "使用内置默认模型" in page.text and "网页不会预检" in page.text
+    assert "模型设置" in page.text and "保存时不检查模型和凭据" in page.text and "全部恢复默认" not in page.text
     assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
-    assert "研究作者" in page.text and "公告标题标注" in page.text and '<legend>资金决定</legend>' in page.text
+    assert "研究作者" in page.text and "公告标题标注" in page.text and 'id="capital-model"' in page.text
     assert "引文支持分类" in page.text and "复核问题分类" in page.text
     form = models_form(page) | {
         "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
@@ -113,7 +113,7 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     assert saved["author"] == {"provider": "openai-codex", "model": "candidate-model", "reasoning": "high", "max_tokens": 32000}
     assert saved["portfolio"] == {"provider": "openai", "model": "independent-model", "reasoning": "low", "max_tokens": 16000}
     loaded = client.get(url + "/connections")
-    assert "已改用自定义模型" in loaded.text and 'value="independent-model"' in loaded.text
+    assert "全部恢复默认" in loaded.text and 'value="independent-model"' in loaded.text
     form = models_form(loaded)
     current = {key: form[key] for key in ("csrf", "models_revision")}
     for bad in (
@@ -134,6 +134,38 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     assert client.post(url + "/connections/models", data=current | {"action": "reset"},
                        headers={"Origin": url}).status_code == 303
     assert not (tmp_path / "models.json").exists()
+
+
+def test_each_settings_row_saves_only_its_purpose_and_shows_its_own_error(server, tmp_path):
+    import json
+
+    from bs4 import BeautifulSoup
+
+    _, client, url = server
+    origin = {"Origin": url}
+    client.post(url + "/auth/dev", headers=origin)
+
+    def row_form(key):
+        row = BeautifulSoup(client.get(url + "/connections").text, "html.parser").select_one(f"#model-{key}")
+        return {e["name"]: e["value"] for e in row.select("input[name]")} | {
+            e["name"]: e.select_one("option[selected]")["value"] for e in row.select("select")}
+
+    for key, saved_as in (("capital", "capital"), ("classifier_support", "classifiers")):
+        assert client.post(url + "/connections/models", headers=origin, follow_redirects=False,
+                           data=row_form(key) | {f"{key}_model": f"{key}-v1"}).status_code == 303
+        assert saved_as in json.loads((tmp_path / "models.json").read_text())
+    saved = json.loads((tmp_path / "models.json").read_text())
+    assert saved["capital"]["model"] == "capital-v1" and saved["classifiers"]["support"]["model"] == "classifier_support-v1"
+    assert set(saved) == {"capital", "classifiers"} and set(saved["classifiers"]) == {"support"}
+
+    for purpose, opened in (("reviewer", ["model-reviewer"]), ("<unknown>", [])):
+        refused = client.post(url + "/connections/models", headers=origin,
+                              data=row_form("reviewer") | {"reviewer_max_tokens": "0", "purpose": purpose})
+        soup = BeautifulSoup(refused.text, "html.parser")
+        assert refused.status_code == 400 and len(soup.select('[role="alert"]')) == 1
+        assert [d.parent["id"] for d in soup.select('details[name="model"][open]')] == opened
+        assert len(soup.select('#model-reviewer [role="alert"]')) == len(opened)
+    assert json.loads((tmp_path / "models.json").read_text()) == saved
 
 
 def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path):
@@ -171,7 +203,7 @@ def test_factory_models_path_symmetry_409_echo_and_private_backups(web, tmp_path
 
                 # GET /connections reads the isolated app's models.json symmetrically.
                 loaded_page = client.get("/connections")
-                assert "已改用自定义模型" in loaded_page.text and "isolated-author-v1" in loaded_page.text
+                assert "全部恢复默认" in loaded_page.text and "isolated-author-v1" in loaded_page.text
 
                 # Running run blocks both save and reset with 409 and echoes new provider/model in inputs & datalists.
                 run_id = db.create_run(isolated, "600519", request_id="web-lock-run", status="running")

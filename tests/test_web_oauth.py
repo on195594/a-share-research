@@ -349,7 +349,7 @@ def test_management_revokes_client_with_slash_in_id(web, browser):
     browser.post("/auth/dev")
     page = browser.get("/connections")
     action = "/connections/clients/revoke"
-    assert f'action="{action}"' in page.text
+    assert f'action="{action}#connect-heading"' in page.text
     fields = {name: hidden(page, name) for name in ("client_id", "csrf")}
     assert fields["client_id"] == client_id
     assert browser.post(action, data=fields).status_code == 303
