@@ -198,7 +198,7 @@ def test_proposal_reports_field_paths_before_writing(account):
     keep = dict(decision='keep', holdings={'600981': dict(reason='等待订单')}, changes=[])
     # Recommendation #5 (close 2026-12-03) restated five plans' amounts in a 593-character keep_reason.
     limit = ledger.KEEP_REASON_CHARS
-    with pytest.raises(ValueError, match=rf'keep_reason 共 {limit + 1} 字.*alternatives'):
+    with pytest.raises(ValueError, match=rf'keep_reason 共 {limit + 1} 字.*{limit}'):
         ledger.validate_proposal(keep | dict(keep_reason='等' * (limit + 1)), snapshot, snapshot.candidate_closes)
     ledger.validate_proposal(keep | dict(keep_reason='等' * limit), snapshot, snapshot.candidate_closes)
     with pytest.raises(ValueError, match=r'alternatives\[0\]\.legs\[0\]\.code'):

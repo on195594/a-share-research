@@ -482,7 +482,6 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'max_position_risk_pct': PARAMETERS['max_position_risk_pct'],
         'max_portfolio_risk_pct': PARAMETERS['max_portfolio_risk_pct'],
         'off_account_strategy_cash': 0,
-        'note': material['policy_constraints']['note'],
     }
     baseline_rule = capital_material.rule(snapshot, PARAMETERS, [])
     assert material['position_references']['portfolio_risk_pct'] == round(baseline_rule['total_stop_risk_pct'], 2)
@@ -669,8 +668,10 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
         [dict(code='000982', ready=True, card=high_cards['000982'], opening=dict(framework='A通用'))])
     assert halted_cmp['buy_policy_status']['allowed'] is False
     assert halted_cmp['buy_policy_status']['reason_code'] == 'drawdown_halt'
+    assert '15000' in halted_cmp['buy_policy_status']['detail'] and '不可建议' not in halted_cmp['buy_policy_status']['detail']
     assert halted_cmp['cash_buys'] == [] and halted_cmp['sell_then_buy'] == []
     assert any(b['code'] == '000982' and b['reason_code'] == 'drawdown_halt' for b in halted_cmp['blocked_buys'])
+    assert all('detail' not in b for b in halted_cmp['blocked_buys'])
     assert len(halted_cmp['sell_to_cash']) == 1
 
 
@@ -829,6 +830,7 @@ def test_cash_buys_top_up_from_the_fewest_benchmark_lots_at_the_cash_basis():
                                                      {'600981': cards['600981']}, candidates)
     refusal, = [p for p in limited['blocked_buys'] if p['kind'] == 'sell_then_buy']
     assert refusal['reason_code'] == 'position_risk_limit'
+    assert '止损风险' in refusal['detail'] and '请' not in refusal['detail']
 
     # The model's own evaluate_legs call on the plan reads it as a cash buy, not a switch out of an unpriced fund.
     comparison = capital_material.rule(snapshot, parameters, [Leg(**leg) for leg in plan['legs']], cards=cards)['comparison']
@@ -938,8 +940,27 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
     met_card = material_met['holding_cards']['600991']
     assert met_card['add_trigger_reference']['check']['status'] == 'met'
     assert met_card['add_ready'] is False and '600991' not in snapshot_met.addable_codes
-    with pytest.raises(capital_recommendations.ProposalError, match=r'600991 .*不可加仓'):
+    with pytest.raises(capital_recommendations.ProposalError, match=r'600991 .*不可加仓') as exc_info:
         capital_recommendations.validate_proposal(add_proposal, snapshot_met, snapshot_met.candidate_closes)
+    assert '移除该买入腿' not in str(exc_info.value) and 'addable_codes' not in str(exc_info.value)
+
+    # Model-facing projection strips static guidance across pending/missed/met while preserving structured facts and raw audit.
+    for status, raw in (('pending', material), ('missed', material_missed), ('met', material_met)):
+        before_raw = gate.canonical(raw)
+        projected = capital_material.for_model(raw)
+        assert gate.canonical(raw) == before_raw
+        assert 'note' not in projected['policy_constraints'] and 'note' not in projected['position_references']
+        assert projected['comparisons']['buy_policy_status'] == {'allowed': True, 'reason_code': None}
+        model_held_ref = projected['holding_cards']['600991']['add_trigger_reference']
+        assert 'note' not in model_held_ref and model_held_ref['check']['status'] == status
+        assert model_held_ref['trigger'] == trigger and model_held_ref['held_shares'] == 300
+        model_cand = next(c for c in projected['candidates'] if c['code'] == '600995')
+        model_cand_ref = model_cand['card']['add_trigger_reference']
+        assert 'note' not in model_cand_ref and model_cand_ref['check']['status'] == 'pending'
+        assert model_cand_ref['first_tranche_shares'] == ref_c['first_tranche_shares']
+        wire = gate.canonical(projected)
+        for advice in ('按政策定仓指南', '政策指南建议复核', '不可建议可执行买入', '不强迫卖出'):
+            assert advice not in wire
 
 
 def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():

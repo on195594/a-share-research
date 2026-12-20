@@ -165,7 +165,7 @@ def trigger_problems(trigger, table: list[dict]) -> list[str]:
 def wait_price(value, table: list[dict], market_date: str) -> tuple[float | None, str | None]:
     """The v2 hurdle price for 等价格, or why the stance cannot be a price wait."""
     if not isinstance(value, dict) or "not_priced" in value:
-        return None, "等价格需要三情景估值；未定价时请选择现在分批或回避，并说明依据与风险"
+        return None, "等价格需要三情景估值，当前为未定价（not_priced）"
     try:
         calc = valuation.compute_validated(value, table, market_date)
     except valuation.CalculationError as exc:
@@ -173,11 +173,9 @@ def wait_price(value, table: list[dict], market_date: str) -> tuple[float | None
     price = calc["v2"]["support_below"]
     if price is None or price <= 0:
         shown = "无" if price is None else f"{price:.2f} 元"
-        return price, (f"期望回报门槛价（{shown}）非正数，等价格不成立："
-                       "请选择现在分批或回避，并说明依据与风险")
+        return price, f"期望回报门槛价（{shown}）非正数，等价格不成立"
     if calc["close"] <= price:
-        return price, (f"现价 {calc['close']:g} 元已不高于期望回报门槛价 {price:.2f} 元，等价格不成立："
-                       "请选择现在分批或回避，并说明依据与风险")
+        return price, f"现价 {calc['close']:g} 元已不高于期望回报门槛价 {price:.2f} 元，等价格不成立"
     return price, None
 
 

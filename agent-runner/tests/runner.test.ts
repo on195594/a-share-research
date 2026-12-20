@@ -615,11 +615,14 @@ test("timeout abort stops immediately and does not enter the next turn", async (
 });
 
 test("runner notices accept only their declared slots and substitute literal values once", () => {
-  const slots = { hint: ["submit", "calls"] };
+  const slots = { hint: ["submit", "calls?", "seconds?"] };
   const notice = bindNotices(pi.schema, { hint: "{submit} / {calls}" }, slots);
   assert.equal(notice("hint", { submit: "$&{calls}", calls: 2 }), "$&{calls} / 2");
-  for (const bad of [{}, { hint: " " }, { hint: "{submit}" }, { hint: "{calls}{submit}{other}" },
-    { hint: "{calls}{submit}", extra: "unused" }]) {
+  assert.throws(() => notice("hint", { submit: "submit" }), { code: 2 });
+  const minimal = bindNotices(pi.schema, { hint: "立即用 {submit} 提交" }, slots);
+  assert.equal(minimal("hint", { submit: "send_draft" }), "立即用 send_draft 提交");
+  for (const bad of [{}, { hint: " " }, { hint: "{calls}" }, { hint: "{calls}{submit}{other}" },
+    { hint: "{submit?}" }, { hint: "{calls}{submit}", extra: "unused" }]) {
     assert.throws(() => bindNotices(pi.schema, bad, slots), { code: 2 });
   }
 });
@@ -688,8 +691,8 @@ test("worker-advertised tool names drive author and review tools and malformed c
   const nudged = worker([{ text: "draft" }, ["send_draft"], { text: "opinion" }, ["decide"]],
     name => name === "send_draft" ? review : done, { toolNames, context: { stage_tools }, memory: true });
   assert.deepEqual(await nudged.run(), { status: "complete" });
-  assert.equal(nudged.requests[1].messages.at(-1)!.content, researchText.author.replaceAll("{submit}", "send_draft"));
-  assert.equal(nudged.requests[3].messages.at(-1)!.content, researchText.review.replaceAll("{submit}", "decide"));
+  assert.equal(nudged.requests[1].messages.at(-1)!.content, researchText.submit.replaceAll("{submit}", "send_draft"));
+  assert.equal(nudged.requests[3].messages.at(-1)!.content, researchText.submit.replaceAll("{submit}", "decide"));
 
   const invalid: JsonObject[] = [
     { stage_tools: { ...researchTools.stage_tools, author: { evidence: [], submit: 42 } } },

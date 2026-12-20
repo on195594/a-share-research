@@ -66,7 +66,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   if (!checked.ok) throw new RunnerError(2, "Research context or frozen profile mismatch");
   const start = checked.value;
   const notice = bindNotices(pi.schema, wording, {
-    wrapUp: ["calls", "seconds", "submit"], author: ["submit"], review: ["submit"], closed: [],
+    wrapUp: ["calls?", "seconds?", "submit"], submit: ["submit"], closed: [],
   });
   const authorRole = models[profile.role_for.author];
   if (!authorRole) throw new RunnerError(2, `Role ${profile.role_for.author} was not resolved for stage author`);
@@ -319,7 +319,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           if (!writing) canReturnDraft = true;
           if (budgetOut()) return { action: "end" };
           if (!toolResults.length) {
-            agent.steer({ role: "user", content: notice(step, { submit }), timestamp: Date.now() });
+            agent.steer({ role: "user", content: notice("submit", { submit }), timestamp: Date.now() });
           }
           return { action: "continue" };
         },

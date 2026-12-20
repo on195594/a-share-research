@@ -1,5 +1,6 @@
 """After-close decisions through the real queue, submission MCP, adjudicator and ledger."""
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -300,7 +301,11 @@ def test_split_opening_uses_material_framework_even_after_rejection(ready_accoun
     assert [leg['reason_code'] for leg in trial['legs']] == ['position_risk_limit', 'position_risk_limit', None]
     record = capital_recommendations.get(conn, 1)
     assert record is not None
-    assert record['ruling']['legs'] == trial['legs'] == record['ruling']['alternatives'][0]['legs']
+    assert record['ruling']['legs'] == record['ruling']['alternatives'][0]['legs']
+    expected_legs = deepcopy(record['ruling']['legs'])
+    assert expected_legs[-1]['add_trigger_reference'].pop('note')
+    assert 'note' in record['ruling']['legs'][-1]['add_trigger_reference']
+    assert trial['legs'] == expected_legs
     assert all('framework' not in leg for leg in legs)
     for group in record['proposal']['changes'] + record['proposal']['alternatives']:
         assert all(leg['framework'] == 'C资源' for leg in group['legs'])

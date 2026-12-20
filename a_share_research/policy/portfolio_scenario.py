@@ -144,7 +144,7 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
         nonlocal cash, total_assets
         code = leg.code
         if not risk.valid_shares(leg.shares):
-            return 0, "invalid_shares", f"{code} 股数须为正整数，请按 {boards.LOT} 股整手提交。", None
+            return 0, "invalid_shares", f"{code} 股数须为正整数（{boards.LOT} 股整手）。", None
         if code in holdings and holdings[code].suspended is not False:
             if holdings[code].suspended is None:
                 return 0, "tradability_unknown", f"{code} 交易状态未确认，价格仅供估值。", None
@@ -154,15 +154,15 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
             return 0, "insufficient_sellable", f"{code} 申请卖出 {leg.shares} 股，T+1 剩余可卖 {available} 股。", None
         if leg.side == "buy":
             if not boards.advisable(code, risk_policy.get("untradable_boards")):
-                return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限，请更换标的。", None
+                return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限。", None
             if risk.drawdown_halted(pool_drawdown, risk_policy):
                 drawdown_limit = money(risk_policy["drawdown_halt_amount"])
-                return 0, "drawdown_halt", f"资金池回落 {pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，请移除买入腿。", None
+                return 0, "drawdown_halt", f"资金池回落 {pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线。", None
         shares = boards.whole_lots(code, leg.shares)
         if shares == 0:
             return 0, "below_lot", f"{code} 至少申报 {boards.minimum(code)} 股，且须为 {boards.LOT} 股整手。", None
         if code not in closes:
-            return 0, "missing_close", f"{code} 缺冻结时点收盘价，请补齐该价格后重算。", None
+            return 0, "missing_close", f"{code} 缺冻结时点收盘价。", None
         settlement = trading_costs.settle(leg.side, code, shares, closes[code], slippage)
         delta = settlement.cash_delta
         if cash + delta < 0:
@@ -185,12 +185,12 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
             for stock, amount in projected.items():
                 if amount > single_limit:
                     return 0, "position_risk_limit", (f"{stock} 执行后止损风险 {amount:.2f} 元，单股上限 "
-                                                      f"{single_limit:.2f} 元，请减少买量或先减持 {stock}。"), None
+                                                      f"{single_limit:.2f} 元。"), None
             combined = sum(projected.values(), Decimal(0))
             portfolio_limit = denominator_after * portfolio_fraction
             if combined > portfolio_limit:
                 return 0, "portfolio_risk_limit", (f"执行后组合止损风险 {combined:.2f} 元，"
-                                                    f"上限 {portfolio_limit:.2f} 元，请先减仓或减少买量。"), None
+                                                    f"上限 {portfolio_limit:.2f} 元。"), None
             risks[code] = projected[code]
             frameworks[code] = framework
         cash += delta

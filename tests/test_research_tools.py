@@ -52,7 +52,7 @@ def test_same_period_growth_and_calculation_inputs_are_preserved():
     assert row["values"] == {"result": str(expected)}
     assert row["calculation"]["inputs"][1]["value"] == values["2024-12-31"]
     assert row["label"] == "相对变动率" and row["calculation"]["requested_label"] == "经营现金流同比"
-    with pytest.raises(ValueError, match=r"left\.period=2026-06-30，right\.period=2024-12-31.*上年同月日.*2025-06-30.*change_pct"):
+    with pytest.raises(ValueError, match=r"left\.period=2026-06-30，right\.period=2024-12-31.*上年同月日.*2025-06-30"):
         calculate(table, "不可比", "growth_pct", left | {"period": "2026-06-30"}, right)
     # Cross-period / sequential relative change and chained C.n references without explicit period.
     seq = calculate(table, "半年较上年全年相对变动", "change_pct", left | {"period": "2026-06-30"}, right)
@@ -73,7 +73,7 @@ def test_same_period_growth_and_calculation_inputs_are_preserved():
                 "value": "7,253,499,600.68", "unit": "元", "period": "2025-12-31", "label": "销售费用"}
     pdf_2024 = pdf_2025 | {"value": "5,639,300,059.49", "period": "2024-12-31"}
     # The shared excerpt starts at the row itself: with page 8 unread its unit is unknown.
-    with pytest.raises(ValueError, match=r"第9页引文上方未见单位声明，第8页尚未读取.*read_disclosure"):
+    with pytest.raises(ValueError, match=r"D0.*第9页.*第8页尚未读取.*第4–8页"):
         calculate(MATERIAL.table, "表头未读", "ratio_pct",
                   pdf_2025, {"ref": "T.revenue", "period": "2025-12-31"}, material=MATERIAL)
     # The same captured page 9 with the table header lines the excerpt left out.

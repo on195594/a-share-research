@@ -518,8 +518,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
         if leg.code not in allowed:
             raise ProposalError(f'{code_path} 须为本次材料中的候选或持仓代码')
         if leg.side == 'buy' and leg.code in held and leg.code != domain.BENCHMARK and leg.code not in addable_codes:
-            raise ProposalError(f'{code_path} {leg.code} 收盘价高于有效盲研卡买入门槛或卡片未生效，不可加仓；'
-                                '移除该买入腿或选择 holding_cards 中 add_ready=true 的持仓')
+            raise ProposalError(f'{code_path} {leg.code} 收盘价高于有效盲研卡买入门槛或卡片未生效，不可加仓')
         if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
             raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
         if leg.side == 'buy' and leg.code not in held:
@@ -533,7 +532,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
             elif leg.framework is None:
                 raise ProposalError(f'{path} 是新开仓必填字段')
             if leg.code not in ready_codes:
-                raise ProposalError(f'{code_path} {leg.code} 尚未就绪，移除该买入腿或选择材料中 ready=true 的候选')
+                raise ProposalError(f'{code_path} {leg.code} 尚未就绪（非 ready=true），不可开仓')
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
@@ -555,8 +554,7 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         if parsed.keep_reason is None:
             raise ProposalError('proposal.keep_reason 须说明维持理由')
         if len(parsed.keep_reason) > KEEP_REASON_CHARS:
-            raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字：'
-                                '只写维持的判断与依据，比较过的方案列入 proposal.alternatives，金额由宿主重算展示')
+            raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字')
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
@@ -602,7 +600,7 @@ def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: 
         if changed and not relevant:
             problems.append(f'账本未变，换案须引用净股数变化标的 {changed} 或组合级的新依据（is_new=true）')
     if problems:
-        raise ProposalError('proposal.changes[].evidence_ids ' + '；'.join(problems) + '。可维持现状')
+        raise ProposalError('proposal.changes[].evidence_ids ' + '；'.join(problems))
 
 
 def _actions_from_net(snapshot: Snapshot, net: Mapping[str, int]) -> dict[str, str]:

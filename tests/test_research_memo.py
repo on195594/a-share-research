@@ -199,19 +199,21 @@ def test_classifier_failure_turns_every_cited_sentence_into_a_doubt(session, con
     assert session.classify_paths == ["support:error_all_doubtful"]
     cited = [e.where for e in session.parsed.entries if e.cites]
     assert [d["where"] for d in session.doubts] == cited and cited
-    assert "决策模型不可用" in receipt["prompt"]
+    assert {d["reason"] for d in session.doubts} == {research_mcp.DOUBT_TEXTS["unverified"]}
+    assert research_mcp.DOUBT_TEXTS["unverified"] in receipt["prompt"]
     errors = conn.execute("SELECT error FROM calls WHERE run_id=? AND step='classify'", (session.run_id,)).fetchall()
     assert errors and all(e[0] for e in errors)
 
 
 @pytest.mark.parametrize("contradicted,absent,reason", [
-    (0.98, 0.01, "可能与所引内容冲突"), (0.4, 0.1, "可能与所引内容冲突"), (0.1, 0.5, "所引内容里可能没有这项事实"), (0.39, 0.49, None)])
+    (0.98, 0.01, "contradicted"), (0.4, 0.1, "contradicted"), (0.1, 0.5, "absent"), (0.39, 0.49, None)])
 def test_classifier_only_points_the_reviewer_at_a_sentence(session, contradicted, absent, reason):
     wrong = "前三季度营业收入低于上年同期的 3942.39 亿元。"
     receipt = submit(session, memo_text().replace("## 经营\n", f"## 经营\n{wrong}[T.revenue]\n"))
     receipt = session._classify_result({"results": [answers(r, contradicted, absent, only=wrong) for r in receipt["requests"]]})
     assert receipt["status"] == "review"  # however sure, it never sends the draft back itself
-    assert [(d["sentence"], d["reason"]) for d in session.doubts] == ([(wrong, reason)] if reason else [])
+    expected = [(wrong, research_mcp.DOUBT_TEXTS[reason])] if reason else []
+    assert [(d["sentence"], d["reason"]) for d in session.doubts] == expected
 
 
 def test_doubts_go_to_review_with_their_evidence(session):
@@ -219,7 +221,7 @@ def test_doubts_go_to_review_with_their_evidence(session):
     receipt = session._classify_result({"results": [answers(r, 0.1, 0.6, uncited=0.9) for r in receipt["requests"]]})
     assert receipt["status"] == "review"
     reasons = [d["reason"] for d in session.doubts]
-    assert reasons.count("未注出处的事实句") == 1 and len(reasons) == 1 + len([e for e in session.parsed.entries if e.cites])
+    assert reasons.count(research_mcp.DOUBT_TEXTS["uncited"]) == 1 and len(reasons) == 1 + len([e for e in session.parsed.entries if e.cites])
     # The reviewer reads what each doubt cites, and from which document, without opening the files.
     assert "23,277,230,794.55" in receipt["prompt"] and "所引内容" in receipt["prompt"]
     assert "季度报告》第" in receipt["prompt"]
@@ -572,7 +574,7 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
         exposed = json.dumps(ctx, ensure_ascii=False) + "\n" + author_files
         for secret in (
             "PRIVATE_JUDGMENT_NOTE", "PRIVATE_GAP_NOTE", "R1.1", "R1.2", "R2.2",
-            "首轮旧退回意见", "首轮口径问题", "可能与所引内容冲突",
+            "首轮旧退回意见", "首轮口径问题", research_mcp.DOUBT_TEXTS["contradicted"],
         ):
             assert secret not in exposed
 
@@ -869,3 +871,62 @@ def test_an_unresolved_omission_publishes_with_its_label(tmp_path, monkeypatch):
     assert (status, passed) == ("done", 1) and "failure" not in body
     assert body["open_questions"][0]["type"] == "omission"
     assert body["gaps"][-len(problems)] == f"复核指出遗漏：{problems[0]['problem']}"
+
+
+def test_shared_evidence_failures_sync_facts_without_author_guidance(session, monkeypatch):
+    import pandas as pd
+    from a_share_research import conditions, sources
+
+    monkeypatch.setattr(conditions, "query", lambda api, **params: pd.DataFrame(columns=["month", *conditions.MACRO["pmi"][1]]))
+    monkeypatch.setattr(sources, "announcements", lambda code, query="", days=180, *, end=None: ([], {"truncated": True}))
+    assert session._evidence_call("macro", {"series": "pmi"}).is_error
+    assert not session._evidence_call("announcements", {"code": session.material.code[:6]}).is_error
+    limit = sources.ANNOUNCEMENT_PAGE_SIZE * sources.ANNOUNCEMENT_MAX_PAGES
+    for role in (session.workspace.author, session.workspace.review):
+        text = (role / "company.md").read_text(encoding="utf-8")
+        assert "cn_pmi" in text and f"超过{limit}条" in text
+        assert not any(
+            g in text for g in ("请检查", "请缩小", "请用", "commodities", "或换", "请换", "请记录", "read_disclosure")
+        )
+
+
+def test_review_doubt_reasons_come_from_prompt_resource_and_partial_reply_falls_back(session, tmp_path, monkeypatch):
+    from a_share_research import prompts, reviewing
+
+    custom = {
+        "unverified": "提示资源：分类未完成",
+        "contradicted": "提示资源：引文冲突",
+        "absent": "提示资源：引文未覆盖",
+        "uncited": "提示资源：缺少引证",
+    }
+    asset = tmp_path / "doubts.json"
+    asset.write_text(json.dumps(custom, ensure_ascii=False), encoding="utf-8")
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps({k: v for k, v in custom.items() if k != "uncited"}, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(ValueError):
+        prompts.load_texts(str(bad_file), *research_mcp.DOUBT_REASONS)
+
+    monkeypatch.setattr(research_mcp, "DOUBT_TEXTS", prompts.load_texts(str(asset), *research_mcp.DOUBT_REASONS))
+    text = memo_text().replace("## 经营\n", "## 经营\n公司已投产二期项目。\n")
+    receipt = submit(session, text)
+    partial = [answers(r) for r in receipt["requests"]]
+    del partial[0]["answers"][next(iter(partial[0]["answers"]))]
+    fallback = session._classify_result({"results": partial})
+    assert fallback["status"] == "review" and session.classify_paths[-1] == "support:error_all_doubtful"
+    assert session.doubts and {d["reason"] for d in session.doubts} == {custom["unverified"]}
+    assert custom["unverified"] in fallback["prompt"]
+
+    session._review({"agree": False, "critique": "补核引文", "issues": [{"text": "核实收入期间", "evidence": "[T.revenue]"}]})
+    session._classify_result({"results": [{"answers": {"i0_category": {"choice": "fact", "probabilities": {"fact": 1.0}}},
+                                           "stop_reason": "stop", "error": None, "usage": None, "seconds": 0.1, "identity": {}}]})
+    (session.workspace.author / "report.md").write_text(text, encoding="utf-8")
+    (session.workspace.author / "decision.json").write_text(json.dumps(DECISION, ensure_ascii=False), encoding="utf-8")
+    receipt2 = session._submit({"responses": [{"issue": "R1.1", "reply": "已核实。[T.revenue 2026-09-30]"}]})
+    classified = session._classify_result({"results": [answers(r, 0.7, 0.1, uncited=0.8) for r in receipt2["requests"]]})
+    assert classified["status"] == "review"
+    assert {d["reason"] for d in session.doubts} == {custom["contradicted"], custom["uncited"]}
+    session._review(memos.APPROVE)
+    monkeypatch.setattr(research_mcp, "DOUBT_TEXTS", {k: f"后续改版：{k}" for k in research_mcp.DOUBT_REASONS})
+    projected_rounds = reviewing.audit_view(session.review_audit())["rounds"]
+    assert {d["reason"] for d in projected_rounds[0]["doubts"]} == {custom["unverified"]}
+    assert {d["reason"] for d in projected_rounds[-1]["doubts"]} == {custom["contradicted"], custom["uncited"]}

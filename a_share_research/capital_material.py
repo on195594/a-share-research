@@ -677,16 +677,17 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
     blocked_buys: list[dict[str, Any]] = []
     if risk.drawdown_halted(snapshot.pool_drawdown, parameters):
         drawdown_limit = Decimal(str(parameters['drawdown_halt_amount']))
-        halt_detail = (f'资金池回落 {snapshot.pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线，'
-                       '当前政策禁止新增买入腿；候选仅作观察参考，不可建议可执行买入。')
-        buy_policy_status = dict(allowed=False, reason_code='drawdown_halt', detail=halt_detail)
+        buy_policy_status = dict(
+            allowed=False,
+            reason_code='drawdown_halt',
+            detail=f'资金池回落 {snapshot.pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线。',
+        )
         blocked_buys = [
-            dict(kind='buy', code=code, expected_return=round(spec.expected_return, 4), reason_code='drawdown_halt', detail=halt_detail)
+            dict(kind='buy', code=code, expected_return=round(spec.expected_return, 4), reason_code='drawdown_halt')
             for code, spec in selected_targets.items()
         ]
     else:
-        buy_policy_status = dict(allowed=True, reason_code=None,
-                                 detail='未触发停买线；新增买入腿仍须逐笔满足单股与组合止损风险上限。')
+        buy_policy_status = dict(allowed=True, reason_code=None)
         for code, spec in selected_targets.items():
             plan = _cash_buy_plan(snapshot, parameters, code, spec.close, spec.framework)
             if plan.adjudication is not None:
@@ -754,6 +755,31 @@ def _model_switch(plan: dict[str, Any], holdings: Mapping[str, Any]) -> dict[str
     return summary
 
 
+def model_trigger_reference(ref: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in ref.items() if k != 'note'}
+
+
+def _model_card(card: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if card is None:
+        return None
+    ref = card.get('add_trigger_reference')
+    if not isinstance(ref, Mapping) or 'note' not in ref:
+        return dict(card)
+    return dict(card) | {'add_trigger_reference': model_trigger_reference(ref)}
+
+
+def for_model_ruling(ruling: dict[str, Any]) -> dict[str, Any]:
+    if not any('add_trigger_reference' in leg for leg in ruling.get('legs', ())):
+        return ruling
+    return ruling | {
+        'legs': [
+            leg | {'add_trigger_reference': model_trigger_reference(leg['add_trigger_reference'])}
+            if 'add_trigger_reference' in leg else leg
+            for leg in ruling['legs']
+        ],
+    }
+
+
 def for_model(material: dict[str, Any]) -> dict[str, Any]:
     """Keep audit evidence on the host. A near miss needs its blockers, not a trade plan."""
     snapshot = material['snapshot']
@@ -762,7 +788,10 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     for item in material['candidates']:
         code = item['code']
         if item['ready']:
-            candidates.append({k: v for k, v in item.items() if k != 'period_cards'})
+            ready_item = {k: v for k, v in item.items() if k != 'period_cards'}
+            if 'card' in ready_item:
+                ready_item['card'] = _model_card(ready_item['card'])
+            candidates.append(ready_item)
             continue
         thresholds = item['thresholds']
         if not thresholds or not stance.within_distance(closes.get(code), thresholds[0], ready_set.RERUN_DISTANCE):
@@ -787,6 +816,8 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     candidates.sort(key=priority)
     visible = {item['code']: closes[item['code']] for item in candidates}
     projected = material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
+    if isinstance(held := material.get('holding_cards'), Mapping):
+        projected['holding_cards'] = {code: _model_card(card) for code, card in held.items()}
     if (plans := material.get('comparisons')) and plans.get('sell_then_buy'):
         projected['comparisons'] = plans | dict(sell_then_buy=[
             _model_switch(plan, snapshot['holdings']) for plan in plans['sell_then_buy']
@@ -1210,9 +1241,7 @@ def _policy_constraints(parameters: Mapping[str, Any], *, halted: bool) -> dict[
         max_position_risk_pct=parameters['max_position_risk_pct'],
         max_portfolio_risk_pct=parameters['max_portfolio_risk_pct'],
         off_account_strategy_cash=parameters.get('off_account_strategy_cash', 0),
-        note='原冻结政策硬约束：达到停买线禁止新增买入腿；新买入腿须满足单股与组合止损风险上限、可用现金、板块与开盘框架；'
-             '持仓加仓限 holding_cards 中 add_ready=true（收盘价不高于有效盲研卡买入门槛 add_threshold）。'
-             'add_trigger_reference 是首批与后续披露参考，不改变硬裁决。')
+    )
 
 
 def prepare_session(
@@ -1258,7 +1287,7 @@ def prepare_session(
                                candidate_report_ids=[i for ids in candidate_report_ids.values() for i in ids]))
         current = _rule_adjudication(snapshot, parameters, current_adj)
         position_references = dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
-            reference_reductions=current['reductions'], note='现有持仓仓位与止损预算超限仅作参考，不强迫卖出；但若要新增买入，须先满足政策止损风险上限且未触发停买线。')
+            reference_reductions=current['reductions'])
         found_previous = capital_recommendations.previous_recommendation(
             conn, snapshot.account_scope, snapshot, before_close_day=close_day, account_id=snapshot.watermarks['account_id'],
         )

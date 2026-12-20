@@ -62,12 +62,15 @@ def test_continuation_inherits_the_unit_only_through_read_pages():
     assert held.extra["sources"] == before
 
 
-@pytest.mark.parametrize("read,missing,count", [((7,), 6, 5), ((5, 7), 6, 5), ((6, 7), 5, 4)])
+@pytest.mark.parametrize("read,missing", [((7,), 6), ((5, 7), 6), ((6, 7), 5)])
 @pytest.mark.parametrize("unit", ["千元", "元"])
-def test_unread_page_breaks_the_chain_with_the_pages_to_read(read, missing, count, unit):
-    with pytest.raises(ValueError, match=rf"第7页引文上方未见单位声明，第{missing}页尚未读取.*"
-                                         rf"read_disclosure\(source=D1, page=2, count={count}\)"):
+def test_unread_page_breaks_the_chain_with_the_pages_to_read(read, missing, unit):
+    with pytest.raises(ValueError) as exc_info:
         compute(material("catl_q3", *read), DEBT | {"unit": unit})
+    msg = str(exc_info.value)
+    for required in ("D1", "第7页", f"第{missing}页", f"第2–{missing}页", unit):
+        assert required in msg
+    assert "read_disclosure" not in msg
 
 
 # 比亚迪半年报：第28页元表之后，第29页开启“六、投资状况分析”。

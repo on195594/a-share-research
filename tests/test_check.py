@@ -377,6 +377,16 @@ def test_prior_valuation_anchor_allows_within_tolerance_and_blocks_each_drift():
     probs = check(bad_hurdle, mat)
     assert [p["where"] for p in probs] == ["valuation.rationale"] and "期望回报门槛价" in probs[0]["problem"]
 
+    from a_share_research import checking, research_mcp
+    rendered = research_mcp.author_prompt(mat, model_calls=40, run_seconds=1800)["prompt"]
+    assert f"±{checking.ANCHOR_INPUT_DRIFT_PCT}%" in rendered and f"±{checking.ANCHOR_HURDLE_DRIFT_PCT}%" in rendered
+    assert f"±{checking.ANCHOR_HURDLE_DRIFT_PCT}%" in probs[0]["problem"]
+    assert "重新调用" not in probs[0]["problem"] and "基线报告未读过的原始出处" not in probs[0]["problem"]
+    custom_mat = deepcopy(mat)
+    custom_mat.intent = "user_question"
+    custom_probs = check(bad_hurdle, custom_mat)
+    assert "基线报告未读过的原始出处" in custom_probs[0]["problem"] and "重新调用" not in custom_probs[0]["problem"]
+
 
 def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_legacy_snapshots():
     from copy import deepcopy

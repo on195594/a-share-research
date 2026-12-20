@@ -1,6 +1,5 @@
 {
   "wrapUp": "预算提醒：剩余模型调用 {calls} 次、剩余时长约 {seconds} 秒，停止取材，按已有证据定稿并用 {submit} 提交 report.md 与 decision.json。",
-  "author": "请用 {submit} 提交本轮结果。",
-  "review": "请用 {submit} 提交本轮复核。",
+  "submit": "请用 {submit} 提交本轮结果。",
   "closed": "该次提交已处理，本批后续调用已关闭。"
 }

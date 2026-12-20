@@ -25,7 +25,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   if (!validated.ok) throw new RunnerError(1, "Invalid fast task or frozen profile mismatch");
   const task = validated.value;
   const notice = bindNotices(s, wording, {
-    last: [], submit: ["submit"], finish: [], wrapUp: ["calls"], closed: [],
+    last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], closed: [],
   });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
   const resolved = (await resolve(task.role))[task.role];

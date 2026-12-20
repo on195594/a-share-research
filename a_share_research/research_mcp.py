@@ -14,7 +14,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field, PositiveInt, ValidationError, create_model
 
 from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
-from a_share_research.checking import check
+from a_share_research.checking import ANCHOR_HURDLE_DRIFT_PCT, ANCHOR_INPUT_DRIFT_PCT, check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError, citation_errors
@@ -132,6 +132,8 @@ UNCITED_AT = 0.5
 SUPPORT_VERDICTS = ("consistent", "contradicted", "absent")
 SUPPORT_CRITERIA = load_texts("classify_support_claim.criteria.json", *SUPPORT_VERDICTS)
 UNCITED_CRITERIA = load_texts("classify_support_uncited.criteria.json", "true", "false")
+DOUBT_REASONS = ("unverified", "contradicted", "absent", "uncited")
+DOUBT_TEXTS = load_texts("review_doubts.reasons.json", *DOUBT_REASONS)
 CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
@@ -194,6 +196,7 @@ def _author_fields(material: Material) -> dict:
                 prior_pure=material.intent == "continuation",
                 years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
                 hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE,
+                anchor_input_drift_pct=ANCHOR_INPUT_DRIFT_PCT, anchor_hurdle_drift_pct=ANCHOR_HURDLE_DRIFT_PCT,
                 verdicts=report.VERDICTS)
 
 
@@ -419,7 +422,7 @@ class ResearchSession:
         if answers is None or not _support_answered(answers, cited, uncited):
             # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
-            return self._start_review([{"where": e.where, "sentence": e.text, "reason": "决策模型不可用，未核验引文支持",
+            return self._start_review([{"where": e.where, "sentence": e.text, "reason": DOUBT_TEXTS["unverified"],
                                         "evidence": memo.evidence_text(e.cites, self.material)} for e in (*self.parsed.entries, *uncited.values())])
         self.classify_paths.append("support:classified")
         doubts = []
@@ -427,10 +430,10 @@ class ResearchSession:
             p = answers[key]["probabilities"]
             if p["contradicted"] < DOUBT_AT and p["absent"] < ABSENT_AT:
                 continue
+            reason = DOUBT_TEXTS["contradicted"] if p["contradicted"] >= DOUBT_AT else DOUBT_TEXTS["absent"]
             doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p["consistent"], 2),
-                           "evidence": memo.evidence_text(entry.cites, self.material),
-                           "reason": "可能与所引内容冲突" if p["contradicted"] >= DOUBT_AT else "所引内容里可能没有这项事实"})
-        doubts += [{"where": e.where, "sentence": e.text, "reason": "未注出处的事实句", "evidence": ""}
+                           "evidence": memo.evidence_text(entry.cites, self.material), "reason": reason})
+        doubts += [{"where": e.where, "sentence": e.text, "reason": DOUBT_TEXTS["uncited"], "evidence": ""}
                    for key, e in uncited.items() if answers[key]["probability"] >= UNCITED_AT]
         return self._start_review(doubts)
 

@@ -5,7 +5,7 @@
 ## 本次问题
 {{ question }}
 {% endif %}{% if context %}
-## 背景线索（事实另引原文）
+## 背景线索（往期记录，非原始出处）
 {{ context | tojson }}
 {% endif %}{% if events %}
 ## 待核查公告事件（按标题命中，内容以原文为准；source 为原文编号）
@@ -14,7 +14,7 @@
 ## 取数缺口
 {% for gap in gaps %}- {{ gap }}
 {% endfor %}{% endif %}{% if region_mix %}
-## 主营构成（按地区，TuShare fina_mainbz 原表，仅作背景；引用时取定期报告原文）
+## 主营构成（按地区，TuShare fina_mainbz 原表，仅作背景）
 {% for entry in region_mix.periods %}{{ entry.period }}：{% for row in entry.rows %}{{ row.item }}（{% if row.sales is not none %}收入 {{ "%.2f"|format(row.sales|float) }} 亿元{% endif %}{% if row.cost is not none %}{{ "，" if row.sales is not none }}成本 {{ "%.2f"|format(row.cost|float) }} 亿元{% endif %}{% if row.profit is not none %}{{ "，" if row.sales is not none or row.cost is not none }}毛利 {{ "%.2f"|format(row.profit|float) }} 亿元{% endif %}，{{ row.currency }}）{{ "；" if not loop.last }}{% endfor %}
 {% endfor %}{% endif %}{% if holdings_snapshot %}
 ## 知仓研究：受理时冻结的本公司持仓快照（所有者账户记录，仅作背景）

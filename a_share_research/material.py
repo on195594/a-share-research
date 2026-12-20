@@ -306,13 +306,13 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
                 measurements[p] = raw / Decimal(str(divisor))
         row = _table_row(f"T.{key}", label, unit, measurements)
         if unavailable := {p: f"同年{'利润表' if statement == 'income' else '现金流量表'}于 {uncertain[p]} 有更正，"
-                              "本期未见同步版本，暂不作为可比数值；须补读披露核对。"
+                              "本期未见同步版本，暂不作为可比数值。"
                            for p in periods if p in uncertain}:
             row["unavailable"] = unavailable
         if key == "total_share":
             for p in _share_count_mismatches(statements, row["exact_values"]):
                 del row["values"][p], row["exact_values"][p]
-                row.setdefault("unavailable", {})[p] = "期末总股本与归母权益 ÷ 每股净资产相差一倍以上，数据源版本有误；须核对定期报告股本。"
+                row.setdefault("unavailable", {})[p] = "期末总股本与归母权益 ÷ 每股净资产相差一倍以上，数据源版本有误。"
         table.append(row)
     table.extend(quarter_rows(table))
     table.extend(capital_return_rows(statements, periods, annual))

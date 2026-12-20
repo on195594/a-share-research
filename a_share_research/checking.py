@@ -223,6 +223,12 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dic
     return any("quote" in cite and doc_qualifies(str(cite.get("source") or "D0")) for cite in cites)
 
 
+ANCHOR_INPUT_DRIFT = Decimal("0.08")
+ANCHOR_HURDLE_DRIFT = Decimal("0.05")
+ANCHOR_INPUT_DRIFT_PCT = f"{float(ANCHOR_INPUT_DRIFT) * 100:g}"
+ANCHOR_HURDLE_DRIFT_PCT = f"{float(ANCHOR_HURDLE_DRIFT) * 100:g}"
+
+
 def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     """Reject unanchored same-period valuation drift unless post-prior disclosure evidence is cited."""
     prior = material.extra.get("prior")
@@ -239,16 +245,16 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         if _has_revaluation_evidence(not_priced_cites, material, anchor):
             return []
         researched = anchor.get("researched") or "上次研究日"
-        evidence_hint = (
-            f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
+        required_evidence = (
+            f"公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
             if material.intent == "continuation"
-            else f"在 valuation.not_priced 引用公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
+            else f"公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
         )
         return [{
             "where": "valuation.not_priced",
             "problem": (
                 f"前次研究（{prior.get('period')}）已给出有效估值锚点（门槛价 {anchor.get('hurdle_price')} 元），"
-                f"本期财务覆盖期未变且无新事件，{evidence_hint}，否则不可在无新依据的情况下改判为无法定价（not_priced）。"
+                f"本期财务覆盖期未变且无新事件，valuation.not_priced 未引用{required_evidence}，不能改判为 not_priced。"
             ),
         }]
     if value.get("years") != anchor.get("years"):
@@ -268,8 +274,11 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     for (label, unit), old, new in zip((("Y3 利润", "亿元"), ("exit_pe ", "倍")), neutral_inputs(anchor), neutral_inputs(value)):
         if old is not None and old > 0 and new is not None:
             pct = (new - old) / old
-            if abs(pct) > Decimal("0.08"):
-                drifted.append(f"中性情景 {label}由 {float(old):g} {unit}变为 {float(new):g} {unit}（{float(pct):+.1%}，超出 ±8%）")
+            if abs(pct) > ANCHOR_INPUT_DRIFT:
+                drifted.append(
+                    f"中性情景 {label}由 {float(old):g} {unit}变为 {float(new):g} {unit}"
+                    f"（{float(pct):+.1%}，超出 ±{ANCHOR_INPUT_DRIFT_PCT}%）"
+                )
 
     old_h = valuation.finite_number(anchor.get("hurdle_price"))
     if old_h is not None and old_h > 0:
@@ -280,8 +289,11 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
             new_h = None
         if new_h is not None:
             pct = (new_h - old_h) / old_h
-            if abs(pct) > Decimal("0.05"):
-                drifted.append(f"期望回报门槛价由 {float(old_h):g} 元变为 {round(float(new_h), 4):g} 元（{float(pct):+.1%}，超出 ±5%）")
+            if abs(pct) > ANCHOR_HURDLE_DRIFT:
+                drifted.append(
+                    f"期望回报门槛价由 {float(old_h):g} 元变为 {round(float(new_h), 4):g} 元"
+                    f"（{float(pct):+.1%}，超出 ±{ANCHOR_HURDLE_DRIFT_PCT}%）"
+                )
 
     if not drifted:
         return []
@@ -295,18 +307,17 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         return []
 
     researched = anchor.get("researched") or "上次研究日"
-    evidence_hint = (
-        f"在 valuation.rationale 引用公告日（announced）晚于 {researched} 的新披露或新财报期/预告快报行"
+    required_evidence = (
+        f"公告日（announced）晚于 {researched} 的新披露或新财报期/预告快报行"
         if material.intent == "continuation"
-        else f"在 valuation.rationale 引用公告日（announced）晚于 {researched} 的新披露、新财报期/预告快报行，或基线报告未读过的原始出处"
+        else f"公告日（announced）晚于 {researched} 的新披露、新财报期/预告快报行，或基线报告未读过的原始出处"
     )
     return [{
         "where": "valuation.rationale",
         "problem": (
-            f"本期财务覆盖期仍为 {prior.get('period')} 且无新事件，valuation.rationale 未引用 {researched} 之后的新披露证据，"
-            f"但估值相对 prior.valuation_anchor 发生偏离：{'；'.join(drifted)}。"
-            f"请保持与 prior.valuation_anchor 一致（相同 basis、中性情景 Y3 利润与 exit_pe 在 ±8% 内、期望回报门槛价在 ±5% 内），"
-            f"并按最终情景重新调用 valuation 工具；或{evidence_hint}说明重估依据。"
+            f"本期财务覆盖期仍为 {prior.get('period')} 且无新事件，valuation.rationale 未引用{required_evidence}，"
+            f"估值相对 prior.valuation_anchor 超出允许范围（相同 basis、中性情景 Y3 利润与 exit_pe ±{ANCHOR_INPUT_DRIFT_PCT}%、"
+            f"期望回报门槛价 ±{ANCHOR_HURDLE_DRIFT_PCT}%）：{'；'.join(drifted)}。"
         ),
     }]
 
@@ -420,8 +431,7 @@ def check(report: dict, material: Material) -> list[dict]:
                 continue
             if stale := _stale_valuation(linked, pricing):
                 problems.append({"where": where, "type": "citation_calculation", "problem":
-                                 f"{'、'.join(stale)} 按另一组估值情景测算，与本稿 valuation 的 basis/years/scenarios/payout_pct 不一致；"
-                                 "请按最终 valuation 重新调用 valuation 工具并引用新行"})
+                                 f"{'、'.join(stale)} 按另一组估值情景测算，与本稿 valuation 的 basis/years/scenarios/payout_pct 不一致"})
                 continue
             candidates = _candidate_entries(cites, linked, registry) + own
             scrubbed = _scrub_text(item["text"], material, linked)

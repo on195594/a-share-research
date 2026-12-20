@@ -421,7 +421,9 @@ def test_changed_scenarios_cannot_keep_old_price(change):
     rows = ResearchTools(mat, None).run('valuation', {'valuation': assumptions()})
     rep = _tool_draft(rows, '参考买入上限约为30.50元。')
     rep['valuation'] = change(rep['valuation'])
-    assert any('重新调用 valuation' in p['problem'] for p in _answer_problems(rep, mat))
+    problems = _answer_problems(rep, mat)
+    assert any(rows[0]['id'] in p['problem'] and '不一致' in p['problem'] for p in problems)
+    assert all('重新调用' not in p['problem'] for p in problems)
 
 
 def test_stale_price_through_a_derived_calculation_is_caught():

@@ -61,7 +61,7 @@ def test_announcement_page_cap_reaches_the_query_and_the_gap_text(monkeypatch, t
     assert pages == [2]
     assert result["documents"] and result["coverage"]["truncated"] is truncated
     assert material.extra["gaps"] == (
-        [f"{item['code']} 公告检索超过60条，仅返回部分目录；请缩小关键词或时间范围。"] if truncated else [])
+        [f"{item['code']} 公告检索超过60条，仅返回部分目录。"] if truncated else [])
     assert material.extra["announcement_searches"][-1] == {"code": item["code"], **result["coverage"]}
 
 

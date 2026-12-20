@@ -395,7 +395,7 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
             continue
         declared = {u.replace("％", "%") for u in scope["units"]}
         if len(declared) > 1:
-            raise valuations.CalculationError(f"{source_id}第{scope['page']}页同一行声明多个单位，无法确认该数值所属列；请改引列头或紧邻单位清晰的原数")
+            raise valuations.CalculationError(f"{source_id}第{scope['page']}页同一行声明多个单位（{'、'.join(sorted(declared))}），无法确认该数值所属列")
         if declared:
             if unit not in declared:
                 raise valuations.CalculationError(f"页面声明单位为 {scope['units'][-1]}（{source_id}第{scope['page']}页，"
@@ -403,9 +403,10 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
             continue
         if scope["stop"] == "unread":
             first = max(page - UNIT_LOOKBACK_PAGES, 1)
-            raise valuations.CalculationError(f"{source_id}第{page}页引文上方未见单位声明，第{scope['page']}页尚未读取，无法确认能否按 {unit} 输入；"
-                             f"请先调用 read_disclosure(source={source_id}, page={first}, count={scope['page'] - first + 1}) "
-                             "读取前序连续表头页，使单位声明进入已读页面后再计算")
+            raise valuations.CalculationError(
+                f"{source_id}第{page}页引文上方未见单位声明，第{scope['page']}页尚未读取"
+                f"（回溯范围第{first}–{scope['page']}页），无法确认能否按 {unit} 输入"
+            )
         # Only where no table declaration reaches does the document-wide default ("除有特别说明外…") apply.
         if scope["stop"] == "non_amount":
             raise valuations.CalculationError(f"所引页面中未见单位 {unit}：人数、数量或占比表不能沿用全文金额单位")
@@ -415,8 +416,7 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
                                  f"不能按 {unit} 输入")
             continue
         raise valuations.CalculationError(f"所引页面中未见单位 {unit}：{source_id}第{page}页该数值上方及承接的已读页没有“单位：{unit}”声明"
-                         f"或（{unit}）、人民币{unit}表头（遇新表标题或回溯超过{UNIT_LOOKBACK_PAGES}页即停止）；"
-                         "请核对原表单位，改引写明单位的披露位置或 financials 表行")
+                         f"或（{unit}）、人民币{unit}表头（遇新表标题或回溯超过{UNIT_LOOKBACK_PAGES}页即停止）")
 
 
 def _operand(side: dict, rows: dict, material) -> dict:
@@ -433,7 +433,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
                 "value": str(valuations.finite_number(side["value"])), "unit": side["unit"].strip(), "period": "假设"}
     if set(clean) <= {"ref", "period"} and "ref" in clean and not (set(side) - {"ref", "period", "source", "page", "line", "value", "unit", "label"}):
         if clean["ref"] not in rows:
-            raise valuations.CalculationError(f"表中没有 {clean['ref']}；可引用 financials 返回的行或此前计算得到的 C.n")
+            raise valuations.CalculationError(f"表中没有 {clean['ref']}")
         row = rows[clean["ref"]]
         value_field = "exact_values" if "exact_values" in row else "values"
         period = clean.get("period") or ("result" if set(row.get(value_field, {})) == {"result"} else None)
@@ -452,8 +452,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
         side = _line_operand(side, material)
         registry = material.source_registry()
         if not evidence.quote_match(side, registry):
-            raise valuations.CalculationError(f"{side['source']} 第 {side['page']} 页第 {side['line']} 行无法定位；"
-                                              "请改用写明指标名称与数值的行")
+            raise valuations.CalculationError(f"{side['source']} 第 {side['page']} 页第 {side['line']} 行无法定位")
         raw = str(side["value"]).replace(",", "").replace("−", "-").strip()
         try:
             num = Decimal(raw)
@@ -560,20 +559,18 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
             else (bool(left.get("label") or right.get("label")) and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
         )
         if not same_metric:
-            raise valuations.CalculationError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label。"
-                             "异源相对变动用 change_pct，计算两项占比用 ratio_pct")
+            raise valuations.CalculationError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label")
         dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
         if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
                 or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
-            hint = f"；核对基期是否有 {int(lp[:4]) - 1:04d}{lp[4:]} 的同指标原数" if dated else ""
-            raise valuations.CalculationError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比取本期与上年同月日（YYYY-MM-DD）{hint}。"
-                             "若要比较所选期间的相对变动且基期为正，改用 change_pct；若求差额，用 difference")
+            hint = f"（对应上年同月日 {int(lp[:4]) - 1:04d}{lp[4:]}）" if dated else ""
+            raise valuations.CalculationError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比要求本期与上年同月日（YYYY-MM-DD）{hint}")
         if b <= 0:
-            raise valuations.CalculationError("right 基期非正数，增速不适用；改用 difference 计算差额并解释")
+            raise valuations.CalculationError(f"right 基期（{b}）非正数，同比增速不适用")
         result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
     elif operation == "change_pct":
         if b <= 0:
-            raise valuations.CalculationError("right 基期非正数，相对变动率不适用；改用 difference 计算差额并解释")
+            raise valuations.CalculationError(f"right 基期（{b}）非正数，相对变动率不适用")
         result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
     elif operation in ("ratio", "ratio_pct"):
         if b == 0:
@@ -681,7 +678,7 @@ class ResearchTools:
             if row["id"] in existing:
                 old = existing[row["id"]]
                 if any(p in old["values"] and old["values"][p] != v for p, v in row["values"].items()):
-                    raise sources.SourceError("同一外部序列返回了不同版本，未覆盖已引用数值；请记录版本缺口")
+                    raise sources.SourceError("同一外部序列返回了不同版本，未覆盖已引用数值")
                 for field in ("values", "exact_values"):
                     old[field].update(row[field])
             else:
@@ -740,7 +737,7 @@ class ResearchTools:
         found = self._register_documents(docs)
         self.material.extra.setdefault("announcement_searches", []).append({"code": code, **coverage})
         if coverage["truncated"]:
-            self.material.extra["gaps"].append(f"{code} 公告检索超过{sources.ANNOUNCEMENT_PAGE_SIZE * sources.ANNOUNCEMENT_MAX_PAGES}条，仅返回部分目录；请缩小关键词或时间范围。")
+            self.material.extra["gaps"].append(f"{code} 公告检索超过{sources.ANNOUNCEMENT_PAGE_SIZE * sources.ANNOUNCEMENT_MAX_PAGES}条，仅返回部分目录。")
         return {"documents": found, "coverage": coverage}
 
     def research_methods(self, query: str):

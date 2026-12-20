@@ -37,7 +37,7 @@ def finite_number(value, *, accepted=(int, float, str, Decimal)) -> Decimal | No
 def annual_return(total: Decimal, cost: Decimal, years: Decimal) -> Decimal:
     """Compound annual return of `total` (exit value plus undistributed-reinvested dividends) over `cost`."""
     if total < 0 or cost <= 0:
-        raise CalculationError("年化回报要求退出价值加累计分红非负、买入价值为正；请调整正常化假设或用 not_priced")
+        raise CalculationError("年化回报要求退出价值加累计分红非负、买入价值为正")
     with localcontext() as context:
         context.prec = 40
         return (total / cost) ** (1 / years) - 1
@@ -74,7 +74,7 @@ def pricing_problems(value: dict, table: list[dict]) -> list[str]:
         out.append("valuation.basis 可用 net_profit（归母净利）或 core_profit（扣非归母净利），单位亿元")
     expected = years(table)
     if not expected:
-        out.append("财务表缺少年报期间，无法指定 years；请用 not_priced 并说明缺口")
+        out.append("财务表缺少年报期间，无法确定三情景 years")
     elif value.get("years") != expected or not all(type(y) is int for y in value["years"]):
         out.append(f"valuation.years 须为最新年报年之后三年：{expected}")
     scenarios = value.get("scenarios")

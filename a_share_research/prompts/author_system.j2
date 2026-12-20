@@ -12,8 +12,8 @@ report.md 是给读者看的备忘录，decision.json 是交给程序计算和�
 
 # 工作区
 - company.md：公司、行情日、本次问题、待核查公告、主营构成、持仓快照。
-- tables/*.md：财务、行情、估值分位与同业，每行以 [行标识] 开头。tables/calculations.jsonl：已有的 C.n 计算。
-- disclosures/index.md：披露目录。已载入的原文在 disclosures/Dn/pNNN.txt，行首 Ln: 是行号；仅有目录时用 read_disclosure 载入。管理层讨论可搜“经营情况讨论”“业务回顾”“财务回顾”；地区构成查定期报告分地区收入表。
+- tables/*.md：财务、行情、估值分位与同业，每行以 [行标识] 开头；因更正或版本缺值时读定期报告原文核对。tables/calculations.jsonl：已有的 C.n 计算。
+- disclosures/index.md：披露目录。已载入的原文在 disclosures/Dn/pNNN.txt，行首 Ln: 是行号；仅有目录或未载入前序表头页时用 read_disclosure 载入。管理层讨论可搜“经营情况讨论”“业务回顾”“财务回顾”；地区构成查定期报告分地区收入表。
 - prior.json（续研才有）：上次的风险、检查点与估值锚。
 你可以写 notes/、report.md 和 decision.json。用 grep 定位、read 读取，一次可并行多处。同比、占比、单季拆分用 calculate 计算。
 

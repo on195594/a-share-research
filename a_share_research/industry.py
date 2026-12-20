@@ -28,17 +28,17 @@ def industry_cache_path(data_dir: Path) -> Path:
 
 
 def number(value):
-    return conditions.source_number(value, invalid="行业输入含非数值；请记录对应接口数据缺口",
-                                    nonfinite="行业输入含非有限数值；请重新获取对应交易日截面")
+    return conditions.source_number(value, invalid="行业输入含非数值",
+                                    nonfinite="行业输入含非有限数值")
 
 
 def days_from_calendar(sample):
     frame = pd.DataFrame(sample["rows"])
     params = sample["params"]
     if sample['api'] != 'trade_cal' or params.get('exchange') != 'SSE' or params.get('is_open') != '1':
-        raise sources.SourceError('行业交易日历查询身份错配；请查询 SSE 开市日历')
+        raise sources.SourceError('行业交易日历查询身份错配')
     if not {"cal_date", "is_open", "exchange"} <= set(frame):
-        raise sources.SourceError("trade_cal 缺少日期/开市/交易所列；请重新取 SSE 交易日历")
+        raise sources.SourceError("trade_cal 缺少日期/开市/交易所列")
     days = []
     for row in frame.to_dict("records"):
         try:
@@ -46,21 +46,21 @@ def days_from_calendar(sample):
         except ValueError:
             raise sources.SourceError("trade_cal 交易日期格式异常") from None
         if row['exchange'] != 'SSE' or str(row['is_open']) != '1' or not params['start_date'] <= day <= params['end_date']:
-            raise sources.SourceError("trade_cal 交易日身份或范围不符；请重新取 SSE 开市日历")
+            raise sources.SourceError("trade_cal 交易日身份或范围不符")
         days.append(day)
     if len(days) != len(set(days)) or len(days) < 121:
-        raise sources.SourceError("交易日历重复或不足121个交易日；请扩大日历范围")
+        raise sources.SourceError("交易日历重复或不足121个交易日")
     return sorted(days)
 
 
 def snapshot(sample, api, day, members=None):
     if sample['api'] != api or sample['params'] != {'trade_date': day, 'fields': FIELDS[api]}:
-        raise sources.SourceError("行业输入接口/期间错配；请使用所列交易日的原始截面")
+        raise sources.SourceError("行业输入接口或期间错配")
     result = {}
     for row in sample['rows']:
         code = row['ts_code']
         if row['trade_date'] != day or code in result or members is not None and code not in members:
-            raise sources.SourceError("行业输入成员或期间错配/重复；请按当前成分及指定交易日重新取数")
+            raise sources.SourceError("行业输入成员或期间错配或重复")
         result[code] = {field: number(row[field]) for field in FIELDS[api].split(',')[2:]}
     return result
 
@@ -84,14 +84,14 @@ def industry_rows(data):
             or subject_row.ts_code != code or data['subject']['params'] != {'ts_code': code, 'is_new': 'Y'}
             or data['membership']['params'] != {f'{level}_code': sector, 'is_new': 'Y'}
             or not member_frame.is_new.eq('Y').all() or not subject.is_new.eq('Y').all()):
-        raise sources.SourceError("行业主体/成员查询身份错配；请用 is_new=Y 重新取成分")
+        raise sources.SourceError("行业主体或成员查询身份错配")
     members = sorted(member_frame.ts_code.tolist())
     if code not in members or len(members) != len(set(members)):
-        raise sources.SourceError("行业成员重复或不含研究公司；请重新查询当前成分")
+        raise sources.SourceError("行业成员重复或不含研究公司")
     days = days_from_calendar(data['calendar'])
     end, month_ends, starts, selected = _observation_dates(days)
     if len(month_ends) != 60:
-        raise sources.SourceError("估值日历不足60个完整月份；请扩大日历范围")
+        raise sources.SourceError("估值日历不足60个完整月份")
     member_hash = hashlib.sha256(','.join(members).encode()).hexdigest()[:10]
     prefix = f'X.SW.{level}.{sector.split(".")[0]}.{stock_codes.normalize_key(code)}.{end}.{member_hash}'
     anchor = f'{prefix}.pe_median'
@@ -115,12 +115,12 @@ def industry_rows(data):
             pe[date.fromisoformat(day).isoformat()] = median(eligible.values())
     current = date.fromisoformat(end).isoformat()
     if current not in pe:
-        raise sources.SourceError("行业当前无正PE_TTM样本，不能计算估值位置；请换层级并记录缺口")
+        raise sources.SourceError("行业当前无正PE_TTM样本，无法计算估值位置")
     emit('pe_median', '正PE_TTM中位数（当前成分）', '倍', pe, eligible=pe_coverage,
          formula='median(positive nonmissing pe_ttm)', dataset=data)
     history = [pe[date.fromisoformat(d).isoformat()] for d in month_ends if date.fromisoformat(d).isoformat() in pe]
     if not history:
-        raise sources.SourceError("行业历史无有效估值样本；请记录缺口")
+        raise sources.SourceError("行业历史无有效估值样本")
     emit('pe_percentile', '当前PE历史月末分位（当前成分，幸存者偏差）', '%',
          {current: Decimal(sum(v <= pe[current] for v in history)) / len(history) * 100},
          sample_dates=month_ends, valid_samples=len(history), formula='count(historical_median <= current_median) / valid_months * 100')
@@ -128,12 +128,12 @@ def industry_rows(data):
     factors = {d: snapshot(data['adj_factor'][d], 'adj_factor', d, members) for d in selected}
     bench_sample = data['benchmark']
     if bench_sample['api'] != 'index_daily' or bench_sample['params'] != {'ts_code': '000906.SH', 'start_date': selected[0], 'end_date': end, 'fields': 'ts_code,trade_date,close'}:
-        raise sources.SourceError("中证800查询期间或代码错配；请重新获取同期价格指数")
+        raise sources.SourceError("中证800查询期间或代码错配")
     benchmark = {}
     for r in bench_sample['rows']:
         d = r['trade_date']
         if r['ts_code'] != '000906.SH' or not selected[0] <= d <= end or d in benchmark:
-            raise sources.SourceError("中证800返回主体/期间错配或重复；请重新取同期指数")
+            raise sources.SourceError("中证800返回主体或期间错配或重复")
         benchmark[d] = number(r['close'])
     for window, start in starts.items():
         returns = {}
@@ -145,7 +145,7 @@ def industry_rows(data):
         weighted = {c: basic[start].get(c, {}).get('circ_mv') for c in returns}
         weighted = {c: w for c, w in weighted.items() if w is not None and w > 0}
         if not returns or not weighted or code not in returns or any(benchmark.get(d) is None or benchmark[d] <= 0 for d in (start, end)):
-            raise sources.SourceError(f'{window}交易日有效样本/本公司/基准不足；请查看两端行情缺失并换层级或记录缺口')
+            raise sources.SourceError(f'{window}交易日有效样本、本公司或基准行情不足')
         meta = {'start': start, 'end': end, 'window': window, 'sessions': days[-window-1:],
                 'included': sorted(returns), 'excluded': sorted(set(members)-returns.keys()),
                 'weighted_members': sorted(weighted)}
@@ -165,7 +165,7 @@ def industry_rows(data):
 
 def validate_rows(rows, table):
     """Recompute cited aggregates from the saved input bundle, including membership and dates."""
-    incomplete = '行业出处输入不完整或成员/期间错配；请重新调用 industry_trend'
+    incomplete = '行业出处输入不完整或成员/期间错配'
     malformed = (AttributeError, IndexError, KeyError, TypeError, ArithmeticError, sources.SourceError)
     try:
         registry = {r['id']: r for r in table}
@@ -198,9 +198,9 @@ def industry_trend(code, level='l2', *, end: date | None = None):
         stats['cache_hits' if hit else 'upstream_calls'] += 1
         stats['queries'].append({'api': api, 'params': params, 'cache_hit': hit, 'seconds': round(time.monotonic()-t, 3)})
         if frame.empty:
-            raise sources.SourceError(f'{api} 无数据：{params}；请检查该交易日数据是否已发布，稍后重试')
+            raise sources.SourceError(f'{api} 无数据：{params}')
         if len(frame) >= 6000:
-            raise sources.SourceError(f'{api} 达到6000行，可能截断；需升级分页取数，不能用不完整截面')
+            raise sources.SourceError(f'{api} 达到6000行上限，可能截断')
         if 'fields' in params and not set(params['fields'].split(',')) <= set(frame.columns):
             raise sources.SourceError(f'{api} 缺少请求的行业截面字段')
         if members is not None:

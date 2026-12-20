@@ -39,7 +39,7 @@ def query(api, **params):
         return market.query(market.client(), api, **params)
     except sources.SourceError as exc:
         message = market.redact_error(exc)
-        raise sources.SourceError(f"TuShare {api} 未取得数据：{message}；请检查品种/交易所参数；权限或频次问题请记录缺口并使用其他已取得证据") from None
+        raise sources.SourceError(f"TuShare {api} 未取得数据：{message}") from None
 
 
 def source_number(value, *, invalid: str, nonfinite: str) -> Decimal | None:
@@ -57,9 +57,9 @@ def source_number(value, *, invalid: str, nonfinite: str) -> Decimal | None:
 def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
     """Reject ambiguous keys and malformed values at the data boundary; missing is never zero."""
     if not isinstance(frame, pd.DataFrame) or not {key, *fields} <= set(frame.columns):
-        raise sources.SourceError(f"{api} 缺少必要字段 {key}/{','.join(fields)}；请记录数据缺口")
+        raise sources.SourceError(f"{api} 缺少必要字段 {key}/{','.join(fields)}")
     if frame.empty:
-        raise sources.SourceError(f"{api} 该范围没有数据；请用 commodities 查品种代码，或换宏观系列")
+        raise sources.SourceError(f"{api} 该范围没有数据")
     values = {field: {} for field in fields}
     for record in frame.to_dict("records"):
         raw_period = str(record[key])
@@ -70,18 +70,18 @@ def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
             else:
                 period = date.fromisoformat(raw_period).isoformat()
         except ValueError:
-            raise sources.SourceError(f"{api} 返回无效期间；请记录数据缺口") from None
+            raise sources.SourceError(f"{api} 返回无效期间") from None
         compact = period.replace("-", "")
         lower, upper = (params.get("start_m"), params.get("end_m")) if key == "month" else (params.get("start_date"), params.get("end_date"))
         if (lower and compact < lower.replace("-", "")) or (upper and compact > upper.replace("-", "")):
-            raise sources.SourceError(f"{api} 返回范围外期间；请记录数据缺口")
+            raise sources.SourceError(f"{api} 返回范围外期间")
         for field in fields:
-            number = source_number(record[field], invalid=f"{api}.{field} 非数值；请记录数据缺口",
-                                   nonfinite=f"{api}.{field} 非有限数值；请记录数据缺口")
+            number = source_number(record[field], invalid=f"{api}.{field} 非数值",
+                                   nonfinite=f"{api}.{field} 非有限数值")
             if number is None:
                 continue
             if period in values[field]:
-                raise sources.SourceError(f"{api}.{field} 期间重复，不能确定版本；请记录数据缺口")
+                raise sources.SourceError(f"{api}.{field} 期间重复，不能确定版本")
             values[field][period] = str(number)
     return [{"id": f"{prefix}.{field}", "label": label, "unit": unit,
              "values": dict(sorted(values[field].items())), "exact_values": dict(sorted(values[field].items())),
@@ -104,7 +104,7 @@ def macro(series: str, count: int = 12):
     if api == "fx_daily" and not frame.empty:
         # FXCM files a one-tick Friday row repeating Thursday's close; the Saturday row holds the week's real close.
         if "tick_qty" not in frame.columns:
-            raise sources.SourceError("fx_daily 返回数据缺少 tick_qty；请记录数据缺口")
+            raise sources.SourceError("fx_daily 返回数据缺少 tick_qty")
         frame = frame[frame["tick_qty"] > 1]
     rows = series_rows(frame, api=api, params=params, key=key, fields=fields,
                        prefix=f"X.{api}", retrieved_at=db.now())
@@ -126,7 +126,7 @@ def commodities(exchange="SHFE"):
     frame = query("fut_basic", exchange=exchange, fut_type="1")
     needed = {"fut_code", "name", "quote_unit", "ts_code", "list_date"}
     if not needed <= set(frame.columns) or frame.empty:
-        raise sources.SourceError("fut_basic 无有效品种目录；请换交易所 SHFE/DCE/CZCE/INE/GFEX")
+        raise sources.SourceError("fut_basic 无有效品种目录")
     found = []
     for _, row in frame.sort_values("list_date").groupby("fut_code", sort=True).tail(1).iterrows():
         found.append({"code": f"{row.fut_code}.{EXCHANGES[exchange]}",
@@ -136,23 +136,23 @@ def commodities(exchange="SHFE"):
 
 def commodity(code):
     if not isinstance(code, str) or not re.fullmatch(r"[A-Z]{1,3}\.(SHF|DCE|ZCE|INE|GFE)", code):
-        raise CommodityError("code 须为主力连续代码；先用 commodities(exchange) 查目录，例如 AL.SHF")
+        raise CommodityError("code 须为主力连续代码（如 AL.SHF）")
     exchange = next(k for k, v in EXCHANGES.items() if v == code.split('.')[1])
     item = next((r for r in commodities(exchange) if r["code"] == code), None)
     if not item or not isinstance(item["unit"], str) or not item["unit"].strip():
-        raise CommodityError("目录中未找到该品种及报价单位；请用 commodities 查可用代码")
+        raise CommodityError("目录中未找到该品种及报价单位")
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
     params = {"ts_code": code, "start_date": (end - timedelta(days=400)).strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}
     frame = query("fut_daily", **params)
     mapping = query("fut_mapping", **params)
     if (not {"ts_code", "trade_date", "mapping_ts_code"} <= set(mapping.columns) or mapping.empty
             or "ts_code" not in frame or not mapping.ts_code.eq(code).all() or not frame.ts_code.eq(code).all()):
-        raise sources.SourceError("主力行情/映射身份不一致或缺失；请换 commodities 目录中的品种并记录缺口")
+        raise sources.SourceError("主力行情或合约映射身份不一致或缺失")
     rows = series_rows(frame, api="fut_daily", params=params, key="trade_date",
                        fields={"close": (f"{item['name']}主力连续收盘价（换月未复权）", item["unit"])},
                        prefix=f"X.{code}", retrieved_at=db.now())
     mapped = {date.fromisoformat(str(r.trade_date)).isoformat(): r.mapping_ts_code for r in mapping.itertuples()}
     if not set(rows[0]["values"]) <= set(mapped):
-        raise sources.SourceError("部分主力行情缺少对应合约映射；请记录缺口，不用单一合约冒充连续行情")
+        raise sources.SourceError("部分主力行情缺少对应合约映射")
     rows[0]["source"]["mapping"] = {"api": "fut_mapping", "params": params, "contracts": mapped}
     return rows

@@ -157,7 +157,7 @@ def financial_checks(table: list[dict], period: str) -> dict:
     return {"period": period, "compare": compare, "metrics": [
         {"metric": metric, "label": rows.get(metric, {}).get("label", metric), "periods": {
             p: "available" if p in rows.get(metric, {}).get("values", {})
-            else rows.get(metric, {}).get("unavailable", {}).get(p, "财务表无该期数值，须读原文核对或写明无法判断")
+            else rows.get(metric, {}).get("unavailable", {}).get(p, "财务表无该期数值")
             for p in (period, compare)}}
         for metric in FINANCIAL_CHECKS]}
 

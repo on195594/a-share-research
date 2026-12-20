@@ -164,7 +164,7 @@ class CapitalSession:
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return receipt(self._rule(legs))
+            return receipt(capital_material.for_model_ruling(self._rule(legs)))
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
