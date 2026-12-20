@@ -24,7 +24,7 @@ from a_share_research.prompts import render_prompt
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp, runner_process
-from a_share_research.workspace import AUTHOR_WRITABLE, Submission, Workspace, load_document
+from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, evidence_sha256, load_document
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
@@ -311,7 +311,9 @@ class ResearchSession:
         self.profile_sha256 = self.active_profile.sha256
         self.evidence = EvidenceSession(conn, run_id, material)
         self.workspace = Workspace(run_id)
-        self.workspace.create(material, frozen_sha=resume['binding']['draft_sha256'] if resume else None)
+        files = self.workspace.create(material, frozen_sha=resume['binding']['draft_sha256'] if resume else None)
+        if not resume:
+            material.extra[INITIAL_EVIDENCE] = evidence_sha256(files)
         self.stage = "author"
         self.submission: Submission | None = None
         self.draft: dict | None = None

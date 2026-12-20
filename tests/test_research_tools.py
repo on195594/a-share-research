@@ -355,6 +355,29 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         assert saved.extra['tools'] == session.evidence.traces
 
 
+def test_session_records_the_evidence_first_written_and_never_later_reads(tmp_path):
+    from a_share_research import research_mcp, workspace
+
+    def written(base):
+        return {str(p.relative_to(base)): p.read_text(encoding='utf-8') for p in base.rglob('*') if p.is_file()}
+
+    material = deepcopy(MATERIAL)
+    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
+        run_id = db.create_run(conn, material.code)
+        session = research_mcp.ResearchSession(conn, run_id, material)
+        first = workspace.evidence_sha256(written(session.workspace.author))
+        assert material.extra[workspace.INITIAL_EVIDENCE] == first
+        assert written(session.workspace.review) == written(session.workspace.author)
+        # A later evidence tool changes the workspace, not the record of what came first.
+        session._call('calculate', {'label': '经营现金流差额', 'operation': 'difference',
+                                   'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
+                                   'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}})
+        session.evidence.flush()
+        assert workspace.evidence_sha256(written(session.workspace.author)) != first
+        saved = load_material(json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0]))
+        assert saved.extra[workspace.INITIAL_EVIDENCE] == first
+
+
 def test_calculate_multi_operand_sum_and_rendering():
     table = financial_table({k: pd.DataFrame(v) for k, v in DATA["financials"].items()}, DATA["market"])
     terms = [

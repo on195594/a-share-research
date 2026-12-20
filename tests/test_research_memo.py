@@ -495,6 +495,31 @@ def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_dead
     assert dict(conn.execute("SELECT status, error, started_at, finished_at, identity FROM runs WHERE id=?", (run,)).fetchone()) == frozen_after
 
 
+@pytest.mark.parametrize("change", ["same", "changed", "missing"])
+def test_regather_after_a_call_never_substitutes_new_evidence_for_the_original(conn, monkeypatch, change):
+    from a_share_research import facts, worker
+
+    monkeypatch.setenv("GIT_COMMIT", "same-version")
+    first = _restored(conn, monkeypatch, BlindSecondCheckRun())
+    run = first.run_id
+    original = first.material.extra[workspace.INITIAL_EVIDENCE]
+    db.log_call(conn, run, "author", identity={"pi_version": first.pi_runtime.version})
+    if change == "missing":
+        del first.material.extra[workspace.INITIAL_EVIDENCE]
+        db.save_material(conn, run, first.material.snapshot())
+    worker.recover(conn)
+    material = _moutai()
+    if change == "changed":
+        material.extra["gaps"].append("重采时披露不可用")
+    monkeypatch.setattr(research, "gather", lambda code: material)
+    monkeypatch.setattr(research.runner_process, "run_research", memos.reviewed)
+    research.execute(conn, run)
+    row = conn.execute("SELECT status, material FROM runs WHERE id=?", (run,)).fetchone()
+    assert row["status"] == "done"
+    extra = facts.load_material(conn, row["material"])["data"]["extra"]
+    assert original and extra[workspace.INITIAL_EVIDENCE] == (original if change == "same" else None)
+
+
 def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fresh_review(conn, tmp_path, monkeypatch):
     from a_share_research import worker
 

@@ -448,10 +448,15 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     with runner_process.time_left(deadline):
         workspace.preload(material)
     db.update_run(conn, run_id, code=material.code, name=material.name)
-    db.save_material(conn, run_id, material.snapshot())
     # Classifier calls route checks; they do not spend the research model budget.
     session = ResearchSession(conn, run_id, material, deadline=deadline,
                               effective_model_call_limit=remaining, active_profile=active, pi_runtime=pi_runtime)
+    if total_calls:
+        # Before first submission a resume may regather. Mixed or unverified inputs cannot support attribution.
+        prior = snapshot.get("data", {}).get("extra", {}).get(workspace.INITIAL_EVIDENCE)
+        if prior != material.extra[workspace.INITIAL_EVIDENCE]:
+            material.extra[workspace.INITIAL_EVIDENCE] = None
+    db.save_material(conn, run_id, material.snapshot())
     return session, parent_id
 
 

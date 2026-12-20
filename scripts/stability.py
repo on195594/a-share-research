@@ -18,6 +18,11 @@ and report and reported per group, never assumed:
   after the close, so the price and that day's data are identical.
 - material: the start document (url and sha256), the gathered T.* financial rows and any
   X.forecast / X.express anchors. No new periodic report or estimate may land between repeats.
+- evidence: digest of the workspace files research first handed the model (company.md with its
+  background and holdings facts, tables, prior report, disclosures), recorded by the run itself. Later
+  evidence the author fetched is not an initial condition. Runs from before this record show it as unknown;
+  a recorded difference makes the group uncontrolled, and a two-arm comparison needs it recorded and equal
+  for `input` to count as the same.
 - question: the stored request (question, feedback, parent report, events) and the question
   research actually answered. Submit every repeat with the same request.
 - holdings: the fields of holdings-aware research's frozen position snapshot that research sees (its
@@ -42,6 +47,7 @@ from contextlib import closing
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 import sqlite3
 import statistics
@@ -52,6 +58,7 @@ from a_share_research import facts
 from a_share_research import report as report_body
 from a_share_research import research_queries
 from a_share_research.material import holdings_projection
+from a_share_research.workspace import INITIAL_EVIDENCE
 from a_share_research.core import stock_codes
 from scripts.research_cohorts import ROLE_FIELDS, profile_audit, role_key
 
@@ -227,10 +234,9 @@ def _controls(request: dict | None, body: dict, calc: dict) -> dict:
     }
 
 
-def _execution(conn, run, config, identity) -> tuple[dict, str | None]:
+def _execution(conn, run, extra, config, identity) -> tuple[dict, str | None]:
     """Bound evidence only. A database copy need not own the sessions next to it."""
-    material = facts.load_material(conn, run['material']) if 'material' in run.keys() else {}
-    methods = material.get('data', {}).get('extra', {}).get('method_catalog')
+    methods = extra.get('method_catalog')
     explore_model = None
     seen = {
         'code': [config['code_commit'] or config['application_sha256']],
@@ -312,7 +318,12 @@ def trial(conn, run_id: int) -> dict:
                               reviewer=identity.get('reviewer', judgment.get('reviewer')),
                               explore_model=None),
                   controls=_controls(request, body, calc))
-    record['execution'], record['config']['explore_model'] = _execution(conn, run, record['config'], identity)
+    material = facts.load_material(conn, run['material']) if 'material' in columns else {}
+    extra = material.get('data', {}).get('extra', {})
+    if INITIAL_EVIDENCE in extra:
+        value = extra[INITIAL_EVIDENCE]
+        record['controls'][INITIAL_EVIDENCE] = value if isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value) else None
+    record['execution'], record['config']['explore_model'] = _execution(conn, run, extra, record['config'], identity)
     action = body['stance']['action'] if report and body['stance'] else None
     if replay is not None or body.get('replay_of') is not None or kind not in ('research', 'diagnostic'):
         return record | dict(outcome='excluded', reason=f'重放或非全流程研究（kind={kind}, replay_of={replay}）')
@@ -404,6 +415,9 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
         verdicts = [item['verdict'] for item in judged if item.get('verdict') is not None]
         verdict_counts = Counter(verdicts)
         controls = {name: _control([item['controls'][name] for item in judged]) for name in CONTROLS}
+        # Preserve legacy single-arm statistics. Never treat a partially recorded group as controlled.
+        if any(INITIAL_EVIDENCE in item['controls'] for item in judged):
+            controls[INITIAL_EVIDENCE] = _control([item['controls'].get(INITIAL_EVIDENCE) for item in judged])
         pairs = len(actions) * (len(actions) - 1) // 2
         agreeing = sum(n * (n - 1) // 2 for n in counts.values())
         groups.append(dict(
@@ -443,10 +457,11 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
 
 def _arm(exp: dict, measured: dict) -> dict:
     runs = exp['runs']
-    # A result without its controls is still counted, but not a controlled observation.
+    # A result without its controls is still counted, but not a controlled observation. Attribution also
+    # needs every run's own record of the evidence it was first given; nothing is re-rendered or inferred.
     controls = None
     if exp['companies'] and all(r.get('action') and r['config'].get('contract') for r in runs):
-        if all(g['controlled'] and g['period'] for g in exp['companies']):
+        if all(g['controlled'] and g['period'] and INITIAL_EVIDENCE in g['controls'] for g in exp['companies']):
             controls = sorted(_digest([g['code'], g['period'], g['contract'], g['input_mode'],
                                        {key: c['values'] for key, c in g['controls'].items()}])
                               for g in exp['companies'])

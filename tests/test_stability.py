@@ -398,11 +398,15 @@ def _recorded_trial(
     review_model: str | None = None,
     market_date: str | None = None,
     prior: int | None = 37,
+    context: list[dict] | None = None,
+    evidence: bool = True,
 ) -> dict:
+    """A run as recorded today; evidence=False stands for a run from before the first-evidence record."""
     from a_share_research import facts
     from a_share_research.material import Material
     from a_share_research.model_profile import load_active, run_identity
     from a_share_research.sources import Document
+    from a_share_research.workspace import INITIAL_EVIDENCE, evidence_files, evidence_sha256
     from support.valuation import BODY
 
     active = load_active()
@@ -414,13 +418,17 @@ def _recorded_trial(
         "UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE run_id=?",
         (json.dumps({k: identity[k] for k in ('contract', 'profile_sha256', 'author', 'reviewer')}, ensure_ascii=False), run_id),
     )
-    if methods is not None:
+    if methods is not None or evidence:
+        extra = {'method_catalog': methods} if methods is not None else {}
         mat = Material(
             code=sample['code'], name='东方电缆', doc=Document(**BODY['document']),
             pages={}, raw_pages={}, table=BODY['table'],
             market_date=market_date or sample['valuation_calc']['as_of'],
-            extra={'method_catalog': methods},
+            extra=extra | ({'context': context} if context is not None else {}),
         )
+        if evidence:
+            # Recorded the way ResearchSession does when it first writes the workspace.
+            mat.extra[INITIAL_EVIDENCE] = evidence_sha256(evidence_files(mat))
         db.save_material(conn, run_id, facts.pack_material(conn, mat.snapshot()))
     author_call = {
         'requested': {k: identity['author'][k] for k in ('provider', 'model')},
@@ -548,7 +556,7 @@ def test_active_compare_allows_declared_single_classifier_and_retains_both_arms(
     assert stability.experiment([(base_a, 500)])['summary']['requested'] == 1
 
 
-@pytest.mark.parametrize('change', ['partial', 'tokens', 'second_variable', 'no_actual', 'wrong_actual'])
+@pytest.mark.parametrize('change', ['partial', 'tokens', 'second_variable', 'no_actual', 'wrong_actual', 'invalid_evidence'])
 def test_single_change_needs_evidence_for_every_run(tmp_path, change):
     stability = _load()
     path = tmp_path / 'compare.db'
@@ -562,6 +570,10 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
         conn.execute("""UPDATE calls SET identity=json_set(identity, '$.requested', json(?), '$.actual', json(?))
                         WHERE run_id=3 AND json_extract(identity, '$.purpose')='support'""",
                      (json.dumps({'provider': 'openai', 'model': 'other'}), json.dumps(actual)))
+    if change == 'invalid_evidence':
+        from a_share_research.workspace import INITIAL_EVIDENCE
+        conn.execute("UPDATE runs SET material=json_set(material, ?, 'incomplete') WHERE id=2",
+                     (f'$.data.extra.{INITIAL_EVIDENCE}',))
     if change == 'tokens':
         conn.execute("""UPDATE calls SET identity=json_set(identity,'$.request_parameters.max_tokens',1)
                         WHERE run_id=3 AND step='author'""")
@@ -575,6 +587,8 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
         assert 'classifier.issues' in result['missing_conditions']
     elif change in ('no_actual', 'wrong_actual'):
         assert 'classifier.support' in result['missing_conditions']
+    elif change == 'invalid_evidence':
+        assert 'input' in result['missing_conditions']
     elif change == 'tokens':
         assert 'author' in result['missing_conditions']
     else:
@@ -682,3 +696,65 @@ def test_active_pi_drift_including_classifier_does_not_split_history(tmp_path):
     conn.commit()
     assert not compare()['comparable']
     conn.close()
+
+
+def _recheck(note: str) -> list[dict]:
+    # Marked variant: one feedback report's claim to recheck, shaped as research._research_context builds it.
+    return [{'report_id': 37, 'request': {'feedback': {'text': '核对海外项目回款'}}, 'basis': 'report',
+             'claims_to_recheck': {'risks': [{'text': f'海外海缆项目应收账款{note}'}]}}]
+
+
+@pytest.mark.parametrize('background', ['same', 'changed'])
+def test_compare_needs_identical_first_evidence_to_attribute_a_classifier_swap(tmp_path, background):
+    """Same sample, instructions, tools and history; only the support classifier changes, plus (negative case)
+    the background research hands the model in company.md."""
+    stability = _load()
+    luna, mini = {'provider': 'openai', 'model': 'gpt-6-luna'}, {'provider': 'openai', 'model': 'gpt-6-mini'}
+    arms = []
+    for name, sample, classifier, note in (
+        ('luna', 116, luna, '尚无回款证据'),
+        ('mini', 125, mini, '已全部回款' if background == 'changed' else '尚无回款证据'),
+    ):
+        path = tmp_path / f'{name}.db'
+        conn = db.migrate_database(path)
+        _recorded_trial(conn, 500, SAMPLES[sample], support_classifier=classifier, context=_recheck(note))
+        conn.commit()
+        conn.close()
+        arms.append([(path, 500)])
+    measured = {'instructions': 'prompt-v1', 'tools': 'tools-v1'}
+    result = stability.compare(*arms, vary='classifier.support', baseline_measured=measured, candidate_measured=measured)
+
+    if background == 'changed':
+        assert result['conditions']['input']['status'] == 'different'
+        assert result['undeclared_differences'] == ['input']
+        assert result['comparable'] is False and result['attributable'] is False
+    else:
+        assert result['conditions']['input']['status'] == 'same'
+        assert result['differences'] == ['classifier.support'] and result['attributable'] is True
+
+
+def test_runs_without_first_evidence_record_stay_observable_but_not_attributable(tmp_path):
+    stability = _load()
+    old, new = tmp_path / 'old.db', tmp_path / 'new.db'
+    for path, evidence, classifier in ((old, False, 'gpt-6-luna'), (new, True, 'gpt-6-mini')):
+        conn = db.migrate_database(path)
+        for run_id, sample in ((1, 116), (2, 125)):
+            _recorded_trial(conn, run_id, SAMPLES[sample], evidence=evidence,
+                            support_classifier={'provider': 'openai', 'model': classifier})
+        conn.commit()
+        conn.close()
+    measured = {'instructions': 'prompt-v1', 'tools': 'tools-v1'}
+    result = stability.compare([(old, 1), (old, 2)], [(new, 1), (new, 2)], vary='classifier.support',
+                               baseline_measured=measured, candidate_measured=measured)
+    assert result['conditions']['input']['baseline'] == {'value': None, 'source': 'unknown'}
+    assert result['missing_conditions'] == ['input'] and result['attributable'] is False
+    # History is read as before: still controlled for its own stability summary and listed beside the new arm.
+    old_group, = result['baseline']['companies']
+    assert old_group['controlled']
+    from collections import Counter
+    assert old_group['actions'] == Counter(SAMPLES[i]['action'] for i in (116, 125))
+    assert result['baseline']['summary']['compared'] == 1
+    # The missing record cannot be supplied by hand.
+    with pytest.raises(ValueError, match='任务记录'):
+        stability.compare([(old, 1)], [(new, 1)], vary='classifier.support',
+                          baseline_measured=measured | {'input': 'claimed'}, candidate_measured=measured)

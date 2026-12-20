@@ -22,6 +22,7 @@ MEMO, DECISION = "report.md", "decision.json"
 SUBMISSION = "submission"
 MAX_LINES = 20
 IDENTITY = ("code", "period", "url", "sha256", "title", "announced")
+INITIAL_EVIDENCE = "initial_evidence_sha256"
 
 
 def root(run_id: int) -> Path:
@@ -94,8 +95,8 @@ class Workspace:
         self.author = self.root / "author"
         self.review = self.root / "review"
 
-    def create(self, material: Material, *, frozen_sha: str | None = None) -> None:
-        """Always regenerate host evidence. Only the checked submission may survive a restart."""
+    def create(self, material: Material, *, frozen_sha: str | None = None) -> dict[str, str]:
+        """Always regenerate host evidence and return it. Only the checked submission may survive a restart."""
         restored = self._submission(self.review / SUBMISSION) if frozen_sha else None
         if restored and restored.sha256 != frozen_sha:
             raise ResearchError("冻结稿件摘要与已提交版本不一致，请重新发起研究")
@@ -104,18 +105,20 @@ class Workspace:
         for path in (self.root, self.author, self.review, self.author / "notes"):
             path.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(path, 0o700)
-        self.sync(material)
+        files = self.sync(material)
         if restored:
             _write(self.author / MEMO, restored.memo)
             _write(self.author / DECISION, restored.decision)
             self.freeze()
+        return files
 
-    def sync(self, material: Material) -> None:
+    def sync(self, material: Material) -> dict[str, str]:
         """Rewrite both roles' evidence from the material; unchanged files are left alone."""
         files = evidence_files(material)
         for base in (self.author, self.review):
             for rel, text in files.items():
                 _write(base / rel, text)
+        return files
 
     @staticmethod
     def _submission(base: Path) -> Submission:
@@ -161,6 +164,12 @@ def _table_group(row_id: str) -> str:
     if m := re.match(r"P(\d{6})\.", row_id):
         return f"peers/{m[1]}"
     return "company"
+
+
+def evidence_sha256(files: dict[str, str]) -> str:
+    """Bind the exact paths and text handed to the model without copying the pages into a second buffer."""
+    fingerprints = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in files.items()}
+    return hashlib.sha256(json.dumps(fingerprints, sort_keys=True).encode()).hexdigest()
 
 
 def evidence_files(material: Material) -> dict[str, str]:
