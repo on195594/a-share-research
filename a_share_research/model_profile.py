@@ -127,10 +127,14 @@ def judgment_identity(frozen: dict | None = None, *, profile: ModelProfile | Non
 
 def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | None = None,
                  profile_sha256: str | None = None) -> dict:
+    if profile is None or profile_sha256 is None:
+        active = load_active()
+        profile, profile_sha256 = active.profile, active.sha256
     return {"a_stock_lib_version": core.__version__,
             "python_version": platform.python_version(), "code_commit": os.environ.get("GIT_COMMIT") or None,
             **judgment_identity(profile=profile, profile_sha256=profile_sha256),
-            "effective_model_call_limit": effective_model_call_limit}
+            "effective_model_call_limit": effective_model_call_limit,
+            "run_seconds": profile.limits.run_seconds, "model_call_seconds": profile.limits.model_call_seconds}
 
 
 def _write_private_temp(directory: Path, prefix: str, suffix: str, payload: bytes) -> Path:

@@ -32,7 +32,7 @@ reproduces them and measures nothing; replays are excluded.
 
   uv run python scripts/stability.py [--since 2026-11-01] [--code 601600] [--db PATH]
   uv run python scripts/stability.py --label new --runs 301 302 303 [--db PATH]
-  uv run python scripts/stability.py --label old --runs c1/app.db:301 c2/app.db:301 c3/app.db:301
+  uv run python scripts/stability.py --label old --runs c1/app.db:301 c2/app.db:301 --against d1/app.db:301 d2/app.db:301 --vary classifier.support
 """
 from __future__ import annotations
 
@@ -48,17 +48,22 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from a_share_research import facts
 from a_share_research import report as report_body
 from a_share_research import research_queries
 from a_share_research.material import holdings_projection
 from a_share_research.core import stock_codes
-from scripts.research_cohorts import profile_audit, role_key
+from scripts.research_cohorts import ROLE_FIELDS, profile_audit, role_key
 
 DATABASE = Path('/home/lin/a-share-research-data/app.db')
 NATURAL_SINCE = '2026-11-01'
 OUTCOMES = ('priced', 'not_priced', 'no_stance', 'unpassed', 'failed', 'unfinished', 'excluded', 'missing')
 CONTROLS = ('market.date', 'market.close', 'material.document', 'material.financials',
             'question.request', 'question.answered', 'holdings.snapshot', 'prior.report')
+CONDITIONS = (
+    'code', 'instructions', 'methods', 'input', 'author', 'reviewer',
+    'classifier.support', 'classifier.issues', 'tools', 'budget', 'run_seconds', 'model_call_seconds', 'pi_version',
+)
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -97,12 +102,6 @@ def hurdle_of(body: report_body.Report):
     valuation = body['valuation_calc']
     v2 = valuation.get('v2') if valuation else None
     return v2['support_below'] if v2 else None
-
-
-def _explore_model(conn, run_id: int) -> str | None:
-    row = conn.execute("SELECT identity FROM calls WHERE run_id = ? AND step IN ('author', 'explore') ORDER BY id DESC LIMIT 1",
-                       (run_id,)).fetchone()
-    return ((_object(row['identity']) or {}).get('actual') or {}).get('model') if row else None
 
 
 def observed(conn, since: str, code: str | None) -> dict:
@@ -228,6 +227,59 @@ def _controls(request: dict | None, body: dict, calc: dict) -> dict:
     }
 
 
+def _execution(conn, run, config, identity) -> tuple[dict, str | None]:
+    """Bound evidence only. A database copy need not own the sessions next to it."""
+    material = facts.load_material(conn, run['material']) if 'material' in run.keys() else {}
+    methods = material.get('data', {}).get('extra', {}).get('method_catalog')
+    explore_model = None
+    seen = {
+        'code': [config['code_commit'] or config['application_sha256']],
+        'methods': [_digest(methods) if methods is not None else None],
+        'budget': [identity.get('effective_model_call_limit')],
+        'run_seconds': [identity.get('run_seconds')],
+        'model_call_seconds': [identity.get('model_call_seconds')],
+        'instructions': [identity.get('instruction_sha256')],
+        'tools': [identity.get('tools_sha256')],
+    }
+    if identity.get('pi_version'):
+        seen['pi_version'] = [identity['pi_version']]
+    def role_fields(actor):
+        if actor and all(actor.get(k) for k in ROLE_FIELDS):
+            return {k: actor[k] for k in ROLE_FIELDS}
+        return None
+
+    for role in ('author', 'reviewer'):
+        seen[role] = [role_fields(config[role])]
+    for step, raw in conn.execute('SELECT step, identity FROM calls WHERE run_id=? ORDER BY id', (run['id'],)):
+        call = _object(raw) or {}
+        if step == 'classify':
+            purpose = call.get('purpose')
+            if purpose in ('support', 'issues'):
+                spec = {k: call.get(k) for k in ('provider', 'model')}
+                seen.setdefault(f'classifier.{purpose}', []).append(spec if all(spec.values()) else None)
+            else:
+                # A legacy classifier call with no purpose cannot be assigned to either one.
+                for purpose in ('support', 'issues'):
+                    seen.setdefault(f'classifier.{purpose}', []).append(None)
+        elif step in ('author', 'explore', 'review'):
+            role = 'reviewer' if step == 'review' else 'author'
+            if role == 'author':
+                explore_model = (call.get('actual') or {}).get('model')
+            params = call.get('request_parameters') or {}
+            actual = (call.get('actual') or {}) | params
+            seen[role].append(role_fields(actual))
+            seen.setdefault('pi_version', []).append(call.get('pi_version'))
+            # The cache key combines the system prompt AND tools. It proves drift, not which one changed.
+            seen.setdefault(f'{role}.session', []).append(params.get('session_id'))
+    return seen, explore_model
+
+
+def _observations(runs: list[dict], name: str) -> tuple[list, bool]:
+    values = [v for run in runs for v in run.get('execution', {}).get(name, [None])]
+    known = {json.dumps(v, sort_keys=True): v for v in values if v is not None}
+    return list(known.values()), None in values or not values
+
+
 def trial(conn, run_id: int) -> dict:
     """One listed run with its outcome, stance, hurdle, configuration and control values."""
     run = conn.execute('SELECT * FROM runs WHERE id = ?', (run_id,)).fetchone()
@@ -251,8 +303,9 @@ def trial(conn, run_id: int) -> dict:
                               contract=identity.get('contract', judgment.get('contract')),
                               author=identity.get('author', judgment.get('author')),
                               reviewer=identity.get('reviewer', judgment.get('reviewer')),
-                              explore_model=_explore_model(conn, run_id)),
+                              explore_model=None),
                   controls=_controls(request, body, calc))
+    record['execution'], record['config']['explore_model'] = _execution(conn, run, record['config'], identity)
     action = body['stance']['action'] if report and body['stance'] else None
     if replay is not None or body.get('replay_of') is not None or kind not in ('research', 'diagnostic'):
         return record | dict(outcome='excluded', reason=f'重放或非全流程研究（kind={kind}, replay_of={replay}）')
@@ -360,9 +413,9 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
     keys = ['author', 'reviewer', 'explore_model']
     # Missing audit fields on a failed run do not establish a different configuration.
     mixed = any(len({json.dumps(p[key], sort_keys=True) for p in profiles if p[key] is not None}) > 1 for key in keys)
-    if profiles[0]['profile_sha256'] == '未记录':
-        versions = {v for p in profiles if (v := p.get('code_commit') or p.get('application_sha256')) is not None}
-        mixed = mixed or len(versions) > 1
+    dimensions = set().union(*(r['execution'] for r in records))
+    mixed_dimensions = sorted(key for key in dimensions if len(_observations(records, key)[0]) > 1)
+    mixed = mixed or bool(mixed_dimensions)
     comparable = [g for g in groups if g['controlled'] and not mixed]
     ranges = [g['hurdle']['range_pct'] for g in comparable if g['hurdle'].get('n', 0) >= 2]
     agreements = [g['agreement'] for g in comparable if g['agreement'] is not None]
@@ -378,7 +431,117 @@ def _profile_summary(records: list[dict]) -> tuple[dict, list[dict]]:
         uncontrolled={(g['code'] if split[g['code']] == 1 else f"{g['code']}@{g['period']}"):
                       [n for n, c in g['controls'].items() if not c['same']]
                       for g in groups if not g['controlled']},
-        configs=profiles, mixed_config=mixed), groups
+        configs=profiles, mixed_config=mixed, mixed_conditions=mixed_dimensions), groups
+
+
+def _arm(exp: dict, measured: dict) -> dict:
+    runs = exp['runs']
+    # A result without its controls is still counted, but not a controlled observation.
+    controls = None
+    if exp['companies'] and all(r.get('action') and r['config'].get('contract') for r in runs):
+        if all(g['controlled'] and g['period'] for g in exp['companies']):
+            controls = sorted(_digest([g['code'], g['period'], g['contract'], g['input_mode'],
+                                       {key: c['values'] for key, c in g['controls'].items()}])
+                              for g in exp['companies'])
+    out = {}
+    for name in CONDITIONS:
+        if name == 'input':
+            out[name] = dict(value=controls, source='recorded' if controls else 'unknown')
+            continue
+        values, missing = _observations(runs, name)
+        if name in measured:
+            if any(v != measured[name] for v in values):
+                raise ValueError(f'{name} 实测值与数据库记录冲突')
+            if missing:
+                out[name] = dict(value=measured[name], source='measured')
+                continue
+        if len(values) > 1:
+            out[name] = dict(value=values, source='mixed')
+        elif missing:
+            out[name] = dict(value=None, source='unknown')
+        else:
+            out[name] = dict(value=values[0], source='recorded')
+    return out
+
+
+def compare(baseline, candidate, *, vary: str, allow=(), fixed=None, baseline_label='baseline',
+            candidate_label='candidate', baseline_measured=None, candidate_measured=None) -> dict:
+    """Compare two independent arms. Never infer a missing condition from a neighbouring run."""
+    allowed, fixed = set(allow), fixed or {}
+    left, right = baseline_measured or {}, candidate_measured or {}
+    if not baseline or not candidate or ({(p.resolve(), n) for p, n in baseline} & {(p.resolve(), n) for p, n in candidate}):
+        raise ValueError('两组须各列出独立任务，不可重叠')
+    if {vary, *allowed, *fixed, *left, *right} - set(CONDITIONS):
+        raise ValueError('未知对照条件')
+    if vary in allowed or fixed.keys() & (allowed | {vary}):
+        raise ValueError('变量、允许变化和固定条件不能重叠')
+    for supplied in (left, right):
+        for k, value in supplied.items():
+            if k in ('author', 'reviewer', 'input', 'budget'):
+                raise ValueError(f'{k} 必须来自任务记录')
+            if k in ('run_seconds', 'model_call_seconds'):
+                if type(value) is not int or value <= 0:
+                    raise ValueError(f'{k} 须为实测正整数')
+            elif k.startswith('classifier.'):
+                if not isinstance(value, dict) or set(value) != {'provider', 'model'} or not all(
+                        isinstance(v, str) and v.strip() for v in value.values()):
+                    raise ValueError(f'{k} 需要 provider 和 model')
+            elif not isinstance(value, str) or not value.strip():
+                raise ValueError(f'{k} 需提供非空实测值')
+    base, cand = experiment(baseline, baseline_label), experiment(candidate, candidate_label)
+    a, b = _arm(base, left), _arm(cand, right)
+    conditions = {}
+    differences, undeclared, missing, mismatches = [], [], [], []
+    for name in CONDITIONS:
+        declared = 'vary' if name == vary else 'allow' if name in allowed else 'fixed'
+        sources = {a[name]['source'], b[name]['source']}
+        if sources & {'unknown', 'mixed'}:
+            status = 'mixed' if 'mixed' in sources else 'unknown'
+            missing.append(name)
+        elif a[name]['value'] != b[name]['value']:
+            status = 'different'
+            differences.append(name)
+            if declared == 'fixed':
+                undeclared.append(name)
+        else:
+            status = 'same'
+        if name in fixed and (status != 'same' or fixed[name] != a[name]['value']):
+            mismatches.append(name)
+        conditions[name] = dict(status=status, declared=declared, baseline=a[name], candidate=b[name])
+
+    for role in ('author', 'reviewer'):
+        sessions, _ = _observations(base['runs'] + cand['runs'], role + '.session')
+        if len(sessions) > 1 and not {'instructions', 'tools'}.intersection(differences):
+            undeclared.append(role + '.session')
+    mixed = any(x['summary']['mixed_config'] for x in (base, cand))
+    comparable = not (mixed or undeclared or missing or mismatches)
+    return dict(declared=dict(vary=vary, allow=sorted(allowed), fixed=fixed), baseline=base, candidate=cand,
+                conditions=conditions, differences=differences, undeclared_differences=undeclared,
+                missing_conditions=missing, fixed_mismatches=mismatches, variable_changed=vary in differences,
+                same_config=comparable and not differences, comparable=comparable,
+                attributable=comparable and differences == [vary])
+
+
+def _parse_kv(items: list[str] | None, *, option: str) -> dict[str, object]:
+    parsed: dict[str, object] = {}
+    for token in items or ():
+        key, sep, raw = token.partition('=')
+        key, raw = key.strip(), raw.strip()
+        if not sep or not key or not raw:
+            raise ValueError(f'{option} 项 {token!r} 须写成 KEY=VALUE')
+        if key in parsed:
+            raise ValueError(f'{option} 重复声明条件 {key!r}')
+        if raw.startswith(('{', '[')):
+            try:
+                value: object = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f'{option} 项 {key} JSON 无效：{exc}') from exc
+        elif key in ('budget', 'run_seconds', 'model_call_seconds') and raw.isdigit():
+            value = int(raw)
+        else:
+            value = raw
+        parsed[key] = value
+    return parsed
 
 
 def main(argv=None) -> int:
@@ -389,12 +552,45 @@ def main(argv=None) -> int:
     parser.add_argument('--runs', nargs='+', metavar='[PATH:]RUN_ID',
                         help='主动实验：按冻结研究角色统计列出的独立重复试验，PATH 省略时取 --db')
     parser.add_argument('--label', help='主动实验组名，如 old/new，原样写入输出')
+    parser.add_argument('--against', nargs='+', metavar='[PATH:]RUN_ID',
+                        help='主动实验对照：候选组独立重复试验列表，与 --runs 组成双臂单变量对照')
+    parser.add_argument('--against-label', help='主动实验候选组名')
+    parser.add_argument('--vary', choices=CONDITIONS, help='主动实验对照声明的唯一变量')
+    parser.add_argument('--allow', nargs='+', choices=CONDITIONS, default=[],
+                        help='允许并列比较的伴随变化；多项实际改变不作单变量归因')
+    parser.add_argument('--fixed', nargs='+', metavar='KEY=VALUE',
+                        help='主动实验对照显式核验的固定条件预期值')
+    parser.add_argument('--measured', nargs='+', metavar='KEY=VALUE',
+                        help='对照组（--runs）缺失数据库记录时的隔离实测条件')
+    parser.add_argument('--against-measured', nargs='+', metavar='KEY=VALUE',
+                        help='候选组（--against）缺失数据库记录时的隔离实测条件')
     args = parser.parse_args(argv)
+    compare_flags = bool(args.against or args.against_label or args.vary or args.allow
+                         or args.fixed or args.measured or args.against_measured)
     if not args.runs:
-        if args.label:
-            parser.error('--label 只用于 --runs 主动实验')
+        if args.label or compare_flags:
+            parser.error('主动实验参数须与 --runs 合用')
         with closing(connect(args.db)) as conn:
             result = observed(conn, args.since or NATURAL_SINCE, args.code)
+    elif compare_flags:
+        if args.since or args.code:
+            parser.error('--runs 只统计列出的任务，不能与 --since/--code 合用')
+        if not args.against or not args.vary:
+            parser.error('主动实验单变量对照须同时提供 --runs、--against 与 --vary')
+        try:
+            result = compare(
+                [parse_target(token, args.db) for token in args.runs],
+                [parse_target(token, args.db) for token in args.against],
+                vary=args.vary,
+                allow=args.allow,
+                fixed=_parse_kv(args.fixed, option='--fixed'),
+                baseline_label=args.label or 'baseline',
+                candidate_label=args.against_label or 'candidate',
+                baseline_measured=_parse_kv(args.measured, option='--measured'),
+                candidate_measured=_parse_kv(args.against_measured, option='--against-measured'),
+            )
+        except (ValueError, sqlite3.Error) as exc:
+            parser.error(str(exc))
     else:
         if args.since or args.code:
             parser.error('--runs 只统计列出的任务，不能与 --since/--code 合用')

@@ -379,3 +379,277 @@ def test_stability_reads_model_from_author_and_legacy_explore_steps(tmp_path):
 
     exp = stability.experiment([(database, 1), (database, 2)])
     assert {c['explore_model'] for c in exp['summary']['configs']} == {'legacy-explore-model', 'new-author-model'}
+
+
+def _recorded_trial(
+    conn,
+    run_id: int,
+    sample: dict,
+    *,
+    code_commit: str = 'commit-a',
+    profile_sha256: str | None = None,
+    call_limit: int = 30,
+    pi_version: str | None = '1.8.0',
+    author_session: str | None = 'a' * 32,
+    review_session: str | None = 'b' * 32,
+    support_classifier: dict | None = {'provider': 'openai', 'model': 'gpt-6-luna'},
+    issues_classifier: dict | None = {'provider': 'openai', 'model': 'gpt-6-luna'},
+    methods: list[dict] | None = [{'card': 'cash-conversion', 'title': '现金流核对', 'method': {'text': '核对回款'}}],
+    review_model: str | None = None,
+    market_date: str | None = None,
+    prior: int | None = 37,
+) -> dict:
+    from a_share_research import facts
+    from a_share_research.material import Material
+    from a_share_research.model_profile import load_active, run_identity
+    from a_share_research.sources import Document
+    from support.valuation import BODY
+
+    active = load_active()
+    sha = profile_sha256 or active.sha256
+    _trial(conn, run_id, sample, app=None, prior=prior, market_date=market_date)
+    identity = run_identity(call_limit, profile=active.profile, profile_sha256=sha) | {'code_commit': code_commit}
+    conn.execute('UPDATE runs SET identity=? WHERE id=?', (json.dumps(identity, ensure_ascii=False), run_id))
+    conn.execute(
+        "UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE run_id=?",
+        (json.dumps({k: identity[k] for k in ('contract', 'profile_sha256', 'author', 'reviewer')}, ensure_ascii=False), run_id),
+    )
+    if methods is not None:
+        mat = Material(
+            code=sample['code'], name='东方电缆', doc=Document(**BODY['document']),
+            pages={}, raw_pages={}, table=BODY['table'],
+            market_date=market_date or sample['valuation_calc']['as_of'],
+            extra={'method_catalog': methods},
+        )
+        db.save_material(conn, run_id, facts.pack_material(conn, mat.snapshot()))
+    author_call = {
+        'requested': {k: identity['author'][k] for k in ('provider', 'model')},
+        'actual': {k: identity['author'][k] for k in ('provider', 'model')},
+        **({'pi_version': pi_version} if pi_version is not None else {}),
+        'request_parameters': {
+            'max_tokens': identity['author']['max_tokens'],
+            'reasoning': identity['author']['reasoning'],
+            **({'session_id': author_session} if author_session is not None else {}),
+        },
+        'stop_reason': 'stop',
+    }
+    rev_actual_model = review_model or identity['reviewer']['model']
+    review_call = {
+        'requested': {k: identity['reviewer'][k] for k in ('provider', 'model')},
+        'actual': {'provider': identity['reviewer']['provider'], 'model': rev_actual_model},
+        **({'pi_version': pi_version} if pi_version is not None else {}),
+        'request_parameters': {
+            'max_tokens': identity['reviewer']['max_tokens'],
+            'reasoning': identity['reviewer']['reasoning'],
+            **({'session_id': review_session} if review_session is not None else {}),
+        },
+        'stop_reason': 'stop',
+    }
+    db.log_call(conn, run_id, 'author', identity=author_call)
+    if support_classifier is not None:
+        db.log_call(conn, run_id, 'classify', identity=support_classifier | {'purpose': 'support', 'stop_reason': 'stop'})
+    db.log_call(conn, run_id, 'review', identity=review_call)
+    if issues_classifier is not None:
+        db.log_call(conn, run_id, 'classify', identity=issues_classifier | {'purpose': 'issues', 'stop_reason': 'stop'})
+    return identity
+
+
+@pytest.mark.parametrize('mutation,kwargs', [
+    ('code_commit', {'code_commit': 'commit-b'}),
+    ('author_session', {'author_session': 'c' * 32}),
+    ('review_session', {'review_session': 'd' * 32}),
+    ('methods', {'methods': [{'card': 'cash-conversion', 'title': '现金流核对', 'method': {'text': '改后方法卡'}}]}),
+    ('support_classifier', {'support_classifier': {'provider': 'openai', 'model': 'gpt-6-mini'}}),
+    ('issues_classifier', {'issues_classifier': {'provider': 'openai', 'model': 'gpt-6-mini'}}),
+    ('call_limit', {'call_limit': 15}),
+    ('pi_version', {'pi_version': '1.9.0'}),
+    ('review_model', {'review_model': 'drifted-reviewer'}),
+])
+def test_profiled_experiment_detects_mixed_execution_conditions_without_splitting_history(tmp_path, mutation, kwargs):
+    stability = _load()
+    database = tmp_path / f'{mutation}.db'
+    conn = db.migrate_database(database)
+    _recorded_trial(conn, 1, SAMPLES[116])
+    _recorded_trial(conn, 2, SAMPLES[125], **kwargs)
+    conn.commit()
+
+    natural = stability.observed(conn, '2026-11-01', None)
+    conn.close()
+    # Natural observation partitions only by frozen research roles, contract, mode and period.
+    assert natural['summary']['groups'] == 1
+    assert [r['report'] for r in natural['groups'][0]['reports']] == [1, 2]
+
+    active = stability.experiment([(database, 1), (database, 2)])
+    assert active['summary']['mixed_config'] is True
+    assert active['profiles'][0]['mixed_config'] is True
+    assert active['summary']['compared'] == 0 and active['summary']['median_agreement'] is None
+
+
+def test_active_compare_allows_declared_single_classifier_and_retains_both_arms(tmp_path, capsys):
+    stability = _load()
+    base_a, base_b = tmp_path / 'base_a.db', tmp_path / 'base_b.db'
+    cand_a, cand_b = tmp_path / 'cand_a.db', tmp_path / 'cand_b.db'
+    mini = {'provider': 'openai', 'model': 'gpt-6-mini'}
+    for path, sample_id, clf, sha in (
+        (base_a, 116, {'provider': 'openai', 'model': 'gpt-6-luna'}, '1' * 64),
+        (base_b, 125, {'provider': 'openai', 'model': 'gpt-6-luna'}, '1' * 64),
+        # Unrelated capital/portfolio override changes full profile_sha256 without changing research roles.
+        (cand_a, 124, mini, '2' * 64),
+        (cand_b, 132, mini, '2' * 64),
+    ):
+        conn = db.migrate_database(path)
+        _recorded_trial(conn, 500, SAMPLES[sample_id], support_classifier=clf, profile_sha256=sha)
+        conn.commit()
+        conn.close()
+
+    measured = {'instructions': 'prompt-v1', 'tools': 'tools-v1'}
+    compared = stability.compare(
+        [(base_a, 500), (base_b, 500)],
+        [(cand_a, 500), (cand_b, 500)],
+        vary='classifier.support',
+        baseline_label='luna',
+        candidate_label='mini',
+        baseline_measured=measured,
+        candidate_measured=measured,
+    )
+    assert compared['comparable'] is True and compared['attributable'] is True
+    assert compared['variable_changed'] is True and compared['same_config'] is False
+    assert compared['differences'] == ['classifier.support']
+    assert compared['undeclared_differences'] == []
+    assert compared['missing_conditions'] == []
+    assert compared['conditions']['classifier.support']['status'] == 'different'
+    assert compared['conditions']['classifier.issues']['status'] == 'same'
+    assert compared['conditions']['pi_version'] == {
+        'status': 'same', 'declared': 'fixed',
+        'baseline': {'value': '1.8.0', 'source': 'recorded'},
+        'candidate': {'value': '1.8.0', 'source': 'recorded'},
+    }
+    assert compared['conditions']['instructions']['baseline'] == {'value': 'prompt-v1', 'source': 'measured'}
+    assert compared['baseline']['summary']['label'] == 'luna'
+    assert compared['candidate']['summary']['label'] == 'mini'
+    from collections import Counter
+    for arm, samples in [('baseline', (116, 125)), ('candidate', (124, 132))]:
+        assert compared[arm]['companies'][0]['actions'] == Counter(SAMPLES[i]['action'] for i in samples)
+
+    assert stability.main([
+        '--runs', f'{base_a}:500', f'{base_b}:500', '--label', 'luna',
+        '--against', f'{cand_a}:500', f'{cand_b}:500', '--against-label', 'mini',
+        '--vary', 'classifier.support',
+        '--measured', 'instructions=prompt-v1', 'tools=tools-v1',
+        '--against-measured', 'instructions=prompt-v1', 'tools=tools-v1',
+    ]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out['attributable'] is True and cli_out['differences'] == ['classifier.support']
+
+    # An unrelated sessions directory beside a copied database must never be read as its audit log.
+    sessions = tmp_path / 'sessions'
+    sessions.mkdir()
+    (sessions / 'run-500-author.jsonl').write_bytes(b'\xff')
+    assert stability.experiment([(base_a, 500)])['summary']['requested'] == 1
+
+
+@pytest.mark.parametrize('change', ['partial', 'tokens', 'second_variable'])
+def test_single_change_needs_evidence_for_every_run(tmp_path, change):
+    stability = _load()
+    path = tmp_path / 'compare.db'
+    conn = db.migrate_database(path)
+    _recorded_trial(conn, 1, SAMPLES[116])
+    _recorded_trial(conn, 2, SAMPLES[116], **({'issues_classifier': None} if change == 'partial' else {}))
+    _recorded_trial(conn, 3, SAMPLES[116], support_classifier={'provider': 'openai', 'model': 'other'},
+                    pi_version='1.9.0' if change == 'second_variable' else '1.8.0')
+    if change == 'tokens':
+        conn.execute("""UPDATE calls SET identity=json_set(identity,'$.request_parameters.max_tokens',1)
+                        WHERE run_id=3 AND step='author'""")
+    conn.commit()
+    conn.close()
+    measured = {'instructions': 'v1', 'tools': 'tools-v1'}
+    result = stability.compare([(path, 1), (path, 2)], [(path, 3)], vary='classifier.support',
+                               allow=('pi_version',), baseline_measured=measured, candidate_measured=measured)
+    assert not result['attributable']
+    if change == 'partial':
+        assert 'classifier.issues' in result['missing_conditions']
+    elif change == 'tokens':
+        assert 'author' in result['missing_conditions']
+    else:
+        assert result['comparable'] and result['differences'] == ['classifier.support', 'pi_version']
+
+
+def test_active_compare_flags_undeclared_code_missing_runtime_and_conflicts(tmp_path):
+    stability = _load()
+    left, right, no_pi = tmp_path / 'left.db', tmp_path / 'right.db', tmp_path / 'no_pi.db'
+    for path, commit, pi_v in ((left, 'commit-a', '1.8.0'), (right, 'commit-b', '1.8.0'), (no_pi, 'commit-a', None)):
+        conn = db.migrate_database(path)
+        _recorded_trial(conn, 1, SAMPLES[116], code_commit=commit, pi_version=pi_v)
+        conn.commit()
+        conn.close()
+
+    # 1. Same model profile, declared instructions change, but undeclared code_commit change -> blocks attribution.
+    undeclared = stability.compare(
+        [(left, 1)], [(right, 1)],
+        vary='instructions',
+        baseline_measured={'instructions': 'v1', 'tools': 't1'},
+        candidate_measured={'instructions': 'v2', 'tools': 't1'},
+    )
+    assert undeclared['undeclared_differences'] == ['code']
+    assert undeclared['comparable'] is False and undeclared['attributable'] is False
+
+    # Explicitly declaring code as an allowed companion change permits comparison while keeping code in differences.
+    allowed = stability.compare(
+        [(left, 1)], [(right, 1)],
+        vary='instructions',
+        allow=('code',),
+        fixed={'pi_version': '1.8.0'},
+        baseline_measured={'instructions': 'v1', 'tools': 't1'},
+        candidate_measured={'instructions': 'v2', 'tools': 't1'},
+    )
+    assert allowed['comparable'] is True and allowed['attributable'] is False
+    assert set(allowed['differences']) == {'code', 'instructions'} and allowed['undeclared_differences'] == []
+
+    # Wrong declared fixed value fails verification.
+    wrong_fixed = stability.compare(
+        [(left, 1)], [(right, 1)],
+        vary='instructions',
+        allow=('code',),
+        fixed={'pi_version': '1.7.0'},
+        baseline_measured={'instructions': 'v1', 'tools': 't1'},
+        candidate_measured={'instructions': 'v2', 'tools': 't1'},
+    )
+    assert wrong_fixed['fixed_mismatches'] == ['pi_version']
+    assert wrong_fixed['comparable'] is False and wrong_fixed['attributable'] is False
+
+    # 2. Unrecorded Pi runtime version -> marked unknown, cannot establish same configuration or attribution.
+    unknown_pi = stability.compare(
+        [(left, 1)], [(no_pi, 1)],
+        vary='instructions',
+        baseline_measured={'instructions': 'v1', 'tools': 't1'},
+        candidate_measured={'instructions': 'v1', 'tools': 't1'},
+    )
+    assert unknown_pi['conditions']['pi_version']['status'] == 'unknown'
+    assert unknown_pi['conditions']['pi_version']['candidate'] == {'value': None, 'source': 'unknown'}
+    assert 'pi_version' in unknown_pi['missing_conditions']
+    assert unknown_pi['same_config'] is False and unknown_pi['comparable'] is False and unknown_pi['attributable'] is False
+
+    # Missing unrecorded instructions/tools without measured values are also marked unknown, never inferred.
+    unmeasured = stability.compare([(left, 1)], [(no_pi, 1)], vary='pi_version',
+                                   candidate_measured={'pi_version': '1.8.0'})
+    assert set(unmeasured['missing_conditions']) == {'instructions', 'tools'}
+    assert unmeasured['attributable'] is False
+
+    # When all conditions are verified and identical, same_config is True and attributable is False (variable did not change).
+    identical = stability.compare(
+        [(left, 1)], [(no_pi, 1)],
+        vary='classifier.support',
+        baseline_measured={'instructions': 'v1', 'tools': 't1'},
+        candidate_measured={'instructions': 'v1', 'tools': 't1', 'pi_version': '1.8.0'},
+    )
+    assert identical['same_config'] is True and identical['comparable'] is True
+    assert identical['variable_changed'] is False and identical['attributable'] is False
+
+    # 3. Measured values must never overwrite or contradict recorded database facts.
+    with pytest.raises(ValueError, match='冲突'):
+        stability.compare(
+            [(left, 1)], [(right, 1)],
+            vary='code',
+            baseline_measured={'code': 'spoofed', 'instructions': 'v1', 'tools': 't1'},
+            candidate_measured={'instructions': 'v1', 'tools': 't1'},
+        )
