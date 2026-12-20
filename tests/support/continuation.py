@@ -2,10 +2,18 @@
 import json
 from pathlib import Path
 
-from a_share_research import db, report
+from a_share_research import db, facts, report
 
 RECORDS = json.loads((Path(__file__).resolve().parents[1] / "data/continuation-records.json").read_text())["records"]
 BODY = {r["report"]["id"]: r["report"]["body"] for r in RECORDS}
+
+
+def insert_report(conn, **fields) -> None:
+    """Store a report as production does: facts by reference, coverage beside the body."""
+    body = fields["body"]
+    row = fields | {"body": json.dumps(facts.pack_report(conn, body), ensure_ascii=False),
+                    "coverage": report.coverage(fields["period"], body.get("table") or [])}
+    conn.execute(f"INSERT INTO reports({','.join(row)}) VALUES ({','.join('?' * len(row))})", tuple(row.values()))
 
 
 def load(conn, *, code: str | None = None) -> None:
@@ -22,9 +30,13 @@ def load(conn, *, code: str | None = None) -> None:
              (run["identity"] or {}).get("replay_of"),
              json.dumps(run["identity"]) if run["identity"] else None, json.dumps(run["request"], ensure_ascii=False)),
         )
-        conn.execute("INSERT INTO reports(id,run_id,code,name,period,passed,verdict,body,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                     (rep["id"], run["id"], rep["code"], rep["name"], rep["period"], rep["passed"], rep["verdict"],
-                      json.dumps(rep["body"], ensure_ascii=False), rep["created_at"]))
+        insert_report(conn, **{k: rep[k] for k in ("id", "code", "name", "period", "passed", "verdict", "body", "created_at")},
+                      run_id=run["id"])
+
+
+def stored_body(conn, row) -> dict:
+    """The complete saved body of a reports row, ready to edit."""
+    return facts.unpack_report(conn, json.loads(row["body"]))
 
 
 def read_body(body) -> report.Report:
@@ -33,5 +45,5 @@ def read_body(body) -> report.Report:
 
 def insert_captured_report(conn, run, code, name, period, passed, verdict, body):
     """Seed an existing report or excerpt without attributing today's judgment identity to it."""
-    conn.execute("INSERT INTO reports(run_id,code,name,period,passed,verdict,body,created_at) VALUES (?,?,?,?,?,?,?,?)",
-                 (run, code, name, period, passed, verdict, json.dumps(body, ensure_ascii=False), db.now()))
+    insert_report(conn, run_id=run, code=code, name=name, period=period, passed=passed, verdict=verdict, body=body,
+                  created_at=db.now())

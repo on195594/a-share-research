@@ -7,7 +7,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from support.continuation import insert_captured_report, load as load_continuation
+from support.continuation import insert_captured_report, insert_report, load as load_continuation
 from support import offline_scoring
 
 offline = offline_scoring.load()
@@ -719,9 +719,8 @@ def test_contract_filter_runs_before_first_report_dedup(tmp_path):
     for report_id, created, judgment in ((700, row['created_at'], None), (701, later, {'contract': 1})):
         conn.execute('INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?,?)',
                      (report_id, 'research', row['code'], 'done', created, 'user_question', request))
-        conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
-                     (report_id, report_id, row['code'], row['period'], 1,
-                      json.dumps(body | ({'judgment': judgment} if judgment else {})), created))
+        insert_report(conn, id=report_id, run_id=report_id, code=row['code'], period=row['period'], passed=1,
+                      body=body | ({'judgment': judgment} if judgment else {}), created_at=created)
     conn.commit()
     conn.close()
     path = str(tmp_path / 'app.db')

@@ -19,8 +19,8 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from a_share_research import batches, capital_recommendations, db, gate, research_queries
-from a_share_research.report import load_report_body
+from a_share_research import batches, capital_recommendations, db, facts, gate, research_queries
+from a_share_research.report import coverage, load_report_body
 from a_share_research.account import audit, evidence, position_store
 from a_share_research.account.cycle_models import CycleAnalysisState
 from a_share_research.account.reconciliation import money
@@ -66,8 +66,10 @@ def check(
     try:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
-        db.check_migratable(conn)
+        version = db.check_migratable(conn)
         problems, counts = _check_rows(conn)
+        if version >= 44:  # Backups taken before v44, including the one its own release takes, hold facts inline.
+            problems.extend(facts.inspect(conn))
         hashes = _evidence_hashes(conn, problems)
         try:
             required_pdfs = research_queries.referenced_pdfs(conn)
@@ -112,10 +114,14 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
             problems.append(f"{table} 第 {row[1]} 行：引用的 {row[2]} 记录不存在")
     calls = conn.execute("SELECT count(*) FROM calls").fetchone()[0]
     reports = 0
-    for report in conn.execute("SELECT id, body FROM reports ORDER BY id"):
+    for report in conn.execute("SELECT id, period, coverage, body FROM reports ORDER BY id"):
         reports += 1
         try:
-            load_report_body(report["body"])
+            body = load_report_body(report["body"], conn)
+            if report["coverage"] != coverage(report["period"], body["table"]):
+                problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
+        except facts.FactError as exc:
+            problems.append(f"报告 {report['id']}：{exc}")
         except ValidationError as exc:
             loc = exc.errors(include_input=False)[0]["loc"]
             if loc:
@@ -124,9 +130,6 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
                 problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
         except ValueError:
             problems.append(f"报告 {report['id']}：正文不是 JSON 对象")
-    for report in conn.execute(f"SELECT id FROM reports r WHERE CASE WHEN json_valid(body)"
-                               f" THEN coverage IS NOT {research_queries.COVERAGE} END ORDER BY id"):
-        problems.append(f"报告 {report['id']}：coverage 与正文重算不一致")
     for batch in conn.execute("SELECT * FROM batches ORDER BY id"):
         try:
             batches.load(batch)

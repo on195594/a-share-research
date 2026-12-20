@@ -11,7 +11,7 @@ from typing import Any, get_args
 from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import report as report_body
-from a_share_research import api_keys, batches, companies, db, gate, model_profile, reading, research_queries
+from a_share_research import api_keys, batches, companies, db, facts, gate, model_profile, reading, research_queries
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.evidence import report_source_view, projection
@@ -294,10 +294,9 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
         raise RequestError("报告不存在", 404)
     if not ready(row["status"], row["passed"]):
         raise RequestError("报告尚未就绪或状态不一致", 409)
-    body = report_body.load_report_body(row["body"])
+    body = report_body.load_report_body(row["body"], conn)
     stored = body["stored"]
-    material = json.loads(row["material"] or "null")
-    data = material["data"] if material else {}
+    data = facts.load_material(conn, row["material"]).get("data", {})
     extra = data.get("extra", {})
     diagnostic = diagnostics(row["status"], stored, gaps=extra.get("gaps"),
                              announcement_searches=extra.get("announcement_searches"))
@@ -440,7 +439,7 @@ def run_view(conn, *, run_id: int) -> dict:
         raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
     _ensure_active_run_kind(row["kind"], row["intent"])
     body: dict[str, Any] = (
-        dict(report_body.load_report_body(row["report_body"])["stored"]) if row["report_body"] else {}
+        dict(report_body.load_report_body(row["report_body"], conn)["stored"]) if row["report_body"] else {}
     )
     material = (json.loads(row["material"]) or {}) if row["material"] else {}
     extra = material.get("data", {}).get("extra", {})

@@ -115,7 +115,7 @@ def observed(conn, since: str, code: str | None) -> dict:
         "ORDER BY substr(r.code, 1, 6), r.id", (since, code, company_key(code) or code)).fetchall()
     groups: dict[tuple, list[dict]] = {}
     for row in rows:
-        body = report_body.load_report_body(row['body'])
+        body = report_body.load_report_body(row['body'], conn)
         if body['stance'] is None or body.get('replay_of') is not None:
             continue
         # 600900 and 600900.SH are one company; grouping on the raw code would split it.
@@ -238,7 +238,7 @@ def trial(conn, run_id: int) -> dict:
     identity = _object(run['identity']) if 'identity' in columns else None
     identity = identity or {}
     report = conn.execute('SELECT id, passed, verdict, body FROM reports WHERE run_id = ?', (run_id,)).fetchone()
-    body = report_body.load_report_body(report['body']) if report else {}
+    body = report_body.load_report_body(report['body'], conn) if report else {}
     calc = body['valuation_calc'] if report and body['valuation_calc'] else {}
     judgment = body.get('judgment', {})
     replay = run['replay_of'] if 'replay_of' in columns else identity.get('replay_of')

@@ -30,7 +30,7 @@ def _older_missed_material_event(conn: sqlite3.Connection, code: str, older_repo
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (older_report_id,)).fetchone()
     if row is None:
         return True
-    older_body = report.load_report_body(row['body'])
+    older_body = report.load_report_body(row['body'], conn)
     return any(report.event_evidence(older_body, e)['state'] not in report.RESOLVED for e in items)
 
 

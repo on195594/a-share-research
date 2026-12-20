@@ -1,12 +1,13 @@
 """Stored report bodies and public projections. Model content is checked before publication."""
 import re
+import sqlite3
 from collections.abc import Mapping
 from datetime import date
 from typing import Annotated, Literal, NotRequired, Required, TypedDict, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
 
-from a_share_research import gate
+from a_share_research import facts, gate
 from a_share_research.core import stock_codes
 
 SCHEMA_VERSION = 3
@@ -509,8 +510,15 @@ def _table_series(table: list[TableRow]) -> Series:
             "quarterly": {"periods": [], "rows": []}, "ttm": {"periods": [], "rows": []}}
 
 
-def load_report_body(text: str, *, fields: tuple[str, ...] = (), only: tuple[str, ...] = ()) -> Report:
+def coverage(period: str, table: list[TableRow]) -> str:
+    """Financial coverage: the later of the base document's period and the newest T.* table period."""
+    return max(period, *(p for row in table if row["id"].startswith("T.") for p in row["values"]), "")
+
+
+def load_report_body(text: str, conn: sqlite3.Connection | None = None, *, fields: tuple[str, ...] = (), only: tuple[str, ...] = ()) -> Report:
     """Decode a report or an ordered SQL projection (fields).
+
+    Saved table and series are references; reading either needs conn, and without it raises FactError.
 
     Use only to inspect selected keys of a complete JSON object for backup.
     Read stored to distinguish missing fields from defaults.
@@ -525,6 +533,7 @@ def load_report_body(text: str, *, fields: tuple[str, ...] = (), only: tuple[str
         if only:
             # Backup scans verify the complete JSON but only interpret document references.
             raw = {k: raw[k] for k in ("schema_version", *only) if k in raw}
+        raw = facts.unpack_report(conn, raw)
         raw.setdefault("schema_version", 1)
         if raw["schema_version"] == 1:
             # A null manifest in a pre-schema excerpt means the identity was unrecorded.

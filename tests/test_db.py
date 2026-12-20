@@ -11,7 +11,7 @@ import sys
 
 import pytest
 
-from a_share_research import db, integrity, model_profile, research_queries
+from a_share_research import db, facts, integrity, model_profile, report, research_queries
 from support.continuation import RECORDS, load
 from support.reports import MATERIAL
 
@@ -29,7 +29,8 @@ def assert_derived(conn):
     ]
     names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
     assert {"prompt_blocks", "runs_replay_of_ai", "runs_replay_of_au"}.isdisjoint(names)
-    assert conn.execute(f"SELECT count(*) FROM reports r WHERE coverage IS NOT {research_queries.COVERAGE}").fetchone()[0] == 0
+    for row in conn.execute("SELECT period, coverage, body FROM reports"):
+        assert row["coverage"] == report.coverage(row["period"], report.load_report_body(row["body"], conn)["table"])
 
 
 @pytest.mark.parametrize("read_only", [False, True])
@@ -115,7 +116,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 30
+        assert len(db.REQUIRED_TABLES) == 31
         load(conn)
         before = _content(conn)
     with closing(db.migrate_database(path)) as conn:
@@ -684,7 +685,7 @@ def test_identity_updates_and_material_writes_preserve_historical_replay_of(tmp_
 
 
 @pytest.mark.parametrize("report_id", [5, 37, 143])
-def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, report_id):
+def test_save_report_writes_coverage(tmp_path, report_id):
     conn = db.migrate_database(tmp_path / "app.db")
     report = next(record["report"] for record in RECORDS if record["report"]["id"] == report_id)
     changes = conn.total_changes
@@ -698,19 +699,6 @@ def test_save_report_writes_coverage_with_the_backfill_expression(tmp_path, repo
                    report["verdict"], body | {"schema_version": 3, "judgment": model_profile.judgment_identity()})
     assert_derived(conn)
     assert conn.execute("SELECT coverage FROM reports").fetchone()[0] == "2026-06-30"
-    conn.close()
-
-
-def test_save_report_rolls_back_insert_if_coverage_update_fails(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    report = RECORDS[0]["report"]
-    run = db.create_run(conn, report["code"])
-    conn.execute("CREATE TRIGGER fail_coverage BEFORE UPDATE OF coverage ON reports"
-                 " BEGIN SELECT RAISE(ABORT, 'injected coverage failure'); END")
-    with pytest.raises(sqlite3.IntegrityError, match="injected coverage failure"):
-        db.save_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                       report["verdict"], report["body"] | {"schema_version": 3, "judgment": model_profile.judgment_identity()})
-    assert conn.execute("SELECT count(*) FROM reports").fetchone()[0] == 0
     conn.close()
 
 

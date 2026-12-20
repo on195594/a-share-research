@@ -74,7 +74,7 @@ docker compose exec -T worker-fast python -m a_share_research.worker --pause por
 
 ## 巡检与备份
 
-[integrity](../a_share_research/integrity.py) 查库、业务记录与引用原件，不查材料快照、`runs.replay_of` 或会话轨迹。`sessions/` 不进备份。备份目录须全新。
+[integrity](../a_share_research/integrity.py) 查库、业务记录、[共享事实](../a_share_research/facts.py)与引用原件，不查材料快照的业务内容、`runs.replay_of` 或会话轨迹。`sessions/` 不进备份。备份目录须全新；同一文件系统内，备份与线上以硬链接共用按内容命名的原件，数据库仍整份复制。外存时复制整个目录即得到独立副本。
 
 ```bash
 docker exec a-share-research-worker python -m a_share_research.integrity

@@ -6,7 +6,7 @@ import pytest
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import db, reading, service
 from a_share_research.model_profile import PROFILE, PROFILE_PATH, judgment_identity, run_identity
-from support.continuation import load
+from support.continuation import load, stored_body
 from support.delivery import FAILURE, SUCCESS, saved
 
 
@@ -128,7 +128,7 @@ def test_compact_comparison_matches_shared_owner_on_real_records(records):
         assert actual["parent_report_id"] == parent
         assert actual["table_changes"] == {k: expected[k] for k in ("diff", "excluded", "missing")}
         old = row(records, parent)
-        old_body = json.loads(old["body"])
+        old_body = stored_body(records, old)
         assert actual["baseline_status"] == "ready"
         assert actual["baseline"]["generated_at"] == old["created_at"]
         assert actual["baseline"]["market_date"] == old_body.get("market_date")
@@ -140,8 +140,8 @@ def test_compact_comparison_matches_shared_owner_on_real_records(records):
 
 @pytest.mark.parametrize("damage", ["different_unit", "null_table"])
 def test_compact_legacy_and_incompatible_rows_are_excluded_not_compared(records, damage):
-    old_body = json.loads(row(records, 37)["body"])
-    body = json.loads(row(records, 39)["body"])
+    old_body = stored_body(records, row(records, 37))
+    body = stored_body(records, row(records, 39))
     common = next(r for r in body["table"] if r["id"].startswith("T.")
                   and any(o["id"] == r["id"] for o in old_body["table"]))
     if damage == "different_unit":

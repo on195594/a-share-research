@@ -188,7 +188,7 @@ def method_catalog(conn, *, before=None) -> list[dict]:
                         (before, before, before, before)).fetchall()
     found = []
     for row in rows:
-        body = report_body.load_report_body(row["body"])
+        body = report_body.load_report_body(row["body"], conn)
         method = body["methods"][row["key"]]
         sources_by_id = {"D0": {"document": body.get("document", {})}, **body["sources"]}
         found.append({"report_id": row["id"], "code": row["code"], "created_at": row["created_at"],

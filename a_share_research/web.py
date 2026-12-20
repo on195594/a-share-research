@@ -24,7 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from a_share_research import report as report_body
-from a_share_research import charts, db, batches, companies as company_data, service, reading
+from a_share_research import charts, db, facts, batches, companies as company_data, service, reading
 from a_share_research import api_keys, oauth, oauth_store, template_filters
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
@@ -570,7 +570,7 @@ def report_page(request: Request, report_id: int):
     last_passed = None
     if not row['passed'] and latest and latest[0]['id'] == report_id:
         last_passed = reading.last_passed_report(conn, row['code'])
-    body = report_body.load_report_body(row["body"])
+    body = report_body.load_report_body(row["body"], conn)
     feedback = json.loads(run["request"])["feedback"] if run["intent"] == "feedback" else None
     feedback_label = ""
     if feedback:
@@ -592,7 +592,7 @@ def report_page(request: Request, report_id: int):
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
                   judgment=judgment, newer_report=newer_report, last_passed=last_passed,
-                  source_view=report_source_view(body, (json.loads(run["material"] or "{}") or {}).get("data")),
+                  source_view=report_source_view(body, facts.load_material(conn, run["material"]).get("data")),
                   figures=charts.financial_charts(body, fin), vitals=charts.vitals(body["series"]),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
                   retry=service.retry_view(run),
@@ -645,7 +645,7 @@ def stock_page(request: Request, code: str, report: int | None = None):
         @cache
         def full(report_id):
             record = reading.report(conn, report_id)
-            return record, report_body.load_report_body(record['body'])
+            return record, report_body.load_report_body(record['body'], conn)
 
         latest = next(((r, v) for r in ordered if r['operating_series']
                        and (v := charts.vitals(r['operating_series']))), None)

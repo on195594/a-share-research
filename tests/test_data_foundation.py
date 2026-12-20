@@ -15,7 +15,7 @@ from a_share_research.core.stock_codes import (
     infer_ts_code, normalize_key, parse_code, to_tushare_security_code, to_tushare_stock_code,
 )
 from support.backup import research_db
-from support.continuation import insert_captured_report, BODY
+from support.continuation import insert_captured_report, stored_body, BODY
 from support.reports import MATERIAL
 from support.scans import enqueue_scan
 from support.valuation import BODY as VALUATION_BODY, RECORD
@@ -38,7 +38,7 @@ def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
     conn.execute("DELETE FROM runs WHERE id=?", (first,))
     second = db.create_run(conn, report['code'])
     insert_captured_report(conn, second, report['code'], report['name'], report['period'], report['passed'],
-                   report['verdict'], json.loads(report['body']))
+                   report['verdict'], stored_body(conn, report))
     assert second > first
     assert conn.execute("SELECT MAX(id) FROM reports").fetchone()[0] > report['id']
 

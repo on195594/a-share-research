@@ -17,7 +17,7 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
-from a_share_research import db, research, sources
+from a_share_research import db, facts, research, sources
 from a_share_research.material import Material
 from a_share_research.research_tools import EvidenceSession
 from a_share_research.sources import Document
@@ -92,7 +92,7 @@ def replay(conn, original_id: int) -> int:
     row = conn.execute("SELECT code, intent, request, material FROM runs WHERE id=?", (original_id,)).fetchone()
     if row is None or not row["material"]:
         raise SystemExit(f"run {original_id} 没有材料快照")
-    snapshot = json.loads(row["material"])
+    snapshot = facts.load_material(conn, row["material"])
     material, tools = accepted(snapshot)
     material = _with_pages(material)
     extra = material.extra

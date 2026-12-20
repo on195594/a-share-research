@@ -281,11 +281,14 @@ def original_report_rows(database, fields, where=""):
     """Read only the columns a scoring pass needs from the common original-report population."""
     uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
-        yield from conn.execute(f"""
+        rows = conn.execute(f"""
             SELECT r.id, r.code, r.name, r.created_at, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, {fields}
             FROM reports r JOIN runs u ON u.id = r.run_id
             WHERE r.passed = 1 AND u.kind = 'research' AND u.replay_of IS NULL {where}
         """)
+        # A full body refers to facts in the same database, so decode it while the connection is open.
+        yield from (((*row[:-1], report_body.load_report_body(row[-1], conn)) for row in rows)
+                    if fields.endswith("r.body") else rows)
 
 
 def halt_lookup(pro) -> HaltLookup:
@@ -761,7 +764,6 @@ def load_forecasts(database: str, contract: int | None = None) -> list[dict]:
         if source(intent, bool(aware), batch_question=bool(has_question)) is None:
             continue
         mode = "holdings_context" if aware else "blind"
-        body = report_body.load_report_body(body)
         table = body["table"]
         base = forecasts.base_period(table)
         written = {r["id"]: r for r in table}
@@ -941,10 +943,10 @@ def load_h3_samples(conn) -> list[dict]:
                 "ORDER BY r.created_at DESC,r.id DESC LIMIT 1", (r["company_key"], r["created"])
             ).fetchone()
             grouped[r["report"]] = {k: r[k] for k in ("report", "run_id", "code", "created", "completed", "announced")}
-            body = report_body.load_report_body(r["body"])
+            body = report_body.load_report_body(r["body"], conn)
             grouped[r["report"]].update(
                 **scoring_identity(body), doc_keys=[], prior_report=prior["id"] if prior else None,
-                prior_calc=report_body.load_report_body(prior["body"])["valuation_calc"] if prior else None,
+                prior_calc=report_body.load_report_body(prior["body"], conn)["valuation_calc"] if prior else None,
                 followup_calc=body["valuation_calc"],
             )
         if r["doc_key"] not in grouped[r["report"]]["doc_keys"]:
@@ -1278,7 +1280,6 @@ def load_agenda(database: str, contract: int | None = None) -> list[dict]:
     rows = list(original_report_rows(database, "r.coverage, r.body", "AND json_type(r.body, '$.prior') = 'object'"))
     reports = []
     for report_id, code, name, created, intent, aware, has_question, coverage, body in rows:
-        body = report_body.load_report_body(body)
         if src := source(intent, bool(aware), batch_question=bool(has_question)):
             reports.append({
                 "id": report_id, "code": code, "name": name, "source": src, "period": coverage,
@@ -1536,7 +1537,6 @@ def load_zone_reports(database: str, contract: int | None = None) -> list[dict]:
         src = source(intent, bool(aware), batch_question=bool(has_question))
         if src is None:
             continue
-        body = report_body.load_report_body(body)
         calc = body["valuation_calc"]
         if calc is None or calc.get("not_priced") or "error" in calc:
             continue

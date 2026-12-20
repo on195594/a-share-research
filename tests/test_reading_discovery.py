@@ -6,7 +6,7 @@ from support.templates import ENV
 
 from a_share_research import db, reading, research_queries, service, worker
 from support import offline_scoring
-from support.continuation import load
+from support.continuation import load, stored_body
 
 offline = offline_scoring.load()
 
@@ -68,7 +68,7 @@ def test_no_inferred_link_and_missing_parent(conn):
 
 
 def test_legacy_missing_table_and_incomplete_units_are_not_compared(conn):
-    body = json.loads(report_row(conn, 39)['body'])
+    body = stored_body(conn, report_row(conn, 39))
     original = json.dumps(body)
     body.pop('table')
     conn.execute('UPDATE reports SET body=? WHERE id=39', (json.dumps(body),))

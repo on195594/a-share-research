@@ -55,13 +55,6 @@ def input_mode(request: dict | None) -> str:
     return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"
 
 
-# A report's financial coverage: the later of its period and its newest T.* table period. Reports
-# saved before period tracked the table recorded only the base document's period (e.g. a prior
-# annual report while the table already held the half year). Expects the reports table aliased r.
-COVERAGE = ("MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t,"
-            " json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), ''))")
-
-
 def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
     """Original document hashes in report bodies, including extra sources."""
     hashes = set()

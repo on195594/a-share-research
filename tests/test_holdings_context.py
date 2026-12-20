@@ -17,6 +17,7 @@ from a_share_research.research_tools import research_methods
 from a_share_research.tools import Context
 from a_share_research.tools.registry import invoke
 from support import offline_scoring
+from support.continuation import insert_report
 
 offline = offline_scoring.load()
 
@@ -379,8 +380,8 @@ def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, m
                                         (701, later, blind)):
         conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,'user_question',?)",
                      (report_id, 'research', row['code'], 'done', created, json.dumps(request)))
-        conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
-                     (report_id, report_id, row['code'], row['period'], 1, json.dumps(body), created))
+        insert_report(conn, id=report_id, run_id=report_id, code=row['code'], period=row['period'], passed=1, body=body,
+                      created_at=created)
     conn.commit()
     conn.close()
     path = str(tmp_path / 'app.db')

@@ -717,7 +717,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
     holdings_research = None
     if aware:
         holdings_research = dict(aware)
-        body = report.load_report_body(holdings_research.pop('body'))
+        body = report.load_report_body(holdings_research.pop('body'), conn)
         holdings_research.update(summary=body.get('summary'), path=f"/reports/{aware['id']}")
     if failure := history.announcements.get(code):
         gaps.append(failure['reason'])

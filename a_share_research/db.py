@@ -10,16 +10,17 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
+from typing import cast
 from zoneinfo import ZoneInfo
 
-from a_share_research import report
+from a_share_research import facts, report
 
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
-SCHEMA_VERSION = 43
+SCHEMA_VERSION = 44
 REQUIRED_TABLES = frozenset({
-    "runs", "calls", "reports",
+    "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
     "scan_events", "disclosure_checks", "scheduled_runs",
     "sessions", "remembered_devices", "device_sessions", "api_keys",
@@ -708,9 +709,36 @@ def _migrate_v43(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM scheduled_runs WHERE job IN ('benchmark','judgment_scoring','monthly_status','monthly_submit')")
 
 
+def _migrate_v44(conn: sqlite3.Connection) -> None:
+    # Reports and finished runs each copied the same tables, series and disclosure pages. Keep one row per
+    # distinct value and a reference in its place. SQL can no longer read the table, so save_report computes coverage.
+    conn.execute("CREATE TABLE IF NOT EXISTS facts (sha256 TEXT PRIMARY KEY, data BLOB NOT NULL)")
+    conn.execute("CREATE TRIGGER IF NOT EXISTS facts_no_update BEFORE UPDATE ON facts\n"
+                 "BEGIN SELECT RAISE(ABORT, 'facts are immutable'); END")
+    conn.execute("DROP TRIGGER IF EXISTS reports_coverage_ai")
+    conn.execute("DROP TRIGGER IF EXISTS reports_coverage_au")
+    reports = conn.execute("SELECT id FROM reports ORDER BY id").fetchall()
+    for (report_id,) in reports:
+        text = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()[0]
+        body = facts.unpack_report(conn, json.loads(text))
+        packed = facts.pack_report(conn, body)
+        if json.dumps(facts.unpack_report(conn, packed)) != json.dumps(body):
+            raise RuntimeError(f"报告 {report_id} 分离事实后无法还原")
+        conn.execute("UPDATE reports SET body = ? WHERE id = ?", (json.dumps(packed, ensure_ascii=False), report_id))
+    runs = conn.execute("SELECT id FROM runs WHERE status IN ('done', 'failed')"
+                        " AND json_type(material, '$.data') = 'object' ORDER BY id").fetchall()
+    for (run_id,) in runs:
+        text = conn.execute("SELECT material FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
+        snapshot = facts.load_material(conn, text)
+        packed = json.dumps(facts.pack_material(conn, snapshot), ensure_ascii=False)
+        if json.dumps(facts.load_material(conn, packed)) != json.dumps(snapshot):
+            raise RuntimeError(f"任务 {run_id} 分离事实后无法还原")
+        conn.execute("UPDATE runs SET material = ? WHERE id = ?", (packed, run_id))
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
-    _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43,
+    _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43, _migrate_v44,
 )
 
 
@@ -793,6 +821,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
         raise RuntimeError(f"数据库基线表不匹配：缺少 {sorted(REQUIRED_TABLES - tables)}，多出 {sorted(tables - REQUIRED_TABLES)}")
     for query in ("SELECT intent FROM runs",
                   "SELECT id,run_id,step,usage,seconds,error,created_at,identity FROM calls",
+                  "SELECT sha256,data FROM facts",
                   "SELECT groups,h1_meta FROM batches",
                   "SELECT is_bound,account_scope,cost_basis,cost_projection FROM account_books",
                   "SELECT account_id,cycle_id,version,snapshot FROM account_analysis_history",
@@ -825,8 +854,8 @@ def migrate(conn: sqlite3.Connection) -> None:
                 upgrade(conn)
                 conn.execute(f"PRAGMA user_version = {target}")
         check_ready(conn)
-    if 0 < start_version < 35:
-        # Reclaim the dropped prompt storage once; VACUUM cannot run inside the migration transaction.
+    if 0 < start_version < 44:
+        # Reclaim the duplicated evidence once; VACUUM cannot run inside the migration transaction.
         conn.execute("VACUUM")
 
 
@@ -927,7 +956,7 @@ def log_call(conn, run_id: int, step: str, *, usage=None, seconds=None, error=No
 
 
 def save_material(conn, run_id: int, snapshot: dict) -> None:
-    """Persist the latest material snapshot on the run row."""
+    """Persist the latest material snapshot on the run row; pack it first once the run is finished."""
     conn.execute("UPDATE runs SET material = ? WHERE id = ?",
                  (json.dumps(snapshot, ensure_ascii=False), run_id))
 
@@ -935,11 +964,12 @@ def save_material(conn, run_id: int, snapshot: dict) -> None:
 def save_report(conn, run_id: int, code: str, name: str, period: str, passed: bool,
                 verdict: str | None, body: Mapping[str, object]) -> None:
     report.validate(body)
-    text = json.dumps(body, ensure_ascii=False, allow_nan=False)
+    text = json.dumps(facts.pack_report(conn, dict(body)), ensure_ascii=False, allow_nan=False)
+    table = cast("list[report.TableRow]", body.get("table", []))
     conn.execute(
-        "INSERT INTO reports (run_id, code, name, period, passed, verdict, body, created_at)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (run_id, code, name, period, int(passed), verdict, text, now()),
+        "INSERT INTO reports (run_id, code, name, period, passed, verdict, coverage, body, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (run_id, code, name, period, int(passed), verdict, report.coverage(period, table), text, now()),
     )
 
 

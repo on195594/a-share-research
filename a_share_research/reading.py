@@ -426,7 +426,7 @@ def _report_fields(conn, ids, fields: tuple[str, ...]) -> dict[int, report_body.
 
 
 def comparison(conn, report) -> dict:
-    body = report_body.load_report_body(report['body'])
+    body = report_body.load_report_body(report['body'], conn)
     run = conn.execute('SELECT request, status FROM runs WHERE id = ?', (report['run_id'],)).fetchone()
     return compare_with_parent(conn, report, body, run)
 
@@ -454,7 +454,7 @@ def compare_with_parent(conn, report, body: report_body.Report, run) -> dict:
     if old is None or old['code'] != report['code']:
         return {'parent_report_id': parent, 'baseline_status': 'missing' if old is None else 'not_same_code',
                 'reason': '关联原报告不存在或不属于同一家公司，无法对照。'}
-    before = report_body.load_report_body(old['body'])
+    before = report_body.load_report_body(old['body'], conn)
     previous_request = json.loads(old['request'] or '{}') or {}
     baseline_status = ('ready' if old['status'] == 'done' and old['passed']
                        else 'failed' if old['status'] == 'failed' and not old['passed'] else 'not_ready')
@@ -731,12 +731,12 @@ def _history_columns(fields):
                {research_queries.report_fields_sql(fields)} AS fields"""
 
 
-def _history(rows, fields):
+def _history(conn, rows, fields):
     result = []
     for row in rows:
         item = dict(row)
         raw = item.pop('fields')
-        body = report_body.load_report_body(raw, fields=fields) if raw else None
+        body = report_body.load_report_body(raw, conn, fields=fields) if raw else None
         item['question'] = item['question'] or (body.get('question') if body else None)
         item['prior_report_id'] = body['prior']['report_id'] if body and body['prior'] else None
         if body and 'series' in fields:
@@ -751,7 +751,7 @@ def followups(conn, code: str, report_id: int):
     key = _company_key(code)
     if key is None:
         return []
-    return _history(conn.execute(f"""
+    return _history(conn, conn.execute(f"""
         SELECT u.id, u.status, u.intent, {_history_columns(_HISTORY_FIELDS)}
         FROM runs u LEFT JOIN reports r ON r.run_id = u.id
         WHERE u.kind = 'research' AND u.company_key = ?1 AND (u.parent_report_id = ?2 OR
@@ -781,7 +781,7 @@ def stock_reports(conn, code: str):
         return []
     # History needs metadata and saved series, not every report's full evidence body.
     fields = _HISTORY_FIELDS + ('series',)
-    return _history(conn.execute(f"""
+    return _history(conn, conn.execute(f"""
         SELECT r.id,r.run_id,r.code,r.name,r.created_at,r.period,r.passed,r.verdict,r.coverage,
                u.intent, u.replay_of, {research_queries.INPUT_MODE} AS input_mode, u.parent_report_id,
                {_history_columns(fields)} FROM reports r JOIN runs u ON u.id = r.run_id

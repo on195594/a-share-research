@@ -11,7 +11,7 @@ from datetime import date
 from a_share_research import eval_report
 from a_share_research import report as report_body
 from a_share_research import (
-    db, disclosure_checks, evidence, market, model_profile, research_queries, runner_process,
+    db, disclosure_checks, evidence, facts, market, model_profile, research_queries, runner_process,
     sources, stance as stances, valuation,
 )
 from a_share_research.core import stock_codes
@@ -44,7 +44,7 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
     ).fetchall()
     context = []
     for parent in parents:
-        body = report_body.load_report_body(parent["body"])
+        body = report_body.load_report_body(parent["body"], conn)
         content = body["stored"] if parent["passed"] else body.get("facts", {})
         claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", "risks", "business", "financial", "memo")}
         # Retired methods must not return through automatic same-company context.
@@ -72,7 +72,7 @@ def _corrected_agenda(conn, body: report_body.Report) -> dict | None:
                        (body["prior"]["report_id"],)).fetchone()
     if row is None:
         return None
-    item = _agenda(row)
+    item = _agenda(conn, row)
     item.pop("valuation_anchor", None)
     return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
 
@@ -105,8 +105,8 @@ def _valuation_anchor(body: report_body.Report, researched: str) -> dict | None:
             "hurdle_price": round(float(support_below), 4), "researched": researched}
 
 
-def _agenda(row) -> dict:
-    body = report_body.load_report_body(row["body"])
+def _agenda(conn, row) -> dict:
+    body = report_body.load_report_body(row["body"], conn)
     researched = row["created_at"][:10]
     out = {"report_id": row["id"], "researched": researched, **_baseline_window(row, body),
            "market_date": body.get("market_date"),
@@ -122,7 +122,7 @@ def _prior_source_urls(conn, report_id: int) -> list[str]:
     row = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()
     if row is None:
         return []
-    body = report_body.load_report_body(row["body"])
+    body = report_body.load_report_body(row["body"], conn)
     if "evidence_index" in body:
         cited = evidence.cited_pages(body["evidence_index"])
         return sorted({s["document"]["url"] for key, s in body["sources"].items()
@@ -143,7 +143,7 @@ def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, paren
         f" WHERE r.company_key = ? AND r.run_id < ? AND {selection} AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1",
         (code, run_id) if parent_id is None else (code, run_id, parent_id),
     ).fetchone()
-    return _agenda(row) if row else None
+    return _agenda(conn, row) if row else None
 
 
 EVENT_QUESTION = render_prompt("event_question.j2").rstrip("\n")
@@ -249,7 +249,7 @@ def publish(conn, run_id: int, material: Material, period: str, passed: bool,
     body["schema_version"] = report_body.SCHEMA_VERSION
     body["judgment"] = judgment
     with db.transaction(conn):
-        db.save_material(conn, run_id, material.snapshot())
+        db.save_material(conn, run_id, facts.pack_material(conn, material.snapshot()))
         db.save_report(conn, run_id, material.code, material.name, period, passed, verdict, body)
         db.update_run(conn, run_id, status="done" if passed else "failed", step=None, finished_at=db.now(),
                       error=None if passed else "研究核查未通过，不展示结论")
@@ -360,7 +360,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=? AND step != 'classify'", (run_id,)).fetchone()[0]
     remaining = active.profile.limits.model_calls - recorded
     row = conn.execute("SELECT material FROM runs WHERE id=? AND step='resumed'", (run_id,)).fetchone()
-    snapshot = json.loads(row[0]) if row and row[0] else {}
+    snapshot = facts.load_material(conn, row[0] if row else None)
     if "workspace" in snapshot:
         resume = snapshot["workspace"]
         digest = resume.pop("digest", None) if isinstance(resume, dict) else None
@@ -526,7 +526,7 @@ def _record_failure(conn, run_id: int, attempt: _Attempt, exc: Exception) -> Non
         db.update_run(conn, run_id, status="failed", finished_at=db.now(), error=failure["message"],
                       identity=json.dumps(identity, ensure_ascii=False))
         if material is not None:
-            db.save_material(conn, run_id, material.snapshot())
+            db.save_material(conn, run_id, facts.pack_material(conn, material.snapshot()))
 
 
 def main() -> None:
@@ -547,7 +547,7 @@ def main() -> None:
         execute(conn, run_id)
         run = conn.execute("SELECT status, error FROM runs WHERE id = ?", (run_id,)).fetchone()
         report = conn.execute("SELECT verdict, body FROM reports WHERE run_id = ?", (run_id,)).fetchone()
-        body = report_body.load_report_body(report["body"]) if report else {}
+        body = report_body.load_report_body(report["body"], conn) if report else {}
         print(f"{code} run={run_id} {run['status']} {time.monotonic() - started:.0f}s "
               f"calls={body.get('calls')} {report['verdict'] if report else ''} "
               f"{run['error'] or body.get('summary', '')}", flush=True)
