@@ -17,7 +17,7 @@ Python ≥3.13，根目录执行 `uv sync --frozen`。[Makefile](Makefile) 串�
 | 研究协议或 runner | 加 `make research`（含 Node 24），按需做隔离真实回归。 |
 | 二检准入 | 加 `make test TESTS='tests/test_capital_decide.py -k zijin_confirmation'`。 |
 | `policy/` | 加 `make policy`，确认真实样本未跳过（`POLICY_SAMPLES`）。规则变化同步 [RULES](a_share_research/policy/RULES.md) 和 [guide](a_share_research/policy/guide/)。 |
-| 迁移或依赖 | 基于 v32 基线仅在 [POST_BASELINE_MIGRATIONS](a_share_research/db.py#L711) 末尾追加迁移，在隔离生产副本预演 `migrate` 与 `integrity`。依赖用 `uv add/remove`，审查生产和镜像影响，提交锁文件。 |
+| 迁移或依赖 | 只在 [POST_BASELINE_MIGRATIONS](a_share_research/db.py) 末尾追加迁移，不改基线 schema；在隔离生产副本预演 `migrate` 与 `integrity`。依赖用 `uv add/remove`，审查生产和镜像影响，提交锁文件。 |
 
 ## 本地运行
 

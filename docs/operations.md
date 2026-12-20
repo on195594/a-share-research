@@ -44,11 +44,16 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录，仅软链 `install`。
 
-**生产默认跟随宿主 Pi。** [worker](../a_share_research/runner_process.py) 在任务启动或预检时单点选定宿主 `install/current-version` 并交由 Node 核实实际加载版本，不再另选；已启动的进程继续使用原版本，中断的研究任务不跨 Pi 版本恢复。显式 `PI_RUNTIME` 会覆盖默认选择，目录不完整或版本不符均直接失败；排查版本不一致时先核对该项。回退业务镜像或模型覆写不会回退宿主 Pi。升级前后分别核对运行时版本；定位问题时区分 Pi、业务代码和模型档的变化。
+**生产默认跟随宿主 Pi。** 任务启动或预检时选定宿主 `install/current-version`，由 Node 核对实际加载版本；在途进程继续用原版本，[中断的研究不跨版本恢复](research.md#什么能发布)。显式 `PI_RUNTIME` 会覆盖这一选择，目录不完整或版本不符直接失败，排查版本不一致时先核对它。回退业务镜像或模型覆写不会回退宿主 Pi；升级前后各核对一次运行时版本。
 
-每次运行均设 `PI_OFFLINE=1`。切换 HEAD 和 CLI 热覆写自动用 [check_profile](../a_share_research/runner_process.py) 在隔离私有临时副本中按模型类型预检生成角色与分类器目录、对应凭据与模型档摘要，不发起推理，不能证明模型效果或全部任务兼容。Web 未挂载 Pi，不做凭据预检。
+每次运行均设 `PI_OFFLINE=1`。发布和 CLI 热覆写先用 [check_profile](../a_share_research/runner_process.py) 在隔离私有副本中核对模型目录与凭据，不发起推理，也不证明模型效果。Web 未挂载 Pi，不做这项预检。
 
-「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写。`author`、`reviewer`、`capital`、`portfolio` 为四个生成角色；`announcement_label` 用于公告标题标注，未覆写或撤销覆写后跟随生效 `author`。研究中的[引文支持与复核问题分类](research.md#什么能发布)在 `classifiers` 下按 `support`、`issues` 分别配置分类器（仅 `provider` 与 `model`，不套用推理档位和输出上限），撤销后回到各自内置默认分类器。模型不存在或缺少对应凭据在推理前按出错用途报错停止，不走运行中分类兜底。Web 保存时保留未提交用途的既有覆写；保存、单项撤销和全部恢复默认都须带页面打开时的设置版本，版本缺失或配置已变化时不写入、不备份，展示最新设置并要求刷新后再提交。公告即使和作者暂时同款，单独指定仍保留，只有撤销才恢复跟随。CLI 候选文件替换整个 `models.json`，需保留的其他覆写也要一并带上。
+「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写，撤销即恢复默认：
+
+- 生成角色：`author`、`reviewer`、`capital`、`portfolio`。`announcement_label` 未单独指定时跟随生效的 `author`；指定后即使与作者同款也保留，撤销才恢复跟随。
+- 分类器：`classifiers` 下的 `support`（引文支持）与 `issues`（复核问题），只设 `provider` 与 `model`。
+- 模型不存在或缺凭据时，推理前按用途报错停止。
+- Web 只改本次提交的用途；保存、撤销和恢复默认都核对页面打开时的设置版本，不符则不写入，刷新后再提交。CLI 候选文件替换整个 `models.json`，须带上要保留的其他覆写。
 
 候选 JSON 私放在 worker 可读的非生效路径，**先预览**：
 
@@ -62,7 +67,9 @@ docker compose exec -T worker python -m a_share_research.model_profile --file /d
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-Web 与 CLI 共用写锁校验：若有运行中或待恢复的研究、运行中的披露扫描、运行中的快槽任务则一致拒绝切换。否则备份已有覆写至 `models-backup-*.json`（0600），原子替换 `models.json`；普通排队任务（含待认领扫描）在认领执行时读取并固定新档，分批标注不混版。回切用备份走同一入口；与默认档相同则移除覆写。`/usage` 按上海自然月汇总已记账请求。研究、公告、资金与持仓均按每次实际请求的发起时间归月，含失败与重试。缺发起时间的旧记录沿用研究记账月、快槽任务创建月，旧公告按扫描月份估算，不补写原件。回执缺用量时只计已知的请求次数和耗时。
+Web 与 CLI 共用写锁：有运行中或待恢复的研究、运行中的扫描或快槽任务时拒绝切换。通过后先把已有覆写备份为 `models-backup-*.json`（0600），再原子替换 `models.json`。排队任务（含待认领扫描）认领时才固定新档。回切用备份走同一入口；与默认档相同则移除覆写。
+
+`/usage` 按每次实际请求的发起时间归入上海自然月，含失败与重试。缺发起时间的旧记录按研究记账月、快槽任务创建月或扫描月份估算；回执缺用量时只计已知的次数和耗时。
 
 ## 快槽接单开关
 
