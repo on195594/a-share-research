@@ -34,8 +34,9 @@
 ### 指令、事实与程序契约
 
 - [任务指令](a_share_research/prompts/)说明要回答什么、怎样反证、须交付什么。处理器显式传参，研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)只负责展示证据，与指令共用渲染规则，不共用模板目录和缓存。标题、单位、引用等[交付语法](a_share_research/memo.py)必须与[核验](a_share_research/checking.py)一致。
-- 方法卡讲分析方法，不是公司证据。特定误读在对应任务里纠偏，不按模型名分叉。程序掌握约束：例如[资金提案](a_share_research/capital_recommendations.py)定义备选上限和仅限维持决定的理由长度，工具与提示从该处取值；[公告标注](a_share_research/announcement_labels.py)只让模型判断标题语义，由程序核对完整性并决定严重度。
-- [私有 MCP 共用层](a_share_research/runner_mcp.py)只提供传输、工具描述、调用元数据和回执，替代各任务对研究私有处理器的依赖。每个任务自己持有工具、权限、预算和完成条件。
+- [工具说明](a_share_research/prompts/tools/)按任务描述用途、参数语义与副作用。外部 MCP 另有[发现指引](a_share_research/prompts/remote_mcp.j2)。Pi 直接使用宿主声明的工具和参数 schema；例如[资金提案](a_share_research/capital_recommendations.py)的数量和字数限制由工具契约提供，不在任务里再写一份。判断哪些错误值得提交只看[复核指令](a_share_research/prompts/review_system.j2)。共用证据只标出处和缺口，不给复核员下发作者的取证指令。
+- 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
+- [运行时文案](agent-runner/prompts/)随镜像发布。[研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对文案并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执，内部控制工具不交给模型。
 
 ### 三种身份不能互换
 
