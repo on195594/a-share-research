@@ -467,6 +467,9 @@ def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quo
                 await client.initialize()
                 resource, = (await client.list_resources()).resources
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
+                assert {t.name for t in (await client.list_tools()).tools} == {
+                    'public_data', 'disclosure_page', 'record_call', 'finish_text',
+                }
                 assert task['tools'] == ['public_data', 'disclosure_page']
                 assert task['submit'] is None and task['role'] == task['step'] == 'portfolio'
                 assert all(w not in task['prompt'] for w in ('仅供旧判断', 'account_id', 'cycle_id', 'shares', 'legacy'))
@@ -513,6 +516,47 @@ def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quo
     assert contexts[0] == contexts[1]
     assert contexts[1][1] != contexts[2][1]
     assert json.loads(contexts[2][1])['positions'][0]['price'] == '12'
+
+
+def test_fast_mcp_rejects_foreign_tools_and_forged_audit(bound_book, quotes):
+    import anyio
+    from jsonschema import ValidationError as SchemaValidationError
+    from mcp.client.session import ClientSession
+    from mcp.shared.exceptions import MCPError
+    from mcp.shared.memory import create_client_server_memory_streams
+    from a_share_research import model_profile, portfolio_analysis as analysis
+
+    _, conn, actor, _, _ = bound_book
+    f = snapshot(bound_book)
+    active = model_profile.load_active()
+    call = dict(step='portfolio', seconds=1, identity={}, usage=None, error_kind=None, stop_reason='toolUse')
+
+    for name, args, expected in (
+        ('submit_proposal', {}, MCPError),
+        ('read_disclosure', {'source': 'D0'}, MCPError),
+        ('public_data', {'topic': 'benchmark'}, ValueError),
+        ('record_call', call | {'step': 'author'}, SchemaValidationError),
+        ('record_call', call | {'messages': []}, SchemaValidationError),
+    ):
+        created = analysis.request(conn, actor, request_id=f'forbid-{name}-{list(args)}')
+        row = conn.execute("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=? RETURNING *",
+                           (created['task_id'],)).fetchone()
+        session = analysis.AnalysisSession(conn, row, f, active)
+
+        async def reject():
+            with pytest.RaisesGroup(expected):
+                async with create_client_server_memory_streams() as (io, server), anyio.create_task_group() as group:
+                    group.start_soon(session.serve, *server)
+                    async with ClientSession(*io) as client:
+                        await client.initialize()
+                        with pytest.raises(MCPError):
+                            await client.call_tool(name, args)
+                    await io[1].aclose()
+
+        anyio.run(reject)
+        assert isinstance(session.failure, expected)
+        assert session.text is None and session.attempt == 0
+        conn.execute("UPDATE portfolio_analysis_tasks SET status='failed' WHERE id=?", (row['id'],))
 
 
 def test_public_sources_respect_financial_company_and_etf(monkeypatch):

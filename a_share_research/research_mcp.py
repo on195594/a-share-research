@@ -1,18 +1,15 @@
 """Run-local MCP tools over the worker's workspace, evidence session, frozen submission and review."""
-import io
 import json
 import logging
 import sqlite3
 import time
-from collections.abc import Callable
-from typing import Annotated, Any, BinaryIO, Literal, NoReturn
+from typing import Annotated, Any, Literal, NoReturn
 
 import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 from mcp import types
 from mcp.server import Server
-from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field, PositiveInt, ValidationError, create_model
 
@@ -26,38 +23,15 @@ from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import render_prompt, schema_facts
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
 from a_share_research.reviewing import ReviewFormatError
+from a_share_research import runner_mcp
 from a_share_research.workspace import AUTHOR_WRITABLE, Submission, Workspace, load_document
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
-ERROR_KINDS = ("timeout", "provider_error", "pi_runtime", "incomplete:length", "incomplete", "empty_output", "invalid_output")
 
 
 class ModelError(types.RequestParams):
-    kind: Literal[*ERROR_KINDS]
-
-
-def _object_schema(fields):
-    return {"type": "object", "properties": fields, "required": list(fields),
-            "additionalProperties": False}
-
-
-def _tool(name, description, fields):
-    return types.Tool(name=name, description=description, input_schema=_object_schema(fields))
-
-
-RECORD_CALL_META_FIELDS = {
-    "usage": {"type": ["object", "null"]},
-    "seconds": {"type": "number", "minimum": 0}, "error_kind": {"enum": [None, *ERROR_KINDS]},
-    "identity": {"type": "object"}, "stop_reason": {"type": ["string", "null"]},
-}
-
-
-def record_call_tool(stages):
-    return _tool("record_call", "runner-only：记录一次实际模型请求用量元数据；仅供 runner 使用。", {
-        "step": {"enum": list(stages)},
-        **RECORD_CALL_META_FIELDS,
-    })
+    kind: Literal[*runner_mcp.ERROR_KINDS]
 
 
 class Input(BaseModel, extra="forbid", strict=True):
@@ -195,26 +169,20 @@ CONTROL_TOOLS = [
         "issues 有证据表明会改变读者决定的错误，没有就给空列表；每项 text 写问题与正确内容，evidence 写引用标记或留空。")),
     types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
                description="runner-only：交回决策模型结果；仅供 runner 使用。"),
-    _tool("record_read", "runner-only：记录作者已打开的披露页。", {
+    runner_mcp.tool("record_read", "runner-only：记录作者已打开的披露页。", {
         "source": {"type": "string", "pattern": "^D[0-9]+$"}, "page": {"type": "integer", "minimum": 1}}),
-    record_call_tool(("author", "review")),
+    runner_mcp.record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
     "author": {"evidence": sorted(EVIDENCE_TOOLS), "submit": "submit"},
     "review": {"evidence": ["calculate"], "submit": "review_submit"},
 }
-VALIDATORS = {tool.name: Draft202012Validator(tool.input_schema) for tool in CONTROL_TOOLS}
+VALIDATORS = {item.name: Draft202012Validator(item.input_schema) for item in CONTROL_TOOLS}
 
 
 def _schema_error(validator: Draft202012Validator, args: dict) -> str | None:
     problem = best_match(validator.iter_errors(args))
     return None if problem is None else f"{problem.json_path}: {problem.message}"
-
-
-def _receipt(value, *, error=False):
-    return types.CallToolResult(
-        content=[types.TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
-        structured_content=value, is_error=error)
 
 
 def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | None:
@@ -602,7 +570,7 @@ class ResearchSession:
                 "workspace": f"disclosures/{args['source']}/"}
             self.evidence._dirty = True
         self.workspace.sync(self.material)
-        return _receipt(value, error=failed)
+        return runner_mcp.receipt(value, error=failed)
 
     def _call(self, name, args):
         if name == "record_read":
@@ -614,18 +582,18 @@ class ResearchSession:
                 pages.append(page)
                 pages.sort()
                 self.evidence._dirty = True
-            return _receipt({"ok": True})
+            return runner_mcp.receipt({"ok": True})
         if name == "record_call":
-            return _receipt(self._record_call(args))
+            return runner_mcp.receipt(self._record_call(args))
         if name == "classify_result":
-            return _receipt(self._classify_result(args))
+            return runner_mcp.receipt(self._classify_result(args))
         if name == "review_submit":
-            return _receipt(self._review(args))
+            return runner_mcp.receipt(self._review(args))
         if name == "submit":
-            return _receipt(self._submit(args))
+            return runner_mcp.receipt(self._submit(args))
         if (self._pending or self.stage not in STAGE_TOOLS or name not in STAGE_TOOLS[self.stage]["evidence"]
                 or self.stage == "review" and self._reviewed()):
-            return _receipt({"error": "本阶段不允许调用该工具"}, error=True)
+            return runner_mcp.receipt({"error": "本阶段不允许调用该工具"}, error=True)
         return self._evidence_call(name, args)
 
     async def _abort(self, category, exc) -> NoReturn:
@@ -635,7 +603,7 @@ class ResearchSession:
         await anyio.sleep_forever()
 
     def _build_server(self):
-        catalog = {tool.name: tool for tool in CONTROL_TOOLS}
+        catalog = {item.name: item for item in CONTROL_TOOLS}
         catalog.update({s["name"]: types.Tool(name=s["name"], description=s["description"], input_schema=s["parameters"])
                         for s in TOOLS})
         resource = types.Resource(uri=CONTEXT_URI, name="run_context", mime_type="application/json")
@@ -653,12 +621,12 @@ class ResearchSession:
                         raise ValueError("runner 字段无效：" + message.partition(": ")[0])
                     if name == "review_submit":
                         raise ReviewFormatError(message)
-                    return _receipt({"error": message}, error=True)
+                    return runner_mcp.receipt({"error": message}, error=True)
                 return self._call(name, args)
             except ReviewFormatError as exc:
                 if self.stage == "review" and self.reviewed_seq is None:
                     self.problems = [{"where": "review", "type": "review_format", "problem": str(exc)}]
-                return _receipt({"error": str(exc)}, error=True)
+                return runner_mcp.receipt({"error": str(exc)}, error=True)
             except EvidenceError as exc:
                 await self._abort("source_input", exc)
             except Exception:
@@ -704,39 +672,3 @@ class ResearchSession:
             raise
         finally:
             self.evidence.flush()
-
-
-def _is_only_broken_pipe(exc: BaseException) -> bool:
-    if isinstance(exc, BrokenPipeError):
-        return True
-    if isinstance(exc, BaseExceptionGroup):
-        return all(_is_only_broken_pipe(item) for item in exc.exceptions)
-    return False
-
-
-async def serve_stdio(session: ResearchSession, child_stdout: BinaryIO, child_stdin: BinaryIO, *,
-                      terminate: Callable[[], None]):
-    """Serve a Popen child's binary pipes. EOF from the child ends the session."""
-    failure = None
-    completed = False
-    try:
-        with (io.TextIOWrapper(child_stdout, encoding="utf-8") as rd,
-              io.TextIOWrapper(child_stdin, encoding="utf-8", line_buffering=True) as wr):
-            async with stdio_server(stdin=anyio.wrap_file(rd), stdout=anyio.wrap_file(wr)) as streams:
-                try:
-                    await session.serve(*streams)
-                    completed = True
-                except anyio.get_cancelled_exc_class():
-                    # A failed pipe task cancels the session; its group carries the actual error.
-                    raise
-                except BaseException as exc:
-                    failure = exc
-                    # Release the SDK's blocking pipe reader on failure or worker deadline.
-                    terminate()
-    except (BrokenPipeError, ExceptionGroup) as exc:
-        if not (completed and failure is None and _is_only_broken_pipe(exc)):
-            raise
-    finally:
-        # Killing the peer can also break an SDK shutdown write. Preserve the run's actual cause.
-        if failure is not None:
-            raise failure from None

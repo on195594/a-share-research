@@ -1198,7 +1198,7 @@ test("check names the pi version and missing symbol when an internal build modul
   assert.match(loader.stderr, /Incompatible pi .*: loadExtensions .*dist\/core\/extensions\/loader\.js/);
 });
 
-for (const kind of ["research", "capital", "portfolio"] as const) {
+for (const kind of ["research", "capital", "portfolio", "label"] as const) {
   test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
     const workerDir = await mkdtemp(join(dir, kind));
     const child = spawn(".venv/bin/python", ["agent-runner/tests/stdio_worker.py", kind], {
@@ -1211,13 +1211,17 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
     try {
       await withWorker(pi, child.stdout, child.stdin, async client => {
         assert.equal(client.protocolVersion, "2026-07-28");
-        assert.equal(client.serverInfo?.name, kind === "research" ? "a-share-research" : "a-share-fast");
-        const uri = kind === "research" ? "research://run/context" : "fast://task/context";
+        const serverName = kind === "research" ? "a-share-research"
+          : kind === "label" ? "a-share-announcement-labels" : "a-share-fast";
+        assert.equal(client.serverInfo?.name, serverName);
+        const uri = kind === "research" ? "research://run/context"
+          : kind === "label" ? "announcements://batch/context" : "fast://task/context";
         assert.deepEqual((await client.listResources()).map(r => r.uri), [uri]);
         const [resource] = (await client.readResource(uri)).contents;
         assert.ok("text" in resource);
         const context = JSON.parse(resource.text);
-        assert.equal(context[kind === "research" ? "run_id" : "task_id"], 1);
+        const idField = kind === "research" ? "run_id" : kind === "label" ? "scan_id" : "task_id";
+        assert.equal(context[idField], 1);
         assert.ok(context.system_prompt && context.prompt);
         const declared = await client.listTools();
         const names = declared.map(tool => tool.name);
@@ -1271,6 +1275,9 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
         } else if (kind === "portfolio") {
           assert.equal(context.role, "portfolio");
           assert.equal(context.step, "portfolio");
+          const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
+          assert.deepEqual(Object.keys(recordSchema.properties).sort(),
+            ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
           const requests: Request[] = [];
           await runFast(client, pi, role => resolveModels(pi, runtime, active, { roles: [role] }), active,
@@ -1278,6 +1285,19 @@ for (const kind of ["research", "capital", "portfolio"] as const) {
           assert.deepEqual(requests[0].tools, ["disclosure_page", "public_data"]);
           assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)),
             { public_data: true, disclosure_page: true });
+        } else if (kind === "label") {
+          assert.deepEqual(names.sort(), ["record_call", "submit_labels"]);
+          const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
+          assert.deepEqual(Object.keys(recordSchema.properties).sort(),
+            ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
+          const active = await readProfile("a_share_research/model_profile.json", pi.schema);
+          const labelModels = await resolveModels(pi, runtime, active, { roles: [active.role_for.announcement_label] });
+          const requests: Request[] = [];
+          await runLabel(client, pi, labelModels, active,
+            fakeStream([[{ name: "submit_labels", args: { labels: [{ id: 1, label: "impairment" }] } }]], requests),
+            context.scan_id);
+          assert.deepEqual(requests[0].tools, ["submit_labels"]);
+          assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)), { submit_labels: true });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };

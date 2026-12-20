@@ -16,12 +16,12 @@ from a_share_research.core.json_schema import strict_tool_schema, validation_mes
 from a_share_research.policy import account_view
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import render_capital_system_prompt, render_prompt
-from a_share_research.research_mcp import RECORD_CALL_META_FIELDS, _receipt, _tool
+from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
 MAX_EVALUATIONS = 12
-AUDIT = _tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
+AUDIT = tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
     'step': {'enum': [STAGE]},
     'messages': {'type': 'array'}, 'tools': {'type': 'array'},
     'response': {'type': ['object', 'string', 'null']},
@@ -109,7 +109,7 @@ class CapitalSession:
                           (gate.canonical(call), self.task_id))
         self.attempt += 1
         self.last_error_kind = call['error_kind']
-        return _receipt({'attempt': self.attempt})
+        return receipt({'attempt': self.attempt})
 
     def _bind_leg(self, leg: dict) -> dict:
         # A rejected earlier buy does not open a position. Bind every opening attempt independently.
@@ -131,9 +131,9 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
         if self.attempt >= self.limit:
-            return _receipt({'error': '本次已是最后一次模型调用，不可再试算；请立即调用 submit_proposal 提交最终建议'}, error=True)
+            return receipt({'error': '本次已是最后一次模型调用，不可再试算；请立即调用 submit_proposal 提交最终建议'}, error=True)
         if self.evaluations >= MAX_EVALUATIONS:
-            return _receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
+            return receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
         self.evaluations += 1
         try:
             requested = EvaluateLegsInput.model_validate(arguments)
@@ -144,11 +144,11 @@ class CapitalSession:
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return _receipt(self._rule(legs))
+            return receipt(self._rule(legs))
         except ValidationError as exc:
-            return _receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
+            return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
-            return _receipt({'error': str(exc)}, error=True)
+            return receipt({'error': str(exc)}, error=True)
 
     def _submit(self, proposal):
         if self.finished or not self.attempt:
@@ -163,10 +163,10 @@ class CapitalSession:
             return self._freeze(proposal, parsed)
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
-            return _receipt({'error': self.problem}, error=True)
+            return receipt({'error': self.problem}, error=True)
         except capital_recommendations.ProposalError as exc:
             self.problem = str(exc)
-            return _receipt({'error': self.problem}, error=True)
+            return receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
         ruling = self._rule(leg for change in parsed.changes for leg in change.legs)
@@ -187,7 +187,7 @@ class CapitalSession:
             account_view.effective_policy(self.conn, expected_id=snapshot.activation_id)
             if problems and self.attempt < self.limit:
                 self.problem = '；'.join(p['detail'] for p in problems)
-                return _receipt({'legs': problems}, error=True)
+                return receipt({'legs': problems}, error=True)
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=snapshot, proposal=proposal, ruling=ruling,
                                                   candidate_codes=self.candidate_codes, close_day=self.close_day,
@@ -195,7 +195,7 @@ class CapitalSession:
             self.conn.execute("UPDATE capital_decision_tasks SET status='done',recommendation_id=? WHERE id=?",
                               (record['id'], self.task_id))
         self.finished = True
-        return _receipt({'status': 'frozen', 'recommendation_id': record['id']})
+        return receipt({'status': 'frozen', 'recommendation_id': record['id']})
 
     async def serve(self, read_stream, write_stream):
         schema = proposal_schema(self.snapshot.holdings, self.snapshot.review_ids)

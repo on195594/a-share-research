@@ -13,7 +13,7 @@ from a_share_research.account.nav import latest_close_day
 from a_share_research.core import boards, stock_codes
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.research_mcp import _receipt
+from a_share_research.runner_mcp import receipt
 
 
 class PublicDataArgs(BaseModel):
@@ -64,31 +64,31 @@ class Evidence:
         try:
             if name == PAGE.name:
                 parsed = DisclosurePageArgs.model_validate(args)
-                return _receipt(self._page(parsed) | {'retrieved_at': db.now()})
+                return receipt(self._page(parsed) | {'retrieved_at': db.now()})
             if name != PUBLIC.name:
-                return _receipt({'error': '未知取证工具'}, error=True)
+                return receipt({'error': '未知取证工具'}, error=True)
             parsed = PublicDataArgs.model_validate(args)
         except ValidationError:
-            return _receipt({'error': '参数不符合本轮工具格式'}, error=True)
+            return receipt({'error': '参数不符合本轮工具格式'}, error=True)
 
         if parsed.topic == 'benchmark':
             if parsed.query is not None or (parsed.code is not None and parsed.code not in self.codes):
                 reason = '仅限本轮实际持仓' if parsed.code is not None and parsed.code not in self.codes else '参数不符合本轮工具格式'
-                return _receipt({'error': reason}, error=True)
+                return receipt({'error': reason}, error=True)
         else:
             if parsed.code is None or (parsed.query is not None and parsed.topic != 'announcements'):
-                return _receipt({'error': '参数不符合本轮工具格式'}, error=True)
+                return receipt({'error': '参数不符合本轮工具格式'}, error=True)
             if parsed.code not in self.codes:
-                return _receipt({'error': '仅限本轮实际持仓'}, error=True)
+                return receipt({'error': '仅限本轮实际持仓'}, error=True)
 
         query = (parsed.query or '').strip()
         key = (parsed.topic, None if parsed.topic == 'benchmark' else parsed.code, query)
         try:
             if key not in self._cache:
                 self._cache[key] = self._data(parsed.topic, parsed.code, query)
-            return _receipt(self._cache[key] | {'retrieved_at': db.now()})
+            return receipt(self._cache[key] | {'retrieved_at': db.now()})
         except (sources.SourceError, ProviderTransportError, market.ScreenError):
-            return _receipt({'error': '该项公开资料暂不可用，请注明缺口'}, error=True)
+            return receipt({'error': '该项公开资料暂不可用，请注明缺口'}, error=True)
 
     def _page(self, args: DisclosurePageArgs) -> dict:
         if args.document > len(self.documents):

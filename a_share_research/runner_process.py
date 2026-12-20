@@ -16,7 +16,7 @@ import anyio
 
 from a_share_research import db, model_profile, workspace
 from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
-from a_share_research.research_mcp import ResearchSession, serve_stdio
+from a_share_research.runner_mcp import serve_stdio
 
 MAIN = Path(__file__).resolve().parents[1] / "agent-runner" / "main.ts"
 SHUTDOWN_WAIT_SECONDS = 15
@@ -290,7 +290,7 @@ def _sessions_dir() -> Path:
     return sessions
 
 
-def run_research(session: ResearchSession) -> None:
+def run_research(session) -> None:
     active = session.active_profile
     _serve_process(["run", "--run-id", str(session.run_id), "--session-dir", str(_sessions_dir())],
                    session, session.deadline, profile=active.profile, profile_bytes=active.raw)

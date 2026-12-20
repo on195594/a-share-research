@@ -12,7 +12,7 @@ from mcp.shared.exceptions import MCPError
 from a_share_research import model_profile
 from a_share_research.model_profile import ActiveProfile
 from a_share_research.prompts import render_prompt
-from a_share_research.research_mcp import _receipt, record_call_tool
+from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
 STAGE = 'announcement_label'
 CONTEXT_URI = 'announcements://batch/context'
@@ -32,10 +32,8 @@ class LabelError(ValueError):
 
 
 def submit_schema(count: int) -> dict:
-    item = {'type': 'object', 'properties': {'id': {'enum': list(range(1, count + 1))}, 'label': {'enum': list(SEVERITY)}},
-            'required': ['id', 'label'], 'additionalProperties': False}
-    return {'type': 'object', 'properties': {'labels': {'type': 'array', 'items': item}},
-            'required': ['labels'], 'additionalProperties': False}
+    item = object_schema({'id': {'enum': list(range(1, count + 1))}, 'label': {'enum': list(SEVERITY)}})
+    return object_schema({'labels': {'type': 'array', 'items': item}})
 
 
 def parse(arguments: dict, count: int) -> list[str]:
@@ -83,7 +81,7 @@ class LabelSession:
         self.called = True
         self.calls.append(call)
         self.last_error_kind = call['error_kind']
-        return _receipt({'attempt': 1})
+        return receipt({'attempt': 1})
 
     def _submit(self, arguments):
         if not self.called or self.labels is not None:
@@ -92,8 +90,8 @@ class LabelSession:
             self.labels = parse(arguments, len(self.titles))
         except LabelError as exc:
             self.problem = str(exc)
-            return _receipt({'error': self.problem}, error=True)
-        return _receipt({'status': 'accepted'})
+            return receipt({'error': self.problem}, error=True)
+        return receipt({'status': 'accepted'})
 
     async def serve(self, read_stream, write_stream):
         resource = types.Resource(uri=CONTEXT_URI, name='batch_context', mime_type='application/json')

@@ -172,3 +172,62 @@ def test_batches_split_and_the_schema_closes_ids_and_labels(monkeypatch):
     item = labels.submit_schema(2)['properties']['labels']['items']
     assert item['properties']['id'] == {'enum': [1, 2]}
     assert item['properties']['label'] == {'enum': list(labels.SEVERITY)}
+
+
+def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
+    import anyio
+    from jsonschema import ValidationError as SchemaValidationError
+    from mcp.client.session import ClientSession
+    from mcp.shared.exceptions import MCPError
+    from mcp.shared.memory import create_client_server_memory_streams
+    from a_share_research import model_profile
+
+    active = model_profile.load_active()
+
+    async def roundtrip():
+        calls = []
+        session = labels.LabelSession(7, TITLES[:2], active, calls)
+        async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
+            group.start_soon(session.serve, *server_io)
+            async with ClientSession(*client_io) as client:
+                await client.initialize()
+                resources = (await client.list_resources()).resources
+                assert [str(r.uri) for r in resources] == [labels.CONTEXT_URI]
+                with pytest.raises(MCPError):
+                    await client.read_resource('fast://task/context')
+                ctx = json.loads((await client.read_resource(labels.CONTEXT_URI)).contents[0].text)
+                assert set(ctx) == {'scan_id', 'profile_sha256', 'remaining_ms', 'system_prompt', 'prompt'}
+                assert {t.name for t in (await client.list_tools()).tools} == {'submit_labels', 'record_call'}
+                assert (await client.call_tool('record_call', META)).structured_content == {'attempt': 1}
+                bad = await client.call_tool('submit_labels', {'labels': [{'id': 1, 'label': 'none'}]})
+                assert bad.is_error and '缺少标题编号' in bad.structured_content['error']
+                ok = await client.call_tool('submit_labels', {'labels': [
+                    {'id': 2, 'label': 'none'}, {'id': 1, 'label': 'forced_stake_loss'},
+                ]})
+                assert not ok.is_error and ok.structured_content == {'status': 'accepted'}
+            await client_io[1].aclose()
+        assert session.labels == ['forced_stake_loss', 'none'] and calls == [META]
+
+    anyio.run(roundtrip)
+
+    for bad_tool, bad_args, expected_exc in (
+        ('read_disclosure', {'source': 'D0'}, MCPError),
+        ('submit_labels', {'labels': []}, ValueError),
+        ('record_call', META | {'step': 'author'}, SchemaValidationError),
+        ('record_call', META | {'messages': []}, SchemaValidationError),
+    ):
+        async def reject():
+            calls = []
+            session = labels.LabelSession(7, TITLES[:1], active, calls)
+            with pytest.RaisesGroup(expected_exc):
+                async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
+                    group.start_soon(session.serve, *server_io)
+                    async with ClientSession(*client_io) as client:
+                        await client.initialize()
+                        with pytest.raises(MCPError):
+                            await client.call_tool(bad_tool, bad_args)
+                    await client_io[1].aclose()
+            assert isinstance(session.failure, expected_exc)
+            assert session.labels is None and calls == []
+
+        anyio.run(reject)

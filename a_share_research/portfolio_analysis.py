@@ -10,14 +10,14 @@ from pydantic import ValidationError
 
 from a_share_research import api_keys, db, fast_mcp, gate, market, model_profile, portfolio_evidence, portfolio_facts, runner_process, service
 from a_share_research.account import ledger
-from a_share_research.research_mcp import _receipt, _tool, record_call_tool
+from a_share_research.runner_mcp import receipt, record_call_tool, tool
 
 log = logging.getLogger(__name__)
 STAGE = 'portfolio'
 MAX_EVIDENCE_READS = 12
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
-FINISH = _tool('finish_text', 'runner-only：交付本轮完整正文', {'text': {'type': 'string', 'minLength': 1}})
+FINISH = tool('finish_text', 'runner-only：交付本轮完整正文', {'text': {'type': 'string', 'minLength': 1}})
 SYSTEM = '''你是独立的 A 股组合分析师。用中文 Markdown 直接给持有人一份简明、可核查的分析。
 假如今天空仓，你还愿意按现价买入吗？这和继续持有有何不同？指出最值得重审的持仓、影响收益和风险的因素，
 给出依据、反证和改判条件。标明资料时点，区分事实与推断。缺失数据不猜，不以成本价替代价值，不强求买卖建议。
@@ -125,13 +125,13 @@ class AnalysisSession:
         self.attempt += 1
         self.last_error_kind, self.stop_reason = call['error_kind'], call['stop_reason']
         _check(self.conn, self.task)
-        return _receipt({'attempt': self.attempt})
+        return receipt({'attempt': self.attempt})
 
     def _read(self, name, args):
         if self.stop_reason not in ('toolUse', 'length') or self.text is not None or self.last_error_kind:
             raise ValueError('未在有效模型调用内')
         if self.reads >= MAX_EVIDENCE_READS:
-            return _receipt({'error': '本轮取证次数已达上限，请依据现有事实作答'}, error=True)
+            return receipt({'error': '本轮取证次数已达上限，请依据现有事实作答'}, error=True)
         _check(self.conn, self.task)
         self.reads += 1
         result = self.evidence.read(name, args)
@@ -142,7 +142,7 @@ class AnalysisSession:
         if self.stop_reason != 'stop' or self.last_error_kind or self.text is not None or not args['text'].strip():
             raise ValueError('缺少完整分析正文')
         self.text = args['text'].strip()
-        return _receipt({'received': True})
+        return receipt({'received': True})
 
     async def serve(self, read_stream, write_stream):
         visible = [(t, partial(self._read, t.name)) for t in (portfolio_evidence.PUBLIC, portfolio_evidence.PAGE)]

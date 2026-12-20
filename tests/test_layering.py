@@ -10,9 +10,10 @@ import pytest
 PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 
 RESEARCH_MODELS = {"report.py", "forecasts.py", "valuation.py", "stance.py", "agenda.py", "batches.py", "charts.py"}
+RUNNER_SHARED = {"model_profile.py", "runner_mcp.py", "runner_process.py", "fast_mcp.py"}
 RESEARCH_CORE = {
     "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py", "eval_report.py",
-    "model_profile.py", "runner_process.py", "research_tools.py", "research_mcp.py", "research.py",
+    "research_tools.py", "research_mcp.py", "research.py",
 }
 
 
@@ -93,17 +94,39 @@ def test_core_domain_isolation(graph):
             if source_domain == "account":
                 assert domain not in {"policy", "tools", "research", "research_tools", "screening", "web", "worker"}, edge
                 assert target not in RESEARCH_MODELS, edge
-            if path in (RESEARCH_CORE | RESEARCH_MODELS):
+            if path in (RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED):
                 assert domain not in {"account", "policy"}, edge
             if path in {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}:
-                # Shared plumbing may depend on research types; do not consume other judgments directly.
-                assert domain not in {"policy", "overview", "research", "report", "research_queries", "reading"}, edge
+                # Shared plumbing may depend on data/table types; do not consume other judgments or task MCPs.
+                assert domain not in {
+                    "policy", "overview", "research", "research_mcp", "research_tools",
+                    "report", "research_queries", "reading", "announcement_labels",
+                }, edge
                 assert not domain.startswith("capital_"), edge
             if path in {"ready_set.py", "candidates.py", "event_discovery.py"}:
                 assert domain != "policy", edge
             if source_domain == "policy":
                 assert not domain.startswith(("screening", "scans", "capital")) and domain not in {"overview", "tools", "web", "worker"}, edge
     assert "overview.py" not in graph["capital_snapshot.py"]
+
+
+def test_task_mcp_and_runner_boundaries(graph):
+    """Shared MCP protocol and process launcher sit below task handlers; private task MCPs stay task-local."""
+    for path, targets in graph.items():
+        if "research_mcp.py" in targets:
+            assert path == "research.py", path
+        if "fast_mcp.py" in targets:
+            assert path in {"capital_decide.py", "portfolio_analysis.py"}, path
+    research_private = {"research.py", "research_mcp.py", "research_tools.py", "checking.py", "memo.py"}
+    portfolio = {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}
+    other_tasks = portfolio | {"capital_decide.py", "announcement_labels.py"}
+    for infra in RUNNER_SHARED:
+        reached = _reachable(graph, infra) & (research_private | other_tasks | {"fast_mcp.py", "scans.py", "web.py", "worker.py"})
+        assert not reached, f"{infra} transitively imports {sorted(reached)}"
+    for path in other_tasks:
+        reached = _reachable(graph, path) & research_private
+        assert not reached, f"{path} transitively imports {sorted(reached)}"
+    assert not (_reachable(graph, "announcement_labels.py") & (portfolio | {"fast_mcp.py", "capital_decide.py"}))
 
 
 def test_network_and_market_gateway_boundaries(trees, imports):

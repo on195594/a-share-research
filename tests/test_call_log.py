@@ -101,3 +101,27 @@ def test_sessions_dir_prunes_transcripts_older_than_retention(tmp_path, monkeypa
     assert not expired.root.exists() and (active.author / "report.md").read_text() == "memo"
     assert not old.exists() and fresh.exists() and other.exists()
     assert sessions.stat().st_mode & 0o777 == 0o700
+
+
+def test_stdio_terminates_peer_and_preserves_session_failure():
+    import subprocess
+    import sys
+    import anyio
+    import pytest
+    from a_share_research.runner_mcp import serve_stdio
+
+    class ImmediateFailSession:
+        async def serve(self, read_stream, write_stream):
+            async with read_stream, write_stream:
+                raise RuntimeError("fatal session error")
+
+    terminated = []
+    with subprocess.Popen([sys.executable, "-c", "import signal, sys; signal.alarm(8); sys.stdin.buffer.read()"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        assert proc.stdout is not None and proc.stdin is not None
+        with pytest.raises(RuntimeError, match="fatal session error"):
+            anyio.run(lambda: serve_stdio(
+                ImmediateFailSession(), proc.stdout, proc.stdin,
+                terminate=lambda: (terminated.append(True), proc.kill()),
+            ))
+    assert terminated == [True]

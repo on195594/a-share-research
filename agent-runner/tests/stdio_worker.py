@@ -14,7 +14,7 @@ os.environ["DATA_DIR"]  # Refuse to fall back to the local ./data dev database.
 import anyio
 from mcp.server.stdio import stdio_server
 
-from a_share_research import api_keys, db, model_profile, portfolio_analysis, portfolio_facts
+from a_share_research import announcement_labels, api_keys, db, model_profile, portfolio_analysis, portfolio_facts
 from a_share_research.capital_decide import CapitalSession
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
@@ -59,6 +59,11 @@ async def main():
                                           cash=100000, assets=240000, cash_pct=None, gain=None, account_income=None,
                                           gaps=[], unposted=False)
             session = portfolio_analysis.AnalysisSession(conn, task, facts, model_profile.load_active())
+        elif sys.argv[1] == "label":
+            label_calls: list[dict] = []
+            session = announcement_labels.LabelSession(
+                1, ["关于计提资产减值准备的公告"], model_profile.load_active(), label_calls,
+            )
         else:
             principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
             task = conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
@@ -91,6 +96,10 @@ async def main():
             assert session.text == "完整正文" and body is None
             call, = json.loads(calls)
             assert call["stop_reason"] == "stop" and "messages" not in call and "response" not in call
+        elif isinstance(session, announcement_labels.LabelSession):
+            assert session.labels == ["impairment"]
+            call, = session.calls
+            assert call["step"] == "announcement_label" and "messages" not in call and "response" not in call
         else:
             calls = json.loads(conn.execute("SELECT calls FROM capital_decision_tasks").fetchone()[0])
             assert len(calls) == 1
