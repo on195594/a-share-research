@@ -270,10 +270,6 @@ def _execution(conn, run, extra, config, identity) -> tuple[dict, str | None]:
                 observed.append(spec if all(spec.values()) else None)
                 if requested := call.get('requested'):
                     observed.append(requested)
-            else:
-                # A legacy classifier call with no purpose cannot be assigned to either one.
-                for purpose in ('support', 'issues'):
-                    seen.setdefault(f'classifier.{purpose}', []).append(None)
         elif step in ('author', 'explore', 'review'):
             role = 'reviewer' if step == 'review' else 'author'
             if role == 'author':

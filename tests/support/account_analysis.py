@@ -27,7 +27,7 @@ def request(branch, changes=None, version=0, **extra):
 
 
 def start_cycle(branch, holding_id=1, *, tier=None, alerts=None):
-    """A v32 opening revision with a migrated thesis, pending alerts and one retired condition."""
+    """An opening revision with a migrated thesis, pending alerts and one retired condition."""
     conn, principal, _, sha = branch
     stamp = '2026-11-01T00:00:00'
     code = f'60000{holding_id}'

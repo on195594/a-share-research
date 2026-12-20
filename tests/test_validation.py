@@ -652,7 +652,7 @@ def test_contract_filter_and_report_counts_use_captured_records(tmp_path, monkey
             conn.execute(f"CREATE TABLE {table} ({','.join(columns)})")
             conn.executemany(f"INSERT INTO {table} VALUES ({','.join('?' for _ in columns)})",
                              [[row[k] for k in columns] for row in records])
-        # Give the archived rows their v32 intents without rewriting their requests.
+        # Give the archived rows their intents without rewriting their requests.
         conn.execute("ALTER TABLE runs ADD COLUMN intent")
         conn.execute("UPDATE runs SET intent=CASE WHEN id=16 THEN 'feedback' WHEN id=88 THEN 'event_review' "
                      "WHEN id>=89 THEN 'continuation' ELSE 'user_question' END")

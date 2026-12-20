@@ -206,23 +206,6 @@ def latency(event: dict, at: str) -> dict:
             'announcement_precision': 'date'}
 
 
-def last_extreme_zones(history: list[dict]) -> dict[str, str]:
-    zones = {}
-    for scan in history:
-        summary = scan['summary']
-        # Older v7 summaries can seed the memory from their notices and card snapshots.
-        for notice in summary.get('notify', []):
-            zone = notice.get('to_zone') if notice.get('to_zone') in EXTREMES else notice.get('from_zone')
-            if zone in EXTREMES:
-                zones[notice['code']] = zone
-        for code, card in summary.get('cards', {}).items():
-            zone = ((card or {}).get('current') or {}).get('current_zone')
-            if zone in EXTREMES:
-                zones[code] = zone
-        zones.update(summary.get('last_extreme_zones', {}))
-    return zones
-
-
 def _done_scans(conn, scan_id: int) -> list[dict]:
     return [dict(r) | {'summary': json.loads(r['summary'] or '{}')} for r in conn.execute(
         "SELECT * FROM scans WHERE id<? AND status='done' ORDER BY id", (scan_id,))]
@@ -554,7 +537,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         notices = [n for row in conn.execute(
             "SELECT summary FROM scans WHERE id<? AND status IN ('done','failed') ORDER BY id", (scan_id,))
             for n in json.loads(row['summary'] or '{}').get('notify', [])]
-        summary['last_extreme_zones'] = last_extreme_zones(history)
+        summary['last_extreme_zones'] = dict(previous['summary']['last_extreme_zones']) if previous else {}
         summary['scope'] = scope
         with db.transaction(conn, immediate=False):
             observations = ScanHistory(conn)

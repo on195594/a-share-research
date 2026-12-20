@@ -173,13 +173,13 @@ def test_integrity_ignores_legacy_research_material_and_replay_drift(tmp_path):
     assert counts["calls"] == 1 and counts["reports"] == 2 and "runs_with_material" not in counts
 
 
-def test_pre_cutover_database_is_rejected_read_only(tmp_path):
+def test_database_before_the_baseline_is_rejected_read_only(tmp_path):
     path = tmp_path / 'old.db'
     with sqlite3.connect(path) as conn:
-        conn.execute('PRAGMA user_version = 31')
+        conn.execute(f'PRAGMA user_version = {db.BASELINE_VERSION - 1}')
     before = path.read_bytes()
     problems, counts = integrity.check(path, tmp_path / 'pdf')
-    assert len(problems) == 1 and '低于受支持的 v32 基线' in problems[0] and counts == {}
+    assert len(problems) == 1 and f'低于受支持的 v{db.BASELINE_VERSION} 基线' in problems[0] and counts == {}
     assert path.read_bytes() == before
 
 

@@ -1,4 +1,4 @@
-"""Group fixtures for replaying the saved pre-v32 screening captures."""
+"""Group fixtures for replaying the saved screening captures."""
 from a_share_research.batches import NEW_RULE
 
 LARGE_RULE = {k: v for k, v in NEW_RULE.items() if k not in ('small', 'cyclical_industries')} | {
@@ -19,6 +19,6 @@ def groups(large, *, q5=None, l5=None, small=None, sq3=None, sl3=None):
 
 
 def ranked_groups(order):
-    """Map a captured v31 forced order to its two independently stored v32 groups."""
+    """Map a captured forced order to its two independently stored groups."""
     half = len(order) // 2
     return {'TOP': dict(codes=order[:half], seats=half), 'BOTTOM': dict(codes=order[-half:], seats=half)}

@@ -414,7 +414,8 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
     source = CapturedSources([])
     prior_close = {risk_code: scans.normalize_close(source.valuation(risk_code), risk_code, prior_at)}
     prior = enqueue_scan(conn)
-    summary = {'closes': prior_close if case in ('weekend', 'same-day-rescan', 'seen-before') else {}}
+    summary = {'closes': prior_close if case in ('weekend', 'same-day-rescan', 'seen-before') else {},
+               'last_extreme_zones': {}}
     conn.execute("UPDATE scans SET status='done',started_at=?,summary=? WHERE id=?", (prior_at, json.dumps(summary), prior))
     base = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
 
@@ -513,23 +514,19 @@ def test_zone_notification_uses_price_change_at_previous_valuation_date():
 ])
 def test_zone_reversal_across_neutral_and_boundary_oscillation(conn, first, opposite):
     card = research_queries.company_card(conn, '603606')
-    history, notices = [], []
+    memory, notices = None, []
     before = card | {'current': {'current_zone': '中性区'}}
     for zone, allowed in [(first, True), ('中性区', False), (first, False),
                           ('中性区', False), (opposite, True), (first, True)]:
         # Mutate only the observed zone state of a captured card, not financial evidence.
         after = card | {'current': {'current_zone': zone}}
-        memory = scans.last_extreme_zones(history)
-        reason, = scans.notification_reasons(before, after, [], [], last_extreme_zone=memory.get('603606'))
+        reason, = scans.notification_reasons(before, after, [], [], last_extreme_zone=memory)
         item = reason | {'code': '603606', 'notified_at': AT}
         assert scans.allow_notification(item, notices, AT, DAYS) == allowed
-        assert reason['bypass_cooldown'] == (zone in scans.EXTREMES and memory.get('603606') in scans.EXTREMES
-                                             and zone != memory['603606'])
-        emitted = [item] if allowed else []
-        notices.extend(emitted)
-        history.append({'summary': {'cards': {'603606': after}, 'notify': emitted}})
+        assert reason['bypass_cooldown'] == (zone in scans.EXTREMES and memory in scans.EXTREMES and zone != memory)
+        notices.extend([item] if allowed else [])
+        memory = zone if zone in scans.EXTREMES else memory
         before = after
-    assert scans.last_extreme_zones(history) == {'603606': first}
 
 
 @pytest.mark.parametrize(('notified_at', 'expected_start'), [
@@ -543,6 +540,7 @@ def test_calendar_window_and_extreme_memory_persist_between_scans(conn, monkeypa
     summary = first['summary']
     # Mutate a past observed state; the next scan still consumes the actual captured close.
     summary['cards']['603606']['current']['current_zone'] = '测算支持区'
+    summary['last_extreme_zones'] = {'603606': '测算支持区'}
     summary['notify'] = [{'code': '603606', 'reason': 'current_zone_changed',
                           'from_zone': '中性区', 'to_zone': '测算支持区', 'notified_at': notified_at},
                          {'code': '600519', 'reason': 'current_zone_changed', 'notified_at': '2025-01-01'}]

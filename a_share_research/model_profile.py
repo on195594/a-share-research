@@ -79,9 +79,7 @@ class Limits(ProfileFields):
 class ModelProfile(ProfileFields):
     roles: dict[GenerativePurpose, Model]
     role_for: dict[Stage, GenerativePurpose]
-    # Legacy complete profiles predate typed classifiers. Overrides never supply these defaults.
-    classifiers: dict[ClassifierPurpose, ClassifierModel] = Field(
-        default_factory=lambda: json.loads(_RAW_PROFILE)["classifiers"], validate_default=True)
+    classifiers: dict[ClassifierPurpose, ClassifierModel]
     limits: Limits
     rationale: dict[str, Text]
 

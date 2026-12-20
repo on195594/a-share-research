@@ -702,10 +702,7 @@ def test_unverifiable_pi_refuses_before_research_or_fallback(conn, pi_pointer, m
     assert status == "failed" and json.loads(raw)["failure"]["kind"] == "pi_runtime"
 
 
-def test_legacy_profile_and_typed_overrides():
-    legacy = json.loads(PROFILE_PATH.read_bytes())
-    del legacy["classifiers"]
-    assert model_profile.ModelProfile.model_validate(legacy) == PROFILE
+def test_typed_overrides_reject_invalid_values():
     classifier = PROFILE.classifiers["support"].model_dump()
     for invalid in (
         {"classifiers": {}},

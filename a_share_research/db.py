@@ -4,7 +4,6 @@ import argparse
 from collections.abc import Callable, Mapping
 import json
 import os
-import re
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -18,6 +17,7 @@ from a_share_research import facts, report
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
+BASELINE_VERSION = 44
 SCHEMA_VERSION = 44
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
@@ -31,7 +31,7 @@ REQUIRED_TABLES = frozenset({
     "capital_simulations",
 })
 
-BASELINE_SCHEMA_V32 = """
+BASELINE_SCHEMA = """
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT UNIQUE,
@@ -57,10 +57,6 @@ CREATE TABLE runs (
 );
 CREATE INDEX runs_by_status ON runs(status);
 CREATE INDEX runs_by_replay_of ON runs(replay_of);
-CREATE TRIGGER runs_replay_of_ai AFTER INSERT ON runs WHEN NEW.identity IS NOT NULL
-BEGIN UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id; END;
-CREATE TRIGGER runs_replay_of_au AFTER UPDATE OF identity ON runs
-BEGIN UPDATE runs SET replay_of = json_extract(NEW.identity, '$.replay_of') WHERE id = NEW.id; END;
 CREATE INDEX runs_by_company_id ON runs(company_key, id);
 CREATE INDEX runs_by_parent_report ON runs(parent_report_id) WHERE parent_report_id IS NOT NULL;
 CREATE INDEX runs_by_batch ON runs(batch_id) WHERE batch_id IS NOT NULL;
@@ -73,18 +69,9 @@ CREATE TABLE calls (
     seconds REAL,
     error TEXT,
     created_at TEXT NOT NULL,
-    identity TEXT,
-    prompt_base INTEGER REFERENCES calls(id),
-    prompt_block TEXT,
-    response TEXT,
-    prompt TEXT NOT NULL
+    identity TEXT
 );
 CREATE INDEX calls_by_run ON calls(run_id);
-
-CREATE TABLE prompt_blocks (
-    sha256 TEXT PRIMARY KEY,
-    text TEXT NOT NULL
-);
 
 CREATE TABLE reports (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,25 +88,15 @@ CREATE TABLE reports (
 );
 CREATE INDEX reports_by_code ON reports(code, created_at);
 CREATE INDEX reports_by_code_coverage ON reports(code, coverage);
-CREATE TRIGGER reports_coverage_ai AFTER INSERT ON reports
-BEGIN UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id; END;
-CREATE TRIGGER reports_coverage_au AFTER UPDATE OF body, period ON reports
-BEGIN UPDATE reports SET coverage = (SELECT MAX(r.period, COALESCE((SELECT MAX(v.key) FROM json_each(r.body, '$.table') t, json_each(t.value, '$.values') v WHERE json_extract(t.value, '$.id') LIKE 'T.%'), '')) FROM reports r WHERE r.id = NEW.id) WHERE id = NEW.id; END;
 CREATE INDEX reports_by_company_id ON reports(company_key, id);
 
-CREATE TABLE prices (
-    id INTEGER PRIMARY KEY,
-    run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id),
-    code TEXT NOT NULL,
-    name TEXT,
-    as_of TEXT NOT NULL,
-    expires TEXT NOT NULL,
-    body TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL
+-- Reports and finished runs reference each distinct table, series and disclosure page here.
+CREATE TABLE facts (
+    sha256 TEXT PRIMARY KEY,
+    data BLOB NOT NULL
 );
-CREATE INDEX prices_by_code ON prices(code, id);
-CREATE INDEX prices_by_company_id ON prices(company_key, id);
+CREATE TRIGGER facts_no_update BEFORE UPDATE ON facts
+BEGIN SELECT RAISE(ABORT, 'facts are immutable'); END;
 
 CREATE TABLE batches (
     id INTEGER PRIMARY KEY,
@@ -207,15 +184,6 @@ CREATE TRIGGER disclosure_checks_no_update BEFORE UPDATE ON disclosure_checks
 BEGIN SELECT RAISE(ABORT, 'disclosure_checks is append-only'); END;
 CREATE TRIGGER disclosure_checks_no_delete BEFORE DELETE ON disclosure_checks
 BEGIN SELECT RAISE(ABORT, 'disclosure_checks is append-only'); END;
-
-CREATE TABLE subscriptions (
-    code TEXT PRIMARY KEY,
-    origin TEXT NOT NULL DEFAULT 'external',
-    added_at TEXT NOT NULL,
-    last_close REAL,
-    last_close_date TEXT,
-    company_key TEXT GENERATED ALWAYS AS (CASE WHEN length(code) IN (6, 9) AND substr(code, 1, 6) NOT GLOB '*[^0-9]*' AND (length(code) = 6 OR substr(code, 7) IN ('.SH', '.SZ', '.BJ')) THEN substr(code, 1, 6) END) VIRTUAL NOT NULL
-);
 
 CREATE TABLE scheduled_runs (
     id INTEGER PRIMARY KEY,
@@ -309,10 +277,18 @@ CREATE TABLE account_books (
     opening_evidence TEXT NOT NULL,
     tolerance TEXT NOT NULL,
     opening TEXT NOT NULL,
-    projection TEXT NOT NULL
+    projection TEXT NOT NULL,
+    cost_opened_at TEXT,
+    cost_evidence TEXT,
+    cost_basis TEXT,
+    cost_projection TEXT
 );
 CREATE TRIGGER account_opening_immutable BEFORE UPDATE OF account_id,account_scope,opened_at,opening_evidence,tolerance,opening ON account_books
 BEGIN SELECT RAISE(ABORT,'account opening is immutable'); END;
+CREATE TRIGGER account_cost_opening_immutable BEFORE UPDATE OF cost_opened_at,cost_evidence,cost_basis ON account_books WHEN OLD.cost_basis IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
+CREATE TRIGGER account_cost_opening_no_delete BEFORE DELETE ON account_books WHEN OLD.cost_basis IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
 CREATE UNIQUE INDEX account_books_single_bound ON account_books((1)) WHERE is_bound = 1;
 
 CREATE TABLE account_batches (
@@ -369,33 +345,6 @@ CREATE TRIGGER account_observations_no_update BEFORE UPDATE ON account_observati
 BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
 CREATE TRIGGER account_observations_no_delete BEFORE DELETE ON account_observations
 BEGIN SELECT RAISE(ABORT,'account journal is append-only'); END;
-
-CREATE TABLE account_evidence_uploads (
-    id INTEGER PRIMARY KEY,
-    sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
-    uploaded_at TEXT NOT NULL,
-    key_id INTEGER NOT NULL REFERENCES api_keys(id),
-    filename TEXT CHECK(filename IS NULL OR length(filename) BETWEEN 1 AND 200),
-    label TEXT CHECK(label IS NULL OR length(label) BETWEEN 1 AND 80)
-);
-CREATE INDEX account_evidence_uploads_by_key ON account_evidence_uploads(key_id, id);
-CREATE TRIGGER account_evidence_uploads_no_update BEFORE UPDATE ON account_evidence_uploads
-BEGIN SELECT RAISE(ABORT,'evidence uploads are append-only'); END;
-CREATE TRIGGER account_evidence_uploads_no_delete BEFORE DELETE ON account_evidence_uploads
-BEGIN SELECT RAISE(ABORT,'evidence uploads are append-only'); END;
-
-CREATE TABLE account_position_books (
-    account_id TEXT PRIMARY KEY REFERENCES account_books(account_id),
-    version INTEGER NOT NULL,
-    created_at TEXT NOT NULL,
-    evidence_hashes TEXT NOT NULL,
-    basis TEXT NOT NULL,
-    projection TEXT NOT NULL
-);
-CREATE TRIGGER account_position_opening_immutable BEFORE UPDATE OF account_id,created_at,evidence_hashes,basis ON account_position_books
-BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
-CREATE TRIGGER account_position_no_delete BEFORE DELETE ON account_position_books
-BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END;
 
 CREATE TABLE account_analysis_history (
     account_id TEXT NOT NULL REFERENCES account_books(account_id),
@@ -462,6 +411,8 @@ CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations
 BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
 CREATE TRIGGER policy_evaluations_no_delete BEFORE DELETE ON policy_evaluations
 BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
+CREATE TRIGGER policy_evaluations_no_replace BEFORE INSERT ON policy_evaluations WHEN EXISTS (SELECT 1 FROM policy_evaluations WHERE id=NEW.id OR (created_by=NEW.created_by AND request_id=NEW.request_id))
+BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END;
 
 CREATE TABLE capital_decision_tasks (
     id INTEGER PRIMARY KEY,
@@ -471,23 +422,29 @@ CREATE TABLE capital_decision_tasks (
     status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
     recommendation_id INTEGER REFERENCES capital_recommendations(id),
     error TEXT,
-    calls TEXT NOT NULL
+    calls TEXT NOT NULL,
+    scope TEXT CHECK(length(scope) > 0 AND scope = trim(scope)),
+    close_day TEXT CHECK(close_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    ledger_version INTEGER CHECK(ledger_version > 0)
 );
+CREATE INDEX capital_decision_tasks_by_scope_day ON capital_decision_tasks(scope, close_day, id);
 
 CREATE TABLE capital_recommendations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     request_id TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     created_by INTEGER NOT NULL,
-    content_hash TEXT NOT NULL,
     account_scope TEXT GENERATED ALWAYS AS (json_extract(snapshot, '$.account_scope')) VIRTUAL NOT NULL,
     identity TEXT GENERATED ALWAYS AS (json_extract(snapshot, '$.identity')) VIRTUAL NOT NULL REFERENCES policy_versions(identity),
     activation_id INTEGER GENERATED ALWAYS AS (json_extract(snapshot, '$.activation_id')) VIRTUAL NOT NULL REFERENCES policy_activations(id),
     snapshot TEXT NOT NULL,
     proposal TEXT NOT NULL,
-    ruling TEXT NOT NULL
+    ruling TEXT NOT NULL,
+    close_day TEXT CHECK(close_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'),
+    ledger_version INTEGER CHECK(ledger_version > 0)
 );
 CREATE INDEX capital_recommendations_by_scope ON capital_recommendations(account_scope, id);
+CREATE INDEX capital_recommendations_by_scope_day ON capital_recommendations(account_scope, close_day, id);
 CREATE TRIGGER capital_recommendations_no_update BEFORE UPDATE ON capital_recommendations
 BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END;
 CREATE TRIGGER capital_recommendations_no_delete BEFORE DELETE ON capital_recommendations
@@ -504,242 +461,37 @@ CREATE TABLE capital_simulations (
     error TEXT,
     state TEXT
 );
+
+CREATE TABLE portfolio_analysis_tasks (
+    id INTEGER PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account_books(account_id),
+    ledger_version INTEGER NOT NULL,
+    created_by INTEGER NOT NULL REFERENCES api_keys(id),
+    request_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
+    calls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(calls)='array'),
+    facts TEXT,
+    body TEXT,
+    error TEXT,
+    completed_at TEXT,
+    UNIQUE(created_by,request_id),
+    CHECK((status='done') = (facts IS NOT NULL AND body IS NOT NULL AND completed_at IS NOT NULL))
+);
+
+CREATE TABLE fast_admission (
+    kind TEXT PRIMARY KEY NOT NULL,
+    enabled INTEGER NOT NULL CHECK(enabled IN (0,1))
+);
+INSERT INTO fast_admission VALUES ('capital',1), ('portfolio',1);
+CREATE VIEW fast_task_activity AS
+SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')
+UNION ALL
+SELECT 'portfolio',id,status FROM portfolio_analysis_tasks WHERE status IN ('queued','running');
 """
 
-
-def _migrate_v33(conn: sqlite3.Connection) -> None:
-    """Store the capital task key's scope, close day and ledger version as columns, backfilled from old keys."""
-    key = re.compile(r"capital(-base)?:(.+):([0-9]{4}-[0-9]{2}-[0-9]{2})", re.DOTALL)
-    version = re.compile(r"#v([1-9][0-9]*)$")
-
-    def parse(row_id: int, request_id: str) -> tuple[str, str, int | None]:
-        match = key.fullmatch(request_id)
-        if match is None:
-            raise RuntimeError(f"v33 迁移无法解析资金键 #{row_id}：{request_id!r}")
-        base, scope, close_day = match.groups()
-        if not base and (suffix := version.search(scope)) and suffix.start():
-            return scope[:suffix.start()], close_day, int(suffix[1])
-        return scope, close_day, None
-
-    def add_columns(table: str, columns: dict[str, str]) -> None:
-        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
-        for name, definition in columns.items():
-            if name not in existing:
-                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-
-    day = "TEXT CHECK(close_day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')"
-    ledger = "INTEGER CHECK(ledger_version > 0)"
-    add_columns("capital_decision_tasks",
-                {"scope": "TEXT CHECK(length(scope) > 0 AND scope = trim(scope))", "close_day": day, "ledger_version": ledger})
-    # Recommendations already derive account_scope from their snapshot.
-    add_columns("capital_recommendations", {"close_day": day, "ledger_version": ledger})
-
-    tasks = conn.execute("SELECT id, request_id FROM capital_decision_tasks WHERE close_day IS NULL").fetchall()
-    conn.executemany("UPDATE capital_decision_tasks SET scope=?, close_day=?, ledger_version=? WHERE id=?",
-                     [(*parse(*row), row[0]) for row in tasks])
-    recommendations = conn.execute("SELECT id, request_id FROM capital_recommendations WHERE close_day IS NULL").fetchall()
-    if recommendations:
-        # The append-only trigger is lifted only for this one-time backfill and restored verbatim.
-        conn.execute("DROP TRIGGER capital_recommendations_no_update")
-        conn.executemany("UPDATE capital_recommendations SET close_day=?, ledger_version=? WHERE id=?",
-                         [(*parse(*row)[1:], row[0]) for row in recommendations])
-        conn.execute("CREATE TRIGGER capital_recommendations_no_update BEFORE UPDATE ON capital_recommendations\n"
-                     "BEGIN SELECT RAISE(ABORT, 'capital recommendations are append-only'); END")
-
-    conn.execute("CREATE INDEX IF NOT EXISTS capital_decision_tasks_by_scope_day"
-                 " ON capital_decision_tasks(scope, close_day, id)")
-    conn.execute("CREATE INDEX IF NOT EXISTS capital_recommendations_by_scope_day"
-                 " ON capital_recommendations(account_scope, close_day, id)")
-
-
-def _migrate_v34(conn: sqlite3.Connection) -> None:
-    """Drop retired prices and subscriptions tables; historical price runs remain in runs."""
-    conn.execute("DROP TABLE IF EXISTS prices")
-    conn.execute("DROP TABLE IF EXISTS subscriptions")
-
-
-def _migrate_v35(conn: sqlite3.Connection) -> None:
-    """Drop legacy prompt storage and replay triggers; rebuild calls with metadata columns only."""
-    conn.execute("DROP TABLE IF EXISTS prompt_blocks")
-    conn.execute("DROP TRIGGER IF EXISTS runs_replay_of_ai")
-    conn.execute("DROP TRIGGER IF EXISTS runs_replay_of_au")
-    if not any(row[1] == "prompt_base" for row in conn.execute("PRAGMA table_info(calls)")):
-        return  # Already rebuilt; migrations stay re-entrant.
-    # prompt_base is a self-referencing foreign key, so the columns cannot be dropped in place.
-    conn.execute("""
-        CREATE TABLE calls_new (
-            id INTEGER PRIMARY KEY,
-            run_id INTEGER NOT NULL REFERENCES runs(id),
-            step TEXT NOT NULL,
-            usage TEXT,
-            seconds REAL,
-            error TEXT,
-            created_at TEXT NOT NULL,
-            identity TEXT
-        )
-    """)
-    conn.execute("INSERT INTO calls_new (id, run_id, step, usage, seconds, error, created_at, identity)"
-                 " SELECT id, run_id, step, usage, seconds, error, created_at, identity FROM calls")
-    conn.execute("DROP TABLE calls")
-    conn.execute("ALTER TABLE calls_new RENAME TO calls")
-    conn.execute("CREATE INDEX calls_by_run ON calls(run_id)")
-    if violations := conn.execute("PRAGMA foreign_key_check(calls)").fetchall():
-        raise RuntimeError(f"v35 迁移 calls 外键校验失败：{len(violations)} 条异常")
-
-
-def _migrate_v36(conn: sqlite3.Connection) -> None:
-    """Keep append-only decisions and parent IDs, not duplicate digests of their JSON."""
-    if not any(row[1] == "content_hash" for row in conn.execute("PRAGMA table_info(capital_recommendations)")):
-        return
-    conn.execute("ALTER TABLE capital_recommendations DROP COLUMN content_hash")
-    conn.execute("DROP TRIGGER policy_evaluations_no_update")
-    conn.execute("""
-        UPDATE policy_evaluations SET input = json_remove(input,
-            '$.monitor_evaluation.input_hash', '$.monitor_evaluation.result_hash')
-        WHERE json_type(input, '$.monitor_evaluation.input_hash') IS NOT NULL
-           OR json_type(input, '$.monitor_evaluation.result_hash') IS NOT NULL
-    """)
-    conn.execute("CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations\n"
-                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
-    # A derived receipt now references the parent row directly. REPLACE must not be able to swap it.
-    conn.execute("""
-        CREATE TRIGGER policy_evaluations_no_replace BEFORE INSERT ON policy_evaluations
-        WHEN EXISTS (SELECT 1 FROM policy_evaluations
-                     WHERE id=NEW.id OR (created_by=NEW.created_by AND request_id=NEW.request_id))
-        BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END
-    """)
-
-
-def _migrate_v37(conn: sqlite3.Connection) -> None:
-    conn.execute("""CREATE TABLE IF NOT EXISTS fast_admission (
-        kind TEXT PRIMARY KEY NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))""")
-    conn.execute("INSERT OR IGNORE INTO fast_admission VALUES ('capital',1)")
-    conn.execute("""CREATE VIEW IF NOT EXISTS fast_task_activity AS
-        SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')""")
-
-
-def _migrate_v38(conn: sqlite3.Connection) -> None:
-    conn.execute("""CREATE TABLE IF NOT EXISTS portfolio_analysis_tasks (
-        id INTEGER PRIMARY KEY,
-        account_id TEXT NOT NULL REFERENCES account_books(account_id),
-        ledger_version INTEGER NOT NULL,
-        created_by INTEGER NOT NULL REFERENCES api_keys(id),
-        request_id TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('queued','running','done','failed')),
-        calls TEXT NOT NULL DEFAULT '[]' CHECK(json_type(calls)='array'),
-        facts TEXT, body TEXT, error TEXT, completed_at TEXT,
-        UNIQUE(created_by,request_id),
-        CHECK((status='done') = (facts IS NOT NULL AND body IS NOT NULL AND completed_at IS NOT NULL))
-    )""")
-    conn.execute("INSERT OR IGNORE INTO fast_admission VALUES ('portfolio',1)")
-    view, = conn.execute("SELECT sql FROM sqlite_schema WHERE name='fast_task_activity'").fetchone()
-    if 'portfolio_analysis_tasks' in view:
-        return  # Recreating the view would move it behind later schema objects.
-    conn.execute("DROP VIEW fast_task_activity")
-    conn.execute("""CREATE VIEW fast_task_activity AS
-        SELECT 'capital' AS kind,id,status FROM capital_decision_tasks WHERE status IN ('queued','running')
-        UNION ALL
-        SELECT 'portfolio',id,status FROM portfolio_analysis_tasks WHERE status IN ('queued','running')""")
-
-
-def _migrate_v39(conn: sqlite3.Connection) -> None:
-    # Upload metadata only served the retired recent-upload listing; the files and their references stay.
-    conn.execute("DROP TABLE IF EXISTS account_evidence_uploads")
-
-
-def _migrate_v40(conn: sqlite3.Connection) -> None:
-    # Stop checks now freeze a receipt only when they alert; drop the quiet ones already stored.
-    quiet = ("SELECT id FROM policy_evaluations WHERE capture_context ->> '$.request.action' = 'policy.stop_alert'"
-             " AND result ->> '$.status' <> 'alerts'")
-    if not conn.execute(quiet).fetchone():
-        return
-    conn.execute(f"UPDATE scheduled_runs SET evaluation_id=NULL WHERE evaluation_id IN ({quiet})")
-    conn.execute("DROP TRIGGER policy_evaluations_no_delete")
-    conn.execute(f"DELETE FROM policy_evaluations WHERE id IN ({quiet})")
-    conn.execute("CREATE TRIGGER policy_evaluations_no_delete BEFORE DELETE ON policy_evaluations\n"
-                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
-
-
-def _migrate_v41(conn: sqlite3.Connection) -> None:
-    # The cost book always moved in step with the account book; keep both projections on one row and version.
-    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_position_books'").fetchone():
-        return
-    for column in ("cost_opened_at", "cost_evidence", "cost_basis", "cost_projection"):
-        conn.execute(f"ALTER TABLE account_books ADD COLUMN {column} TEXT")
-    if conn.execute("SELECT 1 FROM account_books b JOIN account_position_books p USING(account_id)"
-                    " WHERE b.version != p.version").fetchone():
-        raise RuntimeError("成本账本与账户版本不一致，不能合并")
-    conn.execute("""UPDATE account_books SET cost_opened_at=p.created_at, cost_evidence=p.evidence_hashes,
-                        cost_basis=p.basis, cost_projection=p.projection
-                    FROM account_position_books p WHERE p.account_id=account_books.account_id""")
-    conn.execute("DROP TABLE account_position_books")
-    conn.execute("""CREATE TRIGGER account_cost_opening_immutable
-        BEFORE UPDATE OF cost_opened_at,cost_evidence,cost_basis ON account_books WHEN OLD.cost_basis IS NOT NULL
-        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END""")
-    conn.execute("""CREATE TRIGGER account_cost_opening_no_delete
-        BEFORE DELETE ON account_books WHEN OLD.cost_basis IS NOT NULL
-        BEGIN SELECT RAISE(ABORT,'position opening is immutable'); END""")
-
-
-def _migrate_v42(conn: sqlite3.Connection) -> None:
-    # Receipts compare their frozen source with live watermarks. Since v41 the single account version covers
-    # costs too, and every stored cost version equals its account version, so dropping it loses nothing.
-    retired = "json_type(capture_context, '$.source.position_version') IS NOT NULL"
-    if conn.execute(f"SELECT 1 FROM policy_evaluations WHERE {retired}"
-                    " AND capture_context ->> '$.source.position_version' IS NOT capture_context ->> '$.source.account_version'"
-                    ).fetchone():
-        raise RuntimeError("评估回执的成本版本与账户版本不一致")
-    if not conn.execute(f"SELECT 1 FROM policy_evaluations WHERE {retired}").fetchone():
-        return
-    conn.execute("DROP TRIGGER policy_evaluations_no_update")
-    conn.execute(f"UPDATE policy_evaluations SET capture_context=json_remove(capture_context, '$.source.position_version')"
-                 f" WHERE {retired}")
-    conn.execute("CREATE TRIGGER policy_evaluations_no_update BEFORE UPDATE ON policy_evaluations\n"
-                 "BEGIN SELECT RAISE(ABORT, 'policy records are append-only'); END")
-
-
-def _migrate_v43(conn: sqlite3.Connection) -> None:
-    # Scan deliveries copied the whole scan summary already kept in scans; keep only the reference.
-    copied = "job='advisor_scan' AND json_type(result, '$.scan') IS NOT NULL"
-    if conn.execute(f"SELECT 1 FROM scheduled_runs WHERE {copied} AND result ->> '$.scan.id' IS NOT scan_id").fetchone():
-        raise RuntimeError("扫描推送记录与扫描编号不一致")
-    conn.execute(f"UPDATE scheduled_runs SET result=json_remove(result, '$.scan') WHERE {copied}")
-    # Rows of retired jobs are no longer served or replayed.
-    conn.execute("DELETE FROM scheduled_runs WHERE job IN ('benchmark','judgment_scoring','monthly_status','monthly_submit')")
-
-
-def _migrate_v44(conn: sqlite3.Connection) -> None:
-    # Reports and finished runs each copied the same tables, series and disclosure pages. Keep one row per
-    # distinct value and a reference in its place. SQL can no longer read the table, so save_report computes coverage.
-    conn.execute("CREATE TABLE IF NOT EXISTS facts (sha256 TEXT PRIMARY KEY, data BLOB NOT NULL)")
-    conn.execute("CREATE TRIGGER IF NOT EXISTS facts_no_update BEFORE UPDATE ON facts\n"
-                 "BEGIN SELECT RAISE(ABORT, 'facts are immutable'); END")
-    conn.execute("DROP TRIGGER IF EXISTS reports_coverage_ai")
-    conn.execute("DROP TRIGGER IF EXISTS reports_coverage_au")
-    reports = conn.execute("SELECT id FROM reports ORDER BY id").fetchall()
-    for (report_id,) in reports:
-        text = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()[0]
-        body = facts.unpack_report(conn, json.loads(text))
-        packed = facts.pack_report(conn, body)
-        if json.dumps(facts.unpack_report(conn, packed)) != json.dumps(body):
-            raise RuntimeError(f"报告 {report_id} 分离事实后无法还原")
-        conn.execute("UPDATE reports SET body = ? WHERE id = ?", (json.dumps(packed, ensure_ascii=False), report_id))
-    runs = conn.execute("SELECT id FROM runs WHERE status IN ('done', 'failed')"
-                        " AND json_type(material, '$.data') = 'object' ORDER BY id").fetchall()
-    for (run_id,) in runs:
-        text = conn.execute("SELECT material FROM runs WHERE id = ?", (run_id,)).fetchone()[0]
-        snapshot = facts.load_material(conn, text)
-        packed = json.dumps(facts.pack_material(conn, snapshot), ensure_ascii=False)
-        if json.dumps(facts.load_material(conn, packed)) != json.dumps(snapshot):
-            raise RuntimeError(f"任务 {run_id} 分离事实后无法还原")
-        conn.execute("UPDATE runs SET material = ? WHERE id = ?", (packed, run_id))
-
-
-POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _migrate_v33, _migrate_v34, _migrate_v35, _migrate_v36, _migrate_v37, _migrate_v38, _migrate_v39,
-    _migrate_v40, _migrate_v41, _migrate_v42, _migrate_v43, _migrate_v44,
-)
+# Append one function per later schema version; the first upgrades BASELINE_VERSION to BASELINE_VERSION + 1.
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = ()
 
 
 def now() -> str:
@@ -795,15 +547,15 @@ def open(path: Path | None = None, *, read_only: bool = False, timeout: float = 
 
 def _schema_version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if 0 < version < 32:
-        raise RuntimeError(f"数据库 schema 版本为 {version}，低于受支持的 v32 基线")
+    if 0 < version < BASELINE_VERSION:
+        raise RuntimeError(f"数据库 schema 版本为 {version}，低于受支持的 v{BASELINE_VERSION} 基线")
     if version > SCHEMA_VERSION:
         raise RuntimeError(f"数据库 schema 版本为 {version}，高于当前支持版本 {SCHEMA_VERSION}；拒绝降级或覆写")
     return version
 
 
 def check_migratable(conn: sqlite3.Connection) -> int:
-    """Check a database before release migration: any initialized version from the v32 baseline up to SCHEMA_VERSION."""
+    """Check a database before release migration: any version from the baseline up to SCHEMA_VERSION."""
     version = _schema_version(conn)
     if version == 0:
         raise RuntimeError("数据库 schema 版本为 0，尚未初始化")
@@ -837,26 +589,23 @@ def check_ready(conn: sqlite3.Connection) -> int:
 def migrate(conn: sqlite3.Connection) -> None:
     """Install the baseline and any subsequent revisions atomically under one writer lock."""
     with transaction(conn):
-        start_version = version = _schema_version(conn)
+        version = _schema_version(conn)
         if version == 0:
             # executescript commits an existing transaction. Split only at complete SQL
             # statements so trigger bodies stay intact and concurrent creators serialize.
             statement = ""
-            for line in BASELINE_SCHEMA_V32.splitlines(keepends=True):
+            for line in BASELINE_SCHEMA.splitlines(keepends=True):
                 statement += line
                 if sqlite3.complete_statement(statement):
                     conn.execute(statement)
                     statement = ""
-            version = 32
-            conn.execute("PRAGMA user_version = 32")
-        for target, upgrade in enumerate(POST_BASELINE_MIGRATIONS, start=33):
+            version = BASELINE_VERSION
+            conn.execute(f"PRAGMA user_version = {version}")
+        for target, upgrade in enumerate(POST_BASELINE_MIGRATIONS, start=BASELINE_VERSION + 1):
             if version < target:
                 upgrade(conn)
                 conn.execute(f"PRAGMA user_version = {target}")
         check_ready(conn)
-    if 0 < start_version < 44:
-        # Reclaim the duplicated evidence once; VACUUM cannot run inside the migration transaction.
-        conn.execute("VACUUM")
 
 
 def migrate_database(path: Path | None = None) -> sqlite3.Connection:

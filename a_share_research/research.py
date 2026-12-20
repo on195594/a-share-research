@@ -301,18 +301,12 @@ def _causes(exc: BaseException | None):
         exc = exc.__cause__ or exc.__context__
 
 
-def _request_question(request: report_body.RunRequest, payload: dict) -> str:
+def _request_question(request: report_body.RunRequest) -> str:
     """The question a fresh run asks; replays keep the one frozen in their material."""
-    if isinstance(request, (report_body.BatchScreenRun, report_body.EventReviewRun, report_body.DiscoveryScreenRun)):
-        # Pre-v32 server-rendered prompts are read back from the stored payload, never part of the blind request.
-        question = payload.get("question")
-        if question is not None and not isinstance(question, str):
-            raise ResearchError("已存研究问题格式无效")
-        if isinstance(request, report_body.DiscoveryScreenRun) and request.trigger:
-            trigger = request.trigger.model_dump(mode="json", exclude_defaults=True)
-            return render_prompt("discovery_question.j2", event=trigger, trap=trigger.get("windfall"),
-                                 one_off=request.trigger.one_off).strip()
-        return question or ""
+    if isinstance(request, report_body.DiscoveryScreenRun) and request.trigger:
+        trigger = request.trigger.model_dump(mode="json", exclude_defaults=True)
+        return render_prompt("discovery_question.j2", event=trigger, trap=trigger.get("windfall"),
+                             one_off=request.trigger.one_off).strip()
     if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.CapitalFollowupRun)):
         return request.question
     return ""
@@ -368,7 +362,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     expected_identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256,
         pi_version=pi_runtime.version,
-    ) | {"replay_of": prior_identity.get("replay_of")}
+    )
     total_calls, recorded = conn.execute(
         "SELECT count(*), coalesce(sum(step != 'classify'), 0) FROM calls WHERE run_id=?", (run_id,),
     ).fetchone()
@@ -379,7 +373,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     seconds = active.profile.limits.run_seconds
     # A crash between claim and first preparation need not have an identity yet.
     # After preparation, even an interruption before submit belongs to the original run.
-    if prior_identity.keys() - {"replay_of"} or total_calls or "workspace" in snapshot:
+    if prior_identity or total_calls or "workspace" in snapshot:
         if (not is_resumed or not prior_identity.get("code_commit")
                 or prior_identity != expected_identity or not run["started_at"]):
             raise ResearchError(mismatch)
@@ -424,7 +418,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         # The frozen acceptance snapshot joins the run's material.
         material.extra["holdings_context"] = True
         material.extra["holdings_snapshot"] = holdings_snapshot
-    material.extra["question"] = _request_question(request, payload)
+    material.extra["question"] = _request_question(request)
     independent = isinstance(request, report_body.BlindSecondCheckRun)
     material.extra["context"] = [] if independent else _research_context(
         conn, material.code, parent_id, holdings=holdings)
@@ -488,7 +482,6 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         "tool_calls": len(material.extra.get("tools", [])),
         "announcement_searches": material.extra.get("announcement_searches", []),
         "methods_used": material.extra.get("methods_used", []),
-        "replay_of": identity["replay_of"],
     }
     if registry:
         body.update(document=registry["D0"]["document"], pages=registry["D0"]["read_pages"])

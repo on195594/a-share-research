@@ -97,8 +97,8 @@ def replay(conn, original_id: int) -> int:
     material = _with_pages(material)
     extra = material.extra
     run_id = db.create_run(conn, row["code"], intent=row["intent"], payload=json.loads(row["request"] or "{}"))
-    # The column keeps replays out of cards, blind samples and charts; identity carries it through execute.
-    db.update_run(conn, run_id, identity=json.dumps({"replay_of": original_id}), replay_of=original_id)
+    # Keeps replays out of cards, blind samples and charts.
+    db.update_run(conn, run_id, replay_of=original_id)
 
     research.gather = lambda code: deepcopy(material)
     research.scan_events = lambda conn, material, frozen: deepcopy(extra.get("events", []))

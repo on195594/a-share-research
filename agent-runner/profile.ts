@@ -78,11 +78,6 @@ export async function readProfile(path: string, s: typeof Schema): Promise<Profi
     throw new RunnerError(2, `Invalid profile /: ${(error as Error).message}`);
   }
   const record = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : null;
-  // The standalone check also accepts legacy complete profiles, not just Python's frozen bytes.
-  if (record && !("classifiers" in record)) {
-    const shipped = new URL("../a_share_research/model_profile.json", import.meta.url);
-    record.classifiers = JSON.parse(await readFile(shipped, "utf8")).classifiers;
-  }
   const label = (record?.roles as Record<string, unknown> | undefined)?.announcement_label;
   const result = s.compile(profileSchema(s, label !== undefined)).validate(raw);
   if (!result.ok) {

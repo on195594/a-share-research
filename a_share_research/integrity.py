@@ -66,10 +66,9 @@ def check(
     try:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
-        version = db.check_migratable(conn)
+        db.check_migratable(conn)
         problems, counts = _check_rows(conn)
-        if version >= 44:  # Backups taken before v44, including the one its own release takes, hold facts inline.
-            problems.extend(facts.inspect(conn))
+        problems.extend(facts.inspect(conn))
         hashes = _evidence_hashes(conn, problems)
         try:
             required_pdfs = research_queries.referenced_pdfs(conn)

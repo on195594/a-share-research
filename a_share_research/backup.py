@@ -136,7 +136,7 @@ def _metadata(database):
 
 
 def required(conn: sqlite3.Connection) -> dict[str, list[str]]:
-    """Sorted original hashes committed by the v32 snapshot."""
+    """Sorted original hashes referenced by this snapshot."""
     return {'account_evidence': evidence.referenced_hashes(conn), 'pdf': research_queries.referenced_pdfs(conn)}
 
 

@@ -294,7 +294,6 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(c
 @pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
     ('continuation', {}, 11, True), ('continuation', {'parent_report_id': 8}, 8, True),
     ('batch_screen', {}, 11, True),
-    ('batch_screen', {'question': '经营现金流改善了吗？'}, 11, False),
     ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, True),
     ('user_question', {'question': '经营现金流改善了吗？'}, 11, False),
     ('user_question', {'parent_report_id': 8, 'question': prior_question({'period': '2026-06-30'})}, None, False),
@@ -310,8 +309,6 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     load(conn, code='600519.SH')
     if intent == 'batch_screen':
         run = db.create_run(conn, '600519', 'batch-1-600519', **BatchScreenRun().db_fields())
-        if request_args:  # Before v32 the server froze a rendered question in the queue.
-            db.update_run(conn, run, request=json.dumps(request_args))
     else:
         run = service.submit(conn, '600519', 'continued', **request_args)
     material = deepcopy(MATERIAL)
@@ -342,24 +339,15 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     conn.close()
 
 
-def test_legacy_blind_question_is_read_back_without_entering_the_request():
+def test_blind_requests_drop_a_stored_question_and_discovery_renders_its_own():
     from a_share_research import report as report_body, research
-    from a_share_research.material import ResearchError
 
-    legacy = {'question': '经营现金流改善了吗？'}  # Pre-v32 server-rendered queue payload.
-    batch = report_body.stored_run_request('batch_screen', legacy)
-    assert batch == report_body.BatchScreenRun() and research._request_question(batch, legacy) == legacy['question']
-    assert research._request_question(batch, {'question': None}) == ''
-    with pytest.raises(ResearchError, match='已存研究问题格式无效'):
-        research._request_question(batch, {'question': 3})
-    # A discovery trigger renders its own question over any legacy one.
+    legacy = {'question': '经营现金流改善了吗？'}  # Finished runs still hold this server-rendered payload.
+    for intent in ('batch_screen', 'blind_second_check'):
+        assert research._request_question(report_body.stored_run_request(intent, legacy)) == ''
     trigger = report_body.DiscoveryTrigger(source='forecast', announced='2026-01-23', period='2025-12-31', yoy=1.0,
                                            acceleration=1.0, dynamic_pe=20.0, one_off=True)
-    question = research._request_question(report_body.DiscoveryScreenRun(trigger=trigger), legacy)
-    assert question != legacy['question'] and '一次性' in question
-    # The independent second check never inherits a stored question.
-    second = report_body.stored_run_request('blind_second_check', legacy)
-    assert second == report_body.BlindSecondCheckRun() and research._request_question(second, legacy) == ''
+    assert '一次性' in research._request_question(report_body.DiscoveryScreenRun(trigger=trigger))
 
 
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):

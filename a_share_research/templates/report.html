@@ -13,8 +13,8 @@
 {% set content = body if report.passed else body.get('facts', {}) %}
 {% set holdings_aware = mode.input_mode == 'holdings_context' %}
 {% set can_research = run.intent != 'diagnostic' %}
-{% set can_follow_up = can_research and not replay_of and not holdings_aware %}
-{% set can_retry = can_research and not replay_of and not report.passed and (not holdings_aware or holdings_actions) and run.intent != 'feedback' %}
+{% set can_follow_up = can_research and not run.replay_of and not holdings_aware %}
+{% set can_retry = can_research and not run.replay_of and not report.passed and (not holdings_aware or holdings_actions) and run.intent != 'feedback' %}
 {% set focus = request.query_params.get('claim', '') if request else '' %}
 {% set sd = judgment.stance %}
 {% if sd and sd.has_prices %}{% set market = market | rejectattr('id', 'equalto', 'M.close') | list %}{% endif %}
@@ -63,7 +63,7 @@
     {% if not can_research %}<p class="notice" role="status">历史已下线类型记录 · 仅作只读查阅，正式投资报告与记分保持原记录。</p>{% endif %}
     {% if newer_report %}<p class="notice caution" role="status">正在阅读历史报告，判断与价格均为当时记录。<a href="/reports/{{ newer_report.id }}">查看 {{ newer_report.created_at[:10] }} 的最新正式研究（{{ '复核通过' if newer_report.passed else '复核未通过' }}）</a>。</p>{% endif %}
     {% if holdings_aware %}<p class="notice caution" role="status">知仓研究：受理时冻结持仓快照（{{ holdings_summary(mode.holdings_snapshot) }}）。不进入年度初筛、扫描卡片与盲研究记分。</p>{% endif %}
-    {% if replay_of %}<p class="notice caution" role="status">材料重放：沿用任务 {{ replay_of }} 的原始资料，未刷新财报或行情。</p>{% endif %}
+    {% if run.replay_of %}<p class="notice caution" role="status">材料重放：沿用任务 {{ run.replay_of }} 的原始资料，未刷新财报或行情。</p>{% endif %}
     {% if report.passed %}
       {{ verdict_scale(judgment.verdict) }}
       <p class="conclusion" id="claim-summary-0" tabindex="-1">{% if not judgment.verdict %}研究判断：{% endif %}{{ judgment.summary or '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
@@ -327,7 +327,7 @@
     {% if followups %}<h2>关联研究</h2><ul class="list">{% for followup in followups %}<li>{{ followup_link(followup) }} · {{ {'queued':'排队中','running':'研究中','done':'已完成','failed':'未完成'}.get(followup.status) }}</li>{% endfor %}</ul>{% endif %}
   </section>{% endif %}
 
-  {% if can_research and not replay_of and report.passed %}
+  {% if can_research and not run.replay_of and report.passed %}
   <div class="actions">{{ research_form(report.code[:6], csrf, request_id, "重新研究") }}</div>
   {% elif can_retry %}
   <form class="actions" method="post" action="/runs/{{ report.run_id }}/retry"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn" type="submit">{{ retry.label }}</button></form>

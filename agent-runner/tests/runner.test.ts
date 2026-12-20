@@ -48,6 +48,7 @@ await writeFile(profilePath, JSON.stringify({
     capital: capitalConfig,
     portfolio: { ...config, model: "gpt-4.1-mini", reasoning: "low", max_tokens: 1600 } },
   role_for: { author: "author", review: "reviewer", capital_decide: "capital", portfolio: "portfolio", announcement_label: "author" },
+  classifiers: Object.fromEntries(["support", "issues"].map(key => [key, { provider: "openai", model: "gpt-6-luna" }])),
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
 const profile = await readProfile(profilePath, pi.schema);
@@ -256,7 +257,6 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
   const shipped = await readProfile("a_share_research/model_profile.json", pi.schema);
   assert.ok(shipped.rationale.model_calls);
-  assert.deepEqual(profile.classifiers, shipped.classifiers, "legacy profile inherits both shipped classifiers");
   assert.deepEqual(Object.keys(shipped.limits).sort(),
     ["capital_decision_attempts", "model_call_seconds", "model_calls",
       "portfolio_analysis_calls", "portfolio_run_seconds", "run_seconds"]);
@@ -298,6 +298,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
     (p: any) => { p.roles.author.model = " "; },
     (p: any) => { p.role_for.explore = "author"; },
     (p: any) => { p.classifiers = null; },
+    (p: any) => { delete p.classifiers; },
     (p: any) => { p.classifiers = {}; },
     (p: any) => { p.classifiers = { support: { provider: "openai", model: "gpt-6-luna" } }; },
     (p: any) => {

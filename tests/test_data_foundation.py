@@ -1,4 +1,4 @@
-"""Invariants of the v32 data foundation: canonical tables, generated identity columns and their checks."""
+"""Invariants of the data foundation: canonical tables, generated identity columns and their checks."""
 
 from datetime import date
 import json

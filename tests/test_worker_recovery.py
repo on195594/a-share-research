@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_scoring, consensus_backfill, db, deploy, event_discovery, model_profile, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA
@@ -274,21 +274,6 @@ def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
     claimed = row(conn, expected)
     assert claimed["status"] == "running" and claimed["started_at"]
     assert [row(conn, run)["status"] for run in legacy] == ["queued", "queued"]
-
-
-def test_release_guard_before_the_first_fast_migration(tmp_path):
-    path = tmp_path / "legacy.db"
-    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
-        conn.executescript(db.BASELINE_SCHEMA_V32)
-        conn.execute("PRAGMA user_version=32")
-        deploy.idle(path)
-        conn.execute("""INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)
-                        VALUES('task',1,'now','queued','[]')""")
-        with pytest.raises(RuntimeError, match="资金决定"):
-            deploy.idle(path)
-        conn.execute(f"PRAGMA user_version={db.SCHEMA_VERSION}")
-        with pytest.raises(sqlite3.OperationalError, match="fast_task_activity"):
-            deploy.idle(path)
 
 
 def test_second_task_precedes_idle_scoring(conn, monkeypatch):

@@ -641,10 +641,9 @@ def report_page(request: Request, report_id: int):
     evidence = reading.evidence_context(body, row['coverage'])
     comparison = reading.compare_with_parent(conn, row, body, run)
     mode = service.mode_view(run["request"])
-    replay_of = body.get("replay_of") or run["replay_of"]
     judgment = reading.report_judgment(row, body)
     if run["kind"] == "research" and mode["input_mode"] == "blind":
-        head = dict(row) | {"intent": run["intent"], "replay_of": replay_of}
+        head = dict(row) | {"intent": run["intent"], "replay_of": run["replay_of"]}
         judgment["decision_change"] = reading.decision_change(conn, head, judgment, comparison)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
@@ -655,7 +654,7 @@ def report_page(request: Request, report_id: int):
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
                   retry=service.retry_view(run),
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
-                  replay_of=replay_of, mode=mode,
+                  mode=mode,
                   holdings_actions=_holdings_actions(request),
                   rows=rows, request_id=uuid.uuid4().hex,
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
