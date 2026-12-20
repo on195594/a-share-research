@@ -13,7 +13,7 @@ import pandas as pd
 import pytest
 
 from a_share_research.workspace import evidence_files
-from a_share_research import checking, db, disclosure_checks, market, research
+from a_share_research import checking, db, disclosure_checks, market, research, research_mcp
 from a_share_research.material import Material, _page_offset, dividend_status, dividend_ttm, financial_table, mdna_pages
 from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
@@ -117,6 +117,16 @@ def test_same_identity_forecast_type_conflict_in_either_order(tmp_path, monkeypa
         variants.reverse()
 
 
+def assert_original_available(held, item):
+    """The evidence identifies the original. Only the author has the tool to fetch it."""
+    assert not held.table and not item["disclosure_facts"]["rows"] and item["disclosure_facts"]["reason"]
+    assert held.extra["catalog"][item["source"]]["url"] == item["url"]
+    held.extra["events"] = [item]
+    company = evidence_files(held)["company.md"]
+    assert item["source"] in company and "read_disclosure" not in company
+    assert "read_disclosure" in research_mcp.author_prompt(held)["prompt"]
+
+
 def _conflict(rows):  # Marked variant: a second, different value under the same disclosure identity.
     rows["forecast"][FORECAST].append(rows["forecast"][FORECAST][0] | {"net_profit_min": 2692.0})
 
@@ -132,8 +142,8 @@ def test_unmatched_or_unusable_estimates_add_no_figures(tmp_path, monkeypatch, c
         mutate(rows)
     held, item, _ = listed(tmp_path, monkeypatch, code, rows, announced)
     facts = item["disclosure_facts"]
-    assert held.table == [] and facts["rows"] == []
-    assert reason in facts["reason"] and "read_disclosure" in facts["reason"]
+    assert reason in facts["reason"]
+    assert_original_available(held, item)
     assert held.extra["gaps"] == [] and item["financial_checks"]
 
 
@@ -147,14 +157,14 @@ def test_unavailable_estimates_leave_a_gap_and_do_not_block(tmp_path, monkeypatc
     else:  # Marked variant: the endpoint answers with another company's row.
         rows["forecast"][FORECAST] = ROWS["forecast"]["300024.SZ"]
     held, item, _ = listed(tmp_path, monkeypatch, FORECAST, rows)
-    assert held.table == [] and "read_disclosure" in item["disclosure_facts"]["reason"]
-    assert held.extra["gaps"] == ["603960 2025-12-31：未能取得结构化预告/快报数据，请调用 read_disclosure 核对原文"]
+    assert_original_available(held, item)
+    assert held.extra["gaps"] == ["603960 2025-12-31：未能取得结构化预告/快报数据"]
 
 
 @pytest.mark.parametrize("code,title", [(FORECAST, "2025年度业绩快报"), (EXPRESS, "2025年度业绩预增")])
 def test_same_day_wrong_disclosure_kind_is_a_gap(tmp_path, monkeypatch, code, title):
     held, item, _ = listed(tmp_path, monkeypatch, code, title=title)
-    assert not held.table and "read_disclosure" in item["disclosure_facts"]["reason"]
+    assert_original_available(held, item)
 
 
 def test_title_selects_its_kind_when_both_kinds_match(tmp_path, monkeypatch):
@@ -172,7 +182,7 @@ def test_unresolved_period_links_to_original_without_fetching(tmp_path, monkeypa
     held, item, client = listed(tmp_path, monkeypatch, FORECAST, title="2025年业绩预告")
     facts = item["disclosure_facts"]
     assert not held.table and not client.calls and facts["period"] is None
-    assert facts["rows"] == [] and f"read_disclosure(source={item['source']})" in facts["reason"]
+    assert_original_available(held, item)
 
 
 def test_revenue_basis_is_company_and_period_specific(tmp_path, monkeypatch):
@@ -192,7 +202,7 @@ def test_revenue_basis_is_company_and_period_specific(tmp_path, monkeypatch):
     assert "目标期尚未核实" in held.table[-1]["note"] and "2026-06-30" in held.table[-1]["note"]
     rows["income"][EXPRESS] = [target | {"ts_code": FORECAST}]
     held, item, _ = listed(tmp_path, monkeypatch, EXPRESS, rows, title="2025年度业绩快报")
-    assert not held.table and "read_disclosure" in item["disclosure_facts"]["reason"]
+    assert_original_available(held, item)
 
 
 def market_table():

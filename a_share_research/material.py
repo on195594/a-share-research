@@ -600,8 +600,7 @@ def financial_series(fin: dict[str, pd.DataFrame], code: str, retrieved_at: str)
 
 # Titles never quote; a wrapped cross-reference like 第四节“经营情况讨论与分析”之… does.
 HEADING = re.compile(r"^\s*第[一二三四五六七八九十]+节\s*([^\s.…“”\"《][^.…“”\"《]*)$")
-MDNA_GAP = ("年报 D0 未能自动定位“管理层讨论与分析”一节，未预载正文；"
-            "请用 read_disclosure 检索 D0（如“管理层讨论与分析”“经营情况讨论”“业务回顾”“财务回顾”）后再引证。")
+MDNA_GAP = "年报 D0 未能自动定位“管理层讨论与分析”一节，未预载正文。"
 
 
 TOC_SECTION = re.compile(r"^第[一二三四五六七八九十]+节$")
@@ -747,7 +746,7 @@ def gather(code: str) -> Material:
     try:
         region_mix = region_table(sources.region_mix(code), fin["income"], retrieved_at, annual.code)
         if region_mix is None:
-            gaps.add("主营构成按地区未取得：TuShare fina_mainbz 无已公告人民币记录；请读定期报告分地区收入表")
+            gaps.add("主营构成按地区未取得：TuShare fina_mainbz 无已公告人民币记录")
     except sources.SourceError as exc:
         region_mix = None
         gaps.add(f"主营构成按地区未取得：{exc}")

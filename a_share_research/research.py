@@ -177,10 +177,10 @@ def _fetch_estimates(code: str, period: str) -> tuple[list[dict], tuple[bool | N
 
 
 def _disclosure_facts(material: Material, period: str, announced: str, title: str, fetched) -> dict:
-    """Register the announced estimate as table rows, or say why the original text must be read instead."""
+    """Register the announced estimate as table rows or record why it is missing."""
     code = stock_codes.normalize_key(material.code)
     if fetched is None:
-        reason = "未能取得结构化预告/快报数据，请调用 read_disclosure 核对原文"
+        reason = "未能取得结构化预告/快报数据"
         gaps = material.extra.setdefault("gaps", [])
         if (gap := f"{code} {period}：{reason}") not in gaps:
             gaps.append(gap)
@@ -190,7 +190,7 @@ def _disclosure_facts(material: Material, period: str, announced: str, title: st
                                  revenue_basis=basis, retrieved_at=retrieved_at,
                                  expected_source=estimate_source(title))
     if reason:
-        return {"period": period, "rows": [], "reason": f"{reason}；请调用 read_disclosure 读公告原文核对"}
+        return {"period": period, "rows": [], "reason": reason}
     held = {r["id"] for r in material.table}
     material.table.extend(r for r in rows if r["id"] not in held)
     return {"period": period, "rows": [
@@ -224,8 +224,7 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
             item["financial_checks"] = financial_checks(material.table, period)
         if event["kind"] == "forecast":
             if period is None:
-                item["disclosure_facts"] = {"period": None, "rows": [], "reason": (
-                    f"无法从标题识别财务期间，未生成结构化锚点；请调用 read_disclosure(source={key}) 读公告原文核对")}
+                item["disclosure_facts"] = {"period": None, "rows": [], "reason": "无法从标题识别财务期间，未生成结构化锚点"}
             else:
                 if period not in estimates:
                     estimates[period] = _fetch_estimates(stock_codes.normalize_key(material.code), period)

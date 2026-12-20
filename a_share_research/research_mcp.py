@@ -20,8 +20,8 @@ from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import render_prompt
-from a_share_research.research_tools import EVIDENCE_TOOLS, TOOLS, EvidenceSession
+from a_share_research.prompts import load_texts, render_prompt
+from a_share_research.research_tools import EVIDENCE_TOOLS, TOOL_SCHEMAS, EvidenceSession
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp, runner_process
 from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, evidence_sha256, load_document
@@ -163,13 +163,10 @@ CLASSIFY_RESULT_SCHEMA = {
                        "seconds": {"type": "number", "minimum": 0}, "identity": {"type": "object"}}}}},
 }
 
+_DESCRIPTIONS = load_texts("tools/research.json", *EVIDENCE_TOOLS, "submit", "review_submit")
 CONTROL_TOOLS = [
-    types.Tool(name="submit", input_schema=SUBMIT_SCHEMA, description=(
-        "冻结并提交工作区中的 report.md 与 decision.json。返回退回的问题，或复核结果。"
-        "responses 只用于复核退回后的再次提交：按问题编号写一句已怎样改正，或附引用标记反驳。")),
-    types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=(
-        "提交本轮复核：agree 是否同意主要判断，critique 复核意见（markdown），"
-        "issues 有证据表明会改变读者决定的错误，没有就给空列表；每项 text 写问题与正确内容，evidence 写引用标记或留空。")),
+    types.Tool(name="submit", input_schema=SUBMIT_SCHEMA, description=_DESCRIPTIONS["submit"]),
+    types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=_DESCRIPTIONS["review_submit"]),
     types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
                description="runner-only：交回决策模型结果；仅供 runner 使用。"),
     runner_mcp.tool("record_read", "runner-only：记录作者已打开的披露页。", {
@@ -627,8 +624,8 @@ class ResearchSession:
 
     def _build_server(self):
         catalog = {item.name: item for item in CONTROL_TOOLS}
-        catalog.update({s["name"]: types.Tool(name=s["name"], description=s["description"], input_schema=s["parameters"])
-                        for s in TOOLS})
+        catalog.update({name: types.Tool(name=name, description=_DESCRIPTIONS[name], input_schema=schema)
+                        for name, schema in TOOL_SCHEMAS.items()})
         resource = types.Resource(uri=CONTEXT_URI, name="run_context", mime_type="application/json")
 
         async def list_tools(ctx, params):

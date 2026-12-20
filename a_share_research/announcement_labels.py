@@ -11,7 +11,7 @@ from mcp.shared.exceptions import MCPError
 
 from a_share_research import db, runner_process
 from a_share_research.model_profile import ActiveProfile
-from a_share_research.prompts import render_prompt
+from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
 STAGE = 'announcement_label'
@@ -26,6 +26,7 @@ SEVERITY = {
     'regulatory_action': 3, 'audit_opinion': 3, 'delisting': 3, 'litigation_default': 3, 'fund_occupation': 3,
     'forced_stake_loss': 3, 'inquiry_reply': 2, 'selldown_plan': 2, 'impairment': 2, 'external_shock': 2, 'none': None,
 }
+_DESCRIPTIONS = load_texts("tools/announcement.json", "submit_labels")
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
@@ -108,7 +109,7 @@ class LabelSession:
 
     async def serve(self, read_stream, write_stream):
         resource = types.Resource(uri=CONTEXT_URI, name='batch_context', mime_type='application/json')
-        tools = [types.Tool(name='submit_labels', description='提交本批全部公告标题的标签。',
+        tools = [types.Tool(name='submit_labels', description=_DESCRIPTIONS['submit_labels'],
                             input_schema=submit_schema(len(self.titles))), AUDIT]
         handlers = {'record_call': self._record, 'submit_labels': self._submit}
 

@@ -94,29 +94,27 @@ class _CalculateArgs(_StrictArgs):
     more: list[_OperandArgs] | None = Field(default=None, min_length=1, max_length=10)
 
 
-def _tool(name: str, description: str, schema_model: type[BaseModel],
-          *, compute: bool = False) -> dict:
-    entry = {"name": name, "description": description,
-             "parameters": strict_tool_schema(schema_model, omit_optional_nulls=True)}
-    if compute:
-        entry["compute"] = True
-    return entry
+COMPUTE_TOOLS = {
+    "valuation": _ValuationArgs,
+    "calculate": _CalculateArgs,
+}
+TOOL_SCHEMAS = {
+    name: strict_tool_schema(model, omit_optional_nulls=True)
+    for name, model in {
+        "industry_trend": _PeersArgs,
+        "macro": _MacroArgs,
+        "commodities": _CommoditiesArgs,
+        "commodity": _CommodityArgs,
+        "research_methods": _ResearchMethodsArgs,
+        "announcements": _AnnouncementsArgs,
+        "peers": _PeersArgs,
+        "disclosures": _DisclosuresArgs,
+        "read_disclosure": _ReadDisclosureArgs,
+        "financials": _DisclosuresArgs,
+        **COMPUTE_TOOLS,
+    }.items()
+}
 
-
-TOOLS = [
-    _tool("industry_trend", "按公司当前申万成分合成行业趋势与估值。code 为六位公司代码，level 默认 l2，可用 l1/l2/l3。返回近20/60/120交易日复权收益中位数、起点流通市值加权收益及剔除本公司后的加权收益、上涨家数占比、中证800价格指数同期收益、本公司收益；C.* 给出加权口径相对中证800的差及本公司相对行业中位数、相对同业加权的差。收益中位数与市值加权的中证800风格不同，二者之差不是超额。正PE_TTM中位数及近五年60个月末分位走缓存。X.* 保存成分、交易日、API参数及可复算输入；当前成分回看有幸存者偏差，缺失不填零，指数不含分红再投资。冷缓存约76次查询，可能超过一分钟；同日复用缓存。", _PeersArgs),
-    _tool("macro", "查询最近已公布的宏观序列（缺失不填零）：pmi 制造业PMI，money M1/M2，financing 社融增量，lpr 贷款利率，shibor 拆借利率，cpi/ppi 价格同比环比，us_treasury 美国两年期与十年期国债收益率，usdcnh 美元兑离岸人民币（FXCM，无在岸中间价）。count 默认12，最多24期；月度键为YYYY-MM，日度键为YYYY-MM-DD；us_treasury 与 usdcnh 取每月最后一个观测日，count 按月计；值与来源注册为可引用 X.* 行，也可交给 calculate。月度数据是当前可得版本，不代表当月已知。", _MacroArgs),
-    _tool("commodities", "查期货可用品种主力连续代码、名称及报价单位；exchange 可用 SHFE（如铝）、DCE（如LPG）、CZCE、INE（如原油）、GFEX（如碳酸锂）。按目录代码调用 commodity，不凭记忆猜代码。", _CommoditiesArgs),
-    _tool("commodity", "查询 commodities 目录中的主力连续合约，返回可引用 X.* 价格序列、逐日主力合约映射及经 calculate 计算的近20/60/120个交易日变化 C.*。价格是未复权连续收盘，换月跳空会影响变化率，不是现货价格或投资收益率。", _CommodityArgs),
-    _tool("research_methods", "按问题关键词检索方法线索，可跨公司；用空格分隔关键词。包括已通过核查的历史纠错方法（附原报告出处）和有公开来源的分析方法卡（附标题与来源链接）。返回最多五条。用作分析框架，公司事实另引本次材料。", _ResearchMethodsArgs),
-    _tool("announcements", "检索公司官方临时公告，包括业绩预告/快报、中标、重大事项等；query 为标题关键词，留空看近期目录。默认近180天，最多550天；返回截断范围。period 为空时不要用公告日代替财务期间。随后用 read_disclosure 读取原文。", _AnnouncementsArgs),
-    _tool("peers", "按申万2021行业（与候选初筛相同的分类）列出与该公司同属一个行业的上市公司代码与名称。level 默认 l3（最细），可用 l2/l1 放宽。按业务是否可比自主挑选对象；随后用 financials 或 disclosures 取数。", _PeersArgs),
-    _tool("disclosures", "列出本公司或同业的官方定期报告，最新在前。code 为六位代码。", _DisclosuresArgs),
-    _tool("read_disclosure", "将已列出的整份文档载入工作区，返回目录路径。query 支持空格分隔多关键词同页匹配，结合 page 和 count 定位目标页（最多5页）。用 read 打开所需页面，续表计算时核对表头单位。", _ReadDisclosureArgs),
-    _tool("financials", "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。", _DisclosuresArgs),
-    _tool("valuation", "按拟定三情景估值（与报告 valuation 同格式，rationale 可暂缺）生成可引用 C.n：期望回报门槛价、期望年化回报，保守/中性/乐观单一情景的年化和累计回报，以及现价隐含第三年利润（历史最高年度利润为正时另给两者之比）。与报告页 valuation-v2 同源。正文引用时最终 valuation 的 basis/years/scenarios/payout_pct 须与测算输入一致，改动后重算。期限固定并返回实际年数；其他持有期用 calculate annual_return。相同定价输入重复调用返回已有行。", _ValuationArgs, compute=True),
-    _tool("calculate", "精确计算并生成可引用的 C.n 行。事实输入用表格/前序计算 {ref, period}，或工作区原文行 {source, page, line, unit, value(该行有多个数字时必填，含正负号、小数位须与原文一致，会计括号表示负数), period(可选), label(可选)}，line 是页文件的 L 行号，跨行数字可加 end_line 指明末行。假设参数单独用 {assumption: 非空说明, value: 数字, unit: 单位}，不得混入事实出处；假设及其链式结果均标为假设测算，不是披露事实。multiply 用于数量乘无量纲系数（单位倍），如利润乘0.8检验下降20%；ratio 可除以倍数，其余比值要求同单位或可换算货币单位；sum 可另传 more 数组（1–10 项）一次加总 3–12 项。annual_return 的 left 为退出价值加持有期间累计现金分红，right 为买入价值，另传 holding_years（正数，不超过50年），计算总回报的复合年化百分比；分红不再投资，不是IRR。growth_pct 只用于同指标相邻年度同月日同比；跨期、环比或异源变动用 change_pct。label 只记录目的，不证明财务含义。", _CalculateArgs, compute=True),
-]
 
 CURRENCY_UNITS = {
     "元": Decimal(1), "千元": Decimal("1e3"), "万元": Decimal("1e4"),
@@ -856,9 +854,8 @@ class ResearchTools:
 # JSON Schema integer also accepts 1.0, but slicing and day counts require Python integers.
 ToolValidator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
     "integer", lambda checker, value: type(value) is int))
-TOOL_VALIDATORS = {tool["name"]: ToolValidator(tool["parameters"]) for tool in TOOLS}
-EVIDENCE_TOOLS = TOOL_VALIDATORS.keys()
-COMPUTE_TOOLS = {tool["name"] for tool in TOOLS if tool.get("compute")}
+TOOL_VALIDATORS = {name: ToolValidator(schema) for name, schema in TOOL_SCHEMAS.items()}
+EVIDENCE_TOOLS = TOOL_SCHEMAS.keys()
 
 
 def workspace_digest(conn, run_id: int, snapshot: dict) -> str:

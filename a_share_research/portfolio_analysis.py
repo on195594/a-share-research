@@ -156,7 +156,7 @@ class AnalysisSession:
         if self.stop_reason not in ('toolUse', 'length') or self.text is not None or self.last_error_kind:
             raise ValueError('未在有效模型调用内')
         if self.reads >= MAX_EVIDENCE_READS:
-            return receipt({'error': '本轮取证次数已达上限，请依据现有事实作答'}, error=True)
+            return receipt({'error': '本轮取证次数已达上限'}, error=True)
         _check(self.conn, self.task)
         self.reads += 1
         result = self.evidence.read(name, args)

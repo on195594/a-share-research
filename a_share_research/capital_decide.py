@@ -15,7 +15,7 @@ from a_share_research import (
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
 from a_share_research.policy.portfolio_scenario import Leg
-from a_share_research.prompts import render_prompt
+from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
 log = logging.getLogger(__name__)
@@ -38,10 +38,11 @@ class EvaluateLegsInput(capital_recommendations.Fields):
     legs: list[capital_recommendations.RequestedLeg] = Field(min_length=1)
 
 
+_DESCRIPTIONS = load_texts("tools/capital.json", "evaluate_legs", "submit_proposal")
 EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
-    description='只读试算一组交易腿在冻结账户与政策约束下的可执行性、止损风险及扣费后方案比较（存在 previous_change 时附带同期限 vs_previous 对照）；不冻结建议，但每次模型往返计入总调用轮数。',
+    description=_DESCRIPTIONS['evaluate_legs'],
     input_schema=EVALUATE_LEGS_SCHEMA,
 )
 
@@ -50,8 +51,6 @@ def render_capital_system_prompt(active_profile: model_profile.ActiveProfile) ->
     return render_prompt(
         INSTRUCTION_TEMPLATE,
         limits=active_profile.profile.limits,
-        max_alternatives=capital_recommendations.MAX_ALTERNATIVES,
-        keep_reason_chars=capital_recommendations.KEEP_REASON_CHARS,
         return_drift_pp=(valuation.RETURN_DRIFT * 100).normalize(),
     )
 
@@ -152,9 +151,9 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
         if self.attempt >= self.limit:
-            return receipt({'error': '本次已是最后一次模型调用，不可再试算；请立即调用 submit_proposal 提交最终建议'}, error=True)
+            return receipt({'error': '本次已是最后一次模型调用，不可再试算；仅接受 submit_proposal'}, error=True)
         if self.evaluations >= MAX_EVALUATIONS:
-            return receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），请直接用 submit_proposal 提交最终建议'}, error=True)
+            return receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），仅接受 submit_proposal'}, error=True)
         self.evaluations += 1
         try:
             requested = EvaluateLegsInput.model_validate(arguments)
@@ -220,7 +219,7 @@ class CapitalSession:
 
     async def serve(self, read_stream, write_stream):
         schema = proposal_schema(self.snapshot.holdings, self.snapshot.review_ids)
-        submit = types.Tool(name='submit_proposal', input_schema=schema)
+        submit = types.Tool(name='submit_proposal', input_schema=schema, description=_DESCRIPTIONS['submit_proposal'])
         await fast_mcp.serve(self, read_stream, write_stream,
                              visible=[(EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
                              internal=[(AUDIT, self._record)])

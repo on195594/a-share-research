@@ -1,8 +1,8 @@
 {% set next_period = next_period or "下一期" -%}
-{% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。用得上时以 research_methods 取来作分析框架。
-{% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），已载入 disclosures/{{ latest[0] }}/，当期经营以它为准。
+{% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
+{% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
 {% endif %}{% if question %}本次问题见 company.md，答在 ## 回答。
-{% endif %}{% if events %}company.md 列有待核查公告，逐份用 read_disclosure 读原文，再定它是否改变你的数字或行动。
+{% endif %}{% if events %}逐份按 company.md 待核查公告的 source 用 read_disclosure 载入、read 核对原文，再定它是否改变你的数字或行动。
 {% endif %}{% if holdings %}{% include "holdings_task.j2" %}
 {% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}，取证、撰写、复核、修订共用。
 {% endif %}
@@ -22,7 +22,7 @@ valuation
 - 中性利润从已发生的数字起算：第一年是已披露累计利润加上按最近单季和往年季节性推出的余下季度；后两年的每一步增量都对应一项已出货、已投产或已签约的业务。管理层目标、规划产能和份额提升放进乐观情景。
 - exit_pe 对应第三年利润，大于 0 且不超过 {{ max_exit_pe }}。中性从公司近五年市盈率 30% 分位 M.pe_ttm_5y_p30 起算（缺这一行就用同业当前市盈率）：利润处在周期高位往下调，盈利质量的改善已体现在财报里才往上调，调了多少、凭哪项事实写进 ## 估值。保守和乐观再从中性向两边展开。
 - probability 各为 5–90，合计 100。payout_pct 为 0–100，指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红扣掉再算。
-- 先用 valuation 工具算最终情景，## 估值 引用它返回的现价隐含利润 C.n。
+- 用 valuation 测算最终情景，## 估值 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 利润难估就把情景拉开。只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
@@ -56,7 +56,7 @@ sources
 {%- if last_rejection %}
 
 # 上次复核退回（中断恢复）
-工作区中的 report.md 与 decision.json 已恢复到上次冻结提交稿。请逐条处理以下已公开退回意见与阻断问题（修改正文与决定，或在 submit 的 responses 中按问题编号附引用反驳），完成后重新调用 submit 接受独立复核：
+工作区中的 report.md 与 decision.json 已恢复到上次冻结提交稿。请按复核退回规则处理以下已公开意见与阻断问题后重新提交：
 
 复核意见：
 {{ last_rejection.critique }}

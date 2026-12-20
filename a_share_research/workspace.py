@@ -74,7 +74,7 @@ def preload(material: Material) -> None:
     try:
         load_document(material, key)
     except sources.SourceError as exc:
-        material.extra["gaps"].append(f"{key} 未能整份载入工作区（{exc}），需要时用 read_disclosure 按页读取。")
+        material.extra["gaps"].append(f"{key} 未能整份载入工作区（{exc}）。")
 
 
 def _held_identity(material: Material, key: str) -> dict:
@@ -197,7 +197,7 @@ def evidence_files(material: Material) -> dict[str, str]:
         entry = registry[key]
         doc = entry["document"]
         pages = sorted(set(entry["pages"]) | set(entry["raw_pages"]))
-        state = f"{len(pages)} 页，disclosures/{key}/" if pages else "仅目录，未取得原文（可用 read_disclosure 取得）"
+        state = f"{len(pages)} 页，disclosures/{key}/" if pages else "仅目录，未取得原文"
         index.append(f"- {key}｜{doc['code']} {doc['name']}｜{doc['title']}｜期间 {doc['period'] or '无'}"
                      f"｜公告 {doc['announced']}｜{state}")
         for n in pages:

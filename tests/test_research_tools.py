@@ -429,11 +429,10 @@ def test_condition_and_announcement_bounds_are_enforced_by_tool_schema(name, arg
 
 def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
     from jsonschema import Draft202012Validator
-    from a_share_research.research_tools import TOOL_VALIDATORS, TOOLS
+    from a_share_research.research_tools import TOOL_SCHEMAS, TOOL_VALIDATORS
 
-    assert len(TOOLS) == 12
-    for tool in TOOLS:
-        schema = tool["parameters"]
+    assert len(TOOL_SCHEMAS) == 12
+    for schema in TOOL_SCHEMAS.values():
         Draft202012Validator.check_schema(schema)
         dumped = json.dumps(schema, ensure_ascii=False)
         assert '"null"' not in dumped

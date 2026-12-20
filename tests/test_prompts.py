@@ -6,8 +6,7 @@ from copy import deepcopy
 
 from mcp import Client
 
-from a_share_research import db, drafts, model_profile, research, research_mcp, valuation
-from a_share_research import capital_recommendations as proposal
+from a_share_research import db, drafts, model_profile, prompts, research, research_mcp, valuation
 from a_share_research.capital_decide import render_capital_system_prompt
 from a_share_research.research_tools import method_cards
 from a_share_research.workspace import Submission, evidence_files
@@ -115,6 +114,7 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
             names = {spec["submit"], *spec["evidence"]}
             declared = [t for t in catalog if t.name in names]
             assert {t.name for t in declared} == names
+            assert all(t.description and t.description.strip() for t in declared)
             tools = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in declared]
             # Preserve declaration, property and array order as seen by the runner.
             result[name] = json.dumps([rendered["system_prompt"], spec, tools],
@@ -132,7 +132,6 @@ def test_capital_prompt_uses_frozen_profile_limits():
     frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
     system = render_capital_system_prompt(frozen)
     assert "计入 7 轮" in system
-    assert f"至多 {proposal.MAX_ALTERNATIVES} 个" in system and f"{proposal.KEEP_REASON_CHARS} 字以内" in system
 
 
 def test_material_block_boundaries():
@@ -221,7 +220,7 @@ def test_program_valuation_and_event_question():
 
 def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):
     from jinja2 import ChoiceLoader, DictLoader
-    from a_share_research import announcement_labels, capital_decide, material as mat_mod, prompts, runner_process
+    from a_share_research import announcement_labels, capital_decide, material as mat_mod, runner_process
     from support import memos
 
     active = model_profile.load_active()

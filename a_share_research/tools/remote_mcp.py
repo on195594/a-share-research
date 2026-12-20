@@ -27,6 +27,7 @@ from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from a_share_research import api_keys, gate, oauth_store, skill_bundle
+from a_share_research.prompts import render_prompt
 from a_share_research.tools import validation_message
 from a_share_research.tools.control import ControlError, Gate
 
@@ -258,11 +259,8 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     root = Path(__file__).resolve().parents[2]
     with (root / 'pyproject.toml').open('rb') as project:
         version = tomllib.load(project)['project']['version']
-    server = Server('a-share', version=version, instructions=(
-        f'a-share Skill 版本 {skill_bundle.version()}。先发现可用工具，读研究摘要，按需读取证据。账户入账前核对凭证和版本。'
-        f'提交研究后立即给出任务编号与进度链接（{origin} 加回执 path），本轮无需轮询。'
-        '按字段路径纠正参数。凭据失效时刷新或重新授权。服务繁忙时稍后重试。'
-        '超时或断线先查回执，沿用原身份、请求编号及内容。'),
+    instructions = render_prompt('remote_mcp.j2', version=skill_bundle.version(), origin=origin).rstrip('\n')
+    server = Server('a-share', version=version, instructions=instructions,
         on_list_tools=list_tools, on_call_tool=call_tool,
         get_tool_input_schema=input_schema)
 
