@@ -106,19 +106,44 @@ def test_existing_prebaseline_versions_require_offline_cutover(tmp_path, version
         assert path.read_bytes() == before
 
 
+def _content(conn):
+    """Everything stored except the planner statistics each migration refreshes."""
+    return [line for line in conn.iterdump() if 'sqlite_stat' not in line]
+
+
 def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
         assert len(db.REQUIRED_TABLES) == 30
         load(conn)
-        before = list(conn.iterdump())
+        before = _content(conn)
     with closing(db.migrate_database(path)) as conn:
-        assert list(conn.iterdump()) == before
-        assert conn.total_changes == 0
+        assert _content(conn) == before
         conn.execute('CREATE TABLE unexpected(x)')
         with pytest.raises(RuntimeError, match='unexpected'):
             db.check_ready(conn)
+
+
+def test_company_lookup_does_not_walk_every_finished_run(tmp_path):
+    def steps(companies):
+        path = tmp_path / f'{companies}.db'
+        with closing(db.migrate_database(path)) as conn, db.transaction(conn):
+            for i in range(1, companies * 3 + 1):
+                code = f'{600000 + i % companies}'
+                conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent) VALUES(?,'research',?,'done','2026-01-01','batch_screen')", (i, code))
+                conn.execute("INSERT INTO reports(run_id,code,period,passed,created_at,body) VALUES(?,?,'2025-12-31',1,'2026-01-01','{}')", (i, code))
+        with closing(db.migrate_database(path)) as conn:
+            count = 0
+
+            def tick():
+                nonlocal count
+                count += 1
+            conn.set_progress_handler(tick, 1)
+            assert conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, ('600001',)).fetchone()
+            return count
+
+    assert steps(200) < steps(20) * 2
 
 
 def test_baseline_schema_v32_sha256():

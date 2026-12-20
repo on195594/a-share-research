@@ -844,6 +844,9 @@ def migrate_database(path: Path | None = None) -> sqlite3.Connection:
         if not in_memory:
             _enable_wal(conn, 30)
         migrate(conn)
+        # Nearly every run is done. Without statistics the planner picks the status index and
+        # walks all finished runs once per company, so refresh them at each release.
+        conn.execute("ANALYZE")
         if not in_memory:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
     return conn
