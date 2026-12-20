@@ -224,14 +224,16 @@ def _budget_view(model_calls: int | None, run_seconds: int | None) -> dict | Non
     return {"model_calls": model_calls, "run_duration": duration}
 
 
-def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None) -> dict[str, str]:
+def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None,
+                  last_rejection: dict | None = None) -> dict[str, str]:
     latest = max(material.extra.get("catalog", {}).items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
     return {"system_prompt": render_prompt("author_system.j2"),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards,
-                                    budget=_budget_view(model_calls, run_seconds), **schema_facts(material))}
+                                    budget=_budget_view(model_calls, run_seconds),
+                                    last_rejection=last_rejection, **schema_facts(material))}
 
 
 def review_prompt(material: Material, submission: Submission, *, valuation: str, doubts: list[dict],
@@ -306,6 +308,11 @@ def _public(problems: list[dict]) -> list[dict]:
     return [{k: v for k, v in p.items() if k in ("id", "where", "problem", "excerpt", "category", "evidence")} for p in problems]
 
 
+def _public_blocking(blocking: list[dict]) -> list[dict]:
+    return [{"id": i["id"], "category": i.get("category"), "problem": i["text"], "evidence": i["evidence"]}
+            for i in blocking]
+
+
 def _valuation_summary(draft: dict, material: Material) -> dict | None:
     summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
     return None if not summary or "error" in summary else summary
@@ -344,6 +351,7 @@ class ResearchSession:
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._review_calls = 0
+        self._resumed = resume is not None
         if resume:
             # Preserve the revision budget and history, never reuse an interrupted verdict.
             self.draft_seq = resume["binding"]["draft_seq"]
@@ -351,6 +359,7 @@ class ResearchSession:
             self.review_rejections = resume["rejections"]
             self.classify_paths = resume["classify_paths"]
             self.blocking = resume["blocking"]
+            self.evidence.manifest = dict(resume)
         self._server = self._build_server()
 
     def _checkpoint(self) -> None:
@@ -363,12 +372,22 @@ class ResearchSession:
         self.stage = stage
         db.update_run(self.conn, self.run_id, step=stage)
 
+    def _public_rejection(self) -> dict | None:
+        if not self._resumed or not self.blocking or not self.review_rounds:
+            return None
+        # Only a settled blocking round was disclosed. Never fall back to an unfinished critique.
+        last = next(r for r in reversed(self.review_rounds)
+                    if any(issue["id"] == self.blocking[0]["id"] for issue in r["issues"]))
+        return {"critique": last["critique"], "problems": _public_blocking(self.blocking)}
+
     def _context(self):
         limits = self.active_profile.profile.limits
         calls = limits.model_calls if self.effective_model_call_limit is None else min(
             self.effective_model_call_limit, limits.model_calls)
+        rejection = self._public_rejection()
         return {"run_id": self.run_id, "question": self.material.extra.get("question", ""),
-                **author_prompt(self.material, model_calls=calls, run_seconds=limits.run_seconds),
+                **author_prompt(self.material, model_calls=calls, run_seconds=limits.run_seconds,
+                                last_rejection=rejection),
                 "workspace": {"author": str(self.workspace.author), "review": str(self.workspace.review),
                               "author_writable": list(AUTHOR_WRITABLE)},
                 "profile_sha256": self.profile_sha256, "stage_tools": STAGE_TOOLS,
@@ -508,8 +527,7 @@ class ResearchSession:
         self.blocking = blocking
         if not blocking:
             return {"status": "complete", "problems": []}
-        public = [{"id": i["id"], "category": i.get("category"), "problem": i["text"], "evidence": i["evidence"]}
-                  for i in blocking]
+        public = _public_blocking(blocking)
         held = [{"id": i["id"], "type": "claim", "where": i["where"], "problem": i["text"], "blocking": True} for i in blocking]
         self.problems = held + self.problems
         self.review_rejections += 1

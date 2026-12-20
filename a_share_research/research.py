@@ -6,7 +6,7 @@ import logging
 import time
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 
 from a_share_research import eval_report
 from a_share_research import report as report_body
@@ -330,6 +330,9 @@ class _Attempt:
 
 def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession, int | None]:
     """Open a session only after restoring the request and checking the material's input mode."""
+    state = conn.execute("SELECT step, material FROM runs WHERE id=?", (run_id,)).fetchone()
+    if conn.execute("SELECT 1 FROM reports WHERE run_id=?", (run_id,)).fetchone():
+        raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
     try:
         payload = json.loads(run["request"] or "{}")
         if payload is None:
@@ -349,31 +352,55 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         active = model_profile.load_active()
     except (OSError, ValueError) as exc:
         raise runner_process.RunnerError("pipeline_error", f"模型配置无效：{exc}") from exc
-    prior_sha = attempt.identity.get("profile_sha256")
+    prior_identity = attempt.identity
+    prior_sha = prior_identity.get("profile_sha256")
     if prior_sha and prior_sha != active.sha256:
         raise runner_process.RunnerError("pipeline_error", "研究中断期间模型配置已变更，为避免混用模型请重新发起。")
-    deadline = time.monotonic() + active.profile.limits.run_seconds
-    attempt.identity = model_profile.run_identity(
-        active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256) | {
-        "replay_of": attempt.identity.get("replay_of")}
-    started_at = run["started_at"] or db.now()
-    recorded = conn.execute("SELECT count(*) FROM calls WHERE run_id=? AND step != 'classify'", (run_id,)).fetchone()[0]
+    expected_identity = model_profile.run_identity(
+        active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256,
+    ) | {"replay_of": prior_identity.get("replay_of")}
+    total_calls, recorded = conn.execute(
+        "SELECT count(*), coalesce(sum(step != 'classify'), 0) FROM calls WHERE run_id=?", (run_id,),
+    ).fetchone()
     remaining = active.profile.limits.model_calls - recorded
-    row = conn.execute("SELECT material FROM runs WHERE id=? AND step='resumed'", (run_id,)).fetchone()
-    snapshot = facts.load_material(conn, row[0] if row else None)
+    is_resumed = state["step"] == "resumed"
+    snapshot = facts.load_material(conn, state["material"] if is_resumed else None)
+    mismatch = "恢复时研究身份或工作区材料不一致，请重新发起研究"
+    seconds = active.profile.limits.run_seconds
+    # A crash between claim and first preparation need not have an identity yet.
+    # After preparation, even an interruption before submit belongs to the original run.
+    if prior_identity.keys() - {"replay_of"} or total_calls or "workspace" in snapshot:
+        if (not is_resumed or not prior_identity.get("code_commit")
+                or prior_identity != expected_identity or not run["started_at"]):
+            raise ResearchError(mismatch)
+        started = datetime.fromisoformat(run["started_at"])
+        if started.tzinfo is None:
+            raise ResearchError(mismatch)
+        seconds = min(seconds, started.timestamp() + seconds - time.time())
+
+    resume = snapshot.get("workspace")
     if "workspace" in snapshot:
-        resume = snapshot["workspace"]
-        digest = resume.pop("digest", None) if isinstance(resume, dict) else None
-        if (not digest or digest != workspace_digest(conn, run_id, snapshot)
-                or resume.get("version") != "memo" or json.loads(run["identity"]) != attempt.identity):
-            raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
-        deadline = min(deadline, time.monotonic() + resume["expires"] - time.time())
-        if remaining <= 0 or deadline <= time.monotonic() or resume["rejections"] > MAX_REVIEW_REJECTIONS:
-            raise runner_process.RunnerError("run_limit", "研究剩余时间、调用或修订次数已用尽")
+        if not isinstance(resume, dict):
+            raise ResearchError(mismatch)
+        digest = resume.pop("digest", None)
+        if not digest or digest != workspace_digest(conn, run_id, snapshot) or resume.get("version") != "memo":
+            raise ResearchError(mismatch)
+        seconds = min(seconds, resume["expires"] - time.time())
+    elif is_resumed and (workspace.root(run_id) / "review" / workspace.SUBMISSION).exists():
+        # A crash between freezing the two files and saving their binding is not a fresh draft.
+        raise ResearchError(mismatch)
+    if remaining <= 0 or seconds <= 0 or (resume and resume["rejections"] > MAX_REVIEW_REJECTIONS):
+        raise runner_process.RunnerError("run_limit", "研究剩余时间、调用或修订次数已用尽")
+
+    deadline = time.monotonic() + seconds
+    attempt.identity = expected_identity
+    if resume:
         attempt.material = material = Material.from_snapshot(snapshot)
         material.intent = request.intent
         return ResearchSession(conn, run_id, material, deadline=deadline, effective_model_call_limit=remaining,
                                active_profile=active, resume=resume), parent_id
+
+    started_at = run["started_at"] or db.now()
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
                   identity=json.dumps(attempt.identity))
     with runner_process.time_left(deadline):
@@ -413,8 +440,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     db.save_material(conn, run_id, material.snapshot())
     # Classifier calls route checks; they do not spend the research model budget.
     session = ResearchSession(conn, run_id, material, deadline=deadline,
-                              effective_model_call_limit=max(0, remaining),
-                              active_profile=active)
+                              effective_model_call_limit=remaining, active_profile=active)
     return session, parent_id
 
 
@@ -483,10 +509,18 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
 
 
 def execute(conn, run_id: int) -> None:
-    run = conn.execute("SELECT code, company_key, intent, request, started_at, identity FROM runs WHERE id = ?",
-                       (run_id,)).fetchone()
-    attempt = _Attempt(identity=json.loads(run["identity"]) if run["identity"] else {})
+    run = conn.execute(
+        "SELECT code, company_key, intent, request, status, started_at, identity FROM runs WHERE id = ?",
+        (run_id,),
+    ).fetchone()
+    if run is None or run["status"] in ("done", "failed"):
+        return
+    attempt = _Attempt(identity={})
     try:
+        identity = json.loads(run["identity"] or "{}")
+        if not isinstance(identity, dict):
+            raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
+        attempt.identity = identity
         session, parent_id = _restore(conn, run_id, run, attempt)
         attempt.session = session
         runner_process.run_research(session)

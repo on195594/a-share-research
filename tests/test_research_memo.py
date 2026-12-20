@@ -333,6 +333,7 @@ def test_blind_second_check_workspace_has_no_prior_agenda_or_question(conn, monk
 def test_resume_only_restores_the_frozen_same_run_with_remaining_budget(conn, monkeypatch, change):
     from a_share_research import worker
 
+    monkeypatch.setenv("GIT_COMMIT", "frozen-version")
     session = _restored(conn, monkeypatch, BlindSecondCheckRun())
     run = session.run_id
     memos.write(session)
@@ -387,6 +388,171 @@ def test_resume_only_restores_the_frozen_same_run_with_remaining_budget(conn, mo
     else:
         assert status == "failed" and report is None
         assert ("已用尽" if change in ("calls", "time") else "不一致") in error
+
+
+@pytest.mark.parametrize("case", [
+    "same_version", "code_commit", "post_submit_commit", "missing_identity",
+    "calls", "time", "torn_submission", "unrecovered", "unknown_code",
+])
+def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_deadline(conn, monkeypatch, case):
+    from a_share_research import worker
+
+    if case == "unknown_code":
+        monkeypatch.delenv("GIT_COMMIT", raising=False)
+    else:
+        monkeypatch.setenv("GIT_COMMIT", "commit-a")
+    session = _restored(conn, monkeypatch, BlindSecondCheckRun())
+    run = session.run_id
+    limits = session.active_profile.profile.limits
+    db.log_call(conn, run, "author")
+    db.log_call(conn, run, "author")
+    db.log_call(conn, run, "classify")
+    if case == "post_submit_commit":
+        memos.write(session)
+        first = session._submit({})
+        session._classify_result(memos.classified(first))
+        verdict = session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})
+        assert session._classify_result(memos.classified(verdict, "basis"))["status"] == "rejected"
+    original_row = conn.execute("SELECT started_at, identity FROM runs WHERE id=?", (run,)).fetchone()
+    original_started_at = original_row["started_at"]
+    original_identity = json.loads(original_row["identity"])
+    assert original_identity["code_commit"] == (None if case == "unknown_code" else "commit-a")
+
+    if case != "unrecovered":
+        worker.recover(conn)
+    if case in ("code_commit", "post_submit_commit"):
+        monkeypatch.setenv("GIT_COMMIT", "commit-b")
+    elif case == "missing_identity":
+        db.update_run(conn, run, identity=None)
+    elif case == "calls":
+        for _ in range(limits.model_calls - 2):
+            db.log_call(conn, run, "author")
+    elif case == "time":
+        expired = research.time.time() + limits.run_seconds + 1
+        # Material is not the authority for extending the original time limit.
+        conn.execute("UPDATE runs SET material=json_set(material,'$.expires',?) WHERE id=?", (expired + 600, run))
+        monkeypatch.setattr(research.time, "time", lambda: expired)
+    elif case == "torn_submission":
+        memos.write(session)
+        session.workspace.freeze()
+    elif case == "same_version":
+        later = research.time.time() + 120
+        monkeypatch.setattr(research.time, "time", lambda: later)
+
+    gathered = []
+    if case == "same_version":
+        monkeypatch.setattr(research, "gather", lambda code: (gathered.append(code), _moutai())[1])
+    else:
+        monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must not re-gather when recovery check fails"))
+
+    def run_agent(resumed):
+        assert case == "same_version"
+        assert resumed.effective_model_call_limit == limits.model_calls - 2
+        ctx = resumed._context()
+        assert 0 < ctx["remaining_ms"] <= (limits.run_seconds - 120) * 1000 + 2000
+        assert "上次复核退回" not in ctx["prompt"]
+        memos.reviewed(resumed)
+
+    monkeypatch.setattr(research.runner_process, "run_research", run_agent)
+    research.execute(conn, run)
+
+    after = conn.execute("SELECT status, error, started_at, finished_at, identity FROM runs WHERE id=?", (run,)).fetchone()
+    report = conn.execute("SELECT body FROM reports WHERE run_id=?", (run,)).fetchone()
+    assert after["started_at"] == original_started_at
+    if case == "same_version":
+        assert len(gathered) == 1
+        assert (after["status"], after["error"]) == ("done", None)
+        assert report is not None
+    else:
+        assert after["status"] == "failed" and report is None
+        saved_identity = json.loads(after["identity"])
+        if case != "missing_identity":
+            assert saved_identity["code_commit"] == original_identity["code_commit"]
+            for key in ("profile_sha256", "contract", "author", "reviewer", "effective_model_call_limit"):
+                assert saved_identity[key] == original_identity[key]
+        assert ("已用尽" if case in ("calls", "time") else "不一致") in after["error"]
+
+    # Terminal runs (done or failed) must never re-gather, enter runner or overwrite terminal audit fields.
+    frozen_after = dict(after)
+    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("terminal run must not gather"))
+    monkeypatch.setattr(research.runner_process, "run_research", lambda s: pytest.fail("terminal run must not run"))
+    research.execute(conn, run)
+    assert dict(conn.execute("SELECT status, error, started_at, finished_at, identity FROM runs WHERE id=?", (run,)).fetchone()) == frozen_after
+
+
+def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fresh_review(conn, monkeypatch):
+    from a_share_research import worker
+
+    monkeypatch.setenv("GIT_COMMIT", "same-version")
+    session = _restored(conn, monkeypatch, BlindSecondCheckRun())
+    run = session.run_id
+    memos.write(session)
+    db.log_call(conn, run, "author")
+    first = session._submit({})
+    assert session._classify_result({"results": [answers(r, contradicted=0.95) for r in first["requests"]]})["status"] == "review"
+    round1 = session._review({
+        "agree": False,
+        "critique": "首轮旧退回意见。",
+        "issues": [
+            {"text": "首轮口径问题", "evidence": "[T.revenue]"},
+            {"text": "PRIVATE_JUDGMENT_NOTE", "evidence": "[T.revenue]"},
+        ],
+    })
+    assert session._classify_result(memos.classified(round1, "basis", "judgment"))["status"] == "rejected"
+
+    revised1 = memos.TEXT.replace("现金流波动", "经营现金流波动")
+    memos.write(session, revised1)
+    second = session._submit({"responses": [{"issue": "R1.1", "reply": "已核对收入口径。[T.revenue]"}]})
+    assert session._classify_result({"results": [answers(r, contradicted=0.95) for r in second["requests"]]})["status"] == "review"
+    round2 = session._review({
+        "agree": False,
+        "critique": "现金流期间与合并口径不符。",
+        "issues": [
+            {"text": "把上年同期现金流写成本期", "evidence": "[T.op_cash]"},
+            {"text": "PRIVATE_GAP_NOTE", "evidence": ""},
+        ],
+    })
+    rejected2 = session._classify_result(memos.classified(round2, "fact", "gap"))
+    assert rejected2["status"] == "rejected"
+
+    worker.recover(conn)
+    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must use frozen material"))
+
+    def revise_after_resume(resumed):
+        ctx = resumed._context()
+        assert ctx["system_prompt"] == research_mcp.render_prompt("author_system.j2")
+        assert rejected2["critique"] in ctx["prompt"]
+        assert all(p["problem"] in ctx["prompt"] for p in rejected2["problems"])
+        assert "现金流期间与合并口径不符。" in ctx["prompt"]
+        assert "R2.1" in ctx["prompt"] and "把上年同期现金流写成本期" in ctx["prompt"] and "[T.op_cash]" in ctx["prompt"]
+
+        author_files = "".join(
+            p.read_text(encoding="utf-8") for p in resumed.workspace.author.rglob("*") if p.is_file()
+        )
+        exposed = json.dumps(ctx, ensure_ascii=False) + "\n" + author_files
+        for secret in (
+            "PRIVATE_JUDGMENT_NOTE", "PRIVATE_GAP_NOTE", "R1.1", "R1.2", "R2.2",
+            "首轮旧退回意见", "首轮口径问题", "可能与所引内容冲突",
+        ):
+            assert secret not in exposed
+
+        with pytest.raises(ValueError, match="缺少独立复核"):
+            resumed.finish()
+        memos.write(resumed, revised1.replace("经营现金流波动", "本期合并经营现金流波动"))
+        receipt = resumed._submit({"responses": [{"issue": "R2.1", "reply": "已按本期合并现金流修正。[T.op_cash]"}]})
+        review3 = resumed._classify_result(memos.classified(receipt))
+        assert "R2.1" in review3["prompt"] and "已按本期合并现金流修正" in review3["prompt"]
+        assert resumed._review(memos.APPROVE)["status"] == "complete"
+
+    monkeypatch.setattr(research.runner_process, "run_research", revise_after_resume)
+    research.execute(conn, run)
+    status, error = conn.execute("SELECT status, error FROM runs WHERE id=?", (run,)).fetchone()
+    body = research.report_body.load_report_body(
+        conn.execute("SELECT body FROM reports WHERE run_id=?", (run,)).fetchone()[0], conn,
+    )
+    assert (status, error) == ("done", None)
+    assert "本期合并经营现金流波动" in body["memo"]
+    assert len(body["review_audit"]["rounds"]) == 3
 
 
 def test_partial_classifier_reply_keeps_uncited_and_cited_doubts(session):

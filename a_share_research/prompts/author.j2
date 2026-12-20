@@ -52,3 +52,15 @@ prior_status
 sources
 - 待核查公告逐份填写。included：影响了决定，正文引用该公告的行。immaterial：读过原文，影响轻微，正文不写。unable：缺资料判断不了，缺什么写进 gaps。
 {%- endif %}
+{%- if last_rejection %}
+
+# 上次复核退回（中断恢复）
+工作区中的 report.md 与 decision.json 已恢复到上次冻结提交稿。请逐条处理以下已公开退回意见与阻断问题（修改正文与决定，或在 submit 的 responses 中按问题编号附引用反驳），完成后重新调用 submit 接受独立复核：
+
+复核意见：
+{{ last_rejection.critique }}
+
+阻断问题：
+{% for p in last_rejection.problems %}- {{ p.id }}{% if p.category %}（{{ p.category }}）{% endif %}：{{ p.problem }}{% if p.evidence %}（依据：{{ p.evidence }}）{% endif %}
+{% endfor %}
+{%- endif %}
