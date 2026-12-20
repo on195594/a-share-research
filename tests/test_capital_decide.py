@@ -1612,3 +1612,11 @@ def test_frozen_opportunity_reason_surfaces_trial_and_watch_reasons():
             stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial=trial, blocker_code=blocker,
         )
         assert capital_scoring.frozen_opportunity_reason(ev, 24.0) == expected
+
+
+def test_proposal_tool_limits_match_the_contract():
+    schema = capital_decide.proposal_schema(['600981'])['properties']
+    assert schema['alternatives']['maxItems'] == capital_recommendations.MAX_ALTERNATIVES
+    # This bound applies to 'keep', not to optional, unused fields on a change.
+    assert str(capital_recommendations.KEEP_REASON_CHARS) in schema['keep_reason']['description']
+    assert 'maxLength' not in schema['keep_reason']

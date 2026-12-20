@@ -499,7 +499,7 @@ class Proposal[T: RequestedLeg = ProposedLeg](Fields):
     holdings: dict[Code, HoldingDecision]
     changes: list[Change[T]]
     review_responses: dict[str, Text] = Field(default_factory=dict)
-    keep_reason: Text | None = None
+    keep_reason: Text | None = Field(default=None, description=f'维持时须填写，限 {KEEP_REASON_CHARS} 字以内')
     alternatives: list[Alternative[T]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
 
 
