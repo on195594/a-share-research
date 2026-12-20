@@ -10,7 +10,10 @@ import math
 import re
 
 from a_share_research import report as report_body
-from a_share_research import announcement_labels, companies, db, disclosure_checks, research_queries, stance, valuation
+from a_share_research import (
+    announcement_labels, companies, db, disclosure_checks, market, model_profile, research_queries,
+    runner_process, stance, valuation,
+)
 from a_share_research.core import stock_codes
 from a_share_research.report import RESOLVED, event_context
 from a_share_research.research_queries import (
@@ -245,12 +248,11 @@ def coverage(history: list[dict], code: str, at: str) -> dict:
 class MarketSources:
     """All network access is confined to the worker's collection boundary."""
 
+    label_titles = staticmethod(announcement_labels.label)
+
     def announcements(self, code, days):
         from a_share_research import sources
         return sources._query_announcements(code, days, '', '', 100)
-
-    def label_titles(self, scan_id, titles, calls):
-        return announcement_labels.label(scan_id, titles, calls)
 
     def valuation(self, code):
         from a_share_research import sources
@@ -489,12 +491,40 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
     fixed_at = at
     at = at or db.now()
     source = source or MarketSources()
-    claimed = conn.execute("UPDATE scans SET status='running',started_at=? WHERE id=? AND status='queued' RETURNING id",
-                           (at, scan_id)).fetchone()
-    if not claimed:
-        return
+    label_calls: list[dict] = []
+    audit = {'model_profile': None, 'label_calls': label_calls}
+    active = runtime = None
+    problem = '模型配置无效，请核对公告标注模型设置'
+    with db.transaction(conn):
+        if not conn.execute(
+            "UPDATE scans SET status='running',started_at=? WHERE id=? AND status='queued'",
+            (at, scan_id),
+        ).rowcount:
+            return
+        # Pin once per claim, never on a reusable source. A bad model only blocks work needing titles.
+        try:
+            active = model_profile.load_active()
+        except (OSError, ValueError):
+            pass  # Invalid overrides can contain secrets; do not retain or log the original exception.
+        else:
+            audit['model_profile'] = {
+                'profile_sha256': active.sha256,
+                'announcement_label': active.profile.stage_model('announcement_label').model_dump(),
+                'announcement_label_overridden': active.profile.announcement_label_overridden,
+            }
+            try:
+                runtime = runner_process.resolve_pi_runtime()
+            except runner_process.RunnerError as exc:
+                problem = market.redact_error(exc)
+        conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(audit), scan_id))
+
+    def record_call(call: dict) -> None:
+        # Persist before acknowledging the runner. Remaining summary writes use the very same list.
+        label_calls.append(call)
+        conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(audit), scan_id))
+
     summary = {'checks': {}, 'checks_succeeded': [], 'check_failures': [], 'coverage_gaps': [], 'failures': [], 'closes': {}, 'cards': {}, 'notify': [], 'queued_runs': [], 'names': {},
-               'announcements_succeeded': [], 'label_calls': []}
+               'announcements_succeeded': [], **audit}
     try:
         prefetch = source.report_rc_window((instant(at).date() - timedelta(days=1)).isoformat())
         summary['consensus_prefetch'] = {
@@ -556,11 +586,14 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         labels = {}
         if titles:
             try:
-                labels = dict(zip(titles, source.label_titles(scan_id, titles, summary['label_calls']), strict=True))
+                if active is None or runtime is None:
+                    raise announcement_labels.LabelError(problem)
+                tagged = source.label_titles(scan_id, titles, record_call, active_profile=active, pi_runtime=runtime)
+                labels = dict(zip(titles, tagged, strict=True))
             except Exception as exc:
                 # The codes stay unsucceeded, so the next scan's lookback covers these days again.
                 log.exception('scan %s announcement labels failed', scan_id)
-                reason = f'公告标题标注失败：{exc}'
+                reason = f'公告标题标注失败：{market.redact_error(exc)}'
                 summary['failures'].extend({'code': code, 'stage': 'announcements', 'reason': reason} for code in fetched)
                 fetched = {}
         for code, rows in fetched.items():

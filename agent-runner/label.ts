@@ -60,10 +60,13 @@ export async function runLabel(client: McpClient, pi: Pi, models: Models, profil
         throw fatal;
       }
       called = true;
+      const request_started_at = new Date().toISOString();
       return auditedStream({
         pi, stream, role, context, options, timeoutMs, abort: () => agent.abort(),
       }, async meta => {
-        const receipt = await client.callTool("record_call", { step: "announcement_label", ...meta });
+        const receipt = await client.callTool("record_call", {
+          step: "announcement_label", ...meta, identity: { ...meta.identity, request_started_at },
+        });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");
       }, fail);
     },

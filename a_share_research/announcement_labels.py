@@ -1,5 +1,7 @@
 """Model labels for announcement-title semantics, validated against the frozen title batch."""
+import hashlib
 import json
+import os
 import time
 from collections.abc import Callable
 
@@ -9,12 +11,14 @@ from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 
-from a_share_research import model_profile, runner_process
+from a_share_research import db, runner_process
 from a_share_research.model_profile import ActiveProfile
 from a_share_research.prompts import render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
 STAGE = 'announcement_label'
+INSTRUCTION_SOURCE = 'a_share_research/prompts/announcement_label_system.j2'
+INSTRUCTION_VERSION = 'announcement-label-v1'
 CONTEXT_URI = 'announcements://batch/context'
 # Bounds one provider request; a first pass over a new scope (30 days) spans several batches.
 BATCH_SIZE = 200
@@ -57,10 +61,21 @@ def parse(arguments: dict, count: int) -> list[str]:
 
 
 class LabelSession:
-    def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile, calls: list[dict], *,
-                 pi_runtime: runner_process.PiRuntime | None = None):
-        self.scan_id, self.titles, self.active_profile, self.calls = scan_id, titles, active_profile, calls
+    def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile,
+                 record_call: Callable[[dict], None], *, pi_runtime: runner_process.PiRuntime):
+        self.scan_id, self.titles, self.active_profile = scan_id, titles, active_profile
+        self.record_call = record_call
         self.pi_runtime = pi_runtime
+        self.system_prompt = render_prompt(f'{STAGE}_system.j2')
+        self.audit = {
+            'profile_sha256': active_profile.sha256,
+            'code_commit': os.environ.get('GIT_COMMIT') or None,
+            'instruction': {
+                'source': INSTRUCTION_SOURCE,
+                'version': INSTRUCTION_VERSION,
+                'sha256': hashlib.sha256(self.system_prompt.encode('utf-8')).hexdigest(),
+            },
+        }
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
         self.deadline = time.monotonic() + active_profile.profile.limits.model_call_seconds + 60
         self.labels: list[str] | None = None
@@ -73,16 +88,19 @@ class LabelSession:
         titles = json.dumps([{'id': i, 'title': t} for i, t in enumerate(self.titles, 1)], ensure_ascii=False)
         return dict(scan_id=self.scan_id, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=render_prompt(f'{STAGE}_system.j2'),
+                    system_prompt=self.system_prompt,
                     prompt=render_prompt(f'{STAGE}.j2', titles=titles))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)
         if self.called:
             raise ValueError('公告标注只允许一次模型调用')
-        self.calls.append(call)
-        if self.pi_runtime is not None:
-            self.pi_runtime.verify(call['identity'])
+        recorded = call | {
+            'created_at': db.now(),
+            'identity': call['identity'] | self.audit,
+        }
+        self.record_call(recorded)
+        self.pi_runtime.verify(call['identity'])
         self.called = True
         self.last_error_kind = call['error_kind']
         return receipt({'attempt': 1})
@@ -134,14 +152,14 @@ class LabelSession:
             raise self.failure
 
 
-def label(scan_id: int, titles: list[str], calls: list[dict], *, run: Callable[[LabelSession], None] | None = None) -> list[str]:
-    """Label every title in model batches; any failure fails the whole call, with attempts kept in `calls`."""
-    active = model_profile.load_active()
-    pi_runtime = runner_process.resolve_pi_runtime() if titles else None
+def label(scan_id: int, titles: list[str], record_call: Callable[[dict], None], *,
+          active_profile: ActiveProfile, pi_runtime: runner_process.PiRuntime,
+          run: Callable[[LabelSession], None] | None = None) -> list[str]:
+    """Label the complete set under the scan's binding; preserve each attempt even if a later batch fails."""
     run = run or runner_process.run_labels
     result: list[str] = []
     for start in range(0, len(titles), BATCH_SIZE):
-        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active, calls, pi_runtime=pi_runtime)
+        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active_profile, record_call, pi_runtime=pi_runtime)
         run(session)
         if session.labels is None:
             raise LabelError(session.problem)

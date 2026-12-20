@@ -64,7 +64,7 @@ async def main():
         elif sys.argv[1] == "label":
             label_calls: list[dict] = []
             session = announcement_labels.LabelSession(
-                1, ["关于计提资产减值准备的公告"], model_profile.load_active(), label_calls, pi_runtime=runtime,
+                1, ["关于计提资产减值准备的公告"], model_profile.load_active(), label_calls.append, pi_runtime=runtime,
             )
         else:
             principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
@@ -107,8 +107,15 @@ async def main():
             }
         elif isinstance(session, announcement_labels.LabelSession):
             assert session.labels == ["impairment"]
-            call, = session.calls
+            call, = label_calls
+            assert call["identity"]["request_started_at"].endswith("Z")
             assert call["step"] == "announcement_label" and "messages" not in call and "response" not in call
+            assert call["created_at"] and call["identity"]["profile_sha256"] == session.active_profile.sha256
+            assert call["identity"]["instruction"] == {
+                "source": announcement_labels.INSTRUCTION_SOURCE,
+                "version": announcement_labels.INSTRUCTION_VERSION,
+                "sha256": hashlib.sha256(session.system_prompt.encode("utf-8")).hexdigest(),
+            }
         else:
             calls = json.loads(conn.execute("SELECT calls FROM capital_decision_tasks").fetchone()[0])
             assert len(calls) == 1

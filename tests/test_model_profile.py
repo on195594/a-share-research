@@ -193,6 +193,13 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
 
 
 def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
+    broken = tmp_path / "broken.json"
+    broken.write_text(json.dumps({"announcement_label": {"provider": "private-invalid-provider"}}))
+    with pytest.raises(SystemExit):
+        model_profile.main(["--file", str(broken)])
+    error = capsys.readouterr().err
+    assert "announcement_label" in error and "private-invalid-provider" not in error
+
     # Equivalent candidate reports override_active=False and default source.
     eq_file = tmp_path / "eq.json"
     eq_file.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}), encoding="utf-8")
@@ -860,7 +867,7 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
     runner_process.run_fast(SimpleNamespace(task_id=2, role="portfolio", deadline=10.0, active_profile=active, pi_runtime=runtime))
     assert captured_envs.pop() == {"PORTFOLIO_PROV_API_KEY"}
 
-    label_session = announcement_labels.LabelSession(1, ["标题"], active, [], pi_runtime=runtime)
+    label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append, pi_runtime=runtime)
     runner_process.run_labels(label_session)
     assert captured_envs.pop() == {"LABEL_PROV_API_KEY"}
 
@@ -956,3 +963,131 @@ def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_pu
     status, error = conn.execute("SELECT status, error FROM runs WHERE id=?", (interrupted,)).fetchone()
     assert status == "failed" and "模型配置已变更" in error
     conn.close()
+
+
+def test_running_scan_and_all_inflight_tasks_refuse_web_and_cli_swap_while_queued_and_recovered_allow(
+    server, monkeypatch, tmp_path, capsys,
+):
+    from a_share_research import api_keys, scans
+
+    # Web runs without Pi mounted; CLI runs check_profile then shares the exact same SQLite write lock.
+    monkeypatch.setenv("PI_AGENT_DIR", "")
+    conn, client, url = server
+    origin = {"Origin": url}
+    assert client.post("/auth/dev", headers=origin).status_code == 303
+    target = _override_file()
+
+    def scrape():
+        page = client.get("/connections")
+        assert page.status_code == 200
+        soup = BeautifulSoup(page.text, "html.parser")
+        form = soup.select_one('form[action="/connections/models"]')
+        values = {e["name"]: e["value"] for e in form.select("input[name]")}
+        values.update({e["name"]: e.select_one("option[selected]")["value"] for e in form.select("select")})
+        return values, soup
+
+    # Seed an initial announcement_label override so save, purpose revoke and full reset are all exercised.
+    initial_label = PROFILE.roles["author"].model_dump() | {"model": "label-v1", "reasoning": "low"}
+    cli_candidate = tmp_path / "cli-v2.json"
+    cli_candidate.write_text(
+        json.dumps({"announcement_label": initial_label | {"model": "label-v2"}}), encoding="utf-8",
+    )
+    monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
+
+    # Plain queued tasks (scan, research, capital, portfolio) do NOT block hot-swap on either Web or CLI.
+    from a_share_research import portfolio_analysis
+    from support.policy import bind_empty_ledger
+
+    owner = api_keys.authenticate(conn, api_keys.create(conn, "inflight-owner", role="owner"))
+    bind_empty_ledger(conn, owner, tmp_path)
+    assistant = api_keys.authenticate(conn, api_keys.create(conn, "inflight-guard"))
+    key_id = assistant.key_id
+    scan_id = scans.submit_request(conn, f"key:{key_id}", "queued-scan-allows-swap")
+    queued_run = db.create_run(conn, MATERIAL.code, request_id="queued-research", status="queued")
+    cap_id = conn.execute(
+        "INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
+        "VALUES('cap-q',?,'2026-10-30T18:00:00+08:00','queued','[]')",
+        (key_id,),
+    ).lastrowid
+    port_id = portfolio_analysis.request(conn, assistant, request_id="port-q")["task_id"]
+
+    form, _ = scrape()
+    form["announcement_label_mode"] = "custom"
+    form["announcement_label_model"] = "label-v1"
+    form["announcement_label_reasoning"] = "low"
+    assert client.post("/connections/models", data=form, headers=origin).status_code == 303
+    saved_v1 = target.read_bytes()
+    assert model_profile.load_active().profile.stage_model("announcement_label").model == "label-v1"
+
+    def assert_refused(expected_phrase: str):
+        backups_before = set(target.parent.glob("models-backup-*"))
+        cur_form, _ = scrape()
+        cur_form["announcement_label_mode"] = "custom"
+        cur_form["announcement_label_model"] = "blocked-web-edit"
+        res = client.post("/connections/models", data=cur_form, headers=origin)
+        assert res.status_code == 409
+        soup = BeautifulSoup(res.text, "html.parser")
+        alert = soup.select_one('[role="alert"]').get_text()
+        assert "暂不能切换模型" in alert and expected_phrase in alert
+        # Unsaved edit stays in the pending form inputs while the active summary and disk file remain untouched.
+        assert soup.select_one("#announcement_label-model")["value"] == "blocked-web-edit"
+        assert "label-v1" in soup.select_one("dl.model-summary").get_text()
+
+        # Revoke and full reset are refused under the same lock.
+        for payload in (
+            {"csrf": cur_form["csrf"], "models_revision": cur_form["models_revision"], "revoke": "announcement_label"},
+            {"csrf": cur_form["csrf"], "models_revision": cur_form["models_revision"], "action": "reset"},
+        ):
+            r = client.post("/connections/models", data=payload, headers=origin)
+            assert r.status_code == 409 and expected_phrase in r.text
+
+        # CLI --apply refuses identically and exits 1 without replacing or backing up models.json.
+        with pytest.raises(SystemExit) as exc:
+            runner_process.main(["--apply", str(cli_candidate)])
+        assert exc.value.code == 1
+        err = capsys.readouterr().err
+        assert "暂不能切换模型" in err and expected_phrase in err
+        assert target.read_bytes() == saved_v1
+        assert set(target.parent.glob("models-backup-*")) == backups_before
+        assert list(target.parent.glob(".models-*")) == []
+
+    # 1. Running disclosure scan blocks Web and CLI; worker recovery (running -> failed) unblocks switching.
+    conn.execute("UPDATE scans SET status='running', started_at='2026-10-30T20:37:00+08:00' WHERE id=?", (scan_id,))
+    assert_refused("披露扫描")
+
+    # 2. Running research and pending-recovery research (queued + step='resumed') both block.
+    conn.execute("UPDATE scans SET status='queued', started_at=NULL WHERE id=?", (scan_id,))
+    db.update_run(conn, queued_run, status="running")
+    assert_refused("研究任务")
+    db.update_run(conn, queued_run, status="queued", step="resumed")
+    assert_refused("研究任务")
+    db.update_run(conn, queued_run, status="queued", step=None)
+
+    # 3. Running fast-lane tasks (capital and portfolio) both block.
+    conn.execute("UPDATE capital_decision_tasks SET status='running' WHERE id=?", (cap_id,))
+    assert_refused("资金决定")
+    conn.execute("UPDATE capital_decision_tasks SET status='queued' WHERE id=?", (cap_id,))
+    conn.execute("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=?", (port_id,))
+    assert_refused("持仓分析")
+    conn.execute("UPDATE portfolio_analysis_tasks SET status='queued' WHERE id=?", (port_id,))
+
+    # 4. Recovering an interrupted running scan marks it failed and immediately restores CLI and Web switching.
+    conn.execute("UPDATE scans SET status='running', started_at='2026-10-30T20:38:00+08:00' WHERE id=?", (scan_id,))
+    assert_refused("披露扫描")
+    worker.recover(conn, "slow")
+    assert conn.execute("SELECT status FROM scans WHERE id=?", (scan_id,)).fetchone()[0] == "failed"
+
+    runner_process.main(["--apply", str(cli_candidate)])
+    assert json.loads(capsys.readouterr().out)["announcement_label"]["model"] == "label-v2"
+    assert model_profile.load_active().profile.stage_model("announcement_label").model == "label-v2"
+
+    # A freshly queued scan still allows Web switching before worker claim.
+    next_scan = scans.submit_request(conn, f"key:{key_id}", "queued-scan-after-recovery")
+    assert conn.execute("SELECT status FROM scans WHERE id=?", (next_scan,)).fetchone()[0] == "queued"
+    form, _ = scrape()
+    assert client.post(
+        "/connections/models",
+        data={"csrf": form["csrf"], "models_revision": form["models_revision"], "action": "reset"},
+        headers=origin,
+    ).status_code == 303
+    assert not target.exists() and model_profile.load_active().override_used is False

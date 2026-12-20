@@ -823,10 +823,22 @@ def model_usage(conn, months: int = 6) -> dict:
             FROM (SELECT created_at,'capital' AS purpose,id,calls FROM capital_decision_tasks
                   UNION ALL SELECT created_at,'portfolio',id,calls FROM portfolio_analysis_tasks) t,
                  json_each(t.calls) AS call),
-        recent AS (SELECT DISTINCT month FROM (SELECT month FROM research UNION SELECT month FROM fast)
-                   ORDER BY month DESC LIMIT ?)
+        labels AS (
+            SELECT coalesce(strftime('%Y-%m', call.value ->> '$.identity.request_started_at', '+8 hours'),
+                            strftime('%Y-%m', call.value ->> '$.created_at', '+8 hours'),
+                            substr(coalesce(s.started_at, s.finished_at, s.requested_at), 1, 7)) AS month,
+                   'announcement_label' AS purpose, s.id AS run_id,
+                   call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
+            FROM scans s, json_each(CASE WHEN json_valid(s.summary) THEN s.summary END, '$.label_calls') AS call
+            WHERE typeof(call.key) = 'integer' AND call.type = 'object'
+              AND call.value ->> '$.step' = 'announcement_label'),
+        all_calls AS (
+            SELECT * FROM research
+            UNION ALL SELECT * FROM fast
+            UNION ALL SELECT * FROM labels),
+        recent AS (SELECT DISTINCT month FROM all_calls WHERE month IS NOT NULL ORDER BY month DESC LIMIT ?)
         SELECT month, purpose, count(DISTINCT run_id) AS runs, {_USAGE_SUMS}
-        FROM (SELECT * FROM research UNION ALL SELECT * FROM fast)
+        FROM all_calls
         WHERE month IN (SELECT month FROM recent)
         GROUP BY month, purpose ORDER BY month DESC, purpose
     """, (months,)).fetchall()

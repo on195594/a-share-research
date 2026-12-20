@@ -115,8 +115,8 @@ def test_disclosure_forms_route_after_severe_labels():
 
 def test_label_failure_leaves_codes_for_the_next_lookback(conn):
     class FailedLabels(CapturedSources):
-        def label_titles(self, scan_id, titles, calls):
-            calls.append({'step': 'announcement_label', 'error_kind': 'provider_error'})
+        def label_titles(self, scan_id, titles, record_call, *, active_profile, pi_runtime):
+            record_call({'step': 'announcement_label', 'error_kind': 'provider_error'})
             raise announcement_labels.LabelError('缺少标题编号 [2] 的标注')
 
     result = run_scan(conn, FailedLabels())
@@ -1288,3 +1288,210 @@ def test_retry_after_lost_response_resumes_with_same_credential_and_rejects_bad_
             assert refused['code'] == 'invalid_arguments' and 'request_id' in refused['message']
     mapping, = connection.execute('SELECT requester,scan_id FROM scan_requests WHERE request_id=?', (key,))
     assert tuple(mapping) == (f'key:{api_keys.authenticate(connection, token).key_id}', original)
+
+
+class LabelReplay(CapturedSources):
+    """Keep real title batching and accounting while replaying the captured public sources."""
+
+    label_titles = staticmethod(announcement_labels.label)
+
+
+def _label_batch(session, *, tokens=8, started='2026-11-01T00:00:02+08:00', version=None):
+    model = session.active_profile.profile.stage_model('announcement_label')
+    ref = {'model': model.model, 'provider': model.provider}
+    session._record({
+        'step': 'announcement_label', 'seconds': 2.5, 'stop_reason': 'toolUse' if tokens else 'error',
+        'identity': {'requested': ref, 'actual': ref, 'pi_version': version or session.pi_runtime.version,
+                     'request_started_at': started},
+        'usage': {'input': tokens, 'output': 4, 'cacheRead': 3, 'cost': {'total': 0.01}} if tokens else None,
+        'error_kind': None if tokens else 'timeout',
+    })
+    if tokens:
+        session._submit({'labels': [
+            {'id': i, 'label': 'regulatory_action' if '问询函' in title else 'none'}
+            for i, title in enumerate(session.titles, 1)]})
+
+
+def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
+    scan_db, tmp_path, monkeypatch, pi_pointer,
+):
+    from a_share_research import model_profile, runner_process, worker
+    from a_share_research.tools import scheduling
+    from support.policy import bind_empty_ledger, scoped_parameters
+    from a_share_research.policy import registry as policy_registry
+
+    db_path = tmp_path / 'scans.db'
+    load(scan_db, code='603606.SH')
+    load(scan_db, code='600519.SH')
+    complete_cards_at(scan_db, ('603606', '600519'))
+    priced(scan_db)
+
+    override = db.DATA / 'models.json'
+    override.parent.mkdir(parents=True, exist_ok=True)
+    label_v1 = model_profile.PROFILE.roles['author'].model_dump() | {
+        'provider': 'openai', 'model': 'scan-label-v1', 'reasoning': 'low', 'max_tokens': 4096,
+    }
+    label_v2 = label_v1 | {'model': 'scan-label-v2'}
+    raw_v1 = json.dumps({'announcement_label': label_v1}).encode('utf-8')
+    raw_v2 = json.dumps({'announcement_label': label_v2}).encode('utf-8')
+
+    # 1. Schedule an automatic advisor_scan -> status='queued'; hot-swapping before claim succeeds and takes effect.
+    token = api_keys.create(scan_db, 'scan-claim-assistant')
+    principal = api_keys.authenticate(scan_db, token)
+    owner = api_keys.authenticate(scan_db, api_keys.create(scan_db, 'scan-claim-owner', role='owner'))
+    manifest = policy_registry.register(scan_db, scoped_parameters())
+    policy_registry.activate(scan_db, manifest['identity'], expected_id=0, request_id='act-1', reason='test')
+    bind_empty_ledger(scan_db, owner, tmp_path)
+
+    monkeypatch.setattr(db, 'now', lambda: AT)
+    model_profile.publish_override_locked(scan_db, raw_v1, target=override)
+    ctx = Context(connection=scan_db, principal=principal, database=db_path)
+    scheduled = scheduling.run(ctx, 'advisor_scan', AT[:10])
+    assert scheduled['status'] == 'running' and scheduled['scan_id'] is not None
+    scan_id = scheduled['scan_id']
+    assert scan_db.execute('SELECT status FROM scans WHERE id=?', (scan_id,)).fetchone()[0] == 'queued'
+
+    # While still queued, switching to v2 is allowed and becomes the profile claimed by the worker.
+    claimed_active = model_profile.publish_override_locked(scan_db, raw_v2, target=override)
+    assert claimed_active.profile.stage_model('announcement_label').model == 'scan-label-v2'
+
+    items = [deepcopy(i) for i in ANNOUNCEMENTS if i['code'] in ('603606', '600519')][:3]
+    items[0]['raw']['announcementTitle'] += '（问询函）'
+    monkeypatch.setattr(announcement_labels, 'BATCH_SIZE', 2)
+    observed = []
+
+    class SwitchDuringCollection(LabelReplay):
+        def announcements(self, code, days):
+            from contextlib import closing
+
+            assert not scan_db.in_transaction
+            with closing(db.open(db_path)) as other:
+                with pytest.raises(model_profile.InFlightTaskError, match='披露扫描'):
+                    model_profile.publish_override_locked(other, raw_v1, target=override)
+            # An out-of-band edit after claim must not affect either batch.
+            override.write_bytes(raw_v1)
+            pi_pointer.write_text('1.10.0')
+            return super().announcements(code, days)
+
+    def run(session):
+        observed.append((session.active_profile.sha256, session.pi_runtime.version))
+        _label_batch(session)
+
+    monkeypatch.setattr(scans, 'MarketSources', lambda: SwitchDuringCollection(items))
+    monkeypatch.setattr(runner_process, 'run_labels', run)
+    assert worker.run_once(scan_db, 'slow')
+    view = scans.view(scan_db, scan_id)
+    assert view['status'] == 'done' and not view['summary']['failures']
+    assert observed == [(claimed_active.sha256, '1.9.1')] * 2
+    assert view['summary']['model_profile']['announcement_label'] == label_v2
+    assert all(c['identity']['profile_sha256'] == claimed_active.sha256 for c in view['summary']['label_calls'])
+    assert any(n['reason'] == 'major_risk' for n in view['notify'])
+    delivered = scheduling.run(ctx, 'advisor_scan', AT[:10])
+    assert delivered['status'] == 'ready' and '发现风险公告' in delivered['text']
+
+
+def test_manual_scans_never_inherit_previous_binding_or_reread_an_invalid_claim(conn, monkeypatch, caplog):
+    from a_share_research import model_profile, runner_process
+
+    source = LabelReplay()
+    monkeypatch.setattr(runner_process, 'run_labels', _label_batch)
+    for name in ('pinned-a', 'pinned-b'):
+        raw = {'announcement_label': model_profile.PROFILE.roles['author'].model_dump() | {'model': name}}
+        active = model_profile.publish_override_locked(conn, json.dumps(raw).encode())
+        summary = run_scan(conn, source)['summary']
+        assert summary['label_calls']
+        for call in summary['label_calls']:
+            assert call['identity']['actual']['model'] == name
+            assert call['identity']['profile_sha256'] == active.sha256 == summary['model_profile']['profile_sha256']
+
+    override = model_profile.override_path()
+    override.write_text(json.dumps({'announcement_label': {'provider': 'synthetic-private-field'}}))
+    empty = run_scan(conn, LabelReplay([]))['summary']
+    assert not empty['label_calls'] and empty['announcements_succeeded']
+    assert all(f['stage'] != 'announcements' for f in empty['failures'])
+
+    class RepairedAfterClaim(LabelReplay):
+        def report_rc_window(self, as_of):
+            override.unlink()
+            return super().report_rc_window(as_of)
+
+    summary = run_scan(conn, RepairedAfterClaim())['summary']
+    assert not summary['label_calls'] and not summary['announcements_succeeded']
+    assert '模型配置无效' in str(summary['failures'])
+    assert 'synthetic-private-field' not in str(summary) + caplog.text
+
+
+@pytest.mark.parametrize('failure', ['interrupted', 'timeout', 'mixed', 'late', 'preflight'])
+def test_scan_keeps_only_actual_attempts_across_months_and_failures(conn, tmp_path, monkeypatch, failure):
+    from contextlib import closing
+    from a_share_research import reading, runner_process
+
+    sid = enqueue_scan(conn)
+    monkeypatch.setattr(announcement_labels, 'BATCH_SIZE', 2)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-01T00:00:04+08:00')
+    first = True
+
+    def run(session):
+        nonlocal first
+        if failure == 'preflight':
+            raise runner_process.RunnerError('model_error', 'No configured credentials for announcement_label',
+                                             kind='model_config')
+        if first:
+            first = False
+            # Response already arrived in November. This request began in October (Shanghai time).
+            return _label_batch(session, started='2026-10-31T15:59:59Z')
+        with closing(db.open(tmp_path / 'scans.db')) as other:
+            assert reading.model_usage(other)['months'][0]['total']['calls'] == 1
+        if failure == 'interrupted':
+            raise runner_process.WorkerShutdown()
+        if failure == 'timeout':
+            return _label_batch(session, tokens=None)
+        _label_batch(session, tokens=11, started='2026-10-31T16:00:01+00:00',
+                     version='wrong-version' if failure == 'mixed' else None)
+
+    def late_failure(*args):
+        raise RuntimeError('通知阶段故障')
+
+    monkeypatch.setattr(runner_process, 'run_labels', run)
+    rows = [i for i in ANNOUNCEMENTS if i['code'] == '603606'][:3]
+    source = LabelReplay(rows)
+    if failure == 'late':
+        monkeypatch.setattr(scans, 'completed_reviews', late_failure)
+    if failure == 'interrupted':
+        with pytest.raises(runner_process.WorkerShutdown):
+            scans.execute(conn, sid, source=source, at=AT)
+        scans.recover(conn)
+    else:
+        scans.execute(conn, sid, source=source, at=AT)
+    view = scans.view(conn, sid)
+    calls = view['summary']['label_calls']
+    months = {m['month']: m['purposes']['announcement_label'] for m in reading.model_usage(conn)['months']
+              if 'announcement_label' in m['purposes']}
+    if failure in ('late', 'interrupted'):
+        assert view['status'] == 'failed'
+    else:
+        assert view['summary']['failures'] and not view['summary']['announcements_succeeded']
+    if failure == 'preflight':
+        assert 'announcement_label' in str(view['summary']['failures']) and not calls and not months
+        return
+    assert months['2026-10'] == dict(runs=1, calls=1, seconds=2.5, input=8, output=4, cache_read=3, cost=0.01)
+    if failure == 'interrupted':
+        assert len(calls) == 1 and '2026-11' not in months
+    else:
+        assert len(calls) == 2
+        assert months['2026-11'] == (dict(runs=1, calls=1, seconds=2.5, input=0, output=0, cache_read=0, cost=0)
+                                     if failure == 'timeout' else
+                                     dict(runs=1, calls=1, seconds=2.5, input=11, output=4, cache_read=3, cost=0.01))
+
+
+def test_label_usage_mixed_history_never_fabricates_or_rewrites_calls(scan_db):
+    from a_share_research import reading
+
+    original = [None, '{}', '{broken', json.dumps({'label_calls': [
+        'not a receipt', {'step': 'author'}, {'step': 'announcement_label', 'usage': {'input': 400}},
+        {'step': 'announcement_label', 'error_kind': 'provider_error'}]})]
+    scan_db.executemany("INSERT INTO scans(status,requested_at,started_at,summary) VALUES ('failed',?,?,?)",
+                        [(AT, AT, raw) for raw in original])
+    month, = reading.model_usage(scan_db)['months']
+    assert month['month'] == '2026-10' and month['total']['calls'] == 2 and month['total']['input'] == 400
+    assert [r[0] for r in scan_db.execute('SELECT summary FROM scans ORDER BY id')] == original

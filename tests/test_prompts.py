@@ -221,7 +221,7 @@ def test_program_valuation_and_event_question():
 
 def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):
     from jinja2 import ChoiceLoader, DictLoader
-    from a_share_research import announcement_labels, capital_decide, material as mat_mod, prompts
+    from a_share_research import announcement_labels, capital_decide, material as mat_mod, prompts, runner_process
     from support import memos
 
     active = model_profile.load_active()
@@ -238,7 +238,9 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
             expected_source="express",
         )
         assert err is None and estimates
-        labels = announcement_labels.LabelSession(1, ["关于计提资产减值准备的公告"], active, [])._context()
+        labels = announcement_labels.LabelSession(
+            1, ["关于计提资产减值准备的公告"], active, [].append, pi_runtime=runner_process.resolve_pi_runtime(),
+        )._context()
         return (estimates, evidence_files(cable), author_prompt(cable)["prompt"], author_prompt(moutai)["prompt"],
                 research.prior_question(BODY[39]["prior"]), review_prompt(cable, BODY[39]),
                 render_capital_system_prompt(active), capital_decide.proposal_schema(["600519"]),

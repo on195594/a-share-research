@@ -549,6 +549,16 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
                      "VALUES ('usage-test', ?, ?, 'done', ?)",
                      (key, f'{month}-16T15:10:00+08:00',
                       json.dumps([{'step': 'decide', 'seconds': 60.0, 'usage': usage | {'cost': {'total': 0.5}}}])))
+    web.conn.execute(
+        "INSERT INTO scans (status, requested_at, started_at, finished_at, summary) VALUES ('done', ?, ?, ?, ?)",
+        (f'{month}-16T20:37:00+08:00', f'{month}-16T20:37:01+08:00', f'{month}-16T20:37:20+08:00',
+         json.dumps({'label_calls': [
+             {'created_at': f'{month}-16T20:37:10+08:00', 'step': 'announcement_label', 'seconds': 30.0,
+              'usage': {'input': 60000, 'output': 4000, 'cacheRead': 100000, 'cost': {'total': 0.25}}},
+             {'created_at': f'{month}-16T20:37:18+08:00', 'step': 'announcement_label', 'seconds': 5.0,
+              'usage': None, 'error_kind': 'timeout'},
+         ]})),
+    )
 
     page = BeautifulSoup(web.report_page(owner_request('/reports/37'), 37).body, 'html.parser')
     line = page.select_one('.report-usage').get_text(' ', strip=True)
@@ -560,8 +570,12 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     research = first['purposes']['research']
     assert (research['runs'], research['calls'], research['input']) == (1, 3, 240000)
     assert (first['purposes']['capital']['runs'], first['purposes']['capital']['calls']) == (1, 1)
+    assert (first['purposes']['announcement_label']['runs'],
+            first['purposes']['announcement_label']['calls'],
+            first['purposes']['announcement_label']['input'],
+            first['purposes']['announcement_label']['cost']) == (1, 2, 60000, 0.25)
     assert view['priced'] is True
-    assert (first['total']['runs'], first['total']['calls'], first['total']['cost']) == (2, 4, 0.5)
+    assert (first['total']['runs'], first['total']['calls'], first['total']['cost']) == (3, 6, 0.75)
     passed_reports, = web.conn.execute(
         "SELECT count(*) FROM reports r JOIN runs u ON u.id=r.run_id "
         "WHERE substr(r.created_at, 1, 7)=? AND r.passed=1 AND u.status='done' AND u.replay_of IS NULL",
@@ -571,7 +585,8 @@ def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request
     html = web.model_usage(owner_request('/usage'))
     assert html.status_code == 200
     text = BeautifulSoup(html.body, 'html.parser').get_text(' ', strip=True)
-    assert month in text and '研究' in text and '0.2M' in text and f'当月通过报告 {passed_reports} 份' in text
+    assert month in text and '研究' in text and '公告标题标注' in text and '0.75' in text
+    assert '0.2M' in text and f'当月通过报告 {passed_reports} 份' in text
 
 
 def test_analysis_tables_keep_column_alignment_without_inline_styles():

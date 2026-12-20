@@ -374,6 +374,8 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         active = apply_override(args.apply)
+    except model_profile.InFlightTaskError as exc:
+        parser.exit(1, f"暂不能切换模型：{exc}\n")
     except (OSError, ValueError) as exc:
         parser.exit(1, f"模型配置无效：{exc}\n")
     print(json.dumps(model_profile.profile_summary(active, model_profile.override_path()), ensure_ascii=False, indent=2))

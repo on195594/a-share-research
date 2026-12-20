@@ -33,11 +33,11 @@ class StaleOverrideError(ValueError):
 
 
 class InFlightTaskError(ValueError):
-    """存在运行中或待恢复的研究/快槽任务，拒绝热切换模型配置。"""
+    """存在运行中或待恢复的研究、披露扫描或快槽任务，拒绝热切换模型配置。"""
 
 
 class ProfileFields(BaseModel):
-    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True, hide_input_in_errors=True)
 
 
 class Model(ProfileFields):
@@ -228,12 +228,14 @@ def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *
     publish_bytes = raw_bytes if active.override_used else None
     staged = _write_private_temp(destination.parent, ".models-", ".json", publish_bytes) if publish_bytes else None
     try:
-        # Serialize the final check and replace with workers claiming queued runs or fast tasks.
+        # Serialize the final check and replace with workers claiming queued runs, scans, or fast tasks.
         with db.transaction(conn):
             if conn.execute(
                 "SELECT 1 FROM runs WHERE status='running' OR (status='queued' AND step='resumed') LIMIT 1"
             ).fetchone():
                 raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
+            if conn.execute("SELECT 1 FROM scans WHERE status='running' LIMIT 1").fetchone():
+                raise InFlightTaskError("存在 running 披露扫描任务；未替换配置")
             if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
                 kind = {"capital": "资金决定", "portfolio": "持仓分析"}.get(row[0], row[0])
                 raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")

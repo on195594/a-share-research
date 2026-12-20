@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from a_share_research import announcement_labels as labels, db, sources
+from a_share_research import announcement_labels as labels, db, runner_process, sources
 from a_share_research.sources import announcement_document
 from support.backup import PDF, SHA
 
@@ -112,6 +112,33 @@ META = {'step': labels.STAGE, 'usage': None, 'seconds': 1.0, 'error_kind': None,
 TITLES = ['关于控股股东部分股份被司法冻结的公告', '关于召开股东大会的通知', '关于计提资产减值准备的公告']
 
 
+def _expected_call(meta=META, *, active=None, code_commit=None, created_at=None):
+    import hashlib
+    from a_share_research import model_profile, prompts
+
+    active = model_profile.load_active() if active is None else active
+    system = prompts.render_prompt(f'{labels.STAGE}_system.j2')
+    return meta | {
+        'created_at': created_at,
+        'identity': meta['identity'] | {
+            'profile_sha256': active.sha256,
+            'code_commit': code_commit,
+            'instruction': {
+                'source': labels.INSTRUCTION_SOURCE,
+                'version': labels.INSTRUCTION_VERSION,
+                'sha256': hashlib.sha256(system.encode('utf-8')).hexdigest(),
+            },
+        },
+    }
+
+
+def label(scan_id, titles, calls, *, run):
+    from a_share_research import model_profile
+
+    return labels.label(scan_id, titles, calls.append, active_profile=model_profile.load_active(),
+                        pi_runtime=runner_process.resolve_pi_runtime(), run=run)
+
+
 def runner(*submissions, record=True):
     """A fake runner: one audited model call, then the given submission(s) through the session's tools."""
     seen = []
@@ -126,8 +153,6 @@ def runner(*submissions, record=True):
 
 
 def test_label_batches_pin_runtime_and_preserve_usage_on_mismatch(pi_pointer, monkeypatch):
-    from a_share_research import runner_process
-
     calls = []
     monkeypatch.setattr(labels, "BATCH_SIZE", 1)
 
@@ -137,24 +162,41 @@ def test_label_batches_pin_runtime_and_preserve_usage_on_mismatch(pi_pointer, mo
         session._record(META)
         session._submit({"labels": [{"id": 1, "label": "none"}]})
 
-    assert labels.label(7, TITLES, calls, run=upgrade) == ["none"] * 3
+    assert label(7, TITLES, calls, run=upgrade) == ["none"] * 3
 
     def upgrade_with_stale_receipt(session):
         assert session.pi_runtime.version == "1.10.0"
         session._record(META | {"usage": {"input": 17}})
 
     with pytest.raises(runner_process.RunnerError, match="Pi 版本"):
-        labels.label(8, TITLES, calls, run=upgrade_with_stale_receipt)
+        label(8, TITLES, calls, run=upgrade_with_stale_receipt)
 
     assert calls[-1]["usage"] == {"input": 17}
 
 
-def test_labels_return_in_title_order_and_keep_the_audit():
-    run, _ = runner({'labels': [{'id': 3, 'label': 'impairment'}, {'id': 1, 'label': 'forced_stake_loss'},
-                                {'id': 2, 'label': 'none'}]})
+def test_labels_return_in_title_order_and_keep_the_audit(monkeypatch):
+    monkeypatch.setenv('GIT_COMMIT', 'label-audit-commit')
+    monkeypatch.setattr(db, 'now', lambda: '2026-10-30T20:37:09+08:00')
+    forged = META | {
+        'identity': META['identity'] | {
+            'profile_sha256': 'forged',
+            'code_commit': 'forged',
+            'instruction': {'source': 'forged'},
+        },
+    }
+    seen = []
+
+    def run(session):
+        seen.append(session.titles)
+        session._record(forged)
+        session._submit({'labels': [{'id': 3, 'label': 'impairment'}, {'id': 1, 'label': 'forced_stake_loss'},
+                                    {'id': 2, 'label': 'none'}]})
+
     calls = []
-    assert labels.label(7, TITLES, calls, run=run) == ['forced_stake_loss', 'none', 'impairment']
-    assert calls == [META]
+    assert label(7, TITLES, calls, run=run) == ['forced_stake_loss', 'none', 'impairment']
+    assert calls == [_expected_call(code_commit='label-audit-commit', created_at='2026-10-30T20:37:09+08:00')]
+    serialized = json.dumps(calls, ensure_ascii=False)
+    assert 'forged' not in serialized and all(title not in serialized for title in TITLES)
 
 
 @pytest.mark.parametrize(('submitted', 'problem'), [
@@ -166,32 +208,33 @@ def test_labels_return_in_title_order_and_keep_the_audit():
     ([{'id': '1', 'label': 'none'}], "未知标题编号 '1'"),
     ([{'id': 1, 'label': 'none', 'reason': 'x'}], '标注须为 {labels: [{id, label}]}'),
 ])
-def test_invalid_labels_fail_the_whole_batch(submitted, problem):
+def test_invalid_labels_fail_the_whole_batch(submitted, problem, monkeypatch):
+    monkeypatch.setattr(db, 'now', lambda: '2026-10-30T20:37:10+08:00')
     run, _ = runner({'labels': submitted})
     calls = []
     with pytest.raises(labels.LabelError, match=problem.replace('[', r'\[').replace(']', r'\]')):
-        labels.label(7, TITLES, calls, run=run)
-    assert calls == [META]
+        label(7, TITLES, calls, run=run)
+    assert calls == [_expected_call(created_at='2026-10-30T20:37:10+08:00')]
 
 
 def test_no_submission_fails_and_submission_needs_the_single_audited_call():
     with pytest.raises(labels.LabelError, match='模型未提交公告标注'):
-        labels.label(7, TITLES, [], run=runner()[0])
+        label(7, TITLES, [], run=runner()[0])
     with pytest.raises(ValueError, match='唯一一次模型调用'):
-        labels.label(7, TITLES, [], run=runner({'labels': []}, record=False)[0])
+        label(7, TITLES, [], run=runner({'labels': []}, record=False)[0])
 
     def twice(session):
         session._record(META)
         session._record(META)
     with pytest.raises(ValueError, match='只允许一次模型调用'):
-        labels.label(7, TITLES, [], run=twice)
+        label(7, TITLES, [], run=twice)
 
 
 def test_batches_split_and_the_schema_closes_ids_and_labels(monkeypatch):
     monkeypatch.setattr(labels, 'BATCH_SIZE', 2)
     run, seen = runner(lambda titles: {'labels': [{'id': i, 'label': 'none'} for i in range(1, len(titles) + 1)]})
     calls = []
-    assert labels.label(7, TITLES, calls, run=run) == ['none'] * 3
+    assert label(7, TITLES, calls, run=run) == ['none'] * 3
     assert seen == [TITLES[:2], TITLES[2:]] and len(calls) == 2
     item = labels.submit_schema(2)['properties']['labels']['items']
     assert item['properties']['id'] == {'enum': [1, 2]}
@@ -210,7 +253,7 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
 
     async def roundtrip():
         calls = []
-        session = labels.LabelSession(7, TITLES[:2], active, calls)
+        session = labels.LabelSession(7, TITLES[:2], active, calls.append, pi_runtime=runner_process.resolve_pi_runtime())
         async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
             group.start_soon(session.serve, *server_io)
             async with ClientSession(*client_io) as client:
@@ -230,7 +273,8 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
                 ]})
                 assert not ok.is_error and ok.structured_content == {'status': 'accepted'}
             await client_io[1].aclose()
-        assert session.labels == ['forced_stake_loss', 'none'] and calls == [META]
+        assert session.labels == ['forced_stake_loss', 'none']
+        assert len(calls) == 1 and calls == [_expected_call(active=active, created_at=calls[0]['created_at'])]
 
     anyio.run(roundtrip)
 
@@ -242,7 +286,7 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
     ):
         async def reject():
             calls = []
-            session = labels.LabelSession(7, TITLES[:1], active, calls)
+            session = labels.LabelSession(7, TITLES[:1], active, calls.append, pi_runtime=runner_process.resolve_pi_runtime())
             with pytest.RaisesGroup(expected_exc):
                 async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
                     group.start_soon(session.serve, *server_io)
@@ -261,7 +305,8 @@ def test_label_prompt_covers_exact_enum_without_leaking_host_severity():
     import re
     from a_share_research import model_profile
 
-    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [])._context()
+    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [].append,
+                              pi_runtime=runner_process.resolve_pi_runtime())._context()
     documented = re.findall(r'^- ([a-z_]+)：', ctx['system_prompt'], flags=re.M)
     assert len(documented) == len(set(documented))
     assert set(documented) == set(labels.SEVERITY)
