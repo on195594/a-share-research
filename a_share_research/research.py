@@ -326,6 +326,16 @@ class _Attempt:
     session: ResearchSession | None = None
 
 
+def _verify_recorded_pi_calls(conn, run_id: int, version: str) -> None:
+    """A missing receipt identity or mixed version is unsafe, including either classifier."""
+    if conn.execute(
+        """SELECT 1 FROM calls WHERE run_id=? AND
+           CASE WHEN json_valid(identity) THEN json_extract(identity, '$.pi_version') END IS NOT ? LIMIT 1""",
+        (run_id, version),
+    ).fetchone():
+        raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
+
+
 def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession, int | None]:
     """Open a session only after restoring the request and checking the material's input mode."""
     state = conn.execute("SELECT step, material FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -354,8 +364,10 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     prior_sha = prior_identity.get("profile_sha256")
     if prior_sha and prior_sha != active.sha256:
         raise runner_process.RunnerError("pipeline_error", "研究中断期间模型配置已变更，为避免混用模型请重新发起。")
+    pi_runtime = runner_process.resolve_pi_runtime()
     expected_identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256,
+        pi_version=pi_runtime.version,
     ) | {"replay_of": prior_identity.get("replay_of")}
     total_calls, recorded = conn.execute(
         "SELECT count(*), coalesce(sum(step != 'classify'), 0) FROM calls WHERE run_id=?", (run_id,),
@@ -371,6 +383,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if (not is_resumed or not prior_identity.get("code_commit")
                 or prior_identity != expected_identity or not run["started_at"]):
             raise ResearchError(mismatch)
+        _verify_recorded_pi_calls(conn, run_id, pi_runtime.version)
         started = datetime.fromisoformat(run["started_at"])
         if started.tzinfo is None:
             raise ResearchError(mismatch)
@@ -396,7 +409,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         attempt.material = material = Material.from_snapshot(snapshot)
         material.intent = request.intent
         return ResearchSession(conn, run_id, material, deadline=deadline, effective_model_call_limit=remaining,
-                               active_profile=active, resume=resume), parent_id
+                               active_profile=active, resume=resume, pi_runtime=pi_runtime), parent_id
 
     started_at = run["started_at"] or db.now()
     db.update_run(conn, run_id, status="running", step="gather", started_at=started_at,
@@ -438,7 +451,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     db.save_material(conn, run_id, material.snapshot())
     # Classifier calls route checks; they do not spend the research model budget.
     session = ResearchSession(conn, run_id, material, deadline=deadline,
-                              effective_model_call_limit=remaining, active_profile=active)
+                              effective_model_call_limit=remaining, active_profile=active, pi_runtime=pi_runtime)
     return session, parent_id
 
 
@@ -447,6 +460,10 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
     conn, run_id, material, deadline = session.conn, session.run_id, session.material, session.deadline
     if deadline is None:
         raise runner_process.RunnerError("pipeline_error", "研究会话缺少整体时限")
+    current = conn.execute("SELECT identity FROM runs WHERE id=?", (run_id,)).fetchone()
+    if current is None or json.loads(current["identity"] or "{}") != identity:
+        raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
+    _verify_recorded_pi_calls(conn, run_id, identity["pi_version"])
     report, problems, reviewed = session.finish()
     period = _coverage_period(material)
     source_error = any(p.get("type") == "source_input" for p in problems)

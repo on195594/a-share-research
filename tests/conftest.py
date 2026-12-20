@@ -8,6 +8,51 @@ def bind_account():
     return ledger.bind_account
 
 
+@pytest.fixture(scope="session")
+def local_pi():
+    """Use the actual local packages for integration tests; a broken install is not a skip."""
+    import os
+    from pathlib import Path
+    from a_share_research import runner_process
+
+    agent = Path(os.environ.get("PI_AGENT_DIR", Path.home() / ".pi/agent"))
+    if os.environ.get("PI_RUNTIME") or (agent / "install").exists():
+        return runner_process.resolve_pi_runtime()
+    return None
+
+
+@pytest.fixture(scope="session")
+def pi_releases(tmp_path_factory):
+    """Only package identities; Python task tests inject the runner instead of loading Pi."""
+    import json
+
+    releases = tmp_path_factory.mktemp("pi") / "releases"
+    for version in ("1.9.1", "1.10.0"):
+        root = releases / version / "node_modules" / "@earendil-works" / "pi-coding-agent"
+        root.mkdir(parents=True)
+        (root / "package.json").write_text(json.dumps({"name": "@earendil-works/pi-coding-agent", "version": version}))
+    return releases
+
+
+@pytest.fixture(autouse=True)
+def offline_pi(monkeypatch, pi_releases):
+    monkeypatch.setenv("PI_RUNTIME", str(pi_releases / "1.9.1"))
+
+
+@pytest.fixture
+def pi_pointer(tmp_path, monkeypatch, pi_releases):
+    import shutil
+
+    agent = tmp_path / "pi-agent"
+    install = agent / "install"
+    shutil.copytree(pi_releases, install / "releases")
+    pointer = install / "current-version"
+    pointer.write_text("1.9.1\n")
+    monkeypatch.setenv("PI_AGENT_DIR", str(agent))
+    monkeypatch.delenv("PI_RUNTIME", raising=False)
+    return pointer
+
+
 @pytest.fixture(autouse=True)
 def isolate_tushare_cache(monkeypatch, tmp_path):
     # Offline market replays may change between calls; never read/write the owner's cache.

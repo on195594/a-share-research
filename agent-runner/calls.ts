@@ -176,7 +176,7 @@ export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionReco
   sm.appendModelChange(role.config.provider, role.config.model);
   sm.appendThinkingLevelChange(role.config.reasoning);
   sm.appendCustomEntry("run_meta", {
-    run_id: runId, step,
+    run_id: runId, step, pi_version: pi.version,
     profile_sha256: profileSha256, cache_session_id: agent.sessionId ?? null,
   });
 

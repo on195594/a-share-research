@@ -253,6 +253,8 @@ def _execution(conn, run, config, identity) -> tuple[dict, str | None]:
     for step, raw in conn.execute('SELECT step, identity FROM calls WHERE run_id=? ORDER BY id', (run['id'],)):
         call = _object(raw) or {}
         if step == 'classify':
+            if 'pi_version' in call or identity.get('pi_version'):
+                seen.setdefault('pi_version', []).append(call.get('pi_version'))
             purpose = call.get('purpose')
             if purpose in ('support', 'issues'):
                 spec = {k: call.get(k) for k in ('provider', 'model')}

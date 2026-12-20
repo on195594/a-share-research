@@ -221,22 +221,13 @@ def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, en
         deploy.model_preflight_command(_worker(**{'data': tmp_path} | environment), tmp_path, 'new-web')
 
 
-def _local_pi():
-    import subprocess
-    locate = subprocess.run(['node', '--input-type=module', '-e',
-                             "import { loadPi } from './agent-runner/runtime.ts'; console.log((await loadPi()).base);"],
-                            cwd=deploy.ROOT, capture_output=True, text=True, timeout=30)
-    if locate.returncode != 0 and 'ENOENT' in locate.stderr:
-        pytest.skip('local pi runtime unavailable in this environment')
-    assert locate.returncode == 0, locate.stderr
-    return locate.stdout.strip()
-
-
-def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path):
+def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path, local_pi):
     import subprocess
     import sys
     from a_share_research import model_profile
-    base = _local_pi()
+    if local_pi is None:
+        pytest.skip('local pi runtime unavailable in this environment')
+    base = local_pi.path
     data, source = tmp_path / 'data', tmp_path / 'pi-agent'
     data.mkdir()
     source.mkdir()

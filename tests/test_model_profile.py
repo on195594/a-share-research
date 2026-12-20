@@ -220,7 +220,7 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     pytest.param({"capital": {"model": "gpt-4o-mini", "reasoning": "low"}}, id="capital-only"),
     pytest.param({"reviewer": {"reasoning": "medium"}, "portfolio": {"reasoning": "low"}}, id="legacy"),
 ])
-def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides):
+def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides, local_pi):
     root = Path(__file__).resolve().parents[1]
     _, client, url = server
     origin = {"Origin": url}
@@ -263,18 +263,21 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides)
     )
 
     def assert_profile(path, expected_roles, expected_by_stage):
+        import os
+
         form = web_form()
         model_profile.main(["--file", str(path)])
         cli = json.loads(capsys.readouterr().out)
         for role, model in expected_roles.items():
             assert cli[role] == model
             assert {key: form[f"{role}_{key}"] for key in model} == {key: str(value) for key, value in model.items()}
+        if local_pi is None:
+            pytest.skip("local pi runtime unavailable in this environment")
         active = model_profile.load_active()
         with runner_process._profile_file(active.raw) as profile_path:
             proc = subprocess.run(["node", "--input-type=module", "-e", script, str(profile_path)],
-                                  cwd=root, capture_output=True, text=True, timeout=30)
-        if proc.returncode != 0 and "ENOENT" in proc.stderr:
-            pytest.skip("local pi runtime unavailable in this environment")
+                                  cwd=root, env=os.environ | {"PI_RUNTIME": local_pi.path, "PI_EXPECTED_VERSION": local_pi.version},
+                                  capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == {"sha256": cli["profile_sha256"], "stages": expected_by_stage}
 
@@ -289,7 +292,7 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides)
         assert_profile(cand, roles, expected_stages | {"capital_decide": roles["capital"]})
 
 
-def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch):
+def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch, local_pi):
     # Deterministic exit-code mapping carries the runner's stderr detail instead of a bare pi_runtime.
     with pytest.raises(runner_process.RunnerError) as exc:
         runner_process._check_exit(2, None, "(node:1) ExperimentalWarning: strip\nCannot resolve author model openai/missing in pi catalog or PI_EXTENSION\n")
@@ -297,17 +300,11 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
     assert "author" in str(exc.value) and "openai/missing" in str(exc.value) and "pi_runtime" not in str(exc.value)
 
     # End-to-end against the real agent-runner (skips only if local pi runtime is absent).
-    root = Path(__file__).resolve().parents[1]
-    locate = subprocess.run(
-        ["node", "--input-type=module", "-e", "import { loadPi } from './agent-runner/runtime.ts'; console.log((await loadPi()).base);"],
-        cwd=root, capture_output=True, text=True, timeout=30,
-    )
-    if locate.returncode != 0 and "ENOENT" in locate.stderr:
+    if local_pi is None:
         pytest.skip("local pi runtime unavailable in this environment")
-    assert locate.returncode == 0, locate.stderr
     agent_dir = tmp_path / "empty-pi-agent"
     agent_dir.mkdir()
-    monkeypatch.setenv("PI_RUNTIME", locate.stdout.strip())
+    monkeypatch.setenv("PI_RUNTIME", local_pi.path)
     monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
@@ -338,13 +335,14 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
         conn.close()
 
 
-def test_runner_stderr_is_logged_on_success_and_failure(monkeypatch, caplog):
+def test_runner_stderr_is_logged_on_success_and_failure(tmp_path, monkeypatch, caplog):
     import logging
     import sys
     import time
 
     # Captured agent-runner stderr is logged at INFO on exit 0 and WARNING on non-zero exit.
     class FakeSession:
+        pi_runtime = runner_process.resolve_pi_runtime()
         failure = None
         last_error_kind = None
 
@@ -454,7 +452,7 @@ def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
     assert any(name.startswith(".models-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
 
 
-def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatch):
+def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatch, pi_releases):
     active = model_profile.load_active()
     monkeypatch.setenv("PI_AGENT_DIR", "")
     with pytest.raises(ValueError, match="不能为空"):
@@ -467,6 +465,12 @@ def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatc
 
     pi_dir = tmp_path / ".pi" / "agent"
     pi_dir.mkdir(parents=True)
+    monkeypatch.delenv("PI_RUNTIME", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("must not spawn runner without a valid Pi runtime"))
+    missing_install = runner_process.check_profile(active)
+    assert missing_install["ok"] is False and "current-version" in missing_install["error"]
+
+    monkeypatch.setenv("PI_RUNTIME", str(pi_releases / "1.9.1"))
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("node", 90)))
     checked = runner_process.check_profile(active)
     assert checked["ok"] is False and "超时" in checked["error"]
@@ -549,41 +553,57 @@ def test_publish_override_locked_permissions_backup_and_resumed_run_guard(tmp_pa
         conn.close()
 
 
-def test_runner_env_and_preflight_resolve_the_same_current_pi_release(tmp_path, monkeypatch):
-    agent_dir = tmp_path / "pi-agent"
-    install_dir = agent_dir / "install"
-    install_dir.mkdir(parents=True)
-    for version in ("1.0.0", "1.1.0"):
-        entry = install_dir / "releases" / version / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "index.js"
-        entry.parent.mkdir(parents=True)
-        entry.write_text("// stub", encoding="utf-8")
-    (install_dir / "current-version").write_text("1.0.0\n", encoding="utf-8")
-
-    monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
-    monkeypatch.delenv("PI_RUNTIME", raising=False)
-
-    env1 = runner_process._env(PROFILE)
-    expected_v1 = str((install_dir / "releases" / "1.0.0").resolve())
-    assert env1["PI_RUNTIME"] == expected_v1
-
-    # Empty PI_RUNTIME (e.g. from .env) still falls back to the current release directory.
+def test_selection_pins_check_and_launch_until_next_task(pi_pointer, monkeypatch):
+    active = model_profile.load_active()
     monkeypatch.setenv("PI_RUNTIME", "")
-    assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v1
+    old = runner_process.resolve_pi_runtime()
+    assert old.version == "1.9.1"
+    pi_pointer.write_text("1.10.0")
+    current = runner_process.resolve_pi_runtime()
+    assert old.path != current.path and current.version == "1.10.0"
+    env = runner_process._env(PROFILE, old)
+    assert (env["PI_RUNTIME"], env["PI_EXPECTED_VERSION"]) == (old.path, old.version)
 
-    # A host upgrade reaches the next launch of a long-lived worker, matching what the preflight
-    # (run in a separate process by `--apply`) validates.
-    (install_dir / "current-version").write_text("1.1.0\n", encoding="utf-8")
-    expected_v2 = str((install_dir / "releases" / "1.1.0").resolve())
-    assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v2
+    def check(cmd, *, env, **kwargs):
+        assert env["PI_RUNTIME"] == current.path
+        pi_pointer.write_text("1.9.1")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
+            {"pi_version": env["PI_EXPECTED_VERSION"], "profile_sha256": active.sha256}))
 
-    seen_envs = []
+    monkeypatch.setattr(subprocess, "run", check)
+    assert runner_process.check_profile(active)["pi_version"] == "1.10.0"
+    assert runner_process.resolve_pi_runtime() == old
+    for path in (current.path, pi_pointer.parent / "releases/1.10.0"):
+        monkeypatch.setenv("PI_RUNTIME", str(path))
+        assert runner_process.resolve_pi_runtime() == current
 
-    def fake_run(cmd, *, env, capture_output, text, timeout):
-        seen_envs.append(env)
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"profile_sha256": _DEFAULT_SHA256}), stderr="")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    checked = runner_process.check_profile(model_profile.load_active())
-    assert checked["ok"] is True
-    assert seen_envs[-1]["PI_RUNTIME"] == expected_v2
-    assert runner_process._env(PROFILE)["PI_RUNTIME"] == expected_v2
+@pytest.mark.parametrize("reported", [None, "1.10.0"])
+def test_preflight_requires_actual_pi_version(pi_pointer, monkeypatch, reported):
+    def check(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
+            {"pi_version": reported, "profile_sha256": _DEFAULT_SHA256}))
+
+    monkeypatch.setattr(subprocess, "run", check)
+    result = runner_process.check_profile(model_profile.load_active())
+    assert not result["ok"] and "Pi 版本" in result["error"]
+
+
+@pytest.mark.parametrize("broken", ["pointer", "traversal", "missing", "mislabeled", "blank", "explicit"])
+def test_unverifiable_pi_refuses_before_research_or_fallback(conn, pi_pointer, monkeypatch, broken):
+    package = Path(runner_process.resolve_pi_runtime().path) / "package.json"
+    if broken == "pointer":
+        pi_pointer.unlink()
+    elif broken == "traversal":
+        pi_pointer.write_text("../releases/1.9.1")
+    elif broken == "missing":
+        package.unlink()
+    elif broken == "mislabeled":
+        package.write_text(package.read_text().replace("1.9.1", "1.10.0"))
+    else:
+        monkeypatch.setenv("PI_RUNTIME", " " if broken == "blank" else str(pi_pointer.parent / "missing"))
+    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must not gather"))
+    run = db.create_run(conn, MATERIAL.code)
+    research.execute(conn, run)
+    status, raw = conn.execute("SELECT status,identity FROM runs WHERE id=?", (run,)).fetchone()
+    assert status == "failed" and json.loads(raw)["failure"]["kind"] == "pi_runtime"

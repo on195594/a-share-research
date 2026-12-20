@@ -115,10 +115,11 @@ def _check(conn, task):
 
 
 class AnalysisSession:
-    def __init__(self, conn, task, facts, active):
+    def __init__(self, conn, task, facts, active, *, pi_runtime: runner_process.PiRuntime | None = None):
         self.conn, self.task, self.task_id = conn, task, task['id']
         self.active_profile = active
         self.system_prompt, instruction_sha256 = _load_instruction()
+        self.pi_runtime = pi_runtime
         self.audit = {
             'profile_sha256': active.sha256,
             'code_commit': os.environ.get('GIT_COMMIT') or None,
@@ -153,6 +154,8 @@ class AnalysisSession:
         # Preserve the usage of a request already made even if access was revoked during it.
         self.conn.execute("UPDATE portfolio_analysis_tasks SET calls=json_insert(calls,'$[#]',json(?)) "
                           "WHERE id=? AND status='running'", (gate.canonical(recorded), self.task_id))
+        if self.pi_runtime is not None:
+            self.pi_runtime.verify(call['identity'])
         self.attempt += 1
         self.last_error_kind, self.stop_reason = call['error_kind'], call['stop_reason']
         _check(self.conn, self.task)
@@ -209,7 +212,7 @@ def run_one(conn) -> bool:
         else:
             with db.transaction(conn, immediate=False):
                 _check(conn, task)
-            session = AnalysisSession(conn, task, facts, active)
+            session = AnalysisSession(conn, task, facts, active, pi_runtime=runner_process.resolve_pi_runtime())
             runner_process.run_fast(session)
             if not session.text or time.monotonic() >= session.deadline or runner_process.shutdown_requested():
                 raise ValueError('没有收到完整正文')

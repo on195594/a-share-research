@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import anyio
 
@@ -24,6 +25,16 @@ log = logging.getLogger(__name__)
 
 _shutdown_requested = False
 _active_proc: subprocess.Popen | None = None
+
+
+class PiRuntime(NamedTuple):
+    path: str
+    version: str
+
+    def verify(self, identity: dict) -> None:
+        """Check after recording usage, before acknowledging the request."""
+        if identity.get("pi_version") != self.version:
+            raise _runtime_error("实际调用的 Pi 版本缺失或与选定运行时不一致")
 
 
 class WorkerShutdown(BaseException):
@@ -73,35 +84,56 @@ def _agent_dir() -> Path:
     return Path(configured).resolve()
 
 
-def _resolve_pi_runtime() -> str | None:
-    """Resolve install/releases/<version> at each launch, so a run keeps one release while the
-    next run (and the hot-override preflight in its own process) sees the same current version."""
-    try:
-        source = _agent_dir()
-    except ValueError:
-        return None
-    try:
-        version = (source / "install" / "current-version").read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-    if not version or "/" in version or "\\" in version or version in {".", ".."}:
-        return None
-    release_dir = (source / "install" / "releases" / version).resolve()
-    if not (release_dir / "node_modules" / "@earendil-works" / "pi-coding-agent" / "dist" / "index.js").is_file():
-        return None
-    return str(release_dir)
+def _runtime_error(detail: str) -> RunnerError:
+    return RunnerError("model_error", f"模型配置或运行时错误：{detail}", kind="pi_runtime")
 
 
-def _env(profile: ModelProfile) -> dict[str, str]:
+def resolve_pi_runtime() -> PiRuntime:
+    """Pin the main package and its declared version. Only Node checks what actually loads."""
+    configured = os.environ.get("PI_RUNTIME")
+    try:
+        if configured:
+            if not configured.strip():
+                raise _runtime_error("PI_RUNTIME 不能为空白字符")
+            root = Path(configured).resolve()
+            expected = root.name if root.parent.name == "releases" else None
+        else:
+            install = _agent_dir() / "install"
+            expected = (install / "current-version").read_text(encoding="utf-8").strip()
+            if not expected or expected in (".", "..") or "/" in expected or "\\" in expected:
+                raise _runtime_error("Pi current-version 缺失或格式无效")
+            root = (install / "releases" / expected).resolve()
+            if root.parent != (install / "releases").resolve():
+                raise _runtime_error("Pi current-version 路径越界")
+        if not root.is_dir():
+            raise _runtime_error("Pi 运行时目录不存在")
+        package = root / "node_modules" / "@earendil-works" / "pi-coding-agent"
+        if not package.is_dir():
+            package = root  # Explicit PI_RUNTIME can also name the package itself.
+        package = package.resolve(strict=True)
+        meta = json.loads((package / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _runtime_error("无法读取 Pi current-version 或运行时 package.json，请核对 PI_AGENT_DIR 和 PI_RUNTIME") from exc
+    if not isinstance(meta, dict) or meta.get("name") != "@earendil-works/pi-coding-agent":
+        raise _runtime_error("Pi 主包标识不符")
+    version = meta.get("version")
+    if (not isinstance(version, str) or not version or version in (".", "..", "0.0.0")
+            or not version.isprintable() or any(c.isspace() or c in "/\\" for c in version)):
+        raise _runtime_error("Pi 主包版本缺失或无效")
+    if expected is not None and version != expected:
+        raise _runtime_error("Pi 发布目录与主包版本不一致")
+    return PiRuntime(path=str(package), version=version)
+
+
+def _env(profile: ModelProfile, runtime: PiRuntime) -> dict[str, str]:
     # The worker also has market and service credentials. Pass only pi's environment.
-    names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_RUNTIME", "PI_EXTENSION",
+    names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_EXTENSION",
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
     for role in profile.roles.values():
         names.add(role.provider.upper().replace("-", "_") + "_API_KEY")
-    env = {key: os.environ[key] for key in names if key in os.environ} | {"PI_OFFLINE": "1"}
-    if not env.get("PI_RUNTIME") and (runtime := _resolve_pi_runtime()):
-        env["PI_RUNTIME"] = runtime
-    return env
+    return {key: os.environ[key] for key in names if key in os.environ} | {
+        "PI_OFFLINE": "1", "PI_RUNTIME": runtime.path, "PI_EXPECTED_VERSION": runtime.version,
+    }
 
 
 @contextmanager
@@ -157,19 +189,21 @@ def check_profile(active: ActiveProfile) -> dict:
     source = _agent_dir()
     if not source.is_dir():
         raise ValueError(f"PI_AGENT_DIR 目录不存在：{source}")
+    try:
+        runtime = resolve_pi_runtime()
+    except RunnerError as exc:
+        return dict(ok=False, error=str(exc))
     with tempfile.TemporaryDirectory() as directory:
         agent = Path(directory)
         for name in ("auth.json", "models-store.json"):
             if (source / name).is_file():
                 shutil.copyfile(source / name, agent / name)
                 (agent / name).chmod(0o600)
-        if (source / "install").exists():
-            (agent / "install").symlink_to(source / "install")
         profile = agent / "profile.json"
         profile.write_bytes(active.raw)
         try:
             result = subprocess.run(_command("check", profile_path=profile),
-                                    env=_env(active.profile) | {"PI_AGENT_DIR": directory},
+                                    env=_env(active.profile, runtime) | {"PI_AGENT_DIR": directory},
                                     capture_output=True, text=True, timeout=90)
         except subprocess.TimeoutExpired:
             return dict(ok=False, error="agent-runner 模型预检超时")
@@ -183,6 +217,8 @@ def check_profile(active: ActiveProfile) -> dict:
         return dict(ok=False, error="agent-runner 模型预检输出缺少有效 profile_sha256")
     if value["profile_sha256"] != active.sha256:
         return dict(ok=False, error="runner 读到的配置档与生效配置档哈希不一致")
+    if not isinstance(value.get("pi_version"), str) or value["pi_version"] != runtime.version:
+        return dict(ok=False, error="runner 实际加载的 Pi 版本与选定运行时不一致")
     return value | dict(ok=True, override_active=active.override_used)
 
 
@@ -204,8 +240,10 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
     global _active_proc
     deadline_expired = False
     with _profile_file(profile_bytes) as profile_path, tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        with subprocess.Popen(_command(*args, profile_path=profile_path), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=stderr_file, env=_env(profile)) as proc:
+        cmd = _command(*args, profile_path=profile_path)
+        env = _env(profile, session.pi_runtime)
+        with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=stderr_file, env=env) as proc:
             _active_proc = proc
             if _shutdown_requested:
                 _terminate(proc)
@@ -229,6 +267,7 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
                     proc.kill()
 
             async def serve():
+                assert proc.stdout is not None and proc.stdin is not None  # Both were opened with PIPE.
                 await serve_stdio(session, proc.stdout, proc.stdin, terminate=_terminate_child)
 
             def read_stderr() -> str:

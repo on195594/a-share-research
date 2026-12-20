@@ -45,7 +45,8 @@ def classified(receipt, *choices):
             return {"choice": choices[int(key[1:].split("_")[0])]}
         return {"choice": "consistent", "probabilities": {"consistent": 0.96, "contradicted": 0.02, "absent": 0.02}}
     return {"results": [{"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
-                         "stop_reason": "stop", "usage": {}, "seconds": 0.1, "identity": {}} for request in receipt["requests"]]}
+                         "stop_reason": "stop", "usage": {}, "seconds": 0.1,
+                         "identity": {"pi_version": "1.9.1"}} for request in receipt["requests"]]}
 
 
 def reviewed(session, text=TEXT, **fields):

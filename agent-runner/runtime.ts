@@ -1,6 +1,6 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type * as Core from "@earendil-works/pi-agent-core";
 import type * as Ai from "@earendil-works/pi-ai";
@@ -11,6 +11,25 @@ import { roles as allRoles, RunnerError } from "./profile.ts";
 import type { ModelConfig, Profile, Role } from "./profile.ts";
 
 const load = (path: string) => import(pathToFileURL(path).href);
+const PI_PACKAGES = ["pi-coding-agent", "pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"] as const;
+
+// Python pins the canonical coding-agent package. Check each actual entry point
+// before importing anything, including siblings whose dist/ could be a symlink.
+async function entryPoint(dir: string, name: string, version: string): Promise<string> {
+  try {
+    const root = await realpath(dir);
+    const entry = await realpath(join(root, "dist/index.js"));
+    if (entry !== join(root, "dist/index.js")) throw new RunnerError(2, `Unexpected pi entry point for ${name}`);
+    const meta = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
+    if (meta?.name !== `@earendil-works/${name}` || meta.version !== version) {
+      throw new RunnerError(2, `Incompatible pi package ${name}: expected version ${version}`);
+    }
+    return entry;
+  } catch (error) {
+    if (error instanceof RunnerError) throw error;
+    throw new RunnerError(2, `Cannot verify pi package ${name} (${(error as NodeJS.ErrnoException).code ?? "invalid package"})`);
+  }
+}
 
 type ModelsStore = NonNullable<NonNullable<Parameters<typeof CodingAgent.ModelRuntime.create>[0]>["modelsStore"]>;
 type LoadExtensions = (paths: string[], cwd: string) => Promise<CodingAgent.LoadExtensionsResult>;
@@ -35,44 +54,49 @@ async function piSymbol<T>(codingAgent: typeof CodingAgent, base: string, file: 
 }
 
 export async function loadPi() {
-  const agentDir = process.env.PI_AGENT_DIR || join(homedir(), ".pi/agent");
-  process.env.PI_OFFLINE = "1";
-  let base = process.env.PI_RUNTIME;
-  if (base) {
-    base = resolve(base);
-    const packageDir = join(base, "node_modules/@earendil-works/pi-coding-agent");
-    try {
-      if ((await stat(join(packageDir, "dist/index.js"))).isFile()) base = packageDir;
-    } catch (error) {
-      const { code } = error as NodeJS.ErrnoException;
-      if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
-    }
-  } else {
-    const install = join(agentDir, "install");
-    let version;
-    try {
-      version = (await readFile(join(install, "current-version"), "utf8")).trim();
-    } catch (error) {
-      throw new RunnerError(2, `Cannot read pi current-version in ${install} (${(error as NodeJS.ErrnoException).code})`);
-    }
-    if (!version || /[/\\]/.test(version) || version === "..") throw new RunnerError(2, "Invalid pi current-version");
-    base = resolve(install, "releases", version, "node_modules/@earendil-works/pi-coding-agent");
+  const configuredAgentDir = process.env.PI_AGENT_DIR;
+  if (configuredAgentDir !== undefined && !configuredAgentDir.trim()) {
+    throw new RunnerError(2, "PI_AGENT_DIR cannot be empty");
   }
-  const sibling = (name: string) => load(join(dirname(base), name, "dist/index.js"));
+  const agentDir = configuredAgentDir ? resolve(configuredAgentDir) : join(homedir(), ".pi/agent");
+  process.env.PI_OFFLINE = "1";
+  delete process.env.PI_PACKAGE_DIR;
+  const base = process.env.PI_RUNTIME;
+  const expected = process.env.PI_EXPECTED_VERSION;
+  if (!base || !isAbsolute(base) || !expected?.trim() || expected === "0.0.0") {
+    throw new RunnerError(2, "PI_RUNTIME and PI_EXPECTED_VERSION must be selected by the launcher");
+  }
+  const entries = await Promise.all(PI_PACKAGES.map(name =>
+    entryPoint(name === "pi-coding-agent" ? base : join(dirname(base), name), name, expected)));
   let packages;
   try {
-    packages = await Promise.all([load(join(base, "dist/index.js")), sibling("pi-agent-core"), sibling("pi-ai"),
-      sibling("pi-mcp"), sibling("pi-schema")]);
+    packages = await Promise.all(entries.map(load));
   } catch (error) {
-    throw new RunnerError(2, `Cannot load pi packages from ${base} (${(error as NodeJS.ErrnoException).code ?? "load failed"})`);
+    throw new RunnerError(2, `Cannot load pi ${expected} (${(error as NodeJS.ErrnoException).code ?? "load failed"})`);
   }
   const [codingAgent, core, ai, mcp, schema] = packages as [typeof CodingAgent, typeof Core, typeof Ai, typeof Mcp, typeof Schema];
+  const actualVersion = codingAgent.VERSION;
+  if (actualVersion !== expected) {
+    throw new RunnerError(2, `Loaded pi version does not match selected runtime ${expected}`);
+  }
+  if (typeof codingAgent.getPackageDir !== "function" || await realpath(codingAgent.getPackageDir()) !== base) {
+    throw new RunnerError(2, `Loaded pi ${expected} package does not match selected runtime directory`);
+  }
+  const required = {
+    create: codingAgent.ModelRuntime?.create, Agent: core.Agent, compile: schema.compile,
+    McpClient: mcp.McpClient, PipeTransport: mcp.PipeTransport, toLlmContent: mcp.toLlmContent,
+    retryAssistantCall: ai.retryAssistantCall, createAssistantMessageEventStream: ai.createAssistantMessageEventStream,
+    toToolDeclaration: ai.toToolDeclaration, getCurrentTools: ai.getCurrentTools, cleanupSessionResources: ai.cleanupSessionResources,
+  };
+  for (const [name, value] of Object.entries(required)) {
+    if (typeof value !== "function") throw new RunnerError(2, `Incompatible pi ${actualVersion}: missing ${name}`);
+  }
   const loader = () => piSymbol<LoadExtensions>(codingAgent, base, "extensions/loader.js", "loadExtensions");
   const FileModelsStore = await piSymbol<new (path: string) => ModelsStore>(codingAgent, base, "models-store.js", "FileModelsStore");
   const SessionManager = await piSymbol<typeof CodingAgent.SessionManager>(codingAgent, base, "session-manager.js", "SessionManager");
   if (process.env.PI_EXTENSION) await loader();
   return {
-    codingAgent, core, ai, mcp, schema, version: codingAgent.VERSION,
+    codingAgent, core, ai, mcp, schema, version: actualVersion,
     FileModelsStore, SessionManager, loadExtensions: loader, base, agentDir,
   };
 }

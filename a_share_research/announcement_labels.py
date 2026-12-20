@@ -9,7 +9,7 @@ from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 
-from a_share_research import model_profile
+from a_share_research import model_profile, runner_process
 from a_share_research.model_profile import ActiveProfile
 from a_share_research.prompts import render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
@@ -57,8 +57,10 @@ def parse(arguments: dict, count: int) -> list[str]:
 
 
 class LabelSession:
-    def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile, calls: list[dict]):
+    def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile, calls: list[dict], *,
+                 pi_runtime: runner_process.PiRuntime | None = None):
         self.scan_id, self.titles, self.active_profile, self.calls = scan_id, titles, active_profile, calls
+        self.pi_runtime = pi_runtime
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
         self.deadline = time.monotonic() + active_profile.profile.limits.model_call_seconds + 60
         self.labels: list[str] | None = None
@@ -78,8 +80,10 @@ class LabelSession:
         AUDIT_SCHEMA.validate(call)
         if self.called:
             raise ValueError('公告标注只允许一次模型调用')
-        self.called = True
         self.calls.append(call)
+        if self.pi_runtime is not None:
+            self.pi_runtime.verify(call['identity'])
+        self.called = True
         self.last_error_kind = call['error_kind']
         return receipt({'attempt': 1})
 
@@ -132,13 +136,12 @@ class LabelSession:
 
 def label(scan_id: int, titles: list[str], calls: list[dict], *, run: Callable[[LabelSession], None] | None = None) -> list[str]:
     """Label every title in model batches; any failure fails the whole call, with attempts kept in `calls`."""
-    from a_share_research import runner_process
-
-    run = run or runner_process.run_labels
     active = model_profile.load_active()
+    pi_runtime = runner_process.resolve_pi_runtime() if titles else None
+    run = run or runner_process.run_labels
     result: list[str] = []
     for start in range(0, len(titles), BATCH_SIZE):
-        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active, calls)
+        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active, calls, pi_runtime=pi_runtime)
         run(session)
         if session.labels is None:
             raise LabelError(session.problem)

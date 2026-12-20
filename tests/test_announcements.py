@@ -108,7 +108,7 @@ def test_concurrent_cache_misses_extract_once(tmp_path, monkeypatch):
         assert "100,000.52万元" in sources._pages(pdf, SHA, "-layout")[0]
 
 
-META = {'step': labels.STAGE, 'usage': None, 'seconds': 1.0, 'error_kind': None, 'identity': {}, 'stop_reason': 'toolUse'}
+META = {'step': labels.STAGE, 'usage': None, 'seconds': 1.0, 'error_kind': None, 'identity': {'pi_version': '1.9.1'}, 'stop_reason': 'toolUse'}
 TITLES = ['关于控股股东部分股份被司法冻结的公告', '关于召开股东大会的通知', '关于计提资产减值准备的公告']
 
 
@@ -123,6 +123,30 @@ def runner(*submissions, record=True):
         for submission in submissions:
             session._submit(submission(session.titles) if callable(submission) else submission)
     return run, seen
+
+
+def test_label_batches_pin_runtime_and_preserve_usage_on_mismatch(pi_pointer, monkeypatch):
+    from a_share_research import runner_process
+
+    calls = []
+    monkeypatch.setattr(labels, "BATCH_SIZE", 1)
+
+    def upgrade(session):
+        assert session.pi_runtime.version == "1.9.1"
+        pi_pointer.write_text("1.10.0")
+        session._record(META)
+        session._submit({"labels": [{"id": 1, "label": "none"}]})
+
+    assert labels.label(7, TITLES, calls, run=upgrade) == ["none"] * 3
+
+    def upgrade_with_stale_receipt(session):
+        assert session.pi_runtime.version == "1.10.0"
+        session._record(META | {"usage": {"input": 17}})
+
+    with pytest.raises(runner_process.RunnerError, match="Pi 版本"):
+        labels.label(8, TITLES, calls, run=upgrade_with_stale_receipt)
+
+    assert calls[-1]["usage"] == {"input": 17}
 
 
 def test_labels_return_in_title_order_and_keep_the_audit():

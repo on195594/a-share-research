@@ -81,8 +81,10 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
 class CapitalSession:
     def __init__(self, conn, task, snapshot, parameters, material, *,
                  active_profile: model_profile.ActiveProfile,
-                 previous_plan: capital_material.PriorPlanContext | None = None):
+                 previous_plan: capital_material.PriorPlanContext | None = None,
+                 pi_runtime: runner_process.PiRuntime | None = None):
         self.conn, self.task_id = conn, task['id']
+        self.pi_runtime = pi_runtime
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
@@ -117,6 +119,8 @@ class CapitalSession:
             raise ValueError('资金决定调用已达上限或已冻结')
         self.conn.execute("UPDATE capital_decision_tasks SET calls=json_insert(calls,'$[#]',json(?)) WHERE id=?",
                           (gate.canonical(call), self.task_id))
+        if self.pi_runtime is not None:
+            self.pi_runtime.verify(call['identity'])
         self.attempt += 1
         self.last_error_kind = call['error_kind']
         return receipt({'attempt': self.attempt})
@@ -239,11 +243,13 @@ def run_one(conn) -> bool:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
             raise ValueError(f'模型配置无效：{exc}') from exc
+        pi_runtime = runner_process.resolve_pi_runtime()
         snapshot, parameters, material, previous_plan = capital_material.prepare_session(conn)
         if snapshot.account_scope != scope or material['close_day'] != resolved_close_day:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material,
-                                 active_profile=active_profile, previous_plan=previous_plan)
+                                 active_profile=active_profile, previous_plan=previous_plan,
+                                 pi_runtime=pi_runtime)
         runner_process.run_fast(session)
         if not session.finished:
             raise ValueError(session.problem)

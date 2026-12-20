@@ -408,7 +408,7 @@ def _recorded_trial(
     active = load_active()
     sha = profile_sha256 or active.sha256
     _trial(conn, run_id, sample, app=None, prior=prior, market_date=market_date)
-    identity = run_identity(call_limit, profile=active.profile, profile_sha256=sha) | {'code_commit': code_commit}
+    identity = run_identity(call_limit, profile=active.profile, profile_sha256=sha, pi_version=pi_version) | {'code_commit': code_commit}
     conn.execute('UPDATE runs SET identity=? WHERE id=?', (json.dumps(identity, ensure_ascii=False), run_id))
     conn.execute(
         "UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE run_id=?",
@@ -447,10 +447,10 @@ def _recorded_trial(
     }
     db.log_call(conn, run_id, 'author', identity=author_call)
     if support_classifier is not None:
-        db.log_call(conn, run_id, 'classify', identity=support_classifier | {'purpose': 'support', 'stop_reason': 'stop'})
+        db.log_call(conn, run_id, 'classify', identity=support_classifier | {'purpose': 'support', 'stop_reason': 'stop', 'pi_version': pi_version})
     db.log_call(conn, run_id, 'review', identity=review_call)
     if issues_classifier is not None:
-        db.log_call(conn, run_id, 'classify', identity=issues_classifier | {'purpose': 'issues', 'stop_reason': 'stop'})
+        db.log_call(conn, run_id, 'classify', identity=issues_classifier | {'purpose': 'issues', 'stop_reason': 'stop', 'pi_version': pi_version})
     return identity
 
 
@@ -653,3 +653,25 @@ def test_active_compare_flags_undeclared_code_missing_runtime_and_conflicts(tmp_
             baseline_measured={'code': 'spoofed', 'instructions': 'v1', 'tools': 't1'},
             candidate_measured={'instructions': 'v1', 'tools': 't1'},
         )
+
+
+def test_active_pi_drift_including_classifier_does_not_split_history(tmp_path):
+    stability = _load()
+    path = tmp_path / 'history.db'
+    conn = db.migrate_database(path)
+    for run_id, version in ((1, '1.9.1'), (2, '1.10.0')):
+        _recorded_trial(conn, run_id, SAMPLES[116], code_commit='commit-a', pi_version=version)
+    conn.commit()
+    obs = stability.observed(conn, '2026-01-01', None)
+    assert obs['summary']['groups'] == 1 and len(obs['groups'][0]['reports']) == 2
+    fixed = {'instructions': 'v1', 'tools': 't1'}
+
+    def compare():
+        return stability.compare([(path, 1)], [(path, 2)], vary='pi_version',
+                                 baseline_measured=fixed, candidate_measured=fixed)
+
+    assert compare()['attributable']
+    conn.execute("UPDATE calls SET identity=json_set(identity,'$.pi_version','1.9.1') WHERE run_id=2 AND step='classify'")
+    conn.commit()
+    assert not compare()['comparable']
+    conn.close()

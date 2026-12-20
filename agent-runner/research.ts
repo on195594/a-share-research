@@ -130,7 +130,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
 
     async function classify(request: ClassifyRequest, signal?: AbortSignal): Promise<JsonObject> {
       const started = performance.now();
-      const identity = { provider: request.model.provider, model: request.model.model };
+      const identity = { provider: request.model.provider, model: request.model.model, pi_version: pi.version };
       const failed = (error: string) => ({
         answers: null, stop_reason: "error", error, usage: null, seconds: (performance.now() - started) / 1000, identity,
       });

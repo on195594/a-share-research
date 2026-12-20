@@ -15,7 +15,7 @@ os.environ["DATA_DIR"]  # Refuse to fall back to the local ./data dev database.
 import anyio
 from mcp.server.stdio import stdio_server
 
-from a_share_research import announcement_labels, api_keys, db, model_profile, portfolio_analysis, portfolio_facts
+from a_share_research import announcement_labels, api_keys, db, model_profile, portfolio_analysis, portfolio_facts, runner_process
 from a_share_research.capital_decide import CapitalSession
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
@@ -35,11 +35,12 @@ def _load_fixture(path: Path) -> Material:
 
 
 async def main():
+    runtime = runner_process.resolve_pi_runtime()
     with closing(db.migrate_database(db.DATA / "app.db")) as conn:
         if sys.argv[1] == "research":
             material = _load_fixture(Path("tests/data/600519-frozen-run-7.json.gz"))
             run = db.create_run(conn, material.code, status="running", **UserQuestionRun().db_fields())
-            session = ResearchSession(conn, run, material,
+            session = ResearchSession(conn, run, material, pi_runtime=runtime,
                                       effective_model_call_limit=2, deadline=time.monotonic() + 60)
         elif sys.argv[1] == "portfolio":
             from a_share_research.account import ledger, position_store, evidence
@@ -59,11 +60,11 @@ async def main():
             facts = portfolio_facts.Facts(posted_at=db.now(), captured_at=db.now(), session="test", lines=[line],
                                           cash=100000, assets=240000, cash_pct=None, gain=None, account_income=None,
                                           gaps=[], unposted=False)
-            session = portfolio_analysis.AnalysisSession(conn, task, facts, model_profile.load_active())
+            session = portfolio_analysis.AnalysisSession(conn, task, facts, model_profile.load_active(), pi_runtime=runtime)
         elif sys.argv[1] == "label":
             label_calls: list[dict] = []
             session = announcement_labels.LabelSession(
-                1, ["关于计提资产减值准备的公告"], model_profile.load_active(), label_calls,
+                1, ["关于计提资产减值准备的公告"], model_profile.load_active(), label_calls, pi_runtime=runtime,
             )
         else:
             principal = api_keys.authenticate(conn, api_keys.create(conn, "stdio-test"))
@@ -76,7 +77,8 @@ async def main():
                                 pool_drawdown=Decimal("0"), identity="stdio-test", activation_id=1, evidence_refs={},
                                 holdings={"600519": PricedHolding(100, 100, Decimal("1200"), "A通用", close=close)})
             material = {"candidates": [], "snapshot": {"candidate_closes": {}}}
-            session = CapitalSession(conn, task, snapshot, {}, material, active_profile=model_profile.load_active())
+            session = CapitalSession(conn, task, snapshot, {}, material, active_profile=model_profile.load_active(),
+                                     pi_runtime=runtime)
 
         async with stdio_server() as streams:
             await session.serve(*streams)

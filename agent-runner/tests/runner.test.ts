@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -25,6 +25,13 @@ import type { Classifier } from "../research.ts";
 import { createRuntime, loadPi, resolveModels } from "../runtime.ts";
 import { Confinement } from "../workspace.ts";
 
+const selected = JSON.parse(execFileSync(
+  ".venv/bin/python",
+  ["-c", "import json; from a_share_research.runner_process import resolve_pi_runtime; print(json.dumps(resolve_pi_runtime()._asdict()))"],
+  { encoding: "utf8" },
+));
+process.env.PI_RUNTIME = selected.path;
+process.env.PI_EXPECTED_VERSION = selected.version;
 const pi = await loadPi();
 const mcpTesting: typeof McpTesting = await import(pathToFileURL(join(dirname(pi.base), "pi-mcp/dist/testing/index.js")).href);
 const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
@@ -464,7 +471,8 @@ test("classify receipts go to the classifier and answers or failures go back to 
   assert.deepEqual(seen, [request.context, request.context]);
   const [ok, failed] = back.map(b => (b.results as JsonObject[])[0]);
   assert.deepEqual([ok.answers, ok.stop_reason, ok.usage, ok.identity],
-    [{ c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 }, { provider: "openai", model: "luna" }]);
+    [{ c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 }, { provider: "openai", model: "luna", pi_version: pi.version }]);
+  assert.deepEqual(failed.identity, ok.identity);
   assert.deepEqual([failed.answers, failed.stop_reason, failed.error], [null, "error", "classifier request failed"]);
   assert.doesNotMatch(JSON.stringify(back), /vendor detail/);
   // Classifier calls are not model turns: two audited calls for two turns.
@@ -969,26 +977,6 @@ test("capital uses pi native truncation recovery within attempts and rejects tex
   assert.equal(exhausted.requests.length, 1);
 });
 
-test("PI_RUNTIME accepts a release root and loads all sibling packages", async (t) => {
-  const release = await mkdtemp(join(tmpdir(), "pi-release-"));
-  t.after(() => rm(release, { recursive: true, force: true }));
-  const modules = join(release, "node_modules");
-  await mkdir(modules);
-  await symlink(dirname(pi.base), join(modules, "@earendil-works"), "dir");
-  const previous = process.env.PI_RUNTIME;
-  process.env.PI_RUNTIME = release;
-  t.after(() => {
-    if (previous === undefined) delete process.env.PI_RUNTIME;
-    else process.env.PI_RUNTIME = previous;
-  });
-
-  const loaded = await loadPi();
-  assert.equal(loaded.base, join(modules, "@earendil-works/pi-coding-agent"));
-  for (const name of ["codingAgent", "core", "ai", "mcp", "schema", "SessionManager"] as const) {
-    assert.equal(loaded[name], pi[name]);
-  }
-});
-
 test("model resolution ignores agentDir/extensions and audits the explicitly loaded reviewer extension", async (t) => {
   const extDir = await mkdtemp(join(tmpdir(), "pi-ext-"));
   t.after(() => rm(extDir, { recursive: true, force: true }));
@@ -1065,7 +1053,7 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
                              respond: (request: RpcRequest) => object | undefined | Promise<object | undefined>) {
   const child = spawn(process.execPath, ["agent-runner/main.ts", ...args], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, ...env },
+    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, PI_EXPECTED_VERSION: pi.version, ...env },
   });
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
@@ -1135,7 +1123,7 @@ test("capital fast mode resolves only capital and ignores a broken reviewer; bad
 async function runCheck(profileArg: string, env: Record<string, string | undefined>) {
   const child = spawn(process.execPath, ["agent-runner/main.ts", "check", "--profile", profileArg], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, ...env },
+    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, PI_EXPECTED_VERSION: pi.version, ...env },
   });
   let stdout = "", stderr = "";
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
@@ -1183,9 +1171,14 @@ test("check names the pi version and missing symbol when an internal build modul
   for (const name of ["pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"]) {
     await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
   }
+  const codingDir = join(scope, "pi-coding-agent");
+  await copyFile(join(pi.base, "package.json"), join(codingDir, "package.json"));
   const real = (file: string) => JSON.stringify(pathToFileURL(join(pi.base, "dist", file)).href);
-  await writeFile(join(dist, "index.js"), `export * from ${real("index.js")};`);
-  const env = { PI_RUNTIME: release, PI_AGENT_DIR: release, OPENAI_API_KEY: "offline-test" };
+  await writeFile(
+    join(dist, "index.js"),
+    `export * from ${real("index.js")}; export const getPackageDir = () => ${JSON.stringify(codingDir)};`,
+  );
+  const env = { PI_RUNTIME: codingDir, PI_AGENT_DIR: release, OPENAI_API_KEY: "offline-test" };
 
   const store = await runCheck(profilePath, env);
   assert.equal(store.code, 2);
@@ -1202,7 +1195,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
   test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
     const workerDir = await mkdtemp(join(dir, kind));
     const child = spawn(".venv/bin/python", ["agent-runner/tests/stdio_worker.py", kind], {
-      env: { PATH: process.env.PATH, DATA_DIR: workerDir, PYTHONPATH: process.cwd() },
+      env: { PATH: process.env.PATH, DATA_DIR: workerDir, PYTHONPATH: process.cwd(), PI_RUNTIME: pi.base },
       timeout: 20_000,
     });
     const exited = once(child, "close");
@@ -1268,7 +1261,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const recorded = await client.callTool("record_call", {
             step: "author", usage, seconds: 0.42, error_kind: null,
-            identity: { requested: { provider: "openai", model: "gpt-4o" } }, stop_reason: "toolUse",
+            identity: { requested: { provider: "openai", model: "gpt-4o" }, pi_version: pi.version }, stop_reason: "toolUse",
           });
           assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
@@ -1425,6 +1418,7 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
     env: {
       PATH: process.env.PATH,
       PI_RUNTIME: pi.base,
+      PI_EXPECTED_VERSION: pi.version,
       PI_AGENT_DIR: sigDir,
       OPENAI_API_KEY: "offline-test",
     },
@@ -1501,6 +1495,8 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   const authorMeta = authorSm.getEntries().find(e => e.type === "custom" && e.customType === "run_meta");
   assert.ok(authorMeta?.type === "custom");
   assert.equal((authorMeta.data as { cache_session_id: string }).cache_session_id, authorCacheId);
+  assert.equal((authorMeta.data as JsonObject).pi_version, pi.version);
+  assert.ok(w.audits.every(a => (a.identity as JsonObject).pi_version === pi.version));
   const authorAttempts = authorSm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
   assert.deepEqual(authorAttempts.map(e => e.type === "custom" ? (e.data as { error_kind: string | null }).error_kind : null),
     ["provider_error", null, null, null]);
@@ -1539,4 +1535,26 @@ test("failed provider calls never leak raw errorMessage into SessionManager JSON
   const assistants = sm.buildSessionContext().messages.filter(m => m.role === "assistant");
   assert.equal(assistants.length, 1);
   assert.equal(assistants[0].errorMessage, "provider_error");
+});
+
+test("check refuses an unpinned, replaced or mixed installation before model resolution", async (t) => {
+  const scope = await mkdtemp(join(tmpdir(), "mixed-"));
+  t.after(() => rm(scope, { recursive: true, force: true }));
+  const env = { PI_AGENT_DIR: scope, OPENAI_API_KEY: "offline-test" };
+  for (const PI_EXPECTED_VERSION of [undefined, "wrong"]) {
+    const result = await runCheck(profilePath, { ...env, PI_EXPECTED_VERSION });
+    assert.equal(result.code, 2);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /PI_EXPECTED_VERSION|expected version/);
+  }
+  for (const name of ["pi-coding-agent", "pi-agent-core", "pi-ai", "pi-mcp"]) {
+    await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
+  }
+  const schema = join(scope, "pi-schema");
+  await mkdir(join(schema, "dist"), { recursive: true });
+  await writeFile(join(schema, "package.json"), JSON.stringify({ name: "@earendil-works/pi-schema", version: "wrong" }));
+  await writeFile(join(schema, "dist/index.js"), 'throw Error("must not import");');
+  const mixed = await runCheck(profilePath, { ...env, PI_RUNTIME: join(scope, "pi-coding-agent") });
+  assert.equal(mixed.code, 2);
+  assert.match(mixed.stderr, /pi-schema: expected version/);
 });
