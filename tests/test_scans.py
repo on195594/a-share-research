@@ -582,7 +582,7 @@ def _assistant_mcp(conn, path, mcp_app):
 
 
 def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
-    from support.mcp import rpc, tool_data, tool_error
+    from support.mcp import ORIGIN, rpc, tool_data, tool_error
 
     path = tmp_path / 'app.db'
     conn = db.migrate_database(path)
@@ -618,8 +618,8 @@ def test_mcp_auth_single_active_and_weekly_tool(tmp_path, mcp_app):
                      (json.dumps({'notify': [{'code': '600519', 'path': '/stock/600519',
                                               'card_path': '/api/companies/600519/card'}]}), first['scan_id']))
         historical = tool_data(client, token, 'research_scan_read', {'scan_id': first['scan_id'], 'compact': False})['data']
-        assert historical['notify'] == [{'code': '600519', 'path': '/stock/600519'}]
-        assert historical['summary']['notify'] == [{'code': '600519', 'path': '/stock/600519'}]
+        linked = [{'code': '600519', 'path': '/stock/600519', 'page_url': ORIGIN + '/stock/600519'}]
+        assert historical['notify'] == linked and historical['summary']['notify'] == linked
         assert 'card_path' in conn.execute('SELECT summary FROM scans WHERE id=?', (first['scan_id'],)).fetchone()[0]
     conn.close()
 

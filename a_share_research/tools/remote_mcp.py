@@ -71,11 +71,38 @@ call_log = logging.getLogger(__name__ + '.calls')
 _BUSY = '写入或采集名额已满，请稍后用原请求重试'
 
 
+PAGE_URL = {'type': 'string', 'format': 'uri', 'description': '可直接打开的网页链接（站点地址 + path）'}
+
+
+def with_page_urls(value, origin: str):
+    """Give every web path in a result its absolute link, so no caller composes URLs."""
+    if isinstance(value, list):
+        return [with_page_urls(item, origin) for item in value]
+    if not isinstance(value, dict):
+        return value
+    out = {key: with_page_urls(item, origin) for key, item in value.items()}
+    if isinstance(path := value.get('path'), str) and path.startswith('/'):
+        out['page_url'] = origin + path
+    return out
+
+
+def page_url_schema(schema):
+    """Declare page_url next to every declared path; values come from with_page_urls."""
+    if isinstance(schema, list):
+        return [page_url_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {key: page_url_schema(item) for key, item in schema.items()}
+    if isinstance(props := out.get('properties'), dict) and 'path' in props:
+        out['properties'] = props | {'page_url': PAGE_URL}
+    return out
+
+
 @cache
 def _describe(tool: "Tool") -> types.Tool:
     spec = tool.describe()
     return types.Tool(name=tool.name, description=spec['description'],
-                      input_schema=spec['input_schema'], output_schema=spec['output_schema'],
+                      input_schema=spec['input_schema'], output_schema=page_url_schema(spec['output_schema']),
                       meta={'win.keyi.stock/registry': {key: spec[key] for key in ('version', 'collects', 'errors')}},
                       annotations=types.ToolAnnotations(read_only_hint=spec['access'] == 'read',
                                                         destructive_hint=tool.destructive,
@@ -228,7 +255,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         started = time.monotonic()
         try:
             with context(_principal(request), name, arguments) as ctx:
-                result = _result(invoke(ctx, name, arguments))
+                result = _result(with_page_urls(invoke(ctx, name, arguments), origin))
             audit(request, name, started, 'ok', result)
             return result
         except UnknownTool:
@@ -259,7 +286,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     root = Path(__file__).resolve().parents[2]
     with (root / 'pyproject.toml').open('rb') as project:
         version = tomllib.load(project)['project']['version']
-    instructions = render_prompt('remote_mcp.j2', version=skill_bundle.version(), origin=origin).rstrip('\n')
+    instructions = render_prompt('remote_mcp.j2', version=skill_bundle.version()).rstrip('\n')
     server = Server('a-share', version=version, instructions=instructions,
         on_list_tools=list_tools, on_call_tool=call_tool,
         get_tool_input_schema=input_schema)

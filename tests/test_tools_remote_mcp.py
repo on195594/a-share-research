@@ -27,6 +27,7 @@ from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
 from a_share_research.tools.registry import TOOLS, visible_tools
 from support.continuation import load
+from jsonschema import Draft202012Validator
 from support.mcp import MODERN, ORIGIN, RESOURCE, call_tool, list_tools, rpc, tool_data, tool_error
 from support.web import legacy_web_proxy
 
@@ -119,7 +120,8 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
     for tool in registered:
         actual = catalog[tool['name']]
         assert actual['description'] == tool['description']
-        assert actual['inputSchema'] == tool['input_schema'] and actual['outputSchema'] == tool['output_schema']
+        assert actual['inputSchema'] == tool['input_schema']
+        assert actual['outputSchema'] == remote_mcp.page_url_schema(tool['output_schema'])
         assert actual['annotations']['readOnlyHint'] == (tool['access'] == 'read')
         assert actual['annotations']['idempotentHint'] == tool['idempotent']
         if tool['access'] == 'read' and 'data' in actual['outputSchema']['properties']:
@@ -162,6 +164,19 @@ def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
         assert result['structuredContent']['data']['id'] == 39
         text, = result['content']
         assert text['type'] == 'text' and json.loads(text['text']) == result['structuredContent']
+
+
+def test_web_paths_arrive_as_absolute_links_declared_in_the_output_schema(remote, database):
+    client, tokens = remote
+    with closing(db.migrate_database(database[0])) as conn:
+        load(conn)
+    token = tokens['assistant']
+    catalog = {tool['name']: tool for tool in rpc(client, token, 'tools/list').json()['result']['tools']}
+    code = tool_data(client, token, 'research_report', {'report_id': 39})['data']['code'][:6]
+    listed = tool_data(client, token, 'research_reports', {'code': code})
+    Draft202012Validator(catalog['research_reports']['outputSchema']).validate(listed)
+    assert listed['data']['page_url'] == ORIGIN + f'/stock/{code}'
+    assert listed['data']['reports'] and all(item['page_url'] == ORIGIN + item['path'] for item in listed['data']['reports'])
 
 
 @pytest.mark.parametrize('version', [LEGACY, MODERN])
@@ -295,10 +310,9 @@ def test_public_resource_with_explicit_default_port_accepts_canonical_host(datab
     app = mcp_app(path, base_url='https://Stock.Example:443')
     with TestClient(app, base_url='https://stock.example') as client:
         for host in ['Stock.EXAMPLE', 'Stock.EXAMPLE:443']:
-            response = rpc(client, tokens['assistant'], 'server/discover',
-                           headers={'Host': host, 'Origin': 'https://' + host})
-            assert response.status_code == 200
-            assert 'https://stock.example 加回执' in response.json()['result']['instructions']
+            weekly = tool_data(client, tokens['assistant'], 'research_scan_weekly', {},
+                               headers={'Host': host, 'Origin': 'https://' + host})
+            assert weekly['data']['page_url'] == 'https://stock.example/scans/weekly'
         assert rpc(client, None, 'tools/list').headers['www-authenticate'].endswith(
             'resource_metadata="https://stock.example/.well-known/oauth-protected-resource/mcp"')
         assert rpc(client, tokens['assistant'], 'tools/list', headers={'Host': 'stock.example:444'}).status_code == 421

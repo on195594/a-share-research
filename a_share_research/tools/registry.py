@@ -37,7 +37,7 @@ class Company(Arguments):
 
 class Report(Arguments):
     report_id: int = Field(gt=0)
-    compact: bool = True
+    compact: bool = Field(default=True, description='默认只给摘要、立场和复核意见；false 时展开全文、财务表与原始出处')
 
 
 class CapitalRecommendation(Arguments):
@@ -47,8 +47,9 @@ class CapitalRecommendation(Arguments):
 class ResearchSearch(Arguments):
     q: str = Field(max_length=100)
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
-    section: Literal['memo', 'risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = None
-    history: bool = False
+    section: Literal['memo', 'risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = Field(
+        default=None, description='只搜报告的这一部分，memo 为备忘录正文；省略则搜全部')
+    history: bool = Field(default=False, description='true 时连同历史报告一起检索；默认只查各公司当前盲研')
     whole_library: bool = Field(default=False, description='true 时不按查询中的公司名收窄，检索全库')
     page: int = Field(default=1, ge=1, le=10000)
 
@@ -135,8 +136,9 @@ class Account(Arguments):
 
 
 class PortfolioAnalysis(Arguments):
-    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
-    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = Field(
+        default=None, description='发起分析时生成的唯一编号；结果未知时沿用原号重试，主动重新分析才换号')
+    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1, description='已受理任务的编号，只读查回状态和原报告')
     latest: bool = Field(default=False, description='true 时只读当前绑定账户最近一次持仓分析，不新建任务')
 
     @model_validator(mode='after')

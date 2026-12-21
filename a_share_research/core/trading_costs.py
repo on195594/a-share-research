@@ -2,17 +2,26 @@
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from a_share_research.core import boards
 
 STAMP_TAX_RATE = 0.0005  # Seller stamp duty on stocks: 0.5‰ of turnover.
+STAMP_TAX_CUT = datetime(2023, 8, 28, tzinfo=ZoneInfo('Asia/Shanghai'))  # Halved from 1‰ for trades from this day.
+STAMP_TAX_RATE_BEFORE_CUT = Decimal("0.001")
 COMMISSION_RATE = 0.00025  # Per side, before the minimum; the same broker rate applies to exchange funds.
 MIN_COMMISSION = Decimal("5")
 TRANSFER_FEE_RATE = Decimal("0.00001")  # CSDC transfer fee on stocks, both sides.
 
 Side = Literal["buy", "sell"]
+
+
+def stamp_tax_rate(at: datetime) -> Decimal:
+    """Statutory seller stamp duty on stocks for a trade at this time."""
+    return Decimal(str(STAMP_TAX_RATE)) if at >= STAMP_TAX_CUT else STAMP_TAX_RATE_BEFORE_CUT
 
 
 @dataclass(frozen=True)

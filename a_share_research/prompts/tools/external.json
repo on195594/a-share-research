@@ -2,7 +2,7 @@
   "schedule_run": "按上海时段受理或查回定时任务；扫描运行中可按原时段轮询",
   "schedule_ack": "打印正文后确认本凭据的定时运行；重复确认返回原记录",
   "research_company_overview": "读取公司研究、公告复核、本次持仓周期与已保存的监控判断",
-  "account_portfolio_analysis": "独立分析已核实持仓和当前行情，不继承研报或政策。首次生成唯一 request_id，重试沿用原号；收到 task_id 后只传该编号查状态和原报告；仅查最近一次结果可传 latest=true。三选一。主动重新分析才换请求号。",
+  "account_portfolio_analysis": "独立分析已核实持仓和当前行情，不继承研报或政策。request_id、task_id、latest 三选一。",
   "account_portfolio_overview": "读取已核实持仓的研究、在仓论点、监控判断与待补资料",
   "account_nav": "按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额",
   "policy_holdings_check": "采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口",

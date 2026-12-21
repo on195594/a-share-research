@@ -234,7 +234,7 @@ def test_search_requires_a_credential_and_returns_the_envelope(reading_server, m
     search = {"name": "research_search", "arguments": {"q": "现金流"}}
     assert rpc(mcp_tools, "invalid", "tools/call", search).status_code == 401
     found = tool_data(mcp_tools, token, "research_search", {"q": "现金流"})["data"]
-    assert set(found) == {"version", "page", "more", "items", "companies", "queried_at", "status", "gaps", "path"}
+    assert set(found) == {"version", "page", "more", "items", "companies", "queried_at", "status", "gaps", "path", "page_url"}
     assert tool_error(mcp_tools, token, "research_search", {"q": "一 二 三 四 五 六"})["code"] == "invalid_arguments"
 
 

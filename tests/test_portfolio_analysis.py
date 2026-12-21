@@ -302,7 +302,10 @@ def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, 
         assert overview.select_one('#analysis details:not([open]) article')
         assert overview.select_one('#analysis details:not([open]) table')
         assert 'analysis' not in client.get('/portfolio/overview?format=json').json()
-        assert client.get(f"{task['path'].split('#')[0]}&format=json").json()['analysis'] == report
+        # MCP adds the absolute link; the Web keeps its own relative path.
+        web_view = client.get(f"{task['path'].split('#')[0]}&format=json").json()['analysis']
+        assert report['page_url'].endswith(report['path'])
+        assert web_view == {key: value for key, value in report.items() if key != 'page_url'}
         from a_share_research.tools import registry
         schema = registry.TOOLS[TOOL].describe()['output_schema']
         assert 'task_id' in schema['$defs']['PortfolioAnalysisData']['properties']

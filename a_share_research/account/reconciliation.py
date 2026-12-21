@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, ValidationInfo, field_validator, model_validator
 
+from a_share_research.core import trading_costs
+
 
 def money(value):
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
@@ -71,13 +73,15 @@ class Snapshot(Opening):
 
 
 # Statutory ceilings on one trade's charges: commission at most 3‰ with the customary 5 yuan minimum, transfer and
-# exchange fees within 0.1‰, and stamp duty on sells only (0.5‰ from 2023-08-28, 1‰ before).
+# exchange fees within 0.1‰, and stamp duty on sells only at the rate in force on the trade date.
 COMMISSION_CAP, MINIMUM_COMMISSION, VENUE_FEES = Decimal('0.003'), Decimal(5), Decimal('0.0001')
-STAMP_DUTY_CUT = datetime(2023, 8, 28, tzinfo=ZoneInfo('Asia/Shanghai'))
+_STAMP_NOTE = (f'股票卖出印花税按成交日法定税率：{trading_costs.STAMP_TAX_CUT:%Y-%m-%d}（上海时间）起 '
+               f'{(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize()}‰，此前 '
+               f'{(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize()}‰；券商单列时照实填写，买入不填')
 
 
 def charge_ceiling(kind: str, amount: Decimal, occurred_at: datetime) -> Decimal:
-    stamp = 0 if kind == 'buy' else Decimal('0.0005') if occurred_at >= STAMP_DUTY_CUT else Decimal('0.001')
+    stamp = 0 if kind == 'buy' else trading_costs.stamp_tax_rate(occurred_at)
     return max(MINIMUM_COMMISSION, amount * COMMISSION_CAP) + amount * (VENUE_FEES + stamp) + Decimal('0.01')
 
 
@@ -95,7 +99,7 @@ class Event(Value):
     shares: StrictInt = 0
     price: Annotated[Money, Field(ge=0)] = Decimal(0)
     fees: Annotated[Money, Field(ge=0)] = Decimal(0)
-    tax: Annotated[Money, Field(ge=0)] = Decimal(0)
+    tax: Annotated[Money, Field(ge=0, description=_STAMP_NOTE)] = Decimal(0)
     cash: Annotated[Money, Field(ge=0)] = Decimal(0)
     report_id: Annotated[StrictInt, Field(gt=0)] | None = None
     purpose: Literal['investment', 'stop_loss', 'rebalance'] = 'investment'
