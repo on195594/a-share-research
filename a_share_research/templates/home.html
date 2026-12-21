@@ -125,7 +125,7 @@
   {% for company in view.holdings %}
     {% set p = company.policy if company.policy and company.policy.current else none %}
     {% set position = company.position %}
-    {% set r = company.research if p else none %}
+    {% set r = company.research %}
     <tr><th scope="row"><a href="/stock/{{ company.code }}"><span>{{ company.name or company.code }}</span>
       <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></a></th>
       <td class="num weight" data-label="市值 / 仓位">{{ fmt(p.market_value, ',.0f') }}
@@ -138,7 +138,7 @@
       <td data-label="现价 / 成本" class="num">{{ fmt(p.price, '.2f') }}
         <small>{{ fmt(position.cost_price, '.2f') }}</small></td>
       <td data-label="距止损线" class="num{% if p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %} flag{% endif %}">{{ distance(p.stop_distance_pct, p.stop_price) }}</td>
-      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct, r.add_threshold) }}</td>
+      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct if p else none, r.add_threshold) }}</td>
       <td data-label="止损风险" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
   {% endfor %}
   </tbody>

@@ -640,12 +640,14 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
         stale_company = held | {
             'code': '000963', 'name': '华东医药', 'position': {'shares': 500, 'buy_date': '2026-10-15'},
             'policy': variant_policy | {'weight_pct': 25.0, 'gain_pct': 12.3, 'stop_risk_pct': 4.56, 'escalations': [stop_signal]},
+            'research': {'add_threshold': 22.4, 'add_distance_pct': 9.9},
         }
         stale_home = render_template('home.html', view=view | {
             'account': acct_ctx, 'policy': variant_policy, 'attention': None,
             'holdings': [view['holdings'][0], stale_company],
         }, session=None)
         assert '500 股' in stale_home and reason_text in stale_home
+        assert '—<small>22.40</small>' in stale_home and '+9.9%' not in stale_home
         for leak in home_leaks:
             assert leak not in stale_home
         stale_detail = render_template('stock.html', code='000963', reports=[],
