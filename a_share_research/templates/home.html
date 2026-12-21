@@ -23,9 +23,19 @@
 {% set account = view.account %}
 {% set policy = view.policy %}
 {% set f = policy.figures if policy and policy.current else none %}
+{% set receipt = account.latest_receipt if account else none %}
+{% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
+{% set alerts = view.attention %}
+{% set urgent = alerts.urgent if alerts else [] %}
+{% set review = alerts.review if alerts else [] %}
+{% set ns = namespace(held=0) %}
+{% for company in view.holdings or [] %}{% set ns.held = ns.held + company.gaps|length + company.announcements|selectattr('unresolved')|list|length %}{% endfor %}
+{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent|length + review|length + ns.held %}
 <header class="portfolio-head">
   <h1 class="page-title">我的组合</h1>
   <nav class="portfolio-actions" aria-label="账户操作">
+    {% if todo_count %}<a href="#portfolio-todo"{% if urgent or unposted %} class="flag"{% endif %}>待处理 {{ todo_count }}</a>{% endif %}
+    {% if view.holdings %}<a href="#portfolio-holdings">持仓明细</a>{% endif %}
     {% if analysis_request %}<a href="#analysis">AI 持仓分析</a>{% endif %}
     <a href="/policy">投资政策</a>
   </nav>
@@ -46,16 +56,8 @@
 <div class="home-top">
 {% include "_capital_decision.html" %}
 <div class="home-rail">
-{% set receipt = account.latest_receipt if account else none %}
-{% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
-{% set alerts = view.attention %}
-{% set urgent = alerts.urgent if alerts else [] %}
-{% set review = alerts.review if alerts else [] %}
-{% set ns = namespace(held=0) %}
-{% for company in view.holdings or [] %}{% set ns.held = ns.held + company.gaps|length + company.announcements|selectattr('unresolved')|list|length %}{% endfor %}
-{% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent|length + review|length + ns.held %}
 <section class="portfolio-todo{% if urgent or unposted %} urgent{% endif %}" aria-labelledby="portfolio-todo">
-<h2 id="portfolio-todo">待处理{% if todo_count %} <span class="count">{{ todo_count }}</span>{% endif %}</h2>
+<h2 id="portfolio-todo" tabindex="-1">待处理{% if todo_count %} <span class="count">{{ todo_count }}</span>{% endif %}</h2>
 {% if policy %}<div class="monitor-link small muted">{{ policy_link(policy) }}</div>{% endif %}
 {% if view.holdings is none %}<p class="flag">持仓范围尚未核实</p>{% endif %}
 {% if todo_count %}
@@ -106,7 +108,7 @@
 </div>
 
 {# One row per holding, largest first; research, thesis and announcements live on the company page. #}
-{% macro distance(pct, line, missing) %}{% if pct is defined and pct is not none %}{{ fmt(pct, '+.1f', '%') }}<small>{{ fmt(line, '.2f') }}</small>{% else %}<span class="muted">{{ missing }}</span>{% endif %}{% endmacro %}
+{% macro distance(pct, line) %}{{ fmt(pct, '+.1f', '%') }}<small>{{ fmt(line, '.2f') }}</small>{% endmacro %}
 <section class="holding-sheet" aria-labelledby="portfolio-holdings">
 <h2 id="portfolio-holdings" tabindex="-1">持仓 {% if view.holdings is not none %}<span class="small muted">{{ view.holdings|length }} 家</span>{% endif %}</h2>
 {% if view.holdings %}
@@ -121,19 +123,19 @@
     {% set p = company.policy if company.policy and company.policy.current else none %}
     {% set position = company.position %}
     {% set r = company.research if p else none %}
-    <tr><th scope="row"><a href="/stock/{{ company.code }}">{{ company.name or company.code }}</a>
-      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></th>
-      <td class="num weight">{{ fmt(p.market_value, ',.0f') }}
+    <tr><th scope="row"><a href="/stock/{{ company.code }}"><span>{{ company.name or company.code }}</span>
+      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></a></th>
+      <td class="num weight" data-label="市值 / 仓位">{{ fmt(p.market_value, ',.0f') }}
         <small>{{ fmt(p.weight_pct, '.1f', '%') }}</small>
         {% if largest and p and p.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(p.weight_pct|float / largest * 100) }}%" height="3" rx="1.5"/></svg>{% endif %}</td>
       {% set tone = '' if not p or p.gain is not defined or p.gain is none or p.gain|float == 0 else ('pos' if p.gain|float > 0 else 'flag') %}
       {% set sign = '+' if tone == 'pos' else '' %}
-      <td class="num gain {{ tone }}">{{ fmt(p.gain, sign ~ ',.0f') }}
+      <td class="num gain {{ tone }}" data-label="浮动盈亏">{{ fmt(p.gain, sign ~ ',.0f') }}
         <small>{{ fmt(p.gain_pct, sign ~ '.1f', '%') }}</small></td>
       <td data-label="现价 / 成本" class="num">{{ fmt(p.price, '.2f') }}
         <small>{{ fmt(position.cost_price, '.2f') }}</small></td>
-      <td data-label="距止损" class="num{% if p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %} flag{% endif %}">{{ distance(p.stop_distance_pct, p.stop_price, '—') }}</td>
-      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct, r.add_threshold, '—') }}</td>
+      <td data-label="距止损线" class="num{% if p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %} flag{% endif %}">{{ distance(p.stop_distance_pct, p.stop_price) }}</td>
+      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct, r.add_threshold) }}</td>
       <td data-label="止损风险" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
   {% endfor %}
   </tbody>

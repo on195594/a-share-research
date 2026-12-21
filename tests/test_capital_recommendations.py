@@ -460,6 +460,9 @@ def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadl
     rec = page.context['recommendation']
     assert rec['applicability']['status'] == status
     panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
+    # Each visible action carries its own window, even when the two legs expire on different days.
+    assert [t['datetime'] for t in panel.select('.decision-calls time')] == [
+        day for day in deadlines if day >= '2026-11-30']
     for fold in panel.find_all('details'):
         fold.decompose()
     visible = panel.get_text(' ', strip=True)

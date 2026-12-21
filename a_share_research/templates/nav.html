@@ -1,23 +1,59 @@
 {% extends "base.html" %}
-{% from "_capital_score.html" import execution, latest, terms, horizons %}
+{% from "_capital_score.html" import execution, execution_labels, latest, terms, horizons %}
+{% from "_charts.html" import line_plot %}
 {% block title %}复盘 · 我的组合{% endblock %}
 {% block body_attrs %} class="page-medium"{% endblock %}
 {% block main %}
 <div class="overview">
-<h1 class="page-title">复盘</h1>
+<div class="page-head page-title">
+  <h1>复盘</h1>
+  {% if view %}<a class="link" href="#daily-nav">逐日净值</a>{% endif %}
+  {% if scores.rows %}<a class="link" href="#score-title">建议执行</a>{% endif %}
+</div>
 {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
 {% if view %}
-<h2>实盘净值与基准</h2>
 {% for gap in view.gaps %}<p class="notice caution">{{ gap }}</p>{% endfor %}
 {% set head = view.periods[0] if view.periods else none %}
-{% if head %}
-<dl class="stat-cards">
-  <div><dt>账户</dt><dd class="num">{{ head.account_return|decimal_format('+.2%') }}</dd></div>
-  <div><dt>基准</dt><dd class="num">{{ head.benchmark_return|decimal_format('+.2%') }}</dd></div>
-  <div><dt>超额</dt><dd class="num{{ ' pos' if head.excess_percentage_points|float > 0 else (' flag' if head.excess_percentage_points|float < 0 else '') }}">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd><dd class="small muted">个百分点</dd></div>
-</dl>
+<section class="nav-performance" aria-labelledby="nav-title">
+  <div>
+    <h2 id="nav-title">实盘净值与基准</h2>
+    {% if head %}
+    <p class="small muted">{{ head.label }} · {{ head.start }} 至 {{ head.end }}</p>
+    <dl class="nav-stats">
+      <div><dt>{% if trend %}<span class="key line-key s0" aria-hidden="true"></span>{% endif %}账户</dt>
+        <dd class="num">{{ head.account_return|decimal_format('+.2%') }}</dd></div>
+      <div><dt>{% if trend %}<span class="key line-key s1" aria-hidden="true"></span>{% endif %}基准</dt>
+        <dd class="num">{{ head.benchmark_return|decimal_format('+.2%') }}</dd></div>
+      <div><dt>超额<span>（百分点）</span></dt>
+        <dd class="num{{ ' pos' if head.excess_percentage_points|float > 0 else (' flag' if head.excess_percentage_points|float < 0 else '') }}">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd></div>
+    </dl>
+    {% endif %}
+    <p class="small">{{ view.as_of }} 收盘{% if view.days %} · 单位净值 <span class="num">{{ view.days[-1].nav|decimal_format('.4f') }}</span><br>总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
+    <p class="small muted">基准为 {{ view.benchmark }} 全收益</p>
+  </div>
+  {% if trend %}
+  <figure class="figure" data-chart>
+    <figcaption><strong>累计收益率（%）</strong><span class="readout" aria-live="polite">{{ trend.data[-1] }}</span></figcaption>
+    {{ line_plot(trend, '累计收益率（%）', end_only=true) }}
+  </figure>
+  {% endif %}
+</section>
 {% endif %}
-<p class="small muted">{% if head %}{{ head.label }} {{ head.start }} 至 {{ head.end }} · {% endif %}{{ view.as_of }} 收盘{% if view.days %}单位净值 {{ view.days[-1].nav|decimal_format('.4f') }}{% endif %} · 基准为 {{ view.benchmark }} 全收益{% if view.days %} · 总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元{% endif %}</p>
+{# The date form stays open after an error or a chosen range so it can be corrected in place. #}
+{% set bounds %}{% if view and view.days %} min="{{ view.days[0].date }}" max="{{ view.as_of }}"{% endif %}{% endset %}
+<details class="block"{% if error or start or end %} open{% endif %}>
+<summary>查看其他区间或指定日期</summary>
+<form method="get" action="/account/nav" class="search narrow date-range">
+  <div class="date-range-fields">
+  <div><label for="nav-start">起点</label>
+  <input id="nav-start" name="start" type="date" value="{{ start }}"{{ bounds }}></div>
+  <div><label for="nav-end">终点</label>
+  <input id="nav-end" name="end" type="date" value="{{ end }}"{{ bounds }}></div>
+  </div>
+  <div class="actions"><button class="btn secondary" type="submit">计算指定区间</button>
+    {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
+</form>
+{% if view %}
 {% set periods = view.periods[1:]|rejectattr('label', 'equalto', '指定区间')|list %}
 {% if periods %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="其他区间">
@@ -34,16 +70,25 @@
 </table>
 </div>
 {% endif %}
+{% for p in view.periods if p.label == '指定区间' %}
+<p>{{ p.start }} 至 {{ p.end }} · 账户 {{ p.account_return|decimal_format('+.2%') }} · 基准 {{ p.benchmark_return|decimal_format('+.2%') }} · 超额 {{ p.excess_percentage_points|decimal_format('+.2f') }} 个百分点</p>
+{% endfor %}
 {% endif %}
+</details>
 <section class="policy-section" aria-labelledby="score-title">
-  <h2 id="score-title">建议与执行</h2>
+  <div class="page-head">
+    <h2 id="score-title" tabindex="-1">建议与执行</h2>
+    {% if scores.rows %}<span class="small muted">共 {{ scores.rows|length }} 条改变建议</span>{% endif %}
+  </div>
   {% if scores.rows %}
   {% set counts = scores.execution_counts %}
   {% set activity = scores.owner_activity %}
   {% set missed = scores.execution_totals.get('unexecuted') %}
-  <p>共 {{ scores.rows|length }} 条改变建议{% if not activity.missing_reason %}，已执行 {{ counts.get('executed', 0) }} 条，部分执行 {{ counts.get('partial', 0) }} 条，未执行 {{ counts.get('unexecuted', 0) }} 条，待执行 {{ counts.get('pending', 0) }} 条{% endif %}{% if counts.no_trade %}，无可执行交易 {{ counts.no_trade }} 条{% endif %}{% if counts.unknown %}，执行情况未知 {{ counts.unknown }} 条（{{ activity.missing_reason }}）{% endif %}。
-  {% if counts.unexecuted %}未执行的建议{% if missed %}模拟至今合计差额为 <strong class="num">{{ missed.latest|decimal_format('+,.2f') }} 元</strong>（同一账面只计首份）{% else %}暂无可计入合计的模拟差额{% endif %}。{% endif %}</p>
-  <p class="small muted">{% if activity.latest_trade_date %}账本最近成交 {{ activity.latest_trade_date }}。未执行指有效期已过且未匹配到成交。{% endif %}模拟差额为采纳建议与维持原组合的扣费后资产之差（元），与实盘收益分开看。</p>
+  {% if activity.missing_reason %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>{% endif %}
+  {% if counts.unexecuted %}
+  <p>未执行的建议{% if missed %}模拟至今合计差额为 <strong class="num">{{ missed.latest|decimal_format('+,.2f') }} 元</strong>（同一账面只计首份）{% else %}暂无可计入合计的模拟差额{% endif %}。</p>
+  {% endif %}
+  <p class="small muted">模拟差额为采纳建议与维持原组合的扣费后资产之差（元）。筛选明细不改变合计。</p>
   {% set origins = [('host', '宿主减仓'), ('ai', 'AI 自主')] %}
   {% set means_by = scores.weighted_mean_pct or {} %}
   {% if scores.totals %}
@@ -55,13 +100,20 @@
   {% endfor %}
   </dl>
   {% endif %}
+  {% if activity.latest_trade_date %}<p class="small muted">账本最近成交 {{ activity.latest_trade_date }}。未执行指有效期已过且未匹配到成交。</p>{% endif %}
+  <div class="execution-filter" role="group" aria-label="按实盘执行状态筛选明细">
+    {% if counts|length > 1 %}<span data-status="">全部 {{ scores.rows|length }}</span>{% endif %}
+    {% for status, label in execution_labels.items() if counts.get(status) %}
+    <span data-status="{{ status }}">{{ label }} {{ counts[status] }}</span>
+    {% endfor %}
+  </div>
   <div class="table-wrap" tabindex="0" role="region" aria-label="建议增值">
   <table class="stack-table score-table">
     <thead><tr><th scope="col">收盘日</th><th scope="col">改变</th><th scope="col">实盘执行</th>
       <th scope="col" class="num">模拟至今差额</th><th scope="col" class="num">模拟期限差额</th></tr></thead>
-    <tbody>
+    <tbody id="score-rows">
     {% for row in scores.rows %}
-      <tr><th scope="row"><a class="date" href="/capital/{{ row.id }}">{{ row.close_day }}</a></th>
+      <tr data-execution="{{ row.execution.status }}"><th scope="row"><a class="date" href="/capital/{{ row.id }}">{{ row.close_day }}</a></th>
         <td data-label="改变">{% for leg in row.legs %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.code }} {{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}<br>{% endfor %}
           <span class="small muted">{{ '宿主减仓' if row.origin == 'host' else 'AI 自主' }}
           {% if row.repeat_of %}<br>重复 <span class="date">{{ row.repeat_of }}</span>，不计入合计{% elif row.same_book_as %}<br>账面同 <span class="date">{{ row.same_book_as }}</span>，不计入合计{% endif %}</span></td>
@@ -115,42 +167,27 @@
   {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
 </section>
 {% if view %}
-<details class="block">
+<details class="block" id="daily-nav">
   <summary>逐日净值</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
-  <table>
-    <thead><tr><th scope="col">日期</th><th scope="col" class="num">总资产</th><th scope="col" class="num">出入金</th><th scope="col" class="num">单位净值</th><th scope="col" class="num">指数收盘</th></tr></thead>
+  <table class="series-table">
+    <thead><tr><th scope="col">日期</th>
+      {% if trend %}{% for series in trend.series %}<th scope="col" class="num">{{ series.label }}累计收益率</th>{% endfor %}{% endif %}
+      <th scope="col" class="num">单位净值</th><th scope="col" class="num">指数收盘</th>
+      <th scope="col" class="num">总资产</th><th scope="col" class="num">出入金</th></tr></thead>
     <tbody>
     {% for d in view.days|reverse %}
-      <tr><th scope="row">{{ d.date }}</th><td class="num">{{ d.total_assets }}</td>
-        <td class="num">{% if d.flow|float %}{{ d.flow }}{% endif %}</td>
-        <td class="num">{{ d.nav|decimal_format('.4f') }}</td><td class="num">{{ d.benchmark }}</td></tr>
+      <tr><th scope="row" class="date">{{ d.date }}</th>
+        {% if trend %}{% set index = loop.revindex0 %}{% for series in trend.series %}<td class="num">{{ series.texts[index] }}%</td>{% endfor %}{% endif %}
+        <td class="num">{{ d.nav|decimal_format('.4f') }}</td><td class="num">{{ d.benchmark }}</td>
+        <td class="num">{{ d.total_assets|decimal_format(',.2f') }}</td>
+        <td class="num">{% if d.flow|float %}{{ d.flow|decimal_format('+,.2f') }}{% endif %}</td></tr>
     {% endfor %}
     </tbody>
   </table>
   </div>
 </details>
 {% endif %}
-{# The date form stays open after an error or a chosen range so it can be corrected in place. #}
-{% set bounds %}{% if view %} min="{{ view.days[0].date }}" max="{{ view.as_of }}"{% endif %}{% endset %}
-<details class="block"{% if error or start or end %} open{% endif %}>
-<summary>计算指定区间</summary>
-<form method="get" action="/account/nav" class="search narrow date-range">
-  <div class="date-range-fields">
-  <div><label for="nav-start">起点</label>
-  <input id="nav-start" name="start" type="date" value="{{ start }}"{{ bounds }}></div>
-  <div><label for="nav-end">终点</label>
-  <input id="nav-end" name="end" type="date" value="{{ end }}"{{ bounds }}></div>
-  </div>
-  <div class="actions"><button class="btn secondary" type="submit">计算</button>
-    {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
-</form>
-{% if view %}
-{% for p in view.periods if p.label == '指定区间' %}
-<p>{{ p.start }} 至 {{ p.end }} · 账户 {{ p.account_return|decimal_format('+.2%') }} · 基准 {{ p.benchmark_return|decimal_format('+.2%') }} · 超额 {{ p.excess_percentage_points|decimal_format('+.2f') }} 个百分点</p>
-{% endfor %}
-{% endif %}
-</details>
   {% if scores.selection %}
   <details class="block"><summary>AI 买入对比初筛池</summary>
   <p class="small muted">从模拟成交日开盘起的复权总收益，不扣费用；池与前列为来源批次冻结名单的等权组合，开盘买不进的席位记现金。</p>

@@ -1,9 +1,9 @@
 {% extends "base.html" %}
-{% from "_macros.html" import holdings_summary, item, items, cites, research_form, financial_period, followup_link, flip_sensitivity %}
+{% from "_macros.html" import holdings_summary, item, items, cites, research_form, financial_period, followup_link, flip_sensitivity, library_back %}
 {% from "_charts.html" import figure, verdict_scale, vitals as vitals_panel %}
 {% from "_card.html" import decision_change %}
 {% block title %}{{ report.name }} · {{ '历史记录' if run.intent == 'diagnostic' else '研究报告' }}{% endblock %}
-{% block body_attrs %} class="report-page"{% endblock %}
+{% block body_attrs %} class="reading-page"{% endblock %}
 {% macro trigger(t, rows) -%}
 {{ t.period }} {{ rows[t.metric].label if t.metric in rows else t.metric }} {{ '≥' if t.op == '>=' else '≤' }} <span class="num">{{ t.value }}</span>{{ rows[t.metric].unit if t.metric in rows else '' }}
 {%- endmacro %}
@@ -25,10 +25,7 @@
 {% set has_valuation = report.passed and body.valuation %}
 
 <nav aria-label="报告章节">
-  <a class="library-back" href="/research-library#company-{{ report.code[:6] }}" aria-label="返回研究库">
-    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
-    <span>返回研究库</span>
-  </a>
+  {{ library_back(report.code) }}
   <ul class="toc">
     <li><a href="#summary">{{ '研究结论' if report.passed else '核查结果' }}</a></li>
     {% if content.evidence_index %}

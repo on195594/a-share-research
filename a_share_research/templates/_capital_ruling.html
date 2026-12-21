@@ -18,45 +18,57 @@
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
 {% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
-{% macro leg_title(leg) %}<span{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}</span> <a class="code" href="/stock/{{ leg.code }}">{{ leg.code }}</a>{% endmacro %}
+{% macro leg_title(leg) -%}
+<span{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}</span></span>
+<a class="code" href="/stock/{{ leg.code }}">{{ leg.code }}</a>
+{% if leg.status == 'adjusted' %}<small class="flag">已调整，原申请 {{ leg.requested_shares }} 股</small>{% endif %}
+{%- endmacro %}
+{% macro window(change) -%}
+<span class="date">有效至 <time datetime="{{ change.valid_until }}">{{ change.valid_until }}</time></span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}
+{%- endmacro %}
 {# ``holdings`` carries the author's reason for each held stock; a ruling that left the stock unchanged lists it as kept instead. #}
-{% macro capital_change(change, holdings, evidence_gap=false, titled=true) %}
+{% macro capital_change(change, holdings, historical=false, titled=true) %}
 <div class="capital-change">
   {% if titled %}{% for leg in change.legs %}<h3>{{ leg_title(leg) }}</h3>{% endfor %}{% endif %}
+  {% if historical %}<p class="small muted">{{ window(change) }}</p>{% endif %}
+  {% for leg in change.legs if leg.status != 'executable' %}
+  <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
+  {% endfor %}
   {% for code in change.legs | map(attribute='code') | unique %}
   {% for holding in holdings if holding.code == code and holding.action != 'keep' %}
   <p class="change-why">{% if change.legs | length > 1 %}{{ holding.name or code }} · {% endif %}{{ holding.reason }}</p>
   {% endfor %}
   {% endfor %}
-  <h4>与不动相比</h4>
-  <p>{{ change.reason_vs_keep }}</p>
-  {% for item in change.get('evidence', []) %}
+  <p class="change-basis"><strong>与不动相比</strong> {{ change.reason_vs_keep }}</p>
+  {% if change.evidence %}
+  <details class="change-sources"{% if historical %} open{% endif %}>
+  <summary>引用依据 · {{ change.evidence|length }} 条</summary>
+  {% for item in change.evidence %}
   <p class="small muted">{{ item.id }} · {{ item.code or '组合' }} · {{ item.text }}</p>
   {% endfor %}
-  {% if evidence_gap and (not change.evidence_ids or change.evidence|length < change.evidence_ids|length) %}<p class="small muted">{{ '引用的部分依据缺少原文。' if change.evidence_ids else '当时没有记录引用的依据。' }}</p>{% endif %}
+  </details>
+  {% endif %}
+  {% if change.evidence_ids and change.evidence|length < change.evidence_ids|length %}<p class="small muted">引用的部分依据缺少原文。</p>
+  {% elif historical and not change.evidence_ids %}<p class="small muted">当时没有记录引用的依据。</p>{% endif %}
   <dl class="change-reasons">
     <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
     <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
   </dl>
-  <p class="small muted"><span class="date">有效至 {{ change.valid_until }}</span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}</p>
-  {% for leg in change.legs %}
+  {% for leg in change.legs if leg.add_trigger_reference is defined %}
   {% set who = (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 else '' %}
-  {% if leg.status != 'executable' %}<p class="flag">{{ who }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endif %}
-  {% if leg.add_trigger_reference is defined %}
   {% set ref = leg.add_trigger_reference %}
   <p class="small muted">{{ who }}建议时检查点参考 · {{ ref.note }}{% if ref.first_tranche_shares is defined %} 按止损预算，首批参考 {{ ref.first_tranche_shares }} 股。{% endif %}</p>
   {% if leg.latest_check is defined %}<p class="small">{{ who }}后续披露 · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</p>{% endif %}
-  {% endif %}
   {% endfor %}
 </div>
 {% endmacro %}
-{# ``changes`` is the subset to show; ``evidence_gap`` says when a change cites nothing readable. #}
-{% macro ruling(recommendation, changes, plan_label, evidence_gap=false) %}
+{# Frozen rulings always include the original windows and evidence availability. #}
+{% macro ruling(recommendation, changes, plan_label) %}
 {% if recommendation.decision == 'keep' %}
 <h3 class="keep-title">维持现状</h3>
 <p>{{ recommendation.keep_reason }}</p>
 {% else %}
-{% for change in changes %}{{ capital_change(change, recommendation.holdings, evidence_gap) }}{% endfor %}
+{% for change in changes %}{{ capital_change(change, recommendation.holdings, historical=true) }}{% endfor %}
 <dl class="decision-summary">
   <div><dt>裁决后现金</dt><dd>{{ recommendation.cash_after | decimal_format(',.2f') }}<small>元</small></dd></div>
   <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>

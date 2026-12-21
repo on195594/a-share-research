@@ -22,16 +22,20 @@
 {% if c.series | length > 1 %}<ul class="legend">{% for s in c.series %}<li><span class="key s{{ loop.index0 }}" aria-hidden="true"></span>{{ s }}</li>{% endfor %}</ul>{% endif %}
 {% endmacro %}
 
-{% macro lines(c, title) %}
+{% macro line_plot(c, title, end_only=false) %}
 <svg class="chart" width="100%" height="{{ c.height }}" role="img" aria-label="{{ title }}，数值见下方数据表">
   {{ ticks(c) }}
   {% for s in c.series %}
     {% for seg in s.segments %}<line class="line s{{ s.series }}" x1="{{ seg.x1 }}%" y1="{{ seg.y1 }}" x2="{{ seg.x2 }}%" y2="{{ seg.y2 }}"/>{% endfor %}
-    {% for d in s.dots %}<circle class="dot s{{ s.series }}{{ ' end' if loop.last }}" cx="{{ d.x }}%" cy="{{ d.y }}" r="{{ 4 if loop.last else 2.5 }}"/>{% endfor %}
+    {% for d in (s.dots[-1:] if end_only else s.dots) %}<circle class="dot s{{ s.series }}{{ ' end' if loop.last }}" cx="{{ d.x }}%" cy="{{ d.y }}" r="{{ 4 if loop.last else 2.5 }}"/>{% endfor %}
   {% endfor %}
   {% for a in c.axis %}<text class="axis" x="{{ a.x }}%" y="{{ c.label_y }}" text-anchor="{{ a.anchor }}">{{ a.text }}</text>{% endfor %}
   {% for t in c.tips %}<g class="slot" data-tip="{{ t.tip }}"><rect class="hit" x="{{ t.x }}%" y="0" width="{{ t.w }}%" height="{{ c.height }}"/><title>{{ t.tip }}</title></g>{% endfor %}
 </svg>
+{% endmacro %}
+
+{% macro lines(c, title) %}
+{{ line_plot(c, title) }}
 <ul class="legend">{% for s in c.series %}<li><span class="key line-key s{{ s.series }}" aria-hidden="true"></span>{{ s.label }} <span class="num">{{ s.latest or '—' }}</span>{% if not s.latest %}<span class="muted">（该期缺失）</span>{% endif %}</li>{% endfor %}</ul>
 {% endmacro %}
 

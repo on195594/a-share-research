@@ -407,6 +407,19 @@ def capital_detail(request: Request, recommendation_id: int):
     return _owner_read(request, "capital.html", _overview().capital_detail, recommendation_id)
 
 
+def _nav_chart(days: list[dict]) -> dict | None:
+    from a_share_research.account.nav import cumulative_returns
+
+    if len(days) < 2:
+        return None
+    periods = cumulative_returns(days)
+    dates = [p['end'] for p in periods]
+    return charts.lines(dates, [day[5:] for day in dates], [
+        dict(label=label, texts=[format(Decimal(p[field]) * 100, '+.2f') for p in periods])
+        for label, field in [('账户', 'account_return'), ('基准', 'benchmark_return')]
+    ])
+
+
 @pages.get("/account/nav")
 async def account_nav(request: Request, start: str = "", end: str = ""):
     conn = _page_conn(request)
@@ -431,7 +444,8 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
     overview = _overview()
     with db.transaction(conn, immediate=False):
         scores = overview.capital_scores(conn, overview.bound_scope(conn), nav_view=context["view"])
-    return render(request, "nav.html", session, scores=scores, **context)
+    trend = _nav_chart(context["view"]["days"]) if context["view"] else None
+    return render(request, "nav.html", session, scores=scores, trend=trend, **context)
 
 
 def _policy_page(request: Request, session: str, status: int = 200, **extra):

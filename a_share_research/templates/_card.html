@@ -33,7 +33,12 @@
 
 {% macro listing(items, section, c, cls, checks=none) %}
 <ol class="card-list {{ cls }}">
-{% for t in items %}{% set i = loop.index0 %}<li><a class="plain" href="{{ c.links.get(section ~ '[' ~ i ~ ']') or c.id | item_link(section ~ '[' ~ i ~ ']') }}">{{ t }}</a>{% if checks and section ~ '[' ~ i ~ ']' in checks %}{{ disclosure_check(checks[section ~ '[' ~ i ~ ']']) }}{% endif %}</li>{% endfor %}
+{% for t in items %}{% set ref = section ~ '[' ~ loop.index0 ~ ']' %}
+  <li>
+    <a class="plain" href="{{ c.links.get(ref) or c.id | item_link(ref) }}">{{ t }} <span>报告原文 <b aria-hidden="true">→</b></span></a>
+    {% if checks and ref in checks %}{{ disclosure_check(checks[ref]) }}{% endif %}
+  </li>
+{% endfor %}
 </ol>
 {% endmacro %}
 
@@ -50,14 +55,14 @@
 
 {# Company page: the whole card, every list item linking to its place in the report. #}
 {% macro full_card(c, due=none, research=none) %}
-<article class="card full" id="card-{{ c.code }}">
+<article class="card full" id="card-{{ c.code }}" tabindex="-1">
   <header class="card-head"{% if c.code != c.code[:6] %} id="card-{{ c.code[:6] }}"{% endif %}>
-    <h2>判断与风险</h2>
+    <h2>研究判断</h2>
     <a class="btn" href="/reports/{{ c.id }}">阅读完整报告</a>
   </header>
   {{ dates(c, due) }}
   {% if research %}
-  <p class="card-note">滚动估值{% if research.report_id != c.id %}（依据<a href="{{ research.path }}">上次通过的报告</a>）{% endif %} · {{ research.current.current_zone or '暂无测算' }}
+  <p class="card-note rolling"><strong>滚动估值</strong>{% if research.report_id != c.id %}（依据<a href="{{ research.path }}">上次通过的报告</a>）{% endif %} · {{ research.current.current_zone or '暂无测算' }}
     {% if research.current.last_close_date %} · {{ research.current.last_close_date }} 收盘{% if research.current.last_close is not none %} {{ '%.2f'|format(research.current.last_close) }} 元{% endif %}{% endif %}
     {% if research.zone_note %}<strong class="flag">{{ research.zone_note }}</strong>{% endif %}</p>
   {% endif %}
@@ -77,12 +82,21 @@
     {% endif %}{% endfor %}    {{ flip_sensitivity(c.stance, 'card-note') }}
     <p class="card-note"><a href="{{ c.links.stance or c.id | item_link('stance') }}">查看立场依据与出处</a></p>
   </section>{% endif %}
-  {% if c.dims or c.risks or c.checkpoints %}
-  <details class="card-fold"{% if c.checks or c.check_failure %} open{% endif %}>
-  <summary>财务数据、风险与检查点</summary>
+  {% if c.risks %}
+  <section class="card-section" id="risks" tabindex="-1">
+    <h2 class="card-label risk">风险与反证 <span class="muted">{{ c.risks | length }} 条</span></h2>
+    {{ listing(c.risks, 'risks', c, 'risk') }}
+  </section>
+  {% endif %}
+  {% if c.checkpoints %}
+  <section class="card-section" id="checkpoints" tabindex="-1">
+    <h2 class="card-label">下期检查点 <span class="muted">{{ c.checkpoints | length }} 个</span></h2>
+    {{ listing(c.checkpoints, 'checkpoints', c, '', checks=c.checks) }}
+  </section>
+  {% endif %}
   {% if c.dims %}
-  <section class="card-section" aria-labelledby="checkup-{{ c.code }}">
-    <h2 class="card-label" id="checkup-{{ c.code }}">财务概览{% if c.period %} <span class="muted">{{ c.period }}累计 · 括号内为上年同期</span>{% endif %}</h2>
+  <details class="card-fold" id="financial">
+  <summary id="checkup-{{ c.code }}">财务概览{% if c.period %} <span class="muted">{{ c.period }}累计 · 括号内为上年同期</span>{% endif %}</summary>
     <table class="checkup">
       <tbody>
       {% for d in c.dims %}
@@ -94,20 +108,6 @@
       </tbody>
     </table>
     <p class="card-note">取自报告保存的财务数据表；利润与现金流为累计值，余额为期末值，估值为 <span class="date">{{ c.market_date }}</span> 收盘（TTM）。</p>
-  </section>
-  {% endif %}
-  {% if c.risks %}
-  <section class="card-section">
-    <h2 class="card-label risk">风险与反证 <span class="muted">{{ c.risks | length }} 条</span></h2>
-    {{ listing(c.risks, 'risks', c, 'risk') }}
-  </section>
-  {% endif %}
-  {% if c.checkpoints %}
-  <section class="card-section">
-    <h2 class="card-label">下期检查点 <span class="muted">{{ c.checkpoints | length }} 个</span></h2>
-    {{ listing(c.checkpoints, 'checkpoints', c, '', checks=c.checks) }}
-  </section>
-  {% endif %}
   </details>
   {% endif %}
   {% else %}{{ failed(c) }}{% endif %}

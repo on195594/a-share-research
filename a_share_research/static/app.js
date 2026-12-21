@@ -83,6 +83,26 @@ window.addEventListener("pageshow", (event) => {
   }, 0);
 });
 
+// Execution matching and totals belong to the ledger. Only narrow the visible detail rows.
+const executionFilter = document.querySelector(".execution-filter");
+if (executionFilter?.children.length > 1) {
+  const rows = document.querySelectorAll("#score-rows [data-execution]");
+  executionFilter.classList.add("filter-group");
+  for (const label of [...executionFilter.children]) {
+    const status = label.dataset.status;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label.textContent;
+    button.setAttribute("aria-controls", "score-rows");
+    button.setAttribute("aria-pressed", String(!status));
+    button.addEventListener("click", () => {
+      for (const item of executionFilter.children) item.setAttribute("aria-pressed", String(item === button));
+      for (const row of rows) row.hidden = Boolean(status && status !== row.dataset.execution);
+    });
+    label.replaceWith(button);
+  }
+}
+
 // Chart readouts: hovering or tapping a period writes its exact values into the figure caption.
 // Every value is also in the folded data table, so this only saves a trip there.
 function readout(figure, slot) {

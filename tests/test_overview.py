@@ -604,16 +604,23 @@ def test_portfolio_todo_groups_alerts_as_the_evaluation_page_does():
     lines = {'stop_risk_pct': None, 'stop_price': 24.824, 'stop_distance_pct': -3.08}
     view = {'holdings': [held | {'code': '002050', 'name': '三花智控', 'policy': policy | lines,
                                  'research': {'add_threshold': 23.2, 'add_distance_pct': 3.71}},
-                         held | {'code': '601899', 'name': '紫金矿业', 'policy': policy | {'stop_risk_pct': None}}],
+                         held | {'code': '601899', 'name': '紫金矿业',
+                                 'policy': policy | {'stop_risk_pct': None, 'stop_price': 20.37, 'stop_distance_pct': None},
+                                 'research': {'add_threshold': 21.5, 'add_distance_pct': None}}],
             'policy': policy, 'attention': alerts, 'account': None, 'gaps': []}
     page = re.sub(r'\s+', ' ', unescape(render_template('home.html', view=view, session=None)))
     # Levels in order: account actions, then what waits on the owner (stop lines first), then the holdings.
-    todo = page.index('>待处理')
+    todo = page.index('id="portfolio-todo"')
     holdings = page.index('>持仓 <span class="small muted">2 家')
+    soup = BeautifulSoup(page, 'html.parser')
+    assert soup.select_one('a[href="#portfolio-todo"]').text == '待处理 2'
+    assert soup.select_one('a[href="#portfolio-holdings"]') and soup.select_one('#portfolio-holdings')
     assert page.index('投资政策') < todo < page.index('华东医药</strong> · ') < page.index('紫金矿业</strong> · ') < holdings
     assert '待处理 <span class="count">2</span>' in page and holdings > page.index('东方电缆 · 观察中') > page.index('紫金矿业</strong> · ')
     # A price under its stop line is flagged; the add threshold reads as a distance, not as a signal.
     assert re.search(r'class="num flag">-3\.1%<small>24\.82</small>', page) and '+3.7%<small>23.20</small>' in page
+    # A missing quote must not turn a known threshold into a missing price or a zero distance.
+    assert '—<small>20.37</small>' in page and '—<small>21.50</small>' in page
     # Stale monitor (newer ledger or switched policy activation) hides figures, metrics, alerts, and link flags.
     ledger_ref = {'version': 6, 'path': '/account/ledger', 'source_updated_at': '2026-11-12T16:41:00+08:00',
                   'latest_receipt': None, 'last_receipt': None}
@@ -825,6 +832,10 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     assert totals['AI 自主 · 至今'] == ['+600.00', '单条加权均值 +1.50%', '3 个月 +50.00（+0.50%）']
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '部分执行 100/300 股' in section_text and '未执行的建议' in section_text and '+100.00 元' in section_text
+    filters = soup.find(attrs={'aria-label': '按实盘执行状态筛选明细'})
+    assert filters.get_text(' ', strip=True) == '全部 4 已执行 2 部分执行 1 未执行 1'
+    assert [row['data-execution'] for row in soup.select('[aria-label="建议增值"] tbody tr')] == [
+        row['execution']['status'] for row in scores['rows']]
     assert '账本未匹配建议成交 1 笔（合计 3,000.00 元）' in section_text
     assert '已过期未匹配执行腿 2 笔' in section_text
     assert '暂不归因为结构性口径差' in section_text and '已知结构性口径差异' not in section_text
@@ -966,6 +977,7 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
     text = table.get_text(' ', strip=True)
     assert '宿主减仓' in text and 'AI 自主' in text and '不计入合计' in text
     assert '未知' in text and '未绑定账本' in text
+    assert '未知 3' in soup.get_text(' ', strip=True) and '未执行的建议' not in soup.get_text()
     assert '卖出 600001 100 股' in text and '模拟成交' in text and '2 笔已成交' in text
     assert '6 个月（主期限）' in text and '12 个月 未到期' in text
     totals = soup.find(attrs={'aria-label': '建议增值合计'})

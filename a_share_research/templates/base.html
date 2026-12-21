@@ -13,24 +13,26 @@
 </head>
 <body{% block body_attrs %}{% endblock %}>
 {% if csrf %}
+<a class="skip" href="#main">跳到正文</a>
 <header class="topbar">
 <div class="shell">
   {% set path = request.url.path %}
+  <div class="brand"><img src="/static/favicon.svg" width="28" height="28" alt="">个股研究</div>
   <nav class="shell-nav" aria-label="主要页面">
-    {% for href, label, prefixes in [
-      ('/', '首页', ('/portfolio/', '/account/receipts/', '/policy/')),
-      ('/research-library', '研究', ('/research/', '/reports/', '/runs/', '/stock/', '/batches/', '/methods/')),
-      ('/account/nav', '复盘', ('/capital/',)),
+    {% for href, label, prefixes, icon in [
+      ('/', '首页', ('/portfolio/', '/account/receipts/', '/policy/'), 'M3 10 12 3l9 7v10H3z M9 20v-7h6v7'),
+      ('/research-library', '研究', ('/research/', '/reports/', '/runs/', '/stock/', '/batches/', '/methods/'), 'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6M7 11l2-2 2 2 2-3'),
+      ('/account/nav', '复盘', ('/capital/',), 'M3 4v16h18M7 15l4-5 4 2 6-7'),
     ] %}
-    <a href="{{ href }}"{% if path == href or (path ~ '/').startswith(prefixes) %} aria-current="page"{% endif %}>{{ label }}</a>
+    <a href="{{ href }}"{% if path == href or (path ~ '/').startswith(prefixes) %} aria-current="page"{% endif %}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><path d="{{ icon }}"/></svg>{{ label }}</a>
     {% endfor %}
   </nav>
-  <a href="/connections"{% if path == '/connections' %} aria-current="page"{% endif %}>设置</a>
+  <a href="/connections"{% if path == '/connections' %} aria-current="page"{% endif %}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>设置</a>
   <form class="shell-logout" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">退出</button></form>
 </div>
 </header>
 {% endif %}
-<main{% if refresh %} data-refresh="{{ refresh }}" data-key="{{ refresh_key }}"{% endif %}>
+<main id="main" tabindex="-1"{% if refresh %} data-refresh="{{ refresh }}" data-key="{{ refresh_key }}"{% endif %}>
 {% block main %}{% endblock %}
 </main>
 </body>

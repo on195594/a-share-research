@@ -753,6 +753,9 @@ def test_stock_decision_delta_only_uses_a_linked_blind_baseline(reading_server, 
     assert summary.select_one('.conclusion').text == saved.select_one('.card-thesis').text
     assert saved.select_one('details#records:not([open]) a[href="/reports/%s"]' % original)
     assert saved.select_one('.card-thesis') and saved.select_one('.card-section strong')
+    for chapter in ('risks', 'checkpoints'):
+        link = saved.select_one(f'#company-sections a[href="#{chapter}"]')
+        assert link and saved.select_one(f'#{chapter} a[href^="/reports/{report_id}"]')
     secret = _publish_candidate_report(conn, first, 'aware', run_request=UserQuestionRun(holdings_context=True))
     mixed = _publish_candidate_report(conn, follow | {'body': follow['body'] | {'parent_report_id': secret}}, 'mixed')
     assert not page().select('.decision-change')
@@ -815,6 +818,8 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     groups = {body.select_one('.group th').contents[0].strip(): [a['href'].split('/')[2] for a in body.select('th a')]
               for body in page.select('main tbody')}
     assert groups['持仓'] == ['603606'] and {'002946', '601899'} <= set(groups['接近门槛']) and '600519' in groups['其余']
+    assert [a['href'] for a in page.select('nav[aria-label="公司分组"] a')] == [
+        '#' + group['id'] for group in page.select('th[scope="rowgroup"]')]
     # The lead names why each company near its threshold still cannot open.
     lede = page.select_one('.library-lede').get_text(' ', strip=True)
     assert '目前没有开仓就绪的公司' in lede and f"接近门槛的 {len(groups['接近门槛'])} 家" in lede
@@ -842,6 +847,7 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     assert [a['href'].split('/')[2] for a in recent.select('main tbody th a')] == [
         '600519', '688578', '002946', '601899', '603606']
     assert not recent.select('.group') and '持仓' in recent.select_one('#company-603606').text
+    assert not recent.select('nav[aria-label="公司分组"]')
     # The name and a risk paragraph both match. Keep the paragraph under one report link.
     matches = BeautifulSoup(client.get('/research-library', params={'q': '紫金'}).text, 'html.parser')
     assert len(matches.select(f'a[href="/reports/{report}"]')) == 1

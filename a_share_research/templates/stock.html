@@ -1,11 +1,12 @@
 {% extends "base.html" %}
-{% from "_macros.html" import research_form, research_context %}
+{% from "_macros.html" import research_form, research_context, library_back %}
 {% from "_charts.html" import verdict_track, verdict_pips, vitals as vitals_panel %}
 {% from "_card.html" import full_card %}
 {% from "_overview.html" import monitor_items %}
 {% set company = company_overview or {} %}
 {% set name = card.name if card else company.name %}
 {% block title %}{{ name or code }} · 公司档案{% endblock %}
+{% block body_attrs %} class="reading-page"{% endblock %}
 {% macro record_row(r) %}
     <li>
       <a href="/reports/{{ r.id }}">{{ r.created_at|shanghai_minute }}</a>
@@ -17,13 +18,20 @@
     </li>
 {% endmacro %}
 {% block main %}
-<nav aria-label="公司章节" id="company-sections"><ul class="toc">
-  {% if card %}<li><a href="#card-{{ card.code }}">判断与风险</a></li>{% endif %}
+<nav aria-label="公司章节" id="company-sections">
+{{ library_back(code) }}
+<ul class="toc">
+  {% if card %}
+  <li><a href="#card-{{ card.code }}">研究判断</a></li>
+  {% if card.risks %}<li><a href="#risks">风险与反证 <small class="num">{{ card.risks|length }}</small></a></li>{% endif %}
+  {% if card.checkpoints %}<li><a href="#checkpoints">检查点 <small class="num">{{ card.checkpoints|length }}</small></a></li>{% endif %}
+  {% if card.dims %}<li><a href="#financial">财务概览</a></li>{% endif %}
+  {% endif %}
   <li><a href="#evidence-{{ code }}">证据与公告</a></li>
   {% if vitals %}<li><a href="#vitals">财务走势</a></li>{% endif %}
   <li><a href="#records">研究记录 <small class="num">{{ reports | length }}</small></a></li>
 </ul></nav>
-<div class="overview">
+<div class="overview company-profile">
 <h1 class="page-title">{{ name or code }}{% if name %} <span class="code">{{ code }}</span>{% endif %}</h1>
 {% if company.held or (company.held is none and company.account_gaps) %}
 {% set policy_current = company.policy and company.policy.current %}
@@ -64,7 +72,7 @@
     <a class="link" href="#records">全部 {{ reports | length }} 份报告</a>
   </div>
   {% endif %}
-  <section id="evidence-{{ code }}">
+  <section id="evidence-{{ code }}" tabindex="-1">
   <h2>待补证据与公告</h2>
   {% if company.gaps %}
   <ul class="facts">{% for gap in company.gaps %}

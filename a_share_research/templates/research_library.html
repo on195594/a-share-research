@@ -74,6 +74,7 @@
 {% endmacro %}
 
 {% block main %}
+<div class="library-search">
 <div class="page-head page-title">
   <h1>研究</h1>
   <a class="link" href="/batches">年度基线 <span aria-hidden="true">→</span></a>
@@ -86,7 +87,8 @@
     <button class="btn" type="submit">搜索</button>
   </div>
 </form>
-<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">搜到公司即可发起研究，也能组合搜“紫金 现金流”。</p>
+<p class="hint{% if q %} visually-hidden{% endif %}" id="search-hint">搜公司可发起研究。查报告试试“紫金 现金流”。</p>
+</div>
 {% if submission %}
   {% if submission.error %}<p class="notice caution" role="alert">{{ submission.error }}</p>{% endif %}
   {% if submission.recent %}
@@ -156,16 +158,25 @@
 </nav>
 {% endif %}
 {% else %}
+{% set groups = dict(rows|groupby('group')) if rows and not recent else {} %}
+{% set group_labels = {'held': '持仓', 'near': '接近门槛', 'far': '其余'} %}
 {% for gap in gaps %}<p class="notice caution" role="status">{{ gap }}</p>{% endfor %}
 {% if rows and not gaps %}
 {% set ready = rows|selectattr('ready')|list %}
 <div class="library-lede">
-  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家开仓就绪</span>：{% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有开仓就绪的公司{% endif %}</strong></p>
-  {% if waiting %}<p>接近门槛的{{ '另外' if ready }} {{ waiting|sum(attribute=1) }} 家：{% for reason, n in waiting %}{{ n }} 家{{ reason }}{{ '，' if not loop.last }}{% endfor %}</p>{% endif %}
+  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家开仓就绪</span> {% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有开仓就绪的公司{% endif %}</strong></p>
+  {% if waiting %}<p>接近门槛的{{ '另外' if ready }} {{ waiting|sum(attribute=1) }} 家{% for reason, n in waiting %}<span>{{ n }} 家{{ reason }}</span>{% endfor %}</p>{% endif %}
 </div>
 {% endif %}
 <div class="library-tools">
   <h2 id="results" tabindex="-1">全部公司 <span class="small muted">{{ rows|length }} 家</span></h2>
+  {% if groups|length > 1 %}
+  <nav class="group-links" aria-label="公司分组">
+    {% for key, label in group_labels.items() if key in groups %}
+    <a href="#group-{{ key }}">{{ label }} <span class="num">{{ groups[key]|length }}</span></a>
+    {% endfor %}
+  </nav>
+  {% endif %}
   {% if rows %}
   <nav class="library-sort" aria-label="公司排序">
     <a href="/research-library"{% if not recent %} aria-current="true"{% endif %}>持仓优先</a>
@@ -174,7 +185,7 @@
   {% endif %}
 </div>
 {% if rows %}
-<p class="small muted library-asof">{% if close_date %}收盘 <time datetime="{{ close_date }}">{{ close_date }}</time>{% endif %}{% if coverage %}{{ ' · ' if close_date }}财务至 <time datetime="{{ coverage }}">{{ coverage }}</time>{% endif %} · 例外见行内</p>
+{% if close_date or coverage %}<p class="small muted library-asof">{% if close_date %}收盘 <time datetime="{{ close_date }}">{{ close_date }}</time>{% endif %}{% if coverage %}{{ ' · ' if close_date }}财务至 <time datetime="{{ coverage }}">{{ coverage }}</time>{% endif %} · 例外见行内</p>{% endif %}
 <table class="ledger-table library-table" aria-labelledby="results">
   <thead><tr>
     <th scope="col">公司</th><th scope="col">判断</th><th scope="col" class="watch">下期先看</th>
@@ -183,14 +194,11 @@
   {% if recent %}
   <tbody>{% for c in rows %}{{ row(c) }}{% endfor %}</tbody>
   {% else %}
-  {% for key, label, note in [('held', '持仓', ''), ('near', '接近门槛', '已到价，或高出不到 10%'), ('far', '其余', '')] %}
-  {% set members = rows|selectattr('group', 'equalto', key)|list %}
-  {% if members %}
+  {% for key, label in group_labels.items() if key in groups %}
   <tbody aria-labelledby="group-{{ key }}">
-    <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}">{{ label }} <span class="count">{{ members|length }}</span>{% if note %}<small>{{ note }}</small>{% endif %}<small class="axis" aria-hidden="true">收盘 / 门槛</small></th></tr>
-    {% for c in members %}{{ row(c) }}{% endfor %}
+    <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}" tabindex="-1">{{ label }} <span class="count">{{ groups[key]|length }}</span>{% if key == 'near' %}<small>已到价，或高出不到 10%</small>{% endif %}<small class="axis" aria-hidden="true">收盘 / 门槛</small></th></tr>
+    {% for c in groups[key] %}{{ row(c) }}{% endfor %}
   </tbody>
-  {% endif %}
   {% endfor %}
   {% endif %}
 </table>

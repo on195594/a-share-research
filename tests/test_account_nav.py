@@ -12,6 +12,7 @@ from pathlib import Path
 import httpx
 import pandas as pd
 import pytest
+from bs4 import BeautifulSoup
 
 from a_share_research import api_keys, db, market
 from a_share_research.account import evidence, ledger, nav
@@ -357,13 +358,27 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
                                      cookies=owner_request('/account/nav').cookies) as browser:
             page = (await browser.get('/account/nav')).text
             assert '开户以来' in page and '2026-11-12 至' in page and '逐日净值' in page
-            assert '<a href="/account/nav" aria-current="page">复盘</a>' in page
+            html = BeautifulSoup(page, 'html.parser')
+            assert html.select_one('a[href="/account/nav"][aria-current="page"]').get_text(strip=True) == '复盘'
+            tips = [slot['data-tip'] for slot in html.select('figure[data-chart] [data-tip]')]
+            assert len(tips) == len(INDEX)
+            assert tips[0].startswith('2026-11-12') and tips[0].count('0.00') == 2
+            # The captured account moves from 18,060 to 17,790, the index from 6534.8779 to 6309.4636.
+            assert tips[-1].startswith('2026-11-23') and '账户 -1.50' in tips[-1] and '基准 -3.45' in tips[-1]
+            newest = html.select_one('[aria-label="逐日净值"] tbody tr')
+            assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
             custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
             assert '指定区间' in custom and '2026-11-17 至 2026-11-20' in custom
+            assert BeautifulSoup(custom, 'html.parser').select_one('form[action="/account/nav"]').find_parent('details').has_attr('open')
             failed = (await browser.get('/account/nav', params={'end': '2026-11-01'})).text
             assert '可查区间为 2026-11-12' in failed and 'name="end" type="date" value="2026-11-01"' in failed
+            assert not BeautifulSoup(failed, 'html.parser').select('figure[data-chart]')
             malformed = (await browser.get('/account/nav', params={'start': ' bad '})).text
             assert 'YYYY-MM-DD' in malformed and 'href="/account/nav">查看默认区间' in malformed
+            nav_market['index'].pop(date(2026, 11, 13))
+            limited = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
+            assert len(limited.select('[aria-label="逐日净值"] tbody tr')) == 1
+            assert limited.select_one('.notice.caution') and not limited.select('figure[data-chart]')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url) as anonymous:
             assert (await anonymous.get('/account/nav')).headers['location'] == '/login'
 

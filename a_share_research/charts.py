@@ -126,7 +126,7 @@ def lines(periods: list[str], labels: list[str], series: list[dict]) -> dict | N
         points = [(xs[i], y(number(t))) if number(t) is not None else None for i, t in enumerate(s["texts"])]
         segments = [{"x1": a[0], "y1": a[1], "x2": b[0], "y2": b[1]} for a, b in zip(points, points[1:]) if a and b]
         # The legend reads every series at the same, latest period; an older value is not carried forward.
-        out.append({"series": k, "label": s["label"], "segments": segments,
+        out.append({"series": k, "label": s["label"], "texts": s["texts"], "segments": segments,
                     "dots": [{"x": p[0], "y": p[1]} for p in points if p], "latest": s["texts"][-1]})
     # Label the latest period, then walk back keeping labels at least 14% apart.
     axis = []

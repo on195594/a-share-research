@@ -1,4 +1,6 @@
 """Authenticated read-only policy page, using isolated HTTP and captured research fixtures."""
+from bs4 import BeautifulSoup
+
 from a_share_research import api_keys,db,research_queries
 from a_share_research.policy import registry
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -37,7 +39,7 @@ def test_owner_sees_registered_policy_and_reads_do_not_change_any_database_rows(
     assert page.status_code==200 and '政策已启用' in page.text
     assert '单一持仓参考风险预算' in page.text and '2.0%' in page.text
     assert '账户账本' in page.text and '旧账户镜像' not in page.text
-    assert '<a href="/" aria-current="page">首页</a>' in page.text
+    assert BeautifulSoup(page.text, 'html.parser').select_one('a[href="/"][aria-current="page"]').get_text(strip=True) == '首页'
     assert page.text.count('aria-current="page"') == 1
     assert manifest['identity'] in page.text and 'guide_version' not in page.text and 'rules_hash' not in page.text
     assert '<script>alert(1)</script>' not in page.text and '&lt;script&gt;' in page.text

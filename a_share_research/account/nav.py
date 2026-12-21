@@ -97,6 +97,14 @@ def _period(rows, label, start, end):
                 excess_percentage_points=_text(result['excess_percentage_points'], '1e-4'))
 
 
+def cumulative_returns(days: list[dict]) -> list[dict]:
+    """Compare published closes to the same funded base as daily(), with its period precision."""
+    rows = [dict(date=date.fromisoformat(d['date']), nav=Decimal(d['nav']), benchmark=Decimal(d['benchmark']))
+            for d in days]
+    # The base NAV is exactly one. Each close already carries the full chain of Dietz returns.
+    return [_period([rows[0], row], '基期以来', rows[0]['date'], row['date']) for row in rows]
+
+
 def _closing_stamps(opened_at: datetime, trading_days: set[date]):
     stamps = [(day, datetime.combine(day, time(15), db.SHANGHAI)) for day in sorted(trading_days)]
     stamps = [(day, stamp) for day, stamp in stamps if stamp >= opened_at]
