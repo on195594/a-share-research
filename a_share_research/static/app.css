@@ -24,6 +24,7 @@
   --chart-grid: #DFE6EE;
   --column: 780px;
   --shell-width: 1200px;
+  --page-inset: 20px;
   /* Typography: display title + 3 body steps + 1 compact step for dense tables, metadata labels and units.
      SVG chart text keeps its own 11/12px axis and label sizes to match charts.py geometry. */
   --text-display: clamp(1.625rem, 2.1vw, 1.875rem);
@@ -65,9 +66,12 @@ main :focus-visible:not([id]) { scroll-margin-block: 64px 10px; }
   background: var(--surface);
   border-bottom: 1px solid var(--line);
 }
-.shell, main, .connection-status { max-width: var(--column); margin: 0 auto; padding-inline: 20px; }
+.shell, main, .connection-status { max-width: var(--column); margin: 0 auto; padding-inline: var(--page-inset); }
 .topbar .shell { max-width: var(--shell-width); }
 .page-medium { --column: 1000px; }
+@media (max-width: 640px) {
+  .page-wide, .page-medium, .reading-page { --page-inset: 12px; }
+}
 .skip { position: absolute; z-index: 25; left: 12px; top: 4px; padding: 10px 16px; background: var(--surface); }
 .skip:not(:focus) { transform: translateY(-120%); }
 h2[tabindex="-1"]:focus { outline: none; }
@@ -812,7 +816,7 @@ h2 > .small { font-weight: 400; margin-left: 4px; }
 .report #more h2 { margin-bottom: 4px; }
 .report .item-actions > a { padding-inline: 8px; font-size: var(--text-sm); }
 @media (max-width: 640px) {
-  .reading-page main { padding: 0 12px 32px; }
+  .reading-page main { padding-block: 0 32px; }
   .stub { padding: 12px 14px 4px; }
   .report-title h1 { font-size: 1.5rem; }
   .report .card-meta { font-size: var(--text-compact); gap: 0 10px; }
@@ -956,8 +960,8 @@ summary:hover { color: var(--accent-strong); text-decoration: underline; text-un
   background: color-mix(in srgb, var(--bg) 94%, transparent);
   -webkit-backdrop-filter: blur(8px);
   backdrop-filter: blur(8px);
-  margin: 0 -20px 14px;
-  padding: 2px 20px;
+  margin: 0 calc(-1 * var(--page-inset)) 14px;
+  padding: 2px var(--page-inset);
   border-bottom: 1px solid var(--line);
 }
 .toc {
@@ -1003,7 +1007,7 @@ summary:hover { color: var(--accent-strong); text-decoration: underline; text-un
 .library-back span { display: none; }
 .reading-page .toc a { min-width: 44px; justify-content: center; }
 @media (max-width: 640px) {
-  .reading-page main > nav { margin-inline: -12px; padding-inline: 4px 12px; }
+  .reading-page main > nav { padding-left: 4px; }
   .reading-page .toc { gap: 12px; }
 }
 @media screen and (min-width: 980px) and (min-height: 600px) {
@@ -1250,6 +1254,9 @@ details.block[open] { padding-bottom: 14px; }
 .factors dt { color: var(--muted); font-size: var(--text-compact); }
 .factors dd { margin: 0; font-weight: 600; }
 .factors dd.pct { color: var(--muted); font-size: var(--text-compact); font-weight: 400; }
+@media (max-width: 379px) {
+  .factors { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .funnel { list-style: none; padding: 0; margin: 0 0 8px; }
 .funnel li { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; border-top: 1px solid var(--line); font-size: var(--text-sm); }
 .funnel li:last-child { border-bottom: 1px solid var(--line); font-weight: 600; }
@@ -1260,7 +1267,8 @@ details.block[open] { padding-bottom: 14px; }
 .matrix th, .matrix td { border: 0; padding: 6px 4px; white-space: nowrap; }
 .matrix thead th { background: transparent; font-size: var(--text-compact); padding: 2px 4px; }
 .matrix thead th:first-child { width: 30%; }
-.matrix thead th:last-child { width: 12%; }
+.matrix thead th.num { text-align: center; white-space: normal; text-wrap: balance; }
+.matrix thead th:last-child:not(.num) { width: 12%; }
 .matrix tbody th { font-weight: 600; white-space: normal; line-height: 1.3; padding-left: 0; overflow-wrap: anywhere; }
 .matrix tbody th a { color: var(--ink); text-decoration: none; }
 .matrix tbody th a:hover { color: var(--accent-strong); text-decoration: underline; }
@@ -1282,7 +1290,7 @@ details.block[open] { padding-bottom: 14px; }
 .matrix .verdict-cell { text-align: center; padding: 0; }
 .matrix .verdict-cell .pips { margin: 0; }
 .legend-row { display: flex; align-items: center; gap: 6px; margin: 4px 0 12px; }
-@media (max-width: 480px) { .matrix td { padding: 6px 1px; } }
+@media (max-width: 480px) { .matrix td, .matrix thead th { padding-inline: 1px; } }
 
 /* ---------- Cross-Report Diff Grid & Sparklines ---------- */
 .diff-grid {
@@ -1458,7 +1466,7 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .decision-figures { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; }
 }
 @media (max-width: 640px) {
-  .page-wide main, .page-medium main { padding: 12px 12px 32px; }
+  .page-wide main, .page-medium main { padding-block: 12px 32px; }
   .page-wide main:has(.portfolio-head) { padding-top: 4px; }
   .portfolio-head { margin-bottom: 8px; gap: 4px; }
   .portfolio-actions { width: 100%; gap: 0 4px; }
