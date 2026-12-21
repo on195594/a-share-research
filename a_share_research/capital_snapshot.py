@@ -169,7 +169,9 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
                                            suspended=quote.suspended, close=Decimal(str(quote.price)),
                                            framework=None if benchmark else baseline.framework,
                                            stop_loss_15=None if benchmark else basis.stop_loss_15,
-                                           stop_loss_20=None if benchmark else basis.stop_loss_20)
+                                           stop_loss_20=None if benchmark else basis.stop_loss_20,
+                                           active_theses=tuple(dict(version=t.version, l1=t.l1, l2=t.l2)
+                                                               for t in facts.analysis.theses if t.status == 'active'))
         candidates = {}
         for code in sorted(set(candidate_codes) - holdings.keys()):
             if quotes[code] is None:  # No historical price lookup for a prospective buy.

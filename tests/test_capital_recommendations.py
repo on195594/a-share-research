@@ -582,6 +582,8 @@ def test_home_and_mcp_project_comparison_and_drawdown_policy_notice(bound_snapsh
     assert '未采纳 · 留现预期少于持有' in folded.get_text(' ', strip=True)
     proposed = ruled['comparison']['proposed']
     assert plans.find('dl').find('dd').get_text(strip=True) == f"{proposed['expected_net_diff_yuan']:+,.2f}元"
+    assert all(label in plans.get_text() for label in ('中性情景', '乐观情景', '净变动占总资产', '费税占成交额', '含滑点'))
+    assert '组合止损风险变动' in plans.get_text()
     assert '组合止损风险' in text and '组合止损风险参考' not in text
     reason = proposal['changes'][0]['reason_vs_keep']
     assert text.index(reason) < text.index('E1 · 600981 · 新正式报告 #19') < text.index('资金去向')

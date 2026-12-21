@@ -9,7 +9,8 @@ from math import isfinite
 import sqlite3
 from typing import Any, Literal
 
-from a_share_research import capital_recommendations, capital_snapshot, db, ready_set, report, research_queries, stance, valuation
+from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, db, ready_set,
+                              report, research_queries, stance, valuation)
 from a_share_research.capital_recommendations import DecisionEvidence, PreviousDecision, Snapshot
 from a_share_research.core import boards, trading_costs
 from a_share_research.policy import domain, models, portfolio_scenario, position_size, research_cards, risk
@@ -48,6 +49,7 @@ _CASH_NOTE = '现金变动按零息（0%）作基准，活期实际收益未知'
 _EXECUTION_NOTE = '按冻结收盘价与政策滑点估算，次日开盘价偏离、冲击成本与停牌/涨跌停风险未知；预期收益来自情景测算，非收益承诺'
 COMPARISON_ASSUMPTIONS = [
     '预期收益按冻结收盘价下研究卡情景概率加权年化（expected_return）在同期限复利折算，非收益承诺。',
+    '各情景差额均为相对维持的扣费后金额，所有个股取同名情景，并非组合损益上下界。',
     f'卖出留现与换仓余钱按现金零息（0%）作基准；基准仓 {BENCHMARK} 是可随时卖出筹资的准现金，'
     '买入或释放的部分与现金同按 0% 计、不估计 ETF 期望收益，其实际涨跌即释放的机会成本，未知；'
     '对释放基准仓且可比的非纯基准方案，另计算同期限扣费后相对维持的基准盈亏平衡年化（benchmark_breakeven_annual_return）仅作参考刻度，不构成指数预测或硬门槛。',
@@ -92,8 +94,10 @@ def _benchmark_breakeven_annual_return(
     return value
 
 
-_GAIN_FIELDS = ('annual_pre_cost_diff_yuan', 'annual_net_diff_first_year_yuan', 'expected_pre_cost_diff_yuan',
-                'expected_net_diff_yuan', 'expected_net_annualized_yuan', 'conservative_net_diff_yuan', 'drift_3pp_yuan')
+_RETURNS = ('expected', 'conservative', 'neutral', 'optimistic')
+_NET_FIELDS = tuple(f'{name}_net_diff_yuan' for name in _RETURNS)
+_GAIN_FIELDS = (*_NET_FIELDS, 'annual_pre_cost_diff_yuan', 'annual_net_diff_first_year_yuan',
+                'expected_pre_cost_diff_yuan', 'expected_net_annualized_yuan', 'drift_3pp_yuan')
 
 
 def _rounded(value: Decimal) -> float:
@@ -155,21 +159,21 @@ def _valid_valuation_cards(
     return valid_cards, horizons, missing_reasons
 
 
-def _compound_portfolio(
-    net_mv: Mapping[str, Decimal],
-    valid_cards: Mapping[str, Mapping[str, Any]],
-    horizon: Decimal,
-) -> tuple[Decimal, Decimal | None]:
-    expected = Decimal(0)
-    has_conservative = all(valid_cards[c].get('conservative_return') is not None for c in net_mv)
-    conservative: Decimal | None = Decimal(0) if has_conservative else None
-    for code, mv in net_mv.items():
-        sign = Decimal(1) if mv > 0 else Decimal(-1)
-        abs_mv = mv if mv > 0 else -mv
-        expected += sign * _compound_gain(abs_mv, Decimal(str(valid_cards[code]['expected_return'])), horizon)
-        if conservative is not None:
-            conservative += sign * _compound_gain(abs_mv, Decimal(str(valid_cards[code]['conservative_return'])), horizon)
-    return expected, conservative
+def _net_outcomes(net_mv: Mapping[str, Decimal], cards: Mapping[str, Mapping[str, Any]],
+                  horizon: Decimal, cost: Decimal) -> dict[str, Decimal | None]:
+    """Signed changes in value vs holding, all at one horizon; charge original fills once."""
+    outcomes: dict[str, Decimal | None] = {}
+    for name, key in zip(_RETURNS, _NET_FIELDS, strict=True):
+        gain = Decimal(0)
+        for code, mv in net_mv.items():
+            rate = cards[code].get(f'{name}_return')
+            if rate is None:
+                outcomes[key] = None
+                break
+            gain += _compound_gain(mv, Decimal(str(rate)), horizon)
+        else:
+            outcomes[key] = gain - cost
+    return outcomes
 
 
 def _drift_3pp(
@@ -263,10 +267,9 @@ def _evaluate_ruling(adjudication: portfolio_scenario.Adjudication,
     if not net_mv:  # benchmark only: no stock horizon, so no benchmark breakeven rate is derived
         cost = _rounded(-known_cost)
         horizon = None if horizon_override is None else _rounded(horizon_override)
-        return _classified(base | dict.fromkeys(_GAIN_FIELDS, 0.0) | dict(
-            comparable=True, horizon_years=horizon, annual_net_diff_first_year_yuan=cost, expected_net_diff_yuan=cost,
-            expected_net_annualized_yuan=None, conservative_net_diff_yuan=cost,
-            benchmark_breakeven_annual_return=None, unknowns=unknowns))
+        return _classified(base | dict.fromkeys(_GAIN_FIELDS, 0.0) | dict.fromkeys(_NET_FIELDS, cost) | dict(
+            comparable=True, horizon_years=horizon, annual_net_diff_first_year_yuan=cost,
+            expected_net_annualized_yuan=None, benchmark_breakeven_annual_return=None, unknowns=unknowns))
     if missing_reasons:
         return _classified(base | dict.fromkeys(_GAIN_FIELDS) | dict(
             comparable=False, horizon_years=None, benchmark_breakeven_annual_return=None, unknowns=unknowns))
@@ -280,27 +283,28 @@ def _evaluate_ruling(adjudication: portfolio_scenario.Adjudication,
         (mv * Decimal(str(valid_cards[c]['expected_return'])) for c, mv in net_mv.items()), Decimal(0))
     annual_net_diff_first_year = annual_pre_cost_diff - known_cost
 
-    expected_pre_cost_diff, conservative_pre_cost = _compound_portfolio(net_mv, valid_cards, horizon)
-    expected_net_diff = expected_pre_cost_diff - known_cost
-    conservative_net_diff = None if conservative_pre_cost is None else _rounded(conservative_pre_cost - known_cost)
+    outcomes = _net_outcomes(net_mv, valid_cards, horizon, known_cost)
+    expected_net_diff = outcomes['expected_net_diff_yuan']
+    assert expected_net_diff is not None  # _valid_valuation_cards requires an expected return.
+    rounded = {key: None if value is None else _rounded(value) for key, value in outcomes.items()}
 
     drift_3pp_yuan = _drift_3pp(net_mv, valid_cards, horizon)
     breakeven = _benchmark_breakeven_annual_return(expected_net_diff, benchmark_mv, horizon)
 
-    return _classified(base | dict(
+    return _classified(base | rounded | dict(
         comparable=True, horizon_years=_rounded(horizon), annual_pre_cost_diff_yuan=_rounded(annual_pre_cost_diff),
         annual_net_diff_first_year_yuan=_rounded(annual_net_diff_first_year),
-        expected_pre_cost_diff_yuan=_rounded(expected_pre_cost_diff), expected_net_diff_yuan=_rounded(expected_net_diff),
-        expected_net_annualized_yuan=_rounded(expected_net_diff / horizon), conservative_net_diff_yuan=conservative_net_diff,
+        expected_pre_cost_diff_yuan=_rounded(expected_net_diff + known_cost),
+        expected_net_annualized_yuan=_rounded(expected_net_diff / horizon),
         drift_3pp_yuan=_rounded(drift_3pp_yuan),
         benchmark_breakeven_annual_return=None if breakeven is None else float(round(breakeven, 4)),
         unknowns=unknowns))
 
 
 def _keep_plan(snapshot: Snapshot) -> dict[str, Any]:
-    return _classified(dict(cash_yuan=_rounded(snapshot.cash), total_assets_yuan=_rounded(snapshot.total_assets),
-                            expected_net_diff_yuan=0.0, conservative_net_diff_yuan=0.0, known_cost_yuan=0.0,
-                            drift_3pp_yuan=0.0))
+    return _classified(dict.fromkeys(_NET_FIELDS, 0.0) | dict(
+        cash_yuan=_rounded(snapshot.cash), total_assets_yuan=_rounded(snapshot.total_assets),
+        known_cost_yuan=0.0, drift_3pp_yuan=0.0))
 
 
 def _adjudication_status(adjudication: portfolio_scenario.Adjudication) -> tuple[str, int, int]:
@@ -321,7 +325,7 @@ def _compare_against_previous(
     cards: Mapping[str, dict[str, Any] | None],
     prior_context: PriorPlanContext,
     *,
-    prev_eval_cache: dict[Decimal | None, tuple[float, float | None]] | None = None,
+    prev_eval_cache: dict[Decimal | None, dict[str, float | None]] | None = None,
 ) -> dict[str, Any]:
     """Compare current plan against today's re-evaluation of the prior change on a shared horizon."""
     adj_status, rejected_count, adjusted_count = _adjudication_status(current_adj)
@@ -333,11 +337,9 @@ def _compare_against_previous(
     )
 
     def incomparable(reason: str, **extra: Any) -> dict[str, Any]:
-        return _classified(common | dict(
+        return _classified(common | dict.fromkeys(_NET_FIELDS) | dict(
             comparable=False,
             horizon_years=None,
-            expected_net_diff_yuan=None,
-            conservative_net_diff_yuan=None,
             known_cost_diff_yuan=None,
             drift_3pp_yuan=None,
             reason=reason,
@@ -362,28 +364,25 @@ def _compare_against_previous(
 
     shared_horizon = min(horizons.values()) if horizons else None
 
-    def net_at_horizon(mv: Mapping[str, Decimal], cost: Decimal) -> tuple[float, float | None]:
-        if mv and shared_horizon is not None:
-            exp_pre, cons_pre = _compound_portfolio(mv, valid_cards, shared_horizon)
-        else:
-            exp_pre, cons_pre = Decimal(0), Decimal(0)
-        return _rounded(exp_pre - cost), None if cons_pre is None else _rounded(cons_pre - cost)
-
     cur_cost = _known_cost(current_adj)
-    cur_exp, cur_cons = net_at_horizon(cur_mv, cur_cost)
-    if prev_eval_cache is not None and shared_horizon in prev_eval_cache:
-        prev_exp, prev_cons = prev_eval_cache[shared_horizon]
-    else:
-        prev_exp, prev_cons = net_at_horizon(prev_mv, prior_context.known_cost)
-        if prev_eval_cache is not None:
-            prev_eval_cache[shared_horizon] = (prev_exp, prev_cons)
+    horizon = shared_horizon or Decimal(0)
 
-    expected_net_diff = float(Decimal(str(cur_exp)) - Decimal(str(prev_exp)))
-    conservative_net_diff = (
-        float(Decimal(str(cur_cons)) - Decimal(str(prev_cons)))
-        if cur_cons is not None and prev_cons is not None
-        else None
-    )
+    def net_at_horizon(mv: Mapping[str, Decimal], cost: Decimal) -> dict[str, float | None]:
+        return {key: None if value is None else _rounded(value)
+                for key, value in _net_outcomes(mv, valid_cards, horizon, cost).items()}
+
+    current = net_at_horizon(cur_mv, cur_cost)
+    if prev_eval_cache is not None and shared_horizon in prev_eval_cache:
+        prior = prev_eval_cache[shared_horizon]
+    else:
+        prior = net_at_horizon(prev_mv, prior_context.known_cost)
+        if prev_eval_cache is not None:
+            prev_eval_cache[shared_horizon] = prior
+    differences = {
+        key: None if current[key] is None or prior[key] is None
+        else float(Decimal(str(current[key])) - Decimal(str(prior[key])))
+        for key in _NET_FIELDS
+    }
     known_cost_diff = float(Decimal(str(_rounded(cur_cost))) - Decimal(str(_rounded(prior_context.known_cost))))
     delta_mv = {c: cur_mv.get(c, Decimal(0)) - prev_mv.get(c, Decimal(0)) for c in all_stocks}
     drift_3pp_yuan = _rounded(_drift_3pp(delta_mv, valid_cards, shared_horizon)) if shared_horizon is not None else 0.0
@@ -402,17 +401,37 @@ def _compare_against_previous(
         if abs(h_cur - h_prev) > Decimal('0.05'):
             notes.append(f'本次方案原期限 {h_cur:.2f} 年与旧方案 {h_prev:.2f} 年不同，同口径对照统一按较短期限 {shared_horizon:.2f} 年折算')
 
-    return _classified(common | dict(
+    return _classified(common | differences | dict(
         comparable=True,
         horizon_years=None if shared_horizon is None else _rounded(shared_horizon),
-        expected_net_diff_yuan=expected_net_diff,
-        conservative_net_diff_yuan=conservative_net_diff,
         known_cost_diff_yuan=known_cost_diff,
         drift_3pp_yuan=drift_3pp_yuan,
-        current_expected_net_diff_yuan=cur_exp,
-        previous_today_expected_net_diff_yuan=prev_exp,
+        current_expected_net_diff_yuan=current['expected_net_diff_yuan'],
+        previous_today_expected_net_diff_yuan=prior['expected_net_diff_yuan'],
         notes=notes,
     ))
+
+
+def _position_changes(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication) -> dict[str, dict]:
+    """Size per stock is net; fee drag uses gross turnover, including split or offsetting fills."""
+    fills = defaultdict(list)
+    for leg in adjudication.legs:
+        if leg.executed_shares and leg.settlement is not None:
+            fills[leg.code].append(leg)
+    changes = {}
+    for code, legs in fills.items():
+        start = snapshot.holdings[code].shares if code in snapshot.holdings else 0
+        delta = sum(leg.executed_shares if leg.side == 'buy' else -leg.executed_shares for leg in legs)
+        close = snapshot.holdings[code].close if code in snapshot.holdings else snapshot.candidate_closes[code]
+        turnover = sum(leg.settlement.market_value for leg in legs)
+        fees = sum(leg.settlement.fees for leg in legs)
+        cost = sum(leg.settlement.known_cost for leg in legs)
+        changes[code] = dict(before_shares=start, target_shares=start + delta,
+                             net_value_yuan=_rounded(delta * close),
+                             net_assets_pct=round(float(delta * close * 100 / snapshot.total_assets), 4),
+                             fees_pct=round(float(fees * 100 / turnover), 4),
+                             known_cost_pct=round(float(cost * 100 / turnover), 4))
+    return changes
 
 
 def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
@@ -421,7 +440,14 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                  previous: PriorPlanContext | None = None) -> dict[str, Any]:
     executed_sells = [leg for leg in adjudication.legs if leg.side == 'sell' and leg.executed_shares > 0]
     kind = _plan_kind(adjudication)
-    proposed = _evaluate_ruling(adjudication, cards, kind=kind)
+    initial_risk = _adjudicate(snapshot, parameters, []).total_stop_risk_pct
+
+    def evaluate(plan: portfolio_scenario.Adjudication, kind: PlanKind, horizon: Decimal | None = None) -> dict:
+        return _evaluate_ruling(plan, cards, kind=kind, horizon_override=horizon) | dict(
+            position_changes=_position_changes(snapshot, plan),
+            stop_risk_change_pp=round(float(plan.total_stop_risk_pct - initial_risk), 4))
+
+    proposed = evaluate(adjudication, kind)
     sell_to_cash = None
     buy_vs_sell_to_cash_yuan: float | None = None
     if kind == 'sell_then_buy':
@@ -430,8 +456,7 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                      for leg in executed_sells if leg.code != BENCHMARK]
         sell_adjudication = _adjudicate(snapshot, parameters, sell_legs)
         horizon = proposed['horizon_years']
-        sell_to_cash = _evaluate_ruling(sell_adjudication, cards, kind='sell_to_cash',
-                                        horizon_override=Decimal(str(horizon)) if horizon is not None else None)
+        sell_to_cash = evaluate(sell_adjudication, 'sell_to_cash', Decimal(str(horizon)) if horizon is not None else None)
         if proposed['comparable'] and sell_to_cash['comparable']:
             # The comparison must reconcile to the two displayed, cent-rounded amounts.
             buy_vs_sell_to_cash_yuan = float(Decimal(str(proposed['expected_net_diff_yuan']))
@@ -534,7 +559,8 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], *,
     # A card under review suspends its range reading, so it carries the reason instead of returns.
     paused = row['card_status'] != '有效'
     horizon = (card['current'].get('valuation') or {}).get('horizon')
-    returns = {k: None if paused or row[k] is None else round(row[k], 4) for k in ('expected_return', 'conservative_return')}
+    returns = {f'{name}_return': None if paused or (rate := row.get(f'{name}_return')) is None else round(rate, 4)
+               for name in _RETURNS}
     summary: dict[str, Any] = {
         k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')
     } | returns | {
@@ -652,7 +678,7 @@ def _material_comparisons(snapshot: Snapshot, parameters: dict[str, Any],
     selected_targets = dict(ranked[:5] + extras[:3])
 
     compare_alt = previous is not None and previous.feasible
-    prev_eval_cache: dict[Decimal | None, tuple[float, float | None]] = {}
+    prev_eval_cache: dict[Decimal | None, dict[str, float | None]] = {}
 
     sell_to_cash: list[dict[str, Any]] = []
     sellable_holdings: list[tuple[str, int, Decimal]] = []
@@ -995,7 +1021,10 @@ def _citable_evidence(
         if new_report and not previous_ids:
             texts.append(f'首份正式报告 #{current[0]}')
         if new_report and (change := row['verdict_change']):
-            texts.append(f"{source}，结论从“{change['before']}”变为“{change['now']}”")
+            verdict = f"{source}，结论从“{change['before']}”变为“{change['now']}”"
+            if effect := row['return_effect']:
+                verdict += f"；同日按各自收盘价重估，期望年化 {effect['before']:.2%} → {effect['now']:.2%}"
+            texts.append(verdict)
         for event in row['new_scan_events']:
             texts.append(f"{event['announced']} 披露《{event['title']}》")
         for check in row['new_disclosure_checks']:
@@ -1005,7 +1034,7 @@ def _citable_evidence(
         if before is not None and now is not None and before != now:
             action = '加仓' if row['role'] == 'holding' else '开仓'
             texts.append(f"{action}资格由未就绪转为就绪" if now else f"{action}资格由就绪转为未就绪")
-        if effect := row['return_effect']:
+        if not (new_report and row['verdict_change']) and (effect := row['return_effect']):
             old, new = Decimal(str(effect['before'])), Decimal(str(effect['now']))
             if abs(new - old) >= valuation.RETURN_DRIFT:
                 texts.append(f"{source}，收盘价从 {row['previous_close']} 变为 {row['current_close']} 元，期望年化从 {old:.2%} 变为 {new:.2%}")
@@ -1105,8 +1134,7 @@ def _evaluate_previous_change(
     original_day = dict(
         comparable=bool(historical.get('comparable')),
         horizon_years=historical.get('horizon_years'),
-        expected_net_diff_yuan=historical.get('expected_net_diff_yuan'),
-        conservative_net_diff_yuan=historical.get('conservative_net_diff_yuan'),
+        **{field: historical.get(field) for field in _NET_FIELDS},
         known_cost_yuan=historical.get('known_cost_yuan'),
         drift_3pp_yuan=historical.get('drift_3pp_yuan'),
         tradeoff=historical.get('tradeoff'),
@@ -1203,7 +1231,8 @@ def _with_previous_decision(
         snapshot,
         previous_decision=PreviousDecision(
             found['recommendation_id'], found['close_day'], found['decision'], found['net_shares'], same_ledger,
-            baseline['close_day'], 'citable_evidence' in prior_snapshot),
+            baseline['close_day'], 'citable_evidence' in prior_snapshot,
+            execution=capital_execution.previous_execution(conn, snapshot, snapshot.close_day.isoformat(), found)),
         citable_evidence=_citable_evidence(snapshot, prior_snapshot, changes))
 
 

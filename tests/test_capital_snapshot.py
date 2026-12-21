@@ -469,6 +469,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
         'card_status': '有效', 'verdict': '值得继续研究', 'summary': '检验回款', 'risks': ['应收款逾期', 'second risk'],
         'stance_action': '等价格', 'stance_price': 7, 'stance_valid_until': '2026-12-31',
         'hurdle_price': None, 'expected_return': None, 'conservative_return': None, 'horizon_years': None,
+        'neutral_return': None, 'optimistic_return': None,
         'gaps': ['缺客户回款排期'], 'add_threshold': 7.0, 'add_ready': False}
     assert snapshot.addable_codes == ()
     assert material['holding_cards']['600992'] is None
@@ -590,6 +591,8 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
     returns = lambda card: (card['expected_return'], card['conservative_return'], card['horizon_years'])
     assert returns(material['holding_cards']['600991'])[:2] == (0.7346, 0.4915)
     assert returns(material['holding_cards']['600991'])[2] > 0
+    held = material['holding_cards']['600991']
+    assert held['conservative_return'] < held['neutral_return'] < held['optimistic_return']
     paused = material['holding_cards']['600993']
     assert (paused['card_status'], returns(paused), paused['note']) == ('待复核', (None, None, None), '公告扫描未完成，区间暂停解读')
     cards = {c['code']: c.get('card') for c in material['candidates']}
@@ -598,6 +601,8 @@ def test_returns_roll_to_frozen_closes_and_stay_empty_without_one_or_under_revie
     assert cards['600999'] is None and '600999' not in material['snapshot']['candidate_closes']
     sell_paused = next(s for s in material['comparisons']['sell_to_cash'] if s['code'] == '600993')
     assert not sell_paused['comparable'] and any('待复核' in u for u in sell_paused['unknowns'])
+    assert paused['neutral_return'] is paused['optimistic_return'] is None
+    assert sell_paused['neutral_net_diff_yuan'] is sell_paused['optimistic_net_diff_yuan'] is None
 
 
 def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_policy_limits():
@@ -621,6 +626,9 @@ def test_executable_yuan_comparison_catches_sample4_small_buy_and_enforces_polic
     p1 = comp1['proposed']
     assert p1['comparable'] and p1['horizon_years'] == 2.41
     assert p1['sold_market_value'] == 3503.0 and p1['bought_market_value'] == 1459.0
+    assert p1['position_changes']['600981']['target_shares'] == 0
+    assert p1['position_changes']['000982']['net_assets_pct'] == 2.918
+    assert p1['optimistic_net_diff_yuan'] is None
     # Pre-cost 1y difference: 1459*10.85% - 3503*4.35% = 158.3015 - 152.3805 = +5.92 yuan!
     assert p1['annual_pre_cost_diff_yuan'] == pytest.approx(5.92, abs=0.05)
     assert p1['annual_net_diff_first_year_yuan'] < 0
@@ -1097,7 +1105,8 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
 
 
 def _publish_blind_fixture(conn, code: str, *, close: float, support: float, horizon: float,
-                           created_at: datetime, paired: bool = True, annual_return: float = 0.18) -> None:
+                           created_at: datetime, paired: bool = True, annual_return: float = 0.18,
+                           verdict: str = '值得继续研究') -> None:
     """Publish a single or paired blind report carrying full valuation.at inputs."""
     probs = {'保守': 0.25, '中性': 0.5, '乐观': 0.25}
     cap = close * 10
@@ -1108,7 +1117,7 @@ def _publish_blind_fixture(conn, code: str, *, close: float, support: float, hor
         for name, rate in (('保守', target - 0.05), ('中性', target), ('乐观', target + 0.05))
     }
     body = dict(
-        verdict='值得继续研究', summary='研究依据',
+        verdict=verdict, summary='研究依据',
         stance_calc=dict(action='等价格', price=support, valid_until='2026-12-20'),
         valuation_calc=dict(
             close=close, market_cap=cap, horizon=horizon, exit_date=exit_date, r=0.1, r_low=0.06,
@@ -1252,6 +1261,74 @@ def prior_switch_env(conn, owner, monkeypatch, *, extra_days=(), include_600997=
 
     return dict(day_prior=day_prior, day_today=day_today, quote_prices=quote_prices, suspended=suspended,
                 industries_map=industries_map, set_day=set_day, publish_card=publish_card, save_switch=save_switch)
+
+
+@pytest.mark.parametrize('shares,status', [(100, 'executed'), (200, 'partial')])
+def test_filled_plan_is_history_after_the_book_changes(account, monkeypatch, shares, status):
+    conn, owner = account
+    today = capital_snapshot.freeze(conn)
+    # The ledger already has the next day's 100-share sale and a subsequent buy.
+    # The net position alone would miss execution; the other posting changes the book.
+    prior = replace(today, as_of=AS_OF - timedelta(days=1), posted_batch_id=0, cash=Decimal('15000'))
+    prior = replace(prior, total_assets=prior.cash + sum(h.close * h.shares for h in prior.holdings.values()))
+    proposal = dict(decision='change', holdings={code: dict(reason='保留修复机会') for code in prior.holdings},
+                    review_responses=dict.fromkeys(prior.review_ids, '复核'),
+                    changes=[dict(legs=[dict(side='sell', code='600991', shares=shares)], funding_source='减持',
+                                  destination='现金', reason_vs_keep='集中度过高', invalidating_evidence='回款改善',
+                                  valid_until='2026-12-01')])
+    record = capital_recommendations.save(
+        conn, request_id='prior-sale', created_by=owner.key_id, snapshot=prior, proposal=proposal,
+        ruling=capital_material.rule(prior, PARAMETERS, [Leg('sell', '600991', shares)]),
+        candidate_codes=(), close_day='2026-11-30')
+    snapshot, _, material, previous = capital_material.prepare_session(conn)
+    assert previous is None and 'previous_change' not in material
+    prev = capital_material.for_model(material)['snapshot']['previous_decision']
+    assert prev['recommendation_id'] == record['id'] and not prev['same_ledger']
+    filled = prev['execution']
+    actual = overview.capital_scores(conn, today.account_scope)['rows'][0]['execution']
+    assert {k: filled[k] for k in actual} == actual
+    assert filled['status'] == status and filled['legs'][0]['matched_shares'] == 100
+    assert filled['target_shares'] == {'600991': 300 - shares} and snapshot.holdings['600991'].shares == 300
+    assert filled['original_reasons'] == [dict(codes=['600991'], reason_vs_keep='集中度过高',
+                                               invalidating_evidence='回款改善')]
+    # Later postings must not leak across the frozen watermark.
+    monkeypatch.setattr(capital_snapshot, 'freeze', lambda *a, **kw: replace(today, posted_batch_id=0))
+    earlier = capital_material.prepare_session(conn)[0].previous_decision.execution
+    assert earlier['status'] == 'unknown' and earlier['legs'][0]['matched_shares'] is None
+
+    keep = dict(decision='keep', changes=[], keep_reason='沿用已核实的仓位', holdings=proposal['holdings'],
+                review_responses=dict.fromkeys(snapshot.review_ids, '已复核'))
+    capital_recommendations.save(conn, request_id='after-sale', created_by=owner.key_id, snapshot=snapshot,
+                                 proposal=keep, ruling=capital_material.rule(snapshot, PARAMETERS, []),
+                                 candidate_codes=(), close_day='2026-12-01')
+    view = overview.capital_recommendation(conn, today.account_scope)['recommendation']
+    assert view['previous_decision']['execution'] == filled and view['versus_previous'] is None
+
+
+def test_half_position_is_not_a_minimum_order_and_costs_follow_fills():
+    holding = capital_snapshot.PricedHolding(200, 200, Decimal('20'), 'A', Decimal('26.08'))
+    snap = capital_snapshot.Snapshot(
+        as_of=AS_OF, account_scope='size', cash=Decimal('94784'), total_assets=Decimal('100000'),
+        holdings={'600991': holding}, candidate_closes={}, pool_high_water=Decimal('100000'),
+        pool_drawdown=Decimal(0), identity='size', activation_id=1, evidence_refs={})
+    cards = {'600991': dict(expected_return=.0317, conservative_return=-.1973, neutral_return=.0349,
+                            optimistic_return=.2764, horizon_years=2.36)}
+
+    def sell(*sizes):
+        legs = [Leg('sell', '600991', n) for n in sizes]
+        return capital_material.rule(snap, PARAMETERS, legs, cards=cards)['comparison']['proposed']
+
+    one = sell(100)
+    assert one['position_changes']['600991'] == dict(before_shares=200, target_shares=100, net_value_yuan=-2608,
+                                                     net_assets_pct=-2.608, fees_pct=.2427, known_cost_pct=.3428)
+    assert one['stop_risk_change_pp'] == -.6079
+    assert one['expected_net_diff_yuan'] == -208.27 and one['conservative_net_diff_yuan'] == 1046.48
+    assert one['neutral_net_diff_yuan'] == -228.86 and one['optimistic_net_diff_yuan'] == -2040.07
+    assert one['known_cost_yuan'] == 8.94
+    split, single = sell(100, 100), sell(200)
+    assert split['position_changes']['600991']['target_shares'] == single['position_changes']['600991']['target_shares'] == 0
+    assert (split['known_cost_yuan'], single['known_cost_yuan']) == (17.88, 12.88)
+    assert sell(100, 200)['position_changes'] == one['position_changes']  # rejected second leg
 
 
 def test_previous_change_lifecycle_and_invalidations(account, monkeypatch):
@@ -1610,6 +1687,20 @@ def test_sale_costing_more_than_drift_needs_evidence_about_what_it_sells(evidenc
     assert saved['ruling']['comparison']['proposed']['tradeoff'] == '代价超过误差'
     assert saved['snapshot']['citable_evidence'] == first[2]['snapshot']['citable_evidence']
     assert days.submit(first, '601600', [stops['601600']]) == saved
+
+
+def test_changed_verdict_keeps_the_return_counterpoint(evidence_days, monkeypatch):
+    days = evidence_days
+    days.submit(days.prepare(15))
+    published = AS_OF.replace(day=16, hour=9)
+    monkeypatch.setattr(db, 'now', published.isoformat)
+    _publish_blind_fixture(days.conn, '002648', close=10, support=8, horizon=3, annual_return=.05,
+                           created_at=published, paired=False, verdict='需要谨慎')
+    item, = [e for e in days.prepare(16)[0].citable_evidence if e.is_new]
+    assert item.code == '002648' and '需要谨慎' in item.text
+    # The changed label must not hide that both reports have identical economics.
+    before, after = item.text.split('期望年化 ')[1].split(' → ')
+    assert before == after
 
 
 def test_switch_after_keep_needs_evidence_the_keep_had_not_seen(evidence_days):

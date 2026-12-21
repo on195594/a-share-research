@@ -1,0 +1,170 @@
+"""One allocation of posted, non-voided trades to the final plan of each close."""
+
+from collections import Counter, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
+import json
+import sqlite3
+
+from a_share_research import capital_recommendations, db, research_queries
+
+
+def _matching_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
+    counts = Counter()
+    executable = []
+    for leg, _, valid_until, _ in capital_recommendations.joined_executions(legs, changes):
+        signature = (leg['side'], leg['code'], int(leg['executed_shares']))
+        occurrence = counts[signature]
+        counts[signature] += 1
+        executable.append(dict(side=leg['side'], code=leg['code'], shares=signature[2],
+                               valid_until=valid_until, occurrence=occurrence))
+    return executable
+
+
+def changes(conn: sqlite3.Connection, account_scope: str | None, *,
+            before_close_day: str | None = None) -> Iterator[tuple[sqlite3.Row, dict]]:
+    """Group identical execution windows, independent of simulation scoring and selection."""
+    seen_trades = {}
+    for row in conn.execute(f"""
+        SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
+               r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
+               r.ruling -> '$.origin' AS origin_json,
+               r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
+               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
+        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id AND :before IS NULL
+        WHERE r.account_scope=:scope AND (:before IS NULL OR r.close_day<:before) AND r.proposal ->> '$.decision'='change'
+          AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+        ORDER BY r.close_day, r.id
+    """, dict(scope=account_scope, before=before_close_day)):
+        legs = json.loads(row['legs'])
+        changes = json.loads(row['changes'])
+        holdings = json.loads(row['holdings'])
+        executable = _matching_legs(legs, changes)
+        picks, trades = [], []
+        for leg in executable:
+            position = (leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
+            picks.append(position)
+            trades.append((position, leg['shares']))
+        selection_key = tuple(sorted(picks))
+        trade_key = tuple(sorted(trades))
+        trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id']))
+        if trade_key and trade_repeat is None:
+            seen_trades[trade_key] = (row['close_day'], root_id)
+        yield row, dict(id=row['id'], root_id=root_id, close_day=row['close_day'],
+                        as_of=research_queries.aware_shanghai(row['as_of']), repeat_of=trade_repeat,
+                        executable_legs=executable, selection_key=selection_key, holdings=holdings, legs=legs)
+
+
+@dataclass
+class Matches:
+    missing_reason: str | None
+    trades: list[dict]
+    legs: dict[int, list[dict]]
+
+    def summary(self, record: dict) -> dict:
+        if not record['executable_legs']:
+            return dict(status='no_trade')
+        if self.missing_reason:
+            return dict(status='unknown', reason=self.missing_reason)
+        legs = self.legs[record['root_id']]
+        total = sum(leg['shares'] for leg in legs)
+        matched = total - sum(leg['remaining_shares'] for leg in legs)
+        if matched:
+            status = 'executed' if matched == total else 'partial'
+        else:
+            status = 'pending' if any(leg['pending'] for leg in legs) else 'unexecuted'
+        return dict(status=status, matched_shares=matched, total_shares=total)
+
+
+def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dict], *,
+          as_of: datetime | None = None, posted_batch_id: int | None = None) -> Matches:
+    """Decision reads stop at their ledger watermark, including for later voids."""
+    if not records:
+        return Matches(None, [], {})
+    account_row = conn.execute(
+        "SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?", (account_scope,),
+    ).fetchone()
+    if account_row is None or account_row[0] is None:
+        return Matches('未绑定账本', [], {})
+    account_id = account_row[0]
+
+    earliest_as_of = min(rec['as_of'] for rec in records)
+    trades: list[dict] = []
+    for tr in conn.execute("""
+        SELECT j.id, j.occurred_at, j.event
+        FROM account_journal j
+        JOIN account_batches b ON b.id = j.batch_id
+        WHERE j.account_id = :account
+          AND b.status = 'posted'
+          AND j.event ->> '$.kind' IN ('buy', 'sell')
+          AND (:batch IS NULL OR b.id <= :batch)
+          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id = j.id
+                          AND (:batch IS NULL OR v.batch_id <= :batch))
+        ORDER BY j.occurred_at, j.id
+    """, dict(account=account_id, batch=posted_batch_id)):
+        occurred = datetime.fromisoformat(tr['occurred_at']).astimezone(db.SHANGHAI)
+        if occurred <= earliest_as_of or (as_of is not None and occurred > as_of):
+            continue
+        event = json.loads(tr['event'])
+        shares = int(event['shares'])
+        price = Decimal(str(event['price']))
+        trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
+                           code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
+
+    # Repeats share one quantity, not the time between expired and renewed instructions.
+    root_index: dict[tuple, dict] = {}
+    for rec in records:
+        for leg in rec['executable_legs']:
+            key = (rec['root_id'], leg['side'], leg['code'], leg['shares'], leg['occurrence'])
+            if rec['repeat_of'] is None:
+                root_index[key] = dict(rec_id=rec['id'], windows=[], side=leg['side'], code=leg['code'],
+                                       shares=leg['shares'], remaining_shares=leg['shares'])
+            root_index[key]['windows'].append((rec['as_of'], date.fromisoformat(leg['valid_until'])))
+
+    root_legs = root_index.values()
+    for leg in root_legs:
+        for trade in trades:
+            if leg['remaining_shares'] <= 0:
+                break
+            if trade['remaining_shares'] <= 0:
+                continue
+            if (trade['side'] == leg['side'] and trade['code'] == leg['code']
+                    and any(start < trade['occurred_at'] and trade['occurred_at'].date() <= end
+                            for start, end in leg['windows'])):
+                matched = min(leg['remaining_shares'], trade['remaining_shares'])
+                leg['remaining_shares'] -= matched
+                trade['remaining_shares'] -= matched
+                trade['matched_rec_ids'].add(leg['rec_id'])
+
+    today = as_of.date() if as_of else date.fromisoformat(db.now()[:10])
+    by_root = defaultdict(list)
+    for leg in root_legs:
+        leg['pending'] = leg['remaining_shares'] > 0 and any(end >= today for _, end in leg['windows'])
+        by_root[leg['rec_id']].append(leg)
+    return Matches(None if trades else '首份改变建议后缺少已入账成交记录', trades, dict(by_root))
+
+
+def previous_execution(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot,
+                       close_day: str, previous: dict) -> dict | None:
+    """History for judging a new target, not permission to replay yesterday's orders."""
+    if not previous['legs']:
+        return None
+    records = [rec for _, rec in changes(conn, snapshot.account_scope, before_close_day=close_day)]
+    prior = records[-1]
+    if prior['id'] != previous['recommendation_id']:
+        raise ValueError('成交匹配与前案编号不一致')
+    matches = match(conn, snapshot.account_scope, records,
+                    as_of=snapshot.as_of, posted_batch_id=snapshot.posted_batch_id)
+    targets = {code: prior['holdings'].get(code, {}).get('shares', 0) + delta
+               for code, delta in previous['net_shares'].items()}
+    reasons = previous['record']['proposal']['changes']
+    rationale = [dict(codes=sorted({leg.code for leg in previous['legs'] if leg.change == i}),
+                      reason_vs_keep=reasons[i]['reason_vs_keep'], invalidating_evidence=reasons[i]['invalidating_evidence'])
+                 for i in sorted({leg.change for leg in previous['legs']})]
+    fills = [dict(code=leg['code'], side=leg['side'], planned_shares=leg['shares'],
+                  matched_shares=None if matches.missing_reason else leg['shares'] - leg['remaining_shares'])
+             for leg in matches.legs.get(prior['root_id'], ())]
+    return matches.summary(prior) | dict(repeat_of=prior['repeat_of'], legs=fills, target_shares=targets,
+                                         original_reasons=rationale)

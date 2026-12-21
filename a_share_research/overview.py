@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_recommendations, db, reading, report, research_queries, stance
+from a_share_research import capital_execution, capital_recommendations, db, reading, report, research_queries, stance
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store
 from a_share_research.account.reconciliation import money
@@ -203,78 +203,9 @@ _KNOWN_BASIS_DIFFERENCES = (
 )
 
 
-def _matching_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
-    counts = Counter()
-    executable = []
-    for leg, _, valid_until, _ in capital_recommendations.joined_executions(legs, changes):
-        signature = (leg['side'], leg['code'], int(leg['executed_shares']))
-        occurrence = counts[signature]
-        counts[signature] += 1
-        executable.append(dict(side=leg['side'], code=leg['code'], shares=signature[2],
-                               valid_until=valid_until, occurrence=occurrence))
-    return executable
-
-
-def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records: list[dict],
-                    nav_view: dict | None = None) -> tuple[dict, dict]:
-    empty = dict(missing_reason='未绑定账本', latest_trade_date=None,
-                 unmatched_trades=dict(count=0, total_amount=Decimal('0.00'), items=[]),
-                 unexecuted_legs_count=0, pending_legs_count=0, execution_basis_gap=None, execution_basis_gap_reason=None)
-    if not records:
-        return empty | dict(missing_reason=None), {}
-    account_row = conn.execute(
-        "SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?", (account_scope,),
-    ).fetchone()
-    if account_row is None or account_row[0] is None:
-        return empty, {}
-    account_id = account_row[0]
-
-    earliest_as_of = min(rec['as_of'] for rec in records)
-    trades = []
-    for tr in conn.execute("""
-        SELECT j.id, j.occurred_at, j.event
-        FROM account_journal j
-        JOIN account_batches b ON b.id = j.batch_id
-        WHERE j.account_id = ?
-          AND b.status = 'posted'
-          AND j.event ->> '$.kind' IN ('buy', 'sell')
-          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id = j.id)
-        ORDER BY j.occurred_at, j.id
-    """, (account_id,)):
-        occurred = datetime.fromisoformat(tr['occurred_at']).astimezone(db.SHANGHAI)
-        if occurred <= earliest_as_of:
-            continue
-        event = json.loads(tr['event'])
-        shares = int(event['shares'])
-        price = Decimal(str(event['price']))
-        trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
-                           code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
-
-    # Repeats share one quantity, not the time between expired and renewed instructions.
-    root_index = {}
-    for rec in records:
-        for leg in rec['executable_legs']:
-            key = (rec['root_id'], leg['side'], leg['code'], leg['shares'], leg['occurrence'])
-            if rec['repeat_of'] is None:
-                root_index[key] = dict(rec_id=rec['id'], windows=[], side=leg['side'], code=leg['code'],
-                                       shares=leg['shares'], remaining_shares=leg['shares'])
-            root_index[key]['windows'].append((rec['as_of'], date.fromisoformat(leg['valid_until'])))
-
-    root_legs = root_index.values()
-    for leg in root_legs:
-        for trade in trades:
-            if leg['remaining_shares'] <= 0:
-                break
-            if trade['remaining_shares'] <= 0:
-                continue
-            if (trade['side'] == leg['side'] and trade['code'] == leg['code']
-                    and any(start < trade['occurred_at'] and trade['occurred_at'].date() <= end
-                            for start, end in leg['windows'])):
-                matched = min(leg['remaining_shares'], trade['remaining_shares'])
-                leg['remaining_shares'] -= matched
-                trade['remaining_shares'] -= matched
-                trade['matched_rec_ids'].add(leg['rec_id'])
-
+def _owner_activity(matches: capital_execution.Matches, records: list[dict], nav_view: dict | None) -> dict:
+    trades = matches.trades
+    root_legs = [leg for group in matches.legs.values() for leg in group]
     unmatched = []
     for trade in trades:
         rem = trade['remaining_shares']
@@ -282,28 +213,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             continue
         amount = (Decimal(rem) * trade['price']).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         unmatched.append(dict(date=trade['date'], side=trade['side'], code=trade['code'], shares=rem, amount=amount))
-    today = date.fromisoformat(db.now()[:10])
-    for leg in root_legs:
-        leg['pending'] = leg['remaining_shares'] > 0 and any(end >= today for _, end in leg['windows'])
     pending_legs_count = sum(leg['pending'] for leg in root_legs)
     unexecuted_legs_count = sum(leg['remaining_shares'] > 0 and not leg['pending'] for leg in root_legs)
-    if not trades:
-        # Preserve the unmatched leg counts even when recommendation-level execution is unknown.
-        return empty | dict(missing_reason='首份改变建议后缺少已入账成交记录',
-                            pending_legs_count=pending_legs_count, unexecuted_legs_count=unexecuted_legs_count), {}
-
-    by_root = defaultdict(list)
-    for leg in root_legs:
-        by_root[leg['rec_id']].append(leg)
-    executions = {}
-    for rec_id, legs in by_root.items():
-        total = sum(leg['shares'] for leg in legs)
-        matched = total - sum(leg['remaining_shares'] for leg in legs)
-        if matched:
-            status = 'executed' if matched == total else 'partial'
-        else:
-            status = 'pending' if any(leg['pending'] for leg in legs) else 'unexecuted'
-        executions[rec_id] = dict(status=status, matched_shares=matched, total_shares=total)
 
     execution_basis_gap = None
     execution_basis_gap_reason = None
@@ -319,7 +230,7 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             start_date = latest_sim['close_day']
             end_date = latest_sim['simulation']['mark']['date']
             if start_date in nav_by_date and end_date in nav_by_date:
-                legs_followed = executions.get(latest_sim['id'], {}).get('status') == 'executed'
+                legs_followed = matches.summary(latest_sim)['status'] == 'executed'
                 window_unmatched = any(
                     (trade['remaining_shares'] > 0 or trade['matched_rec_ids'] != {latest_sim['id']})
                     and latest_sim['as_of'] < trade['occurred_at']
@@ -344,10 +255,10 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
 
     unmatched_trades = dict(count=len(unmatched), total_amount=sum((t['amount'] for t in unmatched), Decimal('0.00')),
                             items=list(reversed(unmatched)))
-    return dict(missing_reason=None, latest_trade_date=trades[-1]['date'],
+    return dict(missing_reason=matches.missing_reason, latest_trade_date=trades[-1]['date'] if trades else None,
                 unmatched_trades=unmatched_trades, unexecuted_legs_count=unexecuted_legs_count,
                 pending_legs_count=pending_legs_count, execution_basis_gap=execution_basis_gap,
-                execution_basis_gap_reason=execution_basis_gap_reason), executions
+                execution_basis_gap_reason=execution_basis_gap_reason)
 
 
 def _simulation_status(simulation: dict | None, executable: bool) -> str:
@@ -368,41 +279,19 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     windows) also requires identical executable quantities. Historical selection and book totals do not.
     """
     rows, records = [], []
-    seen_trades, seen_selection, books = {}, set(), {}
+    seen_selection, books = set(), {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
-    for row in conn.execute(f"""
-        SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
-               r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
-               r.ruling -> '$.origin' AS origin_json,
-               r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
-               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
-        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
-        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
-          AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
-        ORDER BY r.close_day, r.id
-    """, (account_scope,)):
-        legs = json.loads(row['legs'])
-        changes = json.loads(row['changes'])
-        holdings = json.loads(row['holdings'])
+    for row, rec in capital_execution.changes(conn, account_scope):
+        legs, holdings = rec['legs'], rec['holdings']
         ruling_for_origin = (
             {'origin': json.loads(row['origin_json'])}
             if row['origin_json'] is not None
             else {'legs': legs, 'reductions': json.loads(row['reductions'] or '{}')}
         )
         origin = capital_recommendations.recommendation_origin(ruling_for_origin)
-        executable = _matching_legs(legs, changes)
-        picks, trades = [], []
-        for leg in executable:
-            position = (leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
-            picks.append(position)
-            trades.append((position, leg['shares']))
-        selection_key = tuple(sorted(picks))
-        trade_key = tuple(sorted(trades))
-        trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id']))
-        if trade_key and trade_repeat is None:
-            seen_trades[trade_key] = (row['close_day'], root_id)
+        executable, selection_key = rec['executable_legs'], rec['selection_key']
         simulation = json.loads(row['result']) if row['result'] is not None else None
         selection_repeat = selection_key in seen_selection
         repeat_of = same_book_as = None
@@ -431,20 +320,13 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         rows.append(dict(id=row['id'], counted=counted, close_day=row['close_day'], legs=legs,
                          status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
-        records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'],
-                            as_of=research_queries.aware_shanghai(row['as_of']),
-                            repeat_of=trade_repeat, total_assets=row['total_assets'], simulation=simulation,
-                            executable_legs=executable))
-    owner_activity, executions = _owner_activity(conn, account_scope, records, nav_view=nav_view)
+        records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation))
+    matches = capital_execution.match(conn, account_scope, records)
+    owner_activity = _owner_activity(matches, records, nav_view)
     execution_counts = Counter()
     execution_totals = defaultdict(lambda: defaultdict(Decimal))
     for item, rec in zip(rows, records, strict=True):
-        if not rec['executable_legs']:
-            execution = dict(status='no_trade')
-        elif owner_activity['missing_reason']:
-            execution = dict(status='unknown', reason=owner_activity['missing_reason'])
-        else:
-            execution = executions[rec['root_id']]
+        execution = matches.summary(rec)
         item['execution'] = execution | dict(repeat_of=rec['repeat_of'])
         group = execution['status']
         execution_counts[group] += 1

@@ -1,4 +1,4 @@
-{% from "_capital_ruling.html" import capital_change, leg_title, review_items, ruling, ruling_notes, window %}
+{% from "_capital_ruling.html" import capital_change, leg_title, review_items, ruling, ruling_notes, scenario_amount, window %}
 {% set task = view.task %}
 {% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
 {% set whole = applicability and applicability.status == 'current' %}
@@ -39,7 +39,9 @@
     {% if plan and plan.comparable and plan.horizon_years %}
     <div><dt>扣费后预期，比不动</dt><dd>{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}<small>元</small></dd>
       <dd class="aside">{{ plan.horizon_years | decimal_format('.1f') }} 年合计，<span class="num">漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}</span></dd></div>
-    <div><dt>保守情景，比不动</dt><dd>{% if plan.conservative_net_diff_yuan is not none %}{{ plan.conservative_net_diff_yuan | decimal_format('+,.0f') }}<small>元</small>{% else %}未知{% endif %}</dd></div>
+    <div><dt>保守情景，比不动</dt><dd>{{ scenario_amount(plan.conservative_net_diff_yuan, '+,.0f') }}</dd>
+      {% if plan.neutral_net_diff_yuan is defined %}<dd class="aside">中性 {{ scenario_amount(plan.neutral_net_diff_yuan, '+,.0f') }} · 乐观 {{ scenario_amount(plan.optimistic_net_diff_yuan, '+,.0f') }}</dd>{% endif %}
+    </div>
     {% endif %}
   </dl>
   {% endif %}

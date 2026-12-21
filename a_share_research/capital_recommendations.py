@@ -26,6 +26,7 @@ KEEP_REASON_CHARS = 200
 class PricedHolding(Holding):
     close: Decimal
     stop_loss_15: Annotated[Decimal | None, Field(exclude_if=lambda v: v is None)] = None
+    active_theses: Annotated[tuple[dict, ...], Field(exclude_if=lambda v: not v)] = ()
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,7 @@ class PreviousDecision:
     same_ledger: bool | None
     since_close_day: str  # Evidence counts as new from the day this unchanged plan was first proposed.
     evidence_checked: bool  # False when the plan predates the evidence rule, so repeating it must make the case.
+    execution: Annotated[dict | None, Field(exclude_if=lambda v: v is None)] = None
 
 
 Text = Annotated[str, Field(pattern=r'\S')]
@@ -149,7 +151,7 @@ class Change[T: RequestedLeg](Fields):
     legs: list[T] = Field(min_length=1)
     funding_source: Text = Field(description='资金来源')
     destination: Text = Field(description='资金去向')
-    reason_vs_keep: Text = Field(description='先写为何卖或买这家公司的前瞻理由，再讲相对维持的取舍')
+    reason_vs_keep: Text = Field(description='说明目标仓位为何优于维持、所引证据支持或反对哪个方向，以及这次变动为何值得付费')
     evidence_ids: list[Text] = Field(default_factory=list,
                                      description='evaluate_legs 返回的 evidence_required 各项 satisfied_by 中的编号')
     invalidating_evidence: Text = Field(description='一条可观察的推翻证据')
