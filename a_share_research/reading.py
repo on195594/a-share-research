@@ -740,7 +740,7 @@ def _history(conn, rows, fields):
         item['question'] = item['question'] or (body.get('question') if body else None)
         item['prior_report_id'] = body['prior']['report_id'] if body and body['prior'] else None
         if body and 'series' in fields:
-            item['operating_series'] = body['stored'].get('series')
+            item['operating_series'] = body.get('series')
             if item['parent_report_id'] is None:
                 item['parent_report_id'] = body['parent_report_id']
         result.append(item)

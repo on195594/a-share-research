@@ -219,11 +219,11 @@ def _period_label(period: str, kind: str) -> str:
     return period[2:7].replace("-", ".")
 
 
-def _cell_tip(label: str, period_text: str, cell: report.SeriesCell | None, unit: str, *, show_yoy=True) -> str:
+def _cell_tip(label: str, period_text: str, cell: report.SeriesCell | None, unit: str) -> str:
     if cell is None or cell["display"] is None:
         return f"{period_text} {label}：{'更正版本待核对' if cell and cell.get('unreconciled') else '缺失'}"
     yoy = cell["yoy"].get("value") if cell.get("yoy") else None
-    return f"{period_text} {label}：{cell['display']} {unit}" + (f"，同比 {yoy}%" if show_yoy and yoy else "")
+    return f"{period_text} {label}：{cell['display']} {unit}" + (f"，同比 {yoy}%" if yoy else "")
 
 
 def _headline(label: str, period_text: str, text: str | None, yoy: str | None, unit: str) -> str:
@@ -234,10 +234,35 @@ def _headline(label: str, period_text: str, text: str | None, yoy: str | None, u
 
 def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[dict]:
     """Figures from saved observations. Keep the source and time basis visible."""
-    series = body["series"]
     table = {r["id"]: r for r in fin}
-    cumulative = series.get("cumulative")
-    source = "财务数据表" if cumulative else "经营序列"
+
+    def latest_growth():
+        latest = max((p for r in fin for p in r["values"]), default=None)
+        rows = [(key, label) for key, label in (("T.revenue_yoy", "营业收入"), ("T.profit_yoy", "归母净利润"),
+                                                 ("T.core_profit_yoy", "扣非净利润")) if key in table]
+        if not latest or not rows:
+            return None
+        items = [{"label": label, "value": number(table[key]["values"].get(latest)),
+                  "text": (table[key]["values"].get(latest) or "—") + ("%" if table[key]["values"].get(latest) else ""),
+                  "tip": f"{latest} {label}同比：{table[key]['values'].get(latest) or '缺失'}%"} for key, label in rows]
+        chart = bars(items)
+        cumulative = CUMULATIVE.get(latest[5:], "")
+        return chart and {"kind": "bars", "title": f"最新一期同比 · {latest[:4]} 年{cumulative}",
+                          "headline": f"{latest} 累计，较上年同期", "chart": chart, "source": "财务数据表",
+                          "note": "年初至报告期末累计口径的同比，来自财务数据表。"}
+
+    def ratios():
+        chart = dumbbell(fin)
+        return chart and {"kind": "dumbbell", "title": "毛利率、ROE 与负债率 · 同期对比", "chart": chart,
+                          "headline": f"{chart['latest']} 对比上年同期 {chart['prior']}", "source": "财务数据表",
+                          "note": "毛利率与加权 ROE 为年初至报告期末累计口径，ROE 不年化，只与上年同期比较；"
+                                  "资产负债率为期末时点值。"}
+
+    table_figures = [f for f in (ratios(), latest_growth()) if f]
+    series = body.get("series")
+    if series is None:
+        return table_figures
+    source = "经营序列"
 
     def row(kind, key):
         return next((r for r in series[kind]["rows"] if r["id"] == key), None)
@@ -248,16 +273,12 @@ def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[di
         rows = [row("annual", k) for k in keys]
         if not periods or not all(rows):
             return None
-        if cumulative:
-            periods = [p for p in periods if any(p in r["values"] for r in rows)]
-            if len(periods) < 2:
-                return None
         unit = "亿元"
 
         def series_group(period, series_rows, label, when):
             cells = [r["values"].get(period) for r in series_rows]
             return {"label": label, "points": [{"text": c["display"] if c else None} for c in cells],
-                    "tip": "；".join(_cell_tip(lb, when, c, unit, show_yoy=not cumulative)
+                    "tip": "；".join(_cell_tip(lb, when, c, unit)
                                     for lb, c in zip(labels, cells))}
 
         groups = [series_group(p, rows, p[:4], f"{p[:4]} 年") for p in periods]
@@ -277,21 +298,6 @@ def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[di
         return chart and {"kind": "columns", "title": title, "headline": headline, "chart": chart,
                           "note": note, "source": source}
 
-    def latest_growth():
-        latest = max((p for r in fin for p in r["values"]), default=None)
-        rows = [(key, label) for key, label in (("T.revenue_yoy", "营业收入"), ("T.profit_yoy", "归母净利润"),
-                                                 ("T.core_profit_yoy", "扣非净利润")) if key in table]
-        if not latest or not rows:
-            return None
-        items = [{"label": label, "value": number(table[key]["values"].get(latest)),
-                  "text": (table[key]["values"].get(latest) or "—") + ("%" if table[key]["values"].get(latest) else ""),
-                  "tip": f"{latest} {label}同比：{table[key]['values'].get(latest) or '缺失'}%"} for key, label in rows]
-        chart = bars(items)
-        cumulative = CUMULATIVE.get(latest[5:], "")
-        return chart and {"kind": "bars", "title": f"最新一期同比 · {latest[:4]} 年{cumulative}",
-                          "headline": f"{latest} 累计，较上年同期", "chart": chart, "source": "财务数据表",
-                          "note": "年初至报告期末累计口径的同比，来自财务数据表。"}
-
     def balance():
         cash, debt = row("balance", "cash"), row("balance", "interest_debt")
         periods = series["balance"]["periods"]
@@ -305,13 +311,6 @@ def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[di
                           "note": "四项债务合计为短期借款、一年内到期的非流动负债、长期借款与应付债券之和，"
                                   "均为期末时点值；某期缺失时图例留空。"}
 
-    def ratios():
-        chart = dumbbell(fin)
-        return chart and {"kind": "dumbbell", "title": "毛利率、ROE 与负债率 · 同期对比", "chart": chart,
-                          "headline": f"{chart['latest']} 对比上年同期 {chart['prior']}", "source": "财务数据表",
-                          "note": "毛利率与加权 ROE 为年初至报告期末累计口径，ROE 不年化，只与上年同期比较；"
-                                  "资产负债率为期末时点值。"}
-
     def cash_bridge():
         steps: tuple[tuple[str, str, FlowMode | None], ...] = (
             ("net_profit", "归母净利润", None), ("core_profit", "扣非归母净利润", None),
@@ -321,17 +320,15 @@ def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[di
         ttm_p, ann_p = series["ttm"]["periods"], series["annual"]["periods"]
         ttm_ok = bool(ttm_p and row("ttm", "op_cash")
                       and row("ttm", "op_cash")["values"].get(ttm_p[-1], {}).get("display") is not None)
-        kind = "cumulative" if cumulative else "ttm" if ttm_ok or not ann_p else "annual"
+        kind = "ttm" if ttm_ok or not ann_p else "annual"
         periods = series[kind]["periods"]
         if not periods or not row(kind, "op_cash") or not row(kind, "fcf"):
             return None
         period = periods[-1]
         period_text = f"截至 {period} 近12月" if kind == "ttm" else f"{period[:4]} 年"
-        if cumulative:
-            period_text += CUMULATIVE.get(period[5:], "")
         raw = {k: r["values"].get(period) if (r := row(kind, k)) else None for k, _, _ in steps}
         texts = {k: c["display"] if c else None for k, c in raw.items()}
-        tips = {k: _cell_tip(lb, period if cumulative else period_text, raw[k], "亿元", show_yoy=not cumulative)
+        tips = {k: _cell_tip(lb, period_text, raw[k], "亿元")
                 for k, lb, _ in steps}
 
         def bridge_row(key: str, label: str, mode: FlowMode | None) -> dict:
@@ -376,7 +373,7 @@ def financial_charts(body: report.Report, fin: list[report.TableRow]) -> list[di
                           "note": "同一水平刻度对比货币资金、四项债务合计及应收、存货、合同负债、商誉的绝对规模与同期变化。"}
 
     figures = (
-        cash_bridge(), ratios(), latest_growth(), balance_structure(),
+        cash_bridge(), *table_figures, balance_structure(),
         annual_columns(["revenue"], ["营业总收入"], "营业总收入 · 年度", ""),
         annual_columns(["net_profit", "op_cash"], ["归母净利润", "经营活动现金流净额"], "利润与经营现金流 · 年度",
                        "两者口径不同：经营现金流为合并口径，归母净利润只含母公司股东部分。"),
@@ -447,42 +444,35 @@ def _spark(values, dates, tips, *, flow):
     return spark
 
 
-def vitals(series: report.Series) -> dict | None:
-    """Show up to eight observations, keeping annual and quarterly flows distinct."""
-    cumulative = series.get("cumulative")
-    flow_group = series["annual"] if cumulative else series["quarterly"]
+def vitals(series: report.Series | None) -> dict | None:
+    """Show up to eight saved quarters and balance dates."""
+    if series is None:
+        return None
+    flow_group = series["quarterly"]
     flows = flow_group["periods"][-8:]
     every = series["balance"]["periods"]
     balances = every[-8:]
     if not flows and not balances:
         return None
-    if cumulative:
-        latest = cumulative["periods"][-1]
-        flow_period = f"{latest[2:4]}年{CUMULATIVE.get(latest[5:], '')}"
-        flow_span = flows and f"{flows[0][:4]}–{flows[-1][:4]}"
-        span = f"历年 {len(flows)} 期与最新期" if flows else f"近 {len(balances)} 期"
-    else:
-        flow_period = flows and _period_label(flows[-1], "quarterly")
-        flow_span = flows and f"{_period_label(flows[0], 'quarterly')}–{flow_period}"
-        span = f"近 {max(len(flows), len(balances))} 期"
+    flow_period = flows and _period_label(flows[-1], "quarterly")
+    flow_span = flows and f"{_period_label(flows[0], 'quarterly')}–{flow_period}"
+    span = f"近 {max(len(flows), len(balances))} 期"
     year_ago = balances and f"{int(balances[-1][:4]) - 1}{balances[-1][4:]}"
     year_ago = year_ago if year_ago in every else None
 
-    def panel_rows(group, metrics, dates, *, flow, latest_group=None):
+    def panel_rows(group, metrics, dates, *, flow):
         if not dates:
             return []
         indexed = {r["id"]: r["values"] for r in group["rows"]}
-        current = {r["id"]: r["values"] for r in latest_group["rows"]} if latest_group else indexed
-        last_period = latest_group["periods"][-1] if latest_group else dates[-1]
         rows = []
         for key, label in metrics:
             cells = indexed.get(key)
             if cells is None:
                 continue
             values = [number(cells.get(p, {}).get("display")) for p in dates]
-            labels = [p if not flow else p[:4] + " 年" if cumulative else _period_label(p, "quarterly") for p in dates]
-            tips = [_cell_tip(label, when, cells.get(p), "亿元", show_yoy=not cumulative) for p, when in zip(dates, labels)]
-            last_cell = current[key].get(last_period, {})
+            labels = [_period_label(p, "quarterly") if flow else p for p in dates]
+            tips = [_cell_tip(label, when, cells.get(p), "亿元") for p, when in zip(dates, labels)]
+            last_cell = cells.get(dates[-1], {})
             last = last_cell.get("display")
             comparison = ((last_cell.get("yoy") or {}).get("value") if flow
                           else cells.get(year_ago, {}).get("display") if year_ago else None)
@@ -492,12 +482,12 @@ def vitals(series: report.Series) -> dict | None:
                          "present": present, ("yoy" if flow else "year_ago"): comparison, "data": tips})
         return rows
 
-    flow_rows = panel_rows(flow_group, FLOWS, flows, flow=True, latest_group=cumulative)
+    flow_rows = panel_rows(flow_group, FLOWS, flows, flow=True)
     stock_rows = panel_rows(series["balance"], STOCKS, balances, flow=False)
     if not any(r["present"] for r in flow_rows + stock_rows):
         return None
-    return {"flows": flow_rows, "stocks": stock_rows, "flow_heading": "历年" if cumulative else "单季",
-            "source": "财务数据表" if cumulative else "经营序列", "span_title": span,
+    return {"flows": flow_rows, "stocks": stock_rows, "flow_heading": "单季",
+            "source": "经营序列", "span_title": span,
             "flow_period": flow_period, "flow_span": flow_span,
             "stock_period": balances and _period_label(balances[-1], "balance"),
             "year_ago": year_ago and _period_label(year_ago, "balance"),

@@ -346,7 +346,7 @@ class YearOverYear(TypedDict):
 
 class SeriesCell(TypedDict):
     display: str | None
-    unreconciled: NotRequired[dict[str, str] | bool]
+    unreconciled: NotRequired[dict[str, str]]
     yoy: NotRequired[YearOverYear | None]
 
 
@@ -366,7 +366,6 @@ class Series(TypedDict):
     quarterly: SeriesGroup
     balance: SeriesGroup
     ttm: SeriesGroup
-    cumulative: NotRequired[SeriesGroup]
 
 
 class ReportFields(TypedDict, total=False):
@@ -444,7 +443,7 @@ class Report(ReportFields, _HistoricalFields):
     stance: Stance | None
     stance_calc: StanceCalc | None
     valuation_calc: ValuationCalc | None
-    series: Series
+    series: NotRequired[Series]
 
 
 @with_config(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
@@ -476,38 +475,6 @@ _STORED_ADAPTER = TypeAdapter(StoredReport)
 def validate(body: Mapping[str, object]) -> None:
     """Check the original Python types before JSON encoding can coerce them."""
     _CURRENT_ADAPTER.validate_python(body, strict=True)
-
-
-def _table_series(table: list[TableRow]) -> Series:
-    """Reuse the saved cumulative amounts and ratios. Never infer quarterly flows."""
-    rows = {r["id"][2:]: r for r in table if r["id"].startswith("T.")}
-    periods = sorted({p for r in rows.values() for p in r["values"]})
-    ratios = {"revenue": "revenue_yoy", "net_profit": "profit_yoy", "core_profit": "core_profit_yoy"}
-    annual = [p for p in periods if p.endswith("-12-31")]
-    flows: list[SeriesRow] = []
-    balances: list[SeriesRow] = []
-    for key, row in rows.items():
-        if row["unit"] != "亿元":
-            continue
-        comparison = rows.get(ratios.get(key, ""))
-        cells: dict[str, SeriesCell] = {}
-        for period, value in row["values"].items():
-            cells[period] = {"display": value, "yoy": {"value": comparison["values"].get(period)} if comparison else None}
-        for period in row.get("unavailable", {}):
-            cells.setdefault(period, {"display": None})["unreconciled"] = True
-        if key in ("cash", "interest_debt", "receivables", "inventory", "contract_liab", "goodwill",
-                   "equity_parent", "rd_capitalized"):
-            balances.append({"id": key, "values": cells})
-        else:
-            flows.append({"id": key, "values": cells})
-    annual_rows: list[SeriesRow] = [
-        {"id": row["id"], "values": {p: cell for p, cell in row["values"].items() if p in annual}}
-        for row in flows
-    ]
-    return {"annual": {"periods": annual, "rows": annual_rows},
-            "cumulative": {"periods": periods, "rows": flows},
-            "balance": {"periods": periods, "rows": balances},
-            "quarterly": {"periods": [], "rows": []}, "ttm": {"periods": [], "rows": []}}
 
 
 def coverage(period: str, table: list[TableRow]) -> str:
@@ -548,16 +515,12 @@ def load_report_body(text: str, conn: sqlite3.Connection | None = None, *, field
     # representation must survive the round trip, including retired identity fields.
     _STORED_ADAPTER.validate_python(raw, strict=True)
     stored = cast(StoredReport, raw)
-    table = stored.get("table", [])
-    series = stored.get("series")
-    if series is None:
-        series = _table_series(table if not fields or "series" in fields else [])
-    return {**stored, "stored": stored, "table": table, "sources": stored.get("sources", {}),
+    return {**stored, "stored": stored, "table": stored.get("table", []), "sources": stored.get("sources", {}),
             "risks": stored.get("risks", []), "checkpoints": stored.get("checkpoints", []),
             "open_questions": stored.get("open_questions", []), "prior_status": stored.get("prior_status", []),
             "prior": stored.get("prior"), "parent_report_id": stored.get("parent_report_id"),
             "stance": stored.get("stance"), "stance_calc": stored.get("stance_calc"),
-            "valuation_calc": stored.get("valuation_calc"), "series": series}
+            "valuation_calc": stored.get("valuation_calc")}
 
 
 PERIOD = re.compile(r'(\d{4})\s*年?\s*(前三季度|第?三季度?|半年度|上半年|第?一季度?|年度|全年)')

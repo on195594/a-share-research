@@ -142,14 +142,13 @@
 {% endmacro %}
 
 {% macro vitals(v, title="财务体征") %}
-{% set fh = v.flow_heading or '单季' %}
 <figure class="figure vitals" data-chart>
   <figcaption><strong>{{ title }}</strong>
-    <span class="caption-note">亿元{% if v.flows %}；{{ fh }} {{ v.flow_span }}{% endif %}{% if v.stocks %}，期末 {{ v.stock_span }}{% endif %}。每行按自身数值缩放，只看走势，不比较行间高度。</span>
+    <span class="caption-note">亿元{% if v.flows %}；{{ v.flow_heading }} {{ v.flow_span }}{% endif %}{% if v.stocks %}，期末 {{ v.stock_span }}{% endif %}。每行按自身数值缩放，只看走势，不比较行间高度。</span>
     <span class="readout" aria-live="polite">悬停或点按走势读出每一期</span></figcaption>
   {% if v.flows %}
   <table class="vitals-table">
-    <thead><tr><th scope="col">{{ fh }}</th><th scope="col"><span class="visually-hidden">近 8 期走势</span></th><th scope="col" class="num">{{ v.flow_period }}</th><th scope="col" class="num">同比</th></tr></thead>
+    <thead><tr><th scope="col">{{ v.flow_heading }}</th><th scope="col"><span class="visually-hidden">近 8 期走势</span></th><th scope="col" class="num">{{ v.flow_period }}</th><th scope="col" class="num">同比</th></tr></thead>
     <tbody>
     {% for r in v.flows %}
       <tr><th scope="row">{{ r.label }}</th><td class="spark-cell">{% if r.spark %}{{ spark_cols(r.spark) }}{% else %}<span class="muted">缺失</span>{% endif %}</td>
@@ -171,7 +170,7 @@
     </tbody>
   </table>
   {% endif %}
-  <details class="figure-data"><summary>口径与来源</summary><p class="figure-note">{% if fh == '单季' %}单季由同年相邻累计期相减，一季度直接取值；最深一根为最新季，同比为与上年同季比较。{% else %}迷你柱为已存历年全年数值，右列为最新报告期累计值与同比。{% endif %}期末为时点值，右列为一年前同一期末的保存值，不相减推导变化。四项债务合计只含短期借款、一年内到期的非流动负债、长期借款与应付债券。来源：{{ v.source or '经营序列' }}。</p></details>
+  <details class="figure-data"><summary>口径与来源</summary><p class="figure-note">单季由同年相邻累计期相减，一季度直接取值；最深一根为最新季，同比为与上年同季比较。期末为时点值，右列为一年前同一期末的保存值，不相减推导变化。四项债务合计只含短期借款、一年内到期的非流动负债、长期借款与应付债券。来源：{{ v.source }}。</p></details>
   {{ data_list(v) }}
 </figure>
 {% endmacro %}

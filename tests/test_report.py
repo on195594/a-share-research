@@ -118,9 +118,8 @@ def test_legacy_defaults_preserve_missing_identity_and_original_fields():
     assert 'profile_sha256' not in body['judgment']
     assert body['prior'] is body['parent_report_id'] is body['stance'] is body['stance_calc'] is body['valuation_calc'] is None
     assert body['risks'] == body['checkpoints'] == body['prior_status'] == body['open_questions'] == []
-    assert body['series']['annual']['periods'] == ['2025-12-31']
-    assert body['series']['annual']['rows'][0]['values']['2025-12-31']['display'] == '1720.54'
-    assert body['series']['quarterly']['periods'] == body['series']['ttm']['periods'] == []
+    assert 'series' not in body
+    assert body['table'] == source['table']
 
 
 @pytest.mark.parametrize(('bad', 'field'), [
@@ -135,6 +134,10 @@ def test_legacy_defaults_preserve_missing_identity_and_original_fields():
     ({'table': [{'id': 'T.revenue', 'label': '营业总收入', 'unit': '亿元', 'values': {'2025-12-31': 1720.54}}]},
      'table.0.values.2025-12-31'),
     ({'risks': [{'text': 1}]}, 'risks.0.text'),
+    ({'series': {'annual': {'rows': [{'id': 'revenue', 'values': {'2025-12-31': {
+        'display': None, 'unreconciled': True}}}], 'periods': ['2025-12-31']},
+        **{k: {'rows': [], 'periods': []} for k in ('balance', 'quarterly', 'ttm')}}},
+     'series.annual.rows.0.values.2025-12-31.unreconciled'),
 ])
 def test_invalid_frozen_fields_are_rejected_on_write_and_read(tmp_path, bad, field):
     from a_share_research import db

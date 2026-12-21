@@ -329,14 +329,14 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
     source_view = report_source_view(body, data)
     sources = source_view["sources"]
     snapshot = {"market_date": body.get("market_date"), "material_sha256": body.get("material_sha256")}
-    methods_used = stored["methods_used"] if "methods_used" in stored else extra.get("methods_used", [])
     if compact:
         result["evidence"] = {
             **snapshot, "source_error": source_view["error"],
             "sources": projection(sources, compact=True),
         }
     else:
-        result["evidence"] = {"table": body["table"], **snapshot, "methods_used": methods_used,
+        result["evidence"] = {"table": body["table"], **snapshot,
+                              "methods_used": stored.get("methods_used", extra.get("methods_used", [])),
                               "sources": projection(sources, raw=True), "source_error": source_view["error"]}
         result["identity"] = json.loads(row["identity"] or "null")
         fields = ("purpose", "provider", "model", "requested", "actual", "pi_version", "node_version",
@@ -346,16 +346,15 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
             {key: identity[key] for key in fields if key in identity} if (identity := json.loads(value or "null")) else None
             for value in json.loads(row["call_identities"])
         ]
-    missing = stored["gaps"] if "gaps" in stored else extra.get("gaps", [])
-    searches = stored["announcement_searches"] if "announcement_searches" in stored else extra.get("announcement_searches", [])
-    result["coverage"] = {"periods": _table_periods(body), "missing": missing,
-                          "announcement_searches": searches,
+    result["coverage"] = {"periods": _table_periods(body), "missing": diagnostic["gaps"],
+                          "announcement_searches": diagnostic["announcement_searches"],
                           "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}
     result["diagnostics"] = diagnostic
     if compact:
         result["view"] = "compact"
         result["budget"] = run_budget(conn, row["run_id"])
-        result["continuation"] = continuation(conn, row, body, extra)
+        result["continuation"] = continuation(conn, row, body, stored.get("sources", extra.get("sources", {})),
+                                              diagnostic["announcement_searches"])
     return result
 
 
@@ -404,7 +403,7 @@ def diagnostics(status: str, body: Mapping[str, Any], *, gaps: list | None = Non
             "limits": "缺口与预算提示仅反映本次运行状态。"}
 
 
-def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
+def continuation(conn, row, body: report_body.Report, saved_sources: dict, searches: list) -> dict:
     compared = reading.compare_with_parent(conn, row, body, row)
     parent = compared.get("old", {})
     previous = parent.get("body")
@@ -413,11 +412,8 @@ def continuation(conn, row, body: report_body.Report, extra: dict) -> dict:
     if not row["passed"] or baseline_status != "ready":
         changes.pop("diff", None)
         changes.setdefault("reason", "至少一份报告未通过核查，不形成已核查报告差值。")
-    stored = body["stored"]
-    saved_sources = stored["sources"] if "sources" in stored else extra.get("sources", {})
     documents = [source["document"] for key, source in saved_sources.items() if key != "D0" and source.get("document")]
     documents.append(body.get("document"))
-    searches = stored["announcement_searches"] if "announcement_searches" in stored else extra.get("announcement_searches", [])
     return {"parent_report_id": compared["parent_report_id"],
             "baseline_status": baseline_status,
             "baseline": {"generated_at": parent.get("created_at"),

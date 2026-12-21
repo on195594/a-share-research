@@ -15,7 +15,7 @@ from support.batches import groups as tracked_groups
 from support.financials import CAPTURES, build, frames
 
 from support.continuation import read_body
-from a_share_research import batches, charts, reading, screening
+from a_share_research import batches, charts, screening
 from a_share_research.material import financial_series, financial_table
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -237,19 +237,17 @@ def test_dumbbell_compares_saved_ratios_with_the_same_period_a_year_earlier():
     assert row["x_before"] is None and f"{prior} 缺失" in row["tip"]
 
 
-def test_reports_without_series_fall_back_to_the_saved_financial_table():
+def test_report_without_series_only_charts_metrics_from_the_table():
     body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    figures = charts.financial_charts(read_body(body), fin)
-    revenue = figure(figures, "营业总收入")
-    assert revenue["source"] == "财务数据表"
-    saved = next(r for r in fin if r["id"] == "T.revenue")["values"]
-    years = sorted(p for p in saved if p.endswith("-12-31"))
-    assert [g["bars"][0]["text"] for g in revenue["chart"]["groups"]] == [saved[p] for p in years]
+    report = read_body(body)
+    assert charts.vitals(report.get("series")) is None
+    figures = charts.financial_charts(report, fin)
+    assert [f["kind"] for f in figures] == ["dumbbell", "bars"]
+    assert all(f["source"] == "财务数据表" for f in figures)
     growth = figure(figures, "最新一期同比")
     latest = max(p for r in fin for p in r["values"])
     assert growth["chart"]["rows"][0]["text"] == next(r for r in fin if r["id"] == "T.revenue_yoy")["values"][latest] + "%"
-    assert not any(f["title"].startswith("单季") for f in figures)
 
 
 def test_balance_legend_does_not_reuse_an_older_value():
@@ -347,7 +345,7 @@ def test_waterfall_cash_bridge_and_paired_balance_structure_on_real_series_and_t
         next(r for r in gapped["annual"]["rows"] if r["id"] == key)["values"][latest_ann].update(display=None, value=None)
         missing = figure(charts.financial_charts({"series": gapped}, fin), "盈利与现金流转化")["chart"]
         assert missing["rows"][3]["missing"] and not missing["connectors"]
-    # Paired balance structure on series and legacy table fallback; omitted when year-earlier period is absent.
+    # Paired balance structure requires a year-earlier period.
     struct = figure(figures, "资金与营运结构")
     assert struct["kind"] == "paired" and len(struct["chart"]["rows"]) >= 3
     no_prior = copy.deepcopy(series)
@@ -355,41 +353,6 @@ def test_waterfall_cash_bridge_and_paired_balance_structure_on_real_series_and_t
     prior_bal = f"{int(latest_bal[:4]) - 1}{latest_bal[4:]}"
     no_prior["balance"]["periods"] = [p for p in no_prior["balance"]["periods"] if p != prior_bal]
     assert not any(f["title"].startswith("资金与营运结构") for f in charts.financial_charts({"series": no_prior}, []))
-    legacy_body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
-    legacy_fin = [r for r in legacy_body["table"] if r["id"].startswith("T.")]
-    legacy_figs = charts.financial_charts(read_body(legacy_body), legacy_fin)
-    assert figure(legacy_figs, "盈利与现金流转化")["source"] == "财务数据表"
-    assert figure(legacy_figs, "资金与营运结构")["source"] == "财务数据表"
-
-
-def test_vitals_falls_back_to_financial_table_and_stock_template_labels_source():
-    rec = next(r for r in RECORDS if r["report"]["id"] == 37)
-    body = rec["report"]["body"]
-    fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    assert "series" not in body
-    panel = charts.vitals(read_body(body)["series"])
-    assert panel["source"] == "财务数据表"
-    assert panel["flow_period"] == "26年上半年"
-    saved_rev = next(r for r in fin if r["id"] == "T.revenue")["values"]
-    rev = vital(panel, "营业总收入")
-    latest = max(saved_rev)
-    assert rev["latest"] == saved_rev[latest]
-    # Mutation check: removing a period's value marks the spark slot missing rather than zero.
-    mutated = copy.deepcopy(fin)
-    years = sorted(p for p in saved_rev if p.endswith("-12-31"))
-    next(r for r in mutated if r["id"] == "T.revenue")["values"].pop(years[0])
-    rev_after = vital(charts.vitals(read_body({"table": mutated})["series"]), "营业总收入")
-    assert rev_after["spark"]["bars"][0]["missing"] and "h" not in rev_after["spark"]["bars"][0]
-    # Stock page template must report the vitals source ("财务数据表") rather than hardcoding "经营序列".
-    report_meta = {**rec["report"], "replay_of": None, "question": body.get("question"),
-                   "parent_report_id": None, "feedback_text": None, "prior_report_id": None}
-    stock_html = ENV.get_template("stock.html").render(
-        reports=[report_meta], code=rec["report"]["code"], vitals=panel, vitals_report=report_meta,
-        comparison={"old": None, "reason": "未记录明确关联", "diff": None, "excluded": []},
-        price=None, csrf="t", request_id="r", track=None, due=None,
-        card=reading.card(rec["report"], read_body(body)) | {"coverage": "2026-06-30", "created_at": rec["report"]["created_at"]},
-    )
-    assert "保存的财务数据表" in stock_html and "保存的经营序列" not in stock_html
 
 
 def test_batch_overview_sparks_and_market_strip_on_captured_data():

@@ -652,7 +652,7 @@ def report_page(request: Request, report_id: int):
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
                   judgment=judgment, newer_report=newer_report, last_passed=last_passed,
                   source_view=report_source_view(body, facts.load_material(conn, run["material"]).get("data")),
-                  figures=charts.financial_charts(body, fin), vitals=charts.vitals(body["series"]),
+                  figures=charts.financial_charts(body, fin), vitals=charts.vitals(body.get("series")),
                   peer_snapshots=reading.peer_snapshots(body) if row['passed'] else [],
                   retry=service.retry_view(run),
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
@@ -706,15 +706,7 @@ def stock_page(request: Request, code: str, report: int | None = None):
             record = reading.report(conn, report_id)
             return record, report_body.load_report_body(record['body'], conn)
 
-        latest = next(((r, v) for r in ordered if r['operating_series']
-                       and (v := charts.vitals(r['operating_series']))), None)
-        if latest is None:
-            for r in ordered:
-                b = full(r['id'])[1]
-                if v := charts.vitals(b['series']):
-                    latest = (r, v)
-                    break
-        latest = latest or (None, None)
+        latest = next(((r, v) for r in ordered if (v := charts.vitals(r['operating_series']))), (None, None))
         card = None
         if head is not None:
             before = (next((r for r in ordered if r["passed"] and not r["replay_of"]), None)

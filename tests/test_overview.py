@@ -394,6 +394,7 @@ def test_company_bookmarks_and_json_negotiation(server):
 def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bound_book, web, owner_request):
     from a_share_research import db
     from support.continuation import insert_captured_report
+    from support.financials import build
 
     _, conn, *_ = bound_book
 
@@ -405,10 +406,11 @@ def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bou
     assert '100 股' in held and '暂无通过复核的研究报告' in held and '开始研究' in held
     for code, aware in [('600001', False), ('600001', True), ('600002', False), ('600003', True)]:
         run = db.create_run(conn, code, status='done', payload={'holdings_context': aware})
-        insert_captured_report(conn, run, code, '知仓样本' if aware else '盲研样本', '2026-09-30', True,
-                               '需要谨慎', {'summary': '知仓结论' if aware else '核对回款速度',
-                                         'table': [dict(id='T.cash', label='货币资金', unit='亿元',
-                                                        values={'2026-09-30': '99' if aware else '13'})]})
+        body = {'summary': '知仓结论' if aware else '核对回款速度',
+                'table': [dict(id='T.cash', label='货币资金', unit='亿元', values={'2026-09-30': '99' if aware else '13'})]}
+        if code != '600002':
+            body['series'] = build()
+        insert_captured_report(conn, run, code, '知仓样本' if aware else '盲研样本', '2026-09-30', True, '需要谨慎', body)
     held = visit('600001')
     assert held.count('核对回款速度') == 1 and '知仓结论' not in held and '知仓样本' not in held
     assert held.index('100 股') < held.index('核对回款速度') < held.index('待补证据与公告') < held.index('知仓研究')
@@ -419,7 +421,8 @@ def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bou
     assert '核对回款速度' in unheld and '当前持仓' not in unheld and '账户来源' not in unheld
     aware = visit('600003')
     assert '知仓研究' in aware and '知仓结论' not in aware and '知仓样本' not in aware and '阅读完整报告' not in aware
-    assert '财务走势' not in aware
+    assert '保存的经营序列' in held
+    assert 'id="vitals"' not in aware and 'id="vitals"' not in unheld
     assert '这份报告不属于当前公司' in visit('600001', 404, report=39)
 
 

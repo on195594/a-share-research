@@ -120,6 +120,15 @@ def test_report_scope_distinguishes_unrecorded_pages_and_keeps_source_links(web,
         assert FAILURE['problems'][0]['problem'] in scope.get_text()
 
 
+def test_table_only_report_keeps_the_original_table_without_a_synthetic_series(web, owner_request):
+    response = web.report_page(owner_request('/reports/37'), 37)
+    page = BeautifulSoup(response.body, 'html.parser')
+    assert '营业总收入' in page.select_one('#data').get_text()
+    assert '未记录经营序列' in page.select_one('#series').get_text()
+    assert not page.select('.vitals')
+    assert '最新一期同比' in page.get_text()
+
+
 def test_financial_periods_preserve_source_dates_and_explain_coverage():
     # End dates captured from the 002648 three statements.
     periods = (

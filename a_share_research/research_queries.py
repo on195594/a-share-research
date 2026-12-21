@@ -59,23 +59,6 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
     """Original document hashes in report bodies, including extra sources."""
     hashes = set()
 
-    def obj(value, column):
-        if not isinstance(value, dict):
-            raise ValueError(f'{column}: expected JSON object')
-        return value
-
-    def documents(document, sources, column):
-        sources = {} if sources is None else obj(sources, column)
-        for doc in [document, *(obj(source, column).get('document') for source in sources.values())]:
-            if doc is None:
-                continue  # An explicitly unrecorded document identity.
-            sha = obj(doc, column).get('sha256', '')
-            if sha == '':
-                continue
-            if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{64}', sha):
-                raise ValueError(f'{column}: invalid SHA256 reference')
-            hashes.add(sha)
-
     for (raw,) in conn.execute('SELECT body FROM reports'):
         column = 'reports.body'
         try:
@@ -90,7 +73,14 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
             for key, pages in evidence.cited_pages(body['evidence_index']).items():
                 if key not in body['sources'] or not set(pages).issubset(body['sources'][key].get('pages', [])):
                     raise ValueError(f'{column}: missing disclosure source or pages for {key}')
-        documents(body.get('document'), body['sources'], column)
+        documents = [source['document'] for source in body['sources'].values()]
+        if 'document' in body:
+            documents.append(body['document'])
+        for document in documents:
+            if sha := document.get('sha256'):
+                if not re.fullmatch(r'[0-9a-f]{64}', sha):
+                    raise ValueError(f'{column}: invalid SHA256 reference')
+                hashes.add(sha)
     return sorted(hashes)
 
 

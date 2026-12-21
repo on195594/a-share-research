@@ -406,8 +406,10 @@ def test_explicit_pdf_hash_variants_cover_all_actual_document_paths(ref_conn):
 
 
 @pytest.mark.parametrize('value',['not a hash','../outside','A'*64,None,123])
-def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value):
-    _put_ref(ref_conn,'reports','body',{'document':{'sha256':value}})
+@pytest.mark.parametrize('primary',[True,False])
+def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value,primary):
+    source={'document':{'sha256':value}}
+    _put_ref(ref_conn,'reports','body',source if primary else {'sources':{'D1':source}})
     with pytest.raises(ValueError,match='SHA256'):
         backup.required(ref_conn)
 
