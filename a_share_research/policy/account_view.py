@@ -83,7 +83,7 @@ def current_holding_codes(conn: sqlite3.Connection, *, allow_unconfigured: bool 
 
 def current(conn: sqlite3.Connection, principal) -> dict:
     with db.transaction(conn, immediate=False):
-        registry._authorize(conn, principal)
+        registry.authorize(conn, principal)
         return verified_current(conn)
 
 

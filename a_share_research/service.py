@@ -90,12 +90,12 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
     from a_share_research import capital_recommendations, capital_snapshot, market
     from a_share_research.policy import account_view, registry
 
-    registry._authorize(conn, principal)
+    registry.authorize(conn, principal)
     account = account_view.bound_account_id(conn)
     opened, = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account,)).fetchone()
     close_day = max(capital_snapshot.trading_days(opened, datetime.fromisoformat(db.now()), market.CloseHistory())).isoformat()
     with db.transaction(conn):
-        registry._authorize(conn, principal)
+        registry.authorize(conn, principal)
         if account_view.bound_account_id(conn) != account:
             raise RequestError('取得交易日历期间账户绑定已变化，请重新发起', 409)
         scope, version = conn.execute("SELECT account_scope, version FROM account_books WHERE is_bound=1").fetchone()
@@ -240,8 +240,16 @@ def _ensure_active_run_kind(kind: str, intent: str | None = None) -> None:
         raise RequestError(RETIRED_RUN_MESSAGE, 410)
 
 
-def retry_view(run) -> dict:
-    """What the retry button says; a batch stays linked to the failed run, so its retry stands alone."""
+_READ_ONLY_INTENTS = {
+    'feedback': '纠错核查已下线，历史核查只读',
+    'capital_followup': '资金追研已下线，历史任务只读',
+}
+
+
+def retry_view(run) -> dict | None:
+    """Only offer a retry when the original intent can still be submitted."""
+    if run['intent'] in _READ_ONLY_INTENTS or run['replay_of'] is not None:
+        return None
     label = '重试原研究问题' if (json.loads(run['request'] or '{}') or {}).get('question') else '重新运行这次研究'
     note = '重试会新建独立任务，结果不回填本批次，该候选在批次中仍显示失败、不可选；调用上限按普通研究计算。'
     return {'label': label, 'note': note if run['batch_id'] is not None else None}
@@ -254,8 +262,8 @@ def retry_run(conn, run_id: int) -> int:
     if run is None:
         raise RequestError('任务不存在', 404)
     _ensure_active_run_kind(run['kind'], run['intent'])
-    if run['intent'] == 'feedback':
-        raise RequestError('纠错核查已下线，历史核查只读', 410)
+    if reason := _READ_ONLY_INTENTS.get(run['intent']):
+        raise RequestError(reason, 410)
     if run['status'] != 'failed' or run['replay_of'] is not None:
         raise RequestError('仅支持重试已失败的研究任务', 409)
     key = f'web-retry:{run_id}'
@@ -698,7 +706,7 @@ def prepare_scheduled_evaluation(conn, principal, row):
     from a_share_research.policy import registry
 
     with db.transaction(conn):
-        activation = registry._current(conn)
+        activation = research_queries.read_policy_activation(conn)
         if activation is None:
             raise registry.PolicyError('生效政策尚未启用，请先读取当前指针')
         activation_id = activation['id']

@@ -975,6 +975,24 @@ def test_capital_scores_book_dedup_independent_of_trade_repeat_key(scores_harnes
         '000982', first_fill, '批次 7 S10 / SQ3 6 个月 2026-11-30', '+12.34%', '+5.00%', '+8.00%', '+7.34%']
 
 
+def test_repeat_matches_only_inside_each_frozen_window(scores_harness):
+    h = scores_harness
+    legs = [dict(side='buy', code='600002', shares=200, framework='A')]
+    h.save('2026-11-12', legs, valid_until='2026-11-13', difference='20.00')
+    h.save('2026-11-17', legs, valid_until='2026-11-18', difference='99.00')
+    # Posted late: the 16th and the morning before the new freeze belong to neither window.
+    h.post([event('buy', code='600002', shares=50, price='10', broker_id=f'fill-{day}',
+                  occurred_at=f'2026-11-{day}T10:00:00+08:00') for day in (13, 16, 17, 18)])
+
+    scores = overview.capital_scores(h.conn, 'real')
+    repeat, first = scores['rows']
+    assert first['execution'] == dict(status='partial', matched_shares=100, total_shares=200, repeat_of=None)
+    assert repeat['execution'] == first['execution'] | {'repeat_of': first['close_day']}
+    assert overview.capital_detail(h.conn, repeat['id'])['execution'] == repeat['execution']
+    assert [t['date'] for t in scores['owner_activity']['unmatched_trades']['items']] == ['2026-11-17', '2026-11-16']
+    assert scores['totals']['ai']['latest'] == Decimal('20')
+
+
 def test_new_volume_cannot_inherit_an_earlier_fill_or_spend_one_trade_twice(scores_harness):
     h = scores_harness
     for day, shares in [('2026-11-12', 100), ('2026-11-13', 200)]:

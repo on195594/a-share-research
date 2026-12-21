@@ -1,5 +1,5 @@
 """Pre-trade capital recommendations and their frozen host inputs and ruling."""
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -346,30 +346,37 @@ class ExecutableLeg:
     cash_delta: Decimal
 
 
-def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
-    """Reconstruct executable ruling legs joined with proposal changes and opening frameworks."""
-    snapshot = record['snapshot']
-    proposals = [
+def joined_executions(
+    legs: Sequence[Mapping[str, Any]], changes: Sequence[Mapping[str, Any]],
+) -> Iterator[tuple[Mapping[str, Any], int, str, Mapping[str, Any]]]:
+    """Join each executed leg to its change, deadline and proposal in host (sell-first) order."""
+    proposals = dict(enumerate(
         (change_idx, change['valid_until'], leg)
-        for change_idx, change in enumerate(record['proposal']['changes'])
+        for change_idx, change in enumerate(changes)
         for leg in change['legs']
-    ]
+    ))
+    for leg in legs:
+        if int(leg['executed_shares']):
+            yield leg, *proposals[int(leg['index'])]
+
+
+def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
+    """Restore the frameworks and settlements needed to simulate or recheck a plan."""
+    snapshot = record['snapshot']
+    changes = record['proposal']['changes']
     frameworks: dict[str, str | None] = {
         code: holding['framework'] for code, holding in snapshot['holdings'].items()
     }
     first_buy_framework: dict[str, str] = {}
-    for _, _, proposal_leg in proposals:
-        code = proposal_leg['code']
-        fw = proposal_leg.get('framework')
-        if proposal_leg['side'] == 'buy' and code != domain.BENCHMARK and fw is not None:
-            first_buy_framework.setdefault(code, fw)
+    for change in changes:
+        for proposal_leg in change['legs']:
+            code = proposal_leg['code']
+            fw = proposal_leg.get('framework')
+            if proposal_leg['side'] == 'buy' and code != domain.BENCHMARK and fw is not None:
+                first_buy_framework.setdefault(code, fw)
     legs: list[ExecutableLeg] = []
-    for ruled in record['ruling']['legs']:  # Host order places sales before purchases.
-        shares = int(ruled['executed_shares'])
-        if not shares:
-            continue
+    for ruled, change_idx, valid_until, proposal_leg in joined_executions(record['ruling']['legs'], changes):
         index, code, side = int(ruled['index']), ruled['code'], ruled['side']
-        change_idx, valid_until, proposal_leg = proposals[index]
         framework: str | None = None
         if side == 'buy' and code != domain.BENCHMARK:
             if frameworks.get(code) is None:
@@ -380,7 +387,7 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
             change=change_idx,
             code=code,
             side=side,
-            shares=shares,
+            shares=int(ruled['executed_shares']),
             framework=framework,
             valid_until=valid_until,
             cash_delta=Decimal(str(ruled['cash_delta'])),

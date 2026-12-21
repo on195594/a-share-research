@@ -12,7 +12,7 @@ import pytest
 
 from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
-from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, contract, db, gate, market, overview
+from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, contract, db, gate, market, overview, research_queries
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataError, MarketDataResult
@@ -349,7 +349,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
     calls = 0
     with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         new_policy = registry.register(writer, parameters)
-        old_policy = registry._current(writer)
+        old_policy = research_queries.read_policy_activation(writer)
 
         def fetch_and_switch(codes, industry_cache, quote_day=None):
             nonlocal calls
@@ -1046,7 +1046,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     assert current['policy']['current'] is True
 
     # 1. Re-activating the SAME policy (same identity, new activation_id) invalidates monitor everywhere without fallback.
-    active = registry._current(conn)
+    active = research_queries.read_policy_activation(conn)
     act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
                              request_id='reactivate-same', reason='same-policy-reactivation')
     frozen1 = capital_snapshot.freeze(conn)

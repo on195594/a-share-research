@@ -40,7 +40,7 @@ def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
                               request: CycleBaselineInitRequest) -> dict:
     request = CycleBaselineInitRequest.model_validate(request)
     with db.transaction(conn):
-        registry._authorize(conn, principal)
+        registry.authorize(conn, principal)
         account_id = cycle_store.account_key(account_id)
         binding = ledger.bound_account(conn)
         _, manifest = _active(conn)
@@ -226,7 +226,7 @@ def _calculate(action, capture):
 
 
 def _existing(conn, principal, request_id, request):
-    registry._authorize(conn, principal)
+    registry.authorize(conn, principal)
     row = conn.execute('SELECT * FROM policy_evaluations WHERE created_by=? AND request_id=?',
                        (principal.key_id, request_id)).fetchone()
     if row is None:

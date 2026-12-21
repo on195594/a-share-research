@@ -203,18 +203,15 @@ _KNOWN_BASIS_DIFFERENCES = (
 )
 
 
-def _executable_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
-    expiry = dict(enumerate(change['valid_until'] for change in changes for _ in change['legs']))
+def _matching_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
     counts = Counter()
     executable = []
-    for leg in legs:
-        if not leg['executed_shares']:
-            continue
+    for leg, _, valid_until, _ in capital_recommendations.joined_executions(legs, changes):
         signature = (leg['side'], leg['code'], int(leg['executed_shares']))
         occurrence = counts[signature]
         counts[signature] += 1
         executable.append(dict(side=leg['side'], code=leg['code'], shares=signature[2],
-                               valid_until=expiry[leg['index']], occurrence=occurrence))
+                               valid_until=valid_until, occurrence=occurrence))
     return executable
 
 
@@ -232,7 +229,7 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         return empty, {}
     account_id = account_row[0]
 
-    earliest_as_of = min(datetime.fromisoformat(rec['as_of']).astimezone(db.SHANGHAI) for rec in records)
+    earliest_as_of = min(rec['as_of'] for rec in records)
     trades = []
     for tr in conn.execute("""
         SELECT j.id, j.occurred_at, j.event
@@ -253,22 +250,17 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
                            code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
 
-    root_legs = []
+    # Repeats share one quantity, not the time between expired and renewed instructions.
     root_index = {}
     for rec in records:
-        as_of = datetime.fromisoformat(rec['as_of']).astimezone(db.SHANGHAI)
         for leg in rec['executable_legs']:
-            valid_until = date.fromisoformat(leg['valid_until'])
             key = (rec['root_id'], leg['side'], leg['code'], leg['shares'], leg['occurrence'])
             if rec['repeat_of'] is None:
-                entry = dict(rec_id=rec['id'], as_of=as_of, valid_until=valid_until, side=leg['side'],
-                             code=leg['code'], shares=leg['shares'], remaining_shares=leg['shares'])
-                root_legs.append(entry)
-                root_index[key] = entry
-            else:
-                target = root_index[key]
-                target['valid_until'] = max(target['valid_until'], valid_until)
+                root_index[key] = dict(rec_id=rec['id'], windows=[], side=leg['side'], code=leg['code'],
+                                       shares=leg['shares'], remaining_shares=leg['shares'])
+            root_index[key]['windows'].append((rec['as_of'], date.fromisoformat(leg['valid_until'])))
 
+    root_legs = root_index.values()
     for leg in root_legs:
         for trade in trades:
             if leg['remaining_shares'] <= 0:
@@ -276,8 +268,8 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             if trade['remaining_shares'] <= 0:
                 continue
             if (trade['side'] == leg['side'] and trade['code'] == leg['code']
-                    and leg['as_of'] < trade['occurred_at']
-                    and trade['occurred_at'].date() <= leg['valid_until']):
+                    and any(start < trade['occurred_at'] and trade['occurred_at'].date() <= end
+                            for start, end in leg['windows'])):
                 matched = min(leg['remaining_shares'], trade['remaining_shares'])
                 leg['remaining_shares'] -= matched
                 trade['remaining_shares'] -= matched
@@ -291,8 +283,10 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         amount = (Decimal(rem) * trade['price']).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         unmatched.append(dict(date=trade['date'], side=trade['side'], code=trade['code'], shares=rem, amount=amount))
     today = date.fromisoformat(db.now()[:10])
-    pending_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] >= today)
-    unexecuted_legs_count = sum(1 for leg in root_legs if leg['remaining_shares'] > 0 and leg['valid_until'] < today)
+    for leg in root_legs:
+        leg['pending'] = leg['remaining_shares'] > 0 and any(end >= today for _, end in leg['windows'])
+    pending_legs_count = sum(leg['pending'] for leg in root_legs)
+    unexecuted_legs_count = sum(leg['remaining_shares'] > 0 and not leg['pending'] for leg in root_legs)
     if not trades:
         # Preserve the unmatched leg counts even when recommendation-level execution is unknown.
         return empty | dict(missing_reason='首份改变建议后缺少已入账成交记录',
@@ -308,7 +302,7 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
         if matched:
             status = 'executed' if matched == total else 'partial'
         else:
-            status = 'pending' if any(leg['valid_until'] >= today for leg in legs) else 'unexecuted'
+            status = 'pending' if any(leg['pending'] for leg in legs) else 'unexecuted'
         executions[rec_id] = dict(status=status, matched_shares=matched, total_shares=total)
 
     execution_basis_gap = None
@@ -325,11 +319,10 @@ def _owner_activity(conn: sqlite3.Connection, account_scope: str | None, records
             start_date = latest_sim['close_day']
             end_date = latest_sim['simulation']['mark']['date']
             if start_date in nav_by_date and end_date in nav_by_date:
-                latest_as_of = datetime.fromisoformat(latest_sim['as_of']).astimezone(db.SHANGHAI)
                 legs_followed = executions.get(latest_sim['id'], {}).get('status') == 'executed'
                 window_unmatched = any(
                     (trade['remaining_shares'] > 0 or trade['matched_rec_ids'] != {latest_sim['id']})
-                    and latest_as_of < trade['occurred_at']
+                    and latest_sim['as_of'] < trade['occurred_at']
                     and trade['date'] <= end_date
                     for trade in trades
                 )
@@ -399,7 +392,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             else {'legs': legs, 'reductions': json.loads(row['reductions'] or '{}')}
         )
         origin = capital_recommendations.recommendation_origin(ruling_for_origin)
-        executable = _executable_legs(legs, changes)
+        executable = _matching_legs(legs, changes)
         picks, trades = [], []
         for leg in executable:
             position = (leg['side'], leg['code'], holdings.get(leg['code'], {}).get('shares', 0))
@@ -438,7 +431,8 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         rows.append(dict(id=row['id'], counted=counted, close_day=row['close_day'], legs=legs,
                          status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
-        records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'], as_of=row['as_of'],
+        records.append(dict(id=row['id'], root_id=root_id, close_day=row['close_day'],
+                            as_of=research_queries.aware_shanghai(row['as_of']),
                             repeat_of=trade_repeat, total_assets=row['total_assets'], simulation=simulation,
                             executable_legs=executable))
     owner_activity, executions = _owner_activity(conn, account_scope, records, nav_view=nav_view)

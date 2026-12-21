@@ -27,7 +27,7 @@ def research_cautions(card: dict | None) -> dict:
     return out
 
 
-def _row(code: str, card: dict | None) -> dict:
+def project_card(code: str, card: dict | None) -> dict:
     current = card["current"] if card else {}
     valuation = current.get("valuation") or {}
     returns = valuation.get("annual_returns") or {}
@@ -59,7 +59,7 @@ def at_wait_price(row: dict, snapshot_date: date) -> bool:
             and bool(row["close_date"]) and row["close_date"] <= row["stance_valid_until"])
 
 
-def _opportunity(row: dict, snapshot_date: date) -> str | None:
+def opportunity_reason(row: dict, snapshot_date: date) -> str | None:
     """Why a researched candidate is worth acting on now, or None. Research owns every number."""
     if row["card_status"] != "有效" or row["verdict"] != VERDICTS[0] or row["stance_action"] in {"回避", "等证据"}:
         return None
@@ -248,9 +248,9 @@ def summarize(result: dict, holding_codes: list[str], snapshot_date: date,
     cards = {card["code"]: card for card in result.get("cards", [])}
     research = {
         "status": result["status"],
-        "holdings": [_row(code, cards.get(code)) for code in dict.fromkeys(holding_codes)],
+        "holdings": [project_card(code, cards.get(code)) for code in dict.fromkeys(holding_codes)],
         "candidates": [
-            _row(code, cards[code]) for code in sorted(cards.keys() - holding_codes) if cards[code]["status"] == "有效"
+            project_card(code, cards[code]) for code in sorted(cards.keys() - holding_codes) if cards[code]["status"] == "有效"
         ],
         "missing": [item["code"] for item in result.get("missing", [])],
         "opportunity_costs": [],
@@ -306,7 +306,7 @@ def summarize(result: dict, holding_codes: list[str], snapshot_date: date,
         detail += "".join(f"；Research 注：{caveat}" for caveat in caveats)
         prompt(code, "opportunity_cost", detail, {"comparisons": comparisons})
     for candidate in advisable:
-        if reason := _opportunity(candidate, snapshot_date):
+        if reason := opportunity_reason(candidate, snapshot_date):
             code = candidate["code"]
             name = candidate["card"].get("name") or code
             detail = f"{name} {code}：{reason}；研究立场 {candidate['stance_action'] or '未记录'}。"

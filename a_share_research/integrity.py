@@ -214,8 +214,9 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
                 problems.append(f"资金建议 {row['id']}：裁决归因 origin 无效")
             else:
                 legs = content["ruling"].get("legs")
-                reductions = content["ruling"].get("reductions") or {}
-                if not isinstance(legs, list) or not isinstance(reductions, Mapping):
+                reductions = content["ruling"].get("reductions", {})
+                if (not isinstance(legs, list) or not isinstance(reductions, Mapping)
+                        or not all(isinstance(ref, Mapping) for ref in reductions.values())):
                     problems.append(f"资金建议 {row['id']}：裁决腿或参考减仓无效，无法校验 origin")
                 else:
                     try:

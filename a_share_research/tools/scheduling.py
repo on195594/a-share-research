@@ -117,7 +117,7 @@ def _view(row):
 def _accept(ctx, job, slot, now):
     conn = ctx.connection
     with db.transaction(conn):
-        registry._authorize(conn, ctx.principal)
+        registry.authorize(conn, ctx.principal)
         if job == 'advisor_scan':
             slot = service.advisor_scan_slot(conn, ctx.principal, slot)
         start = _slot_start(job, slot, now)
@@ -312,7 +312,7 @@ def run(ctx: Context, job: str, slot: str) -> dict:
                 _complete(ctx, row, start)
             conn = ctx.connection
             with db.transaction(conn):
-                registry._authorize(conn, ctx.principal)
+                registry.authorize(conn, ctx.principal)
                 row = service.scheduled_run(conn, ctx.principal, row['id'])
                 return _replay(conn, row) if replay else _view(row)
     except BlockingIOError:
@@ -322,7 +322,7 @@ def run(ctx: Context, job: str, slot: str) -> dict:
 def ack(ctx: Context, run_id: int) -> dict:
     conn = ctx.connection
     with db.transaction(conn):
-        registry._authorize(conn, ctx.principal)
+        registry.authorize(conn, ctx.principal)
         try:
             row = service.ack_scheduled_run(conn, ctx.principal, run_id)
         except service.RequestError as exc:

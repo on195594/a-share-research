@@ -14,7 +14,7 @@
 {% set holdings_aware = mode.input_mode == 'holdings_context' %}
 {% set can_research = run.intent != 'diagnostic' %}
 {% set can_follow_up = can_research and not run.replay_of and not holdings_aware %}
-{% set can_retry = can_research and not run.replay_of and not report.passed and (not holdings_aware or holdings_actions) and run.intent != 'feedback' %}
+{% set can_retry = can_research and retry and not report.passed and (not holdings_aware or holdings_actions) %}
 {% set focus = request.query_params.get('claim', '') if request else '' %}
 {% set sd = judgment.stance %}
 {% if sd and sd.has_prices %}{% set market = market | rejectattr('id', 'equalto', 'M.close') | list %}{% endif %}

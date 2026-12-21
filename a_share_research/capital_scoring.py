@@ -136,7 +136,7 @@ def _advance(conn, row, through, trading_days, session):
         last, previous = origin, frozen_at
     if through <= last:
         return
-    slippage = Decimal(str(registry._version(conn, snap['identity'])['parameters']['slippage_bps']))
+    slippage = Decimal(str(registry.read_version(conn, snap['identity'])['parameters']['slippage_bps']))
     days = trading_days(last + timedelta(days=1), through)
     if last == origin:
         holdings = snap['holdings']

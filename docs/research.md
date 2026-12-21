@@ -6,7 +6,7 @@
 
 ## 谁能看到什么
 
-[受理](../a_share_research/service.py)时冻结 `runs.intent`，由宿主隔离输入。重试按[原意图](../a_share_research/report.py)还原。旧 `capital_followup` 可读，失败任务仍可重试，但[盲研分派](../a_share_research/research_queries.py)不再接受该类型。
+[受理](../a_share_research/service.py)时冻结 `runs.intent`，由宿主隔离输入。重试按[原意图](../a_share_research/report.py)还原。旧资金追研（`capital_followup`）只读，保留原盲研归属，不再[分派](../a_share_research/research_queries.py)或重试。
 
 - **盲研**：当轮公开证据、方法、同模式前报与历史纠错。隔离账户、知仓结论、资金建议、成交与事后成绩。
 - **[独立二检](judgment-validation.md#同期盲研与开仓就绪)**：重新取材，可见方法与待核披露，不继承问题、前报、估值锚或纠错。

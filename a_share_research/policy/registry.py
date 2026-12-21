@@ -11,7 +11,6 @@ from pathlib import Path
 
 from a_share_research import api_keys, db, gate, research_queries
 from a_share_research.policy import identity, models, risk
-from a_share_research.research_queries import read_policy_activation as _current
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -37,7 +36,7 @@ class PolicyError(ValueError):
         self.code = code
 
 
-def _authorize(conn, principal):
+def authorize(conn, principal):
     if not api_keys.is_active(conn, principal.key_id):
         raise PolicyError('此凭据不能读取政策与账户评估', 403)
 
@@ -48,7 +47,7 @@ def _text(value, name, limit=128):
     return value
 
 
-def _version(conn, selected):
+def read_version(conn, selected):
     return research_queries.read_policy_version(conn, selected, error_cls=PolicyError)
 
 
@@ -58,7 +57,7 @@ def _register_in_tx(conn, parameters: dict):
     manifest = identity.build(parameters)
     conn.execute('INSERT OR IGNORE INTO policy_versions VALUES (?,?,?,?,?)',
                  (manifest['identity'], manifest['policy'], db.now(), 0, gate.canonical(manifest)))
-    if _version(conn, manifest['identity']) != manifest:
+    if read_version(conn, manifest['identity']) != manifest:
         raise PolicyError('政策身份已存在但内容不同')
     return manifest
 
@@ -83,7 +82,7 @@ def active_policy(conn):
 def _state(conn, principal):
     """No implicit v0 fallback: a missing or legacy pointer stays visible as a gap."""
     with db.transaction(conn,immediate=False):
-        _authorize(conn,principal)
+        authorize(conn,principal)
         return _read_state(conn)
 
 
@@ -104,7 +103,7 @@ def _saved_activation(conn, activated_by: str, request_id: str):
 
 
 def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activated_by, stamp=None):
-    manifest = _version(conn, selected)
+    manifest = read_version(conn, selected)
     if not identity.installed(manifest):
         raise PolicyError('政策身份版本与当前运行版本不一致，须先登记当前版本的政策身份')
     installed_document_hashes()
@@ -115,13 +114,13 @@ def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activate
     stamp = db.now() if stamp is None else stamp
     if risk.policy_window_status(parameters, datetime.fromisoformat(stamp)) is not None:
         raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
-    old = _current(conn)
+    old = research_queries.read_policy_activation(conn)
     if (old['id'] if old else 0) != expected_id:
         raise PolicyError('生效指针已变化，请重新读取后决定')
     conn.execute('INSERT INTO policy_activations (policy,activated_at,activated_by,identity,request_id,expected_id,reason)'
                  ' VALUES (?,?,?,?,?,?,?)',
                  (manifest['policy'], stamp, activated_by, selected, request_id, expected_id, reason))
-    return _current(conn)
+    return research_queries.read_policy_activation(conn)
 
 
 def _check_expected_id(expected_id):
@@ -352,7 +351,7 @@ def _checked_evaluation(conn, row, *, parent=None):
 
 
 def evaluation(conn, principal, evaluation_id):
-    _authorize(conn, principal)
+    authorize(conn, principal)
     row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone()
     if row is None:
         raise PolicyError('评估记录不存在', 404)
@@ -361,10 +360,10 @@ def evaluation(conn, principal, evaluation_id):
 
 def inspect(conn):
     problems = []
-    activation = _current(conn)
+    activation = research_queries.read_policy_activation(conn)
     if activation:
         try:
-            manifest = _version(conn, activation['identity'])
+            manifest = read_version(conn, activation['identity'])
             previous, = conn.execute('SELECT COALESCE(MAX(id),0) FROM policy_activations WHERE id<?',
                                      (activation['id'],)).fetchone()
             if (not identity.installed(manifest) or manifest['policy'] != activation['policy']
@@ -376,7 +375,7 @@ def inspect(conn):
     for row in conn.execute('SELECT * FROM policy_evaluations ORDER BY id'):
         try:
             receipt = _checked_evaluation(conn, row)
-            version = _version(conn, receipt['identity'])
+            version = read_version(conn, receipt['identity'])
             linked = conn.execute('SELECT identity FROM policy_activations WHERE id=?',
                                   (receipt['activation_id'],)).fetchone()
             if linked is None or linked[0] != receipt['identity'] or version['parameters'] != receipt['input']['risk_policy']:

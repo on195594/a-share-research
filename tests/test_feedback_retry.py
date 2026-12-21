@@ -28,6 +28,24 @@ def test_historical_feedback_stays_readable_but_never_retries(web):
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before
 
 
+def test_retired_capital_followup_is_readable_but_cannot_be_requeued(web):
+    request, csrf = browser_request(web)
+    conn = web.conn
+    conn.execute("""UPDATE runs SET intent='capital_followup', status='failed',
+                    request=json_object('question', '现金流改善了吗？') WHERE id=17""")
+    conn.execute("UPDATE reports SET passed=0,body=json_set(body, '$.facts', json('{}')) WHERE id=11")
+    page = web.report_page(request, 11)
+    assert page.status_code == 200 and '/runs/17/retry' not in page.body.decode()
+    conn.execute('DELETE FROM reports WHERE id=11')
+    page = web.run_page(request, 17)
+    assert page.status_code == 200 and '/runs/17/retry' not in page.body.decode()
+    before = conn.total_changes
+    with pytest.raises(service.RequestError, match='已下线') as refused:
+        service.retry_run(conn, 17)
+    assert refused.value.status == web.retry_run(request, 17, csrf=csrf).status_code == 410
+    assert conn.total_changes == before
+
+
 def test_library_redisplays_research_without_dispatch_until_confirmed(server, monkeypatch):
     conn, client, url = server
     origin = {'Origin': url}

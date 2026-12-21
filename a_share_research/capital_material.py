@@ -525,13 +525,11 @@ def _opening_tranche_reference(snapshot: Snapshot, parameters: Mapping[str, Any]
     return position_size.tranches(code, risk_max)[0]['cumulative_shares'], risk_max
 
 
-def _summary(conn: sqlite3.Connection, card: dict[str, Any] | None, *,
-             held_shares: int | None = None) -> dict[str, Any] | None:
-    if card is None:
-        return None
+def _summary(conn: sqlite3.Connection, row: dict[str, Any], *,
+             held_shares: int | None = None) -> dict[str, Any]:
+    card = row['card']
     projection = research_queries.report_fields_sql(('gaps',), column='body')
     raw, = conn.execute(f"SELECT {projection} FROM reports WHERE id=?", (card['report_id'],)).fetchone()
-    row = research_cards._row(card['code'], card)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
     paused = row['card_status'] != '有效'
@@ -1195,15 +1193,15 @@ def _candidates(
                                             snapshot.total_assets, parameters, ready=ready)
         if ready:
             assert close is not None
-            card_summary = _summary(conn, card)
-            assert card_summary is not None
+            row = research_cards.project_card(code, card)
+            card_summary = _summary(conn, row)
             candidate['card'] = card_summary
             opening = candidate['opening']
             if (ref := card_summary.get('add_trigger_reference')) and opening['framework'] is not None:
                 first, maximum = _opening_tranche_reference(
                     snapshot, parameters, code, close, opening['framework'], total_stop_risk)
                 ref.update(first_tranche_shares=first, risk_budget_max_shares=maximum)
-            if reason := research_cards._opportunity(research_cards._row(code, card), snapshot.as_of.date()):
+            if reason := research_cards.opportunity_reason(row, snapshot.as_of.date()):
                 candidate['reason'] = reason
         candidates.append(candidate)
         report_ids[code] = [c['report_id'] for c in evidence.cards] or [card['report_id']]
@@ -1262,14 +1260,17 @@ def prepare_session(
         # Only frozen closes: an older scan close would present stale returns as current.
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held_cards = {c: research_queries.card_or_none(conn, c, history=history) for c in sorted(snapshot.holdings)}
-        held = {c: _summary(conn, card, held_shares=snapshot.holdings[c].shares) for c, card in held_cards.items()}
+        held: dict[str, dict[str, Any] | None] = {}
+        for code, card in held_cards.items():
+            if card is None:
+                held[code] = None
+                continue
+            holding = snapshot.holdings[code]
+            summary = _summary(conn, research_cards.project_card(code, card), held_shares=holding.shares)
+            threshold = stance.add_threshold(card, snapshot.as_of.date())
+            held[code] = summary | dict(add_threshold=threshold, add_ready=threshold is not None and stance.within_distance(
+                holding.close, threshold, Decimal(0)))
         current_adj = _adjudicate(snapshot, parameters, [])
-        for code, summary in held.items():
-            card = held_cards[code]
-            if summary is not None and card is not None:
-                threshold = stance.add_threshold(card, snapshot.as_of.date())
-                summary |= dict(add_threshold=threshold, add_ready=threshold is not None and stance.within_distance(
-                    snapshot.holdings[code].close, threshold, Decimal(0)))
         holding_report_ids = [card['report_id'] for card in held_cards.values() if card is not None]
         current_report_ids_by_code: dict[str, list[int]] = {
             c: [card['report_id']] if card is not None else []

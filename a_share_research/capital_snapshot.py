@@ -100,7 +100,7 @@ def trading_days(opened: str, now: datetime, history: market.CloseHistory) -> se
 
 def decision_parameters(conn: sqlite3.Connection, snapshot: Snapshot) -> dict:
     """Resolve adjudication limits from the frozen identity, including after a policy switch."""
-    manifest = registry._version(conn, snapshot.identity)
+    manifest = registry.read_version(conn, snapshot.identity)
     parameters = manifest['parameters']
     if missing := risk.DECISION_FIELDS - parameters.keys():
         raise registry.PolicyError(f'冻结政策缺少资金裁决参数：{", ".join(sorted(missing))}')

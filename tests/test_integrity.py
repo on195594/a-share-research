@@ -473,12 +473,14 @@ def test_independent_confirmation_requires_two_frozen_cards(backup_source):
     assert 'confirmation=已独立二检 须对应 2 张卡的 thresholds 与 stance_actions' in problem
 
 
-@pytest.mark.parametrize('bad_origin, expected', [
-    ('bad', '裁决归因 origin 无效'),
-    (None, '裁决归因 origin 无效'),
-    ('host', '裁决归因 origin（host）与裁决腿推导结果（ai）不一致'),
+@pytest.mark.parametrize('path, value, expected', [
+    ('$.origin', 'bad', '裁决归因 origin 无效'),
+    ('$.origin', None, '裁决归因 origin 无效'),
+    ('$.origin', 'host', '裁决归因 origin（host）与裁决腿推导结果（ai）不一致'),
+    ('$.reductions.600981', 'bad', '裁决腿或参考减仓无效，无法校验 origin'),
+    ('$.reductions.600981', '', '裁决腿或参考减仓无效，无法校验 origin'),
 ])
-def test_split_sale_origin_integrity(backup_source, bad_origin, expected):
+def test_split_sale_origin_integrity(backup_source, path, value, expected):
     from a_share_research import capital_material
     from a_share_research.policy.portfolio_scenario import Leg
 
@@ -506,8 +508,8 @@ def test_split_sale_origin_integrity(backup_source, bad_origin, expected):
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == []
 
     conn.execute("DROP TRIGGER capital_recommendations_no_update")
-    conn.execute("UPDATE capital_recommendations SET ruling = json_set(ruling, '$.origin', ?) WHERE id=?",
-                 (bad_origin, saved['id']))
+    conn.execute("UPDATE capital_recommendations SET ruling = json_set(ruling, ?, ?) WHERE id=?",
+                 (path, value, saved['id']))
     assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [f"资金建议 {saved['id']}：{expected}"]
 
 
