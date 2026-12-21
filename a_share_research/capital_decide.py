@@ -10,11 +10,10 @@ from pydantic import Field, ValidationError
 
 from a_share_research import (
     capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
-    runner_process, valuation,
+    runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
-from a_share_research.policy.domain import BENCHMARK
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
@@ -49,11 +48,7 @@ EVALUATE_LEGS = types.Tool(
 
 
 def render_capital_system_prompt() -> str:
-    return render_prompt(
-        INSTRUCTION_TEMPLATE,
-        return_drift_pp=(valuation.RETURN_DRIFT * 100).normalize(),
-        benchmark=BENCHMARK,
-    )
+    return render_prompt(INSTRUCTION_TEMPLATE)
 
 
 def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict:
@@ -100,7 +95,7 @@ class CapitalSession:
         self.role = active_profile.profile.role_for[STAGE]
         self.system_prompt = render_capital_system_prompt()
         self.audit = active_profile.instruction_audit(
-            f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}', 'capital-decide-v2', self.system_prompt,
+            f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}', 'capital-decide-v3', self.system_prompt,
         )
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
@@ -168,7 +163,7 @@ class CapitalSession:
             )
             ruling = self._rule(legs)
             required = capital_recommendations.evidence_requirements(self.snapshot, ruling)
-            return receipt(capital_material.for_model_ruling(ruling) | {'evidence_required': required})
+            return receipt(ruling | {'evidence_required': required})
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:

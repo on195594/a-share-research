@@ -489,7 +489,7 @@ def test_capital_material_uses_the_frozen_close_and_only_exposes_decision_fields
     assert 'comparisons' in material and material['comparisons']['keep']['total_assets_yuan'] == float(snapshot.total_assets)
     assert capital_material.for_model(material)['candidates'] == [
         dict(code='600995', name='候选600995', ready=False, thresholds=[7], confirmation='单卡待二检',
-             check_path='可自动二检', stance_actions=['等价格'])]
+             check_path='可自动二检，不保证当日入队', stance_actions=['等价格'])]
     assert snapshot.evidence_refs == dict(report_ids=[5, 4], monitor_evaluation_ids=[1], candidate_report_ids=[6, 7, 9])
     assert material['monitor'] == dict(as_of=AS_OF.isoformat(), over_budget=[dict(code='600991', risk_pct='3.00', limit_pct='2.0')],
         alerts=[dict(code='600991', level='red', category='holding_deterioration', reason_code='margin',
@@ -944,7 +944,7 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
         capital_recommendations.validate_proposal(add_proposal, snapshot_met, snapshot_met.candidate_closes)
     assert '移除该买入腿' not in str(exc_info.value) and 'addable_codes' not in str(exc_info.value)
 
-    # Model-facing projection strips static guidance across pending/missed/met while preserving structured facts and raw audit.
+    # The model reads the frozen reference with its policy note across pending/missed/met; the raw audit is untouched.
     for status, raw in (('pending', material), ('missed', material_missed), ('met', material_met)):
         before_raw = gate.canonical(raw)
         projected = capital_material.for_model(raw)
@@ -952,15 +952,13 @@ def test_material_preserves_frozen_add_trigger_and_reference_without_changing_ha
         assert 'note' not in projected['policy_constraints'] and 'note' not in projected['position_references']
         assert projected['comparisons']['buy_policy_status'] == {'allowed': True, 'reason_code': None}
         model_held_ref = projected['holding_cards']['600991']['add_trigger_reference']
-        assert 'note' not in model_held_ref and model_held_ref['check']['status'] == status
+        assert model_held_ref == raw['holding_cards']['600991']['add_trigger_reference']
+        assert model_held_ref['check']['status'] == status
         assert model_held_ref['trigger'] == trigger and model_held_ref['held_shares'] == 300
         model_cand = next(c for c in projected['candidates'] if c['code'] == '600995')
         model_cand_ref = model_cand['card']['add_trigger_reference']
-        assert 'note' not in model_cand_ref and model_cand_ref['check']['status'] == 'pending'
+        assert '检查点不阻止首批开仓' in model_cand_ref['note'] and model_cand_ref['check']['status'] == 'pending'
         assert model_cand_ref['first_tranche_shares'] == ref_c['first_tranche_shares']
-        wire = gate.canonical(projected)
-        for advice in ('按政策定仓指南', '政策指南建议复核', '不可建议可执行买入', '不强迫卖出'):
-            assert advice not in wire
 
 
 def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():

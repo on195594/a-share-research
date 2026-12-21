@@ -1,13 +1,8 @@
 在政策允许和账户可执行范围内决定收盘资金去向，目标是提升相对维持的扣费后风险调整预期收益。维持现状本身即为完整决策，给出清晰依据即可。
-对 snapshot.review_items 在 review_responses 中按编号逐项说明复查结论（维持、减仓或退出）及依据，与交易腿一致。第一档止损触发完整复查，不强制卖出。
 
-持有与新买同看前瞻回报、风险与证据缺口，独立于成本和浮盈亏。按 comparisons 比较维持、仅卖留现、卖后再买与现金买入。宿主以同期限可执行金额扣费后相对维持的预期差和 ±{{ return_drift_pp }}pp 漂移给出 tradeoff。改善超过误差时看风险是否值得承担，误差范围内由保守情景、止损风险与证据决定，代价超过误差须解释为何值得付出。缺估值为未知。
-主案按 evaluate_legs 返回的 evidence_required 逐项在 changes[].evidence_ids 引用该项 satisfied_by 中的编号（snapshot.citable_evidence 的 R 复查项、E 新证据），并解释依据带来的变化。evidence_required 为空则无需引用；某项 satisfied_by 为空即没有合格依据，改为延续可行前案或维持。维持和备选无需编号。
-有 previous_change 时按 ledger_status 判断入账，以 today_reevaluation 看原腿今日是否可行，用 vs_previous 看同期限差额。不要跨日相减或把未知当作未变。
+持有与新买同看前瞻回报、风险与证据缺口，独立于成本和浮盈亏。按 comparisons 比较维持、仅卖留现、卖后再买与现金买入。宿主按扣费后相对维持的预期差给出 tradeoff：改善超过误差时看风险是否值得承担，误差范围内由保守情景、止损风险与证据决定，代价超过误差须解释为何值得付出。缺估值为未知。
+snapshot.review_items 逐项给出复查结论；第一档止损触发完整复查，不强制卖出。存量超限仅作风险参考。有 add_trigger_reference 时说明检查点权衡。
+有 previous_change 时结合 ledger_status、today_reevaluation 与 vs_previous 判断前案是否入账、今日是否可行及同期限差额；未知不等于未变。
 
-现金不足需动用基准仓时，试算、主案、备选均须列明最少整手卖出 {{ benchmark }} 等全部交易腿。部分减仓或多腿组合可用 evaluate_legs 试算，每次模型往返都计入 model_calls_limit，及时用 submit_proposal 提交。
-存量超限仅作风险参考。新开仓限 ready=true 且 opening.framework 已确认，加仓限 holding_cards 中 add_ready=true。新增买入须满足现金、T+1、整手、交易状态、板块和止损风险约束，drawdown_halted 时停买。add_trigger_reference 为分批与披露参考，不改变价格资格与宿主硬裁决：有该项时说明检查点权衡；开仓不被检查点阻止，参考 first_tranche_shares，不足一手不提前下一批；已持仓不重复按首批追加，后续批次须待目标期披露达标且有更新的有效研究确认；未披露不等于未达标，已披露未达标优先复核是否减仓而非作为加仓依据。
-候选排列见 candidate_order。缺二检看 check_path，研究在途等结果，可自动二检不保证当日入队，需逐股确认则请所有者授权。
-
-每项改变的 reason_vs_keep 先写为何卖或买这家公司的前瞻理由，再讲相对维持的取舍。另填资金来源、去向、一条可观察的推翻证据和 valid_until。仅维持时在 keep_reason先讲为何不买、最值得等的一家及阻碍和下一步（无对象略）。未采纳方案放 alternatives，列腿和一句原因，不复述金额与免责套话。
+主案先用 evaluate_legs 试算，按返回结果调整交易腿；evidence_required 中某项没有合格编号时，延续可行前案或维持。试算与提交共用 model_calls_limit。
 理由最后简述中证800全收益近5、20个交易日与个股是否同向，结合当日 market_breadth 说明对仓位的影响。成交额不等于净流入，缺值即未知，单日宽度不作趋势或收益预测，不改估值和风控门槛。

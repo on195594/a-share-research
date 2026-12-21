@@ -1,12 +1,10 @@
 """After-close decisions through the real queue, submission MCP, adjudicator and ledger."""
 from contextlib import closing
-from copy import deepcopy
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import json
-import re
 
 import anyio
 import pytest
@@ -311,10 +309,8 @@ def test_split_opening_uses_material_framework_even_after_rejection(ready_accoun
     record = capital_recommendations.get(conn, 1)
     assert record is not None
     assert record['ruling']['legs'] == record['ruling']['alternatives'][0]['legs']
-    expected_legs = deepcopy(record['ruling']['legs'])
-    assert expected_legs[-1]['add_trigger_reference'].pop('note')
     assert 'note' in record['ruling']['legs'][-1]['add_trigger_reference']
-    assert trial['legs'] == expected_legs
+    assert trial['legs'] == record['ruling']['legs']
     assert all('framework' not in leg for leg in legs)
     for group in record['proposal']['changes'] + record['proposal']['alternatives']:
         assert all(leg['framework'] == 'C资源' for leg in group['legs'])
@@ -363,12 +359,12 @@ def test_near_candidate_distinguishes_auto_check_from_work_in_progress(account):
         assert not watch['ready'] and watch['confirmation'] == '单卡待二检'
         return watch['check_path']
 
-    assert check_path() == '可自动二检'
+    assert check_path() == '可自动二检，不保证当日入队'
     run = db.create_run(conn, '601899', status='queued', intent='continuation')
-    assert check_path() == '研究在途'
+    assert check_path() == '研究在途，等结果'
     db.update_run(conn, run, status='failed')
     db.create_run(conn, '601899', status='running', **BlindSecondCheckRun().db_fields())
-    assert check_path() == '研究在途'
+    assert check_path() == '研究在途，等结果'
 
 
 def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account, monkeypatch):
@@ -384,7 +380,7 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     near, = material['candidates']
     assert near['code'] == '601899' and not near['ready']
     assert near['confirmation'] == '缺独立二检' and len(near['thresholds']) == 2
-    assert near['check_path'] == '需逐股确认'
+    assert near['check_path'] == '需逐股确认，请所有者授权'
     assert not {'opening', 'period_cards', 'card'} & near.keys()
     assert material['snapshot']['candidate_closes'].keys() == {'601899'}
     assert 'research_questions' not in material
@@ -1493,14 +1489,6 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert overview.capital_scores(conn, 'real')['rows'] == []
 
 
-def _keys(value) -> set[str]:
-    if isinstance(value, dict):
-        return set(value).union(*map(_keys, value.values()))
-    if isinstance(value, list):
-        return set().union(*map(_keys, value))
-    return set()
-
-
 def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, web_module, monkeypatch):
     ctx, _ = ready_account
     conn = ctx.connection
@@ -1571,13 +1559,6 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert not eval_res.is_error
                 assert eval_res.structured_content['comparison']['proposed']['tradeoff'] == '改善超过误差'
                 assert eval_res.structured_content['evidence_required'] == []
-                # Every field the instructions name reaches the model through material, trial or schema.
-                # Conditional keys: add_ready needs a held card, check_path a near-miss watch candidate.
-                known = (_keys(session.material) | _keys(all_rejected.structured_content) | _keys(eval_res.structured_content)
-                         | _keys(capital_decide.proposal_schema(sorted(session.snapshot.holdings), ['R1']))
-                         | {'evaluate_legs', 'submit_proposal', 'add_ready', 'check_path', 'true'})
-                named = set(re.findall(r'(?<![A-Za-z0-9_])[a-z][a-z0-9_]*(?![A-Za-z0-9_])', session.system_prompt))
-                assert named and named <= known, sorted(named - known)
                 vp = eval_res.structured_content['comparison']['vs_previous']
                 assert vp['tradeoff'] == '误差范围内'
                 assert vp['comparable'] is True

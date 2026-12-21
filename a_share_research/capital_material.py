@@ -753,31 +753,6 @@ def _model_switch(plan: dict[str, Any], holdings: Mapping[str, Any]) -> dict[str
     return summary
 
 
-def model_trigger_reference(ref: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in ref.items() if k != 'note'}
-
-
-def _model_card(card: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    if card is None:
-        return None
-    ref = card.get('add_trigger_reference')
-    if not isinstance(ref, Mapping) or 'note' not in ref:
-        return dict(card)
-    return dict(card) | {'add_trigger_reference': model_trigger_reference(ref)}
-
-
-def for_model_ruling(ruling: dict[str, Any]) -> dict[str, Any]:
-    if not any('add_trigger_reference' in leg for leg in ruling.get('legs', ())):
-        return ruling
-    return ruling | {
-        'legs': [
-            leg | {'add_trigger_reference': model_trigger_reference(leg['add_trigger_reference'])}
-            if 'add_trigger_reference' in leg else leg
-            for leg in ruling['legs']
-        ],
-    }
-
-
 # Describes priority() in for_model; keep the two together.
 CANDIDATE_ORDER = ('就绪候选（ready=true）在前，按期望年化降序；未就绪候选只供观察，按收盘价与门槛之比升序，'
                    '立场否决或门槛不全的放最后。未就绪候选的 stance_actions 与 thresholds 逐项对应，最新在前。')
@@ -791,10 +766,7 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     for item in material['candidates']:
         code = item['code']
         if item['ready']:
-            ready_item = {k: v for k, v in item.items() if k != 'period_cards'}
-            if 'card' in ready_item:
-                ready_item['card'] = _model_card(ready_item['card'])
-            candidates.append(ready_item)
+            candidates.append({k: v for k, v in item.items() if k != 'period_cards'})
             continue
         thresholds = item['thresholds']
         if not thresholds or not stance.within_distance(closes.get(code), thresholds[0], ready_set.RERUN_DISTANCE):
@@ -821,8 +793,6 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     projected = material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
     if candidates:
         projected['candidate_order'] = CANDIDATE_ORDER
-    if isinstance(held := material.get('holding_cards'), Mapping):
-        projected['holding_cards'] = {code: _model_card(card) for code, card in held.items()}
     if (plans := material.get('comparisons')) and plans.get('sell_then_buy'):
         projected['comparisons'] = plans | dict(sell_then_buy=[
             _model_switch(plan, snapshot['holdings']) for plan in plans['sell_then_buy']
@@ -1190,11 +1160,11 @@ def _candidates(
                                          confirmation=evidence.status, period_cards=evidence.cards)
         if evidence.needs_check(close):
             if code in active:
-                candidate['check_path'] = '研究在途'
+                candidate['check_path'] = '研究在途，等结果'
             elif evidence.auto_check_key(conn, code, now):
-                candidate['check_path'] = '可自动二检'
+                candidate['check_path'] = '可自动二检，不保证当日入队'
             else:
-                candidate['check_path'] = '需逐股确认'
+                candidate['check_path'] = '需逐股确认，请所有者授权'
         if close is not None:
             candidate['opening'] = _opening(code, close, snapshot.candidate_industries.get(code),
                                             snapshot.total_assets, parameters, ready=ready)

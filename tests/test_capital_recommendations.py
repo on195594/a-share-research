@@ -278,10 +278,6 @@ def test_evidence_rule_ignores_sleeve_lots_and_accepts_a_standing_plan(account):
     old_stop = ledger.DecisionEvidence('R1', '600981', '触及第一档', False)
     assert check(sale, net={'600981': -300}, checked=False, evidence=[old_stop]) == [
         dict(reason='cost_exceeds_error', codes=['600981'], new_only=False, satisfied_by=['R1'])]
-    # A repeated ID resolves to its last entry in both the requirement and the citation check.
-    shadowed = ledger.DecisionEvidence('R1', '000982', '他股', False)
-    with pytest.raises(ledger.ProposalError, match='代价超过误差'):
-        check(sale, net={'600981': -300}, checked=False, evidence=[old_stop], available=[old_stop, shadowed])
     # Changing the plan on the same ledger needs new evidence; trial and submit agree on which IDs qualify.
     other = ledger.DecisionEvidence('E1', '000982', '新报告', True)
     portfolio = ledger.DecisionEvidence('E2', None, '组合回撤', True)

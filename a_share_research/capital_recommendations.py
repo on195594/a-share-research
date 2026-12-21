@@ -132,7 +132,7 @@ SNAPSHOT = TypeAdapter(Snapshot)
 
 
 class HoldingDecision(Fields):
-    reason: Text  # Rationale or a named evidence gap.
+    reason: Text = Field(description='持有、减仓或退出的依据，或指名缺哪项证据')
 
 
 class RequestedLeg(Fields):
@@ -147,12 +147,13 @@ class ProposedLeg(RequestedLeg):
 
 class Change[T: RequestedLeg](Fields):
     legs: list[T] = Field(min_length=1)
-    funding_source: Text
-    destination: Text
-    reason_vs_keep: Text
-    evidence_ids: list[Text] = Field(default_factory=list)
-    invalidating_evidence: Text
-    valid_until: str = Field(pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+    funding_source: Text = Field(description='资金来源')
+    destination: Text = Field(description='资金去向')
+    reason_vs_keep: Text = Field(description='先写为何卖或买这家公司的前瞻理由，再讲相对维持的取舍')
+    evidence_ids: list[Text] = Field(default_factory=list,
+                                     description='evaluate_legs 返回的 evidence_required 各项 satisfied_by 中的编号')
+    invalidating_evidence: Text = Field(description='一条可观察的推翻证据')
+    valid_until: str = Field(pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$', description='方案有效期')
 
     @field_validator('valid_until')
     @classmethod
@@ -163,7 +164,8 @@ class Change[T: RequestedLeg](Fields):
 
 class Alternative[T: RequestedLeg](Fields):
     legs: list[T] = Field(min_length=1)
-    verdict: Text  # Why it was not adopted; the host recomputes its amounts.
+    # The host recomputes the amounts of an alternative.
+    verdict: Text = Field(description='一句未采纳的原因，不复述金额')
 
 
 _TASK_VERSION = re.compile(r'#v([1-9][0-9]*)$')
@@ -505,8 +507,10 @@ class Proposal[T: RequestedLeg = ProposedLeg](Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change[T]]
-    review_responses: dict[str, Text] = Field(default_factory=dict)
-    keep_reason: Text | None = Field(default=None, description=f'维持时须填写，限 {KEEP_REASON_CHARS} 字以内')
+    review_responses: dict[str, Text] = Field(
+        default_factory=dict, description='逐项复查结论（维持、减仓或退出）及依据，与交易腿一致')
+    keep_reason: Text | None = Field(default=None, description=(
+        f'维持时须填写，限 {KEEP_REASON_CHARS} 字以内：先讲为何不买、最值得等的一家及阻碍和下一步（无对象略）'))
     alternatives: list[Alternative[T]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
 
 
@@ -585,8 +589,7 @@ def switch_basis(prior: Mapping[str, int], net: Mapping[str, int],
 
 def evidence_requirements(snapshot: Snapshot, ruling: dict) -> list[dict[str, Any]]:
     """Which citations a plan with these legs must carry, and which evidence IDs would satisfy each."""
-    # Index by ID like the citation check: a repeated ID resolves to its last entry.
-    available = {item.id: item for item in snapshot.citable_evidence or ()}.values()
+    available = snapshot.citable_evidence or ()
     net = stock_trades(net_trades(ruling['legs']))
     previous = snapshot.previous_decision if snapshot.previous_decision and snapshot.previous_decision.same_ledger else None
     prior = stock_trades(previous.net_shares) if previous else {}
