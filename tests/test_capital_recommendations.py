@@ -1,4 +1,5 @@
 """Pre-trade records for an inline fictional account."""
+import asyncio
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -350,7 +351,7 @@ def test_rejected_legs_are_shown_as_a_proposal_not_a_reason_to_keep(bound_snapsh
     saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
     rec = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
     page = web.home(owner_request('/'))
-    assert page.context['recommendation'] == rec
+    assert page.context['view']['recommendation'] == rec
     holding = next(h for h in rec['holdings'] if h['code'] == '600981')
     assert (holding['proposed_action'], holding['action']) == (proposed, 'keep')
     assert all(leg['status'] == 'rejected' for leg in rec['changes'][0]['legs'])
@@ -393,12 +394,12 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert [h['code'] for h in rec['holdings']] == ['600981', '000980']
 
     response = web.home(owner_request('/'))
-    assert response.context['recommendation'] == rec
+    assert response.context['view']['recommendation'] == rec
     html = BeautifulSoup(response.body, 'html.parser')
     panel = html.find('section', attrs={'aria-labelledby': 'decision-title'})
     text = panel.get_text(' ', strip=True)
     assert '买入 丙公司 10000 股（已拒绝）' in text
-    assert '卖出 甲公司 100 股' in text and '已调整' in text and '已拒绝' in text
+    assert '卖出 甲公司 100 股' in text and '已调整，原申请 101 股' in text
     assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
     assert '快照后已入账 1 笔成交，本建议未计入，下次资金决定按最新账本计算' in text
     assert panel.find('form', action='/capital/decision') is None
@@ -409,6 +410,9 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     history.decompose()
     assert '这份建议已不适用' in panel.get_text() and '卖出 甲公司' not in panel.get_text(' ', strip=True)
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
+    nav = asyncio.run(web.account_nav(owner_request('/account/nav')))
+    scored = BeautifulSoup(nav.body, 'html.parser').select_one('td[data-label="改变"]').get_text(' ', strip=True)
+    assert '买入 000982 10000 股（已拒绝）' in scored and '卖出 600981 100 股' in scored and '101 股' not in scored
 
     client, _ = mcp_http
     foreign = save_for_close(conn, creator, replace(snapshot, account_scope=snapshot.account_scope + ':secondary'),
@@ -457,7 +461,7 @@ def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadl
     save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
 
     page = web.home(owner_request('/'))
-    rec = page.context['recommendation']
+    rec = page.context['view']['recommendation']
     assert rec['applicability']['status'] == status
     panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
     # Each visible action carries its own window, even when the two legs expire on different days.
@@ -495,7 +499,7 @@ def test_published_change_requires_its_effective_activation(bound_snapshot, web,
     assert '买入 丙公司 100 股' in history.get_text(' ', strip=True)
     history.decompose()
     assert '这份建议已不适用' in panel.get_text() and '买入 丙公司' not in panel.get_text(' ', strip=True)
-    rec = page.context['recommendation']
+    rec = page.context['view']['recommendation']
     assert rec['applicability']['status'] == ('policy_unavailable' if scenario == 'unavailable' else 'policy_changed')
     assert '政策' in rec['applicability']['reason']
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
@@ -620,7 +624,7 @@ def test_home_empty_failed_newer_task_and_keep(bound_snapshot, web, owner_reques
     response = web.home(owner_request('/'))
     html = response.body.decode()
     assert '维持现状' in html and keep['keep_reason'] in html and '逐股维持理由' not in html
-    assert response.context['task'] == dict(status='failed', error='收盘价缺失', close_day='2026-11-27')
+    assert response.context['view']['task'] == dict(status='failed', error='收盘价缺失', close_day='2026-11-27')
     task(snapshot.account_scope, '2026-11-30', 'done', None)
     assert overview.capital_recommendation(conn, snapshot.account_scope)['task'] is None
 

@@ -368,8 +368,11 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             newest = html.select_one('[aria-label="逐日净值"] tbody tr')
             assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
             custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
-            assert '指定区间' in custom and '2026-11-17 至 2026-11-20' in custom
-            assert BeautifulSoup(custom, 'html.parser').select_one('form[action="/account/nav"]').find_parent('details').has_attr('open')
+            selected = BeautifulSoup(custom, 'html.parser').select_one('form[action="/account/nav"]').find_parent('details')
+            assert selected.has_attr('open')
+            # The selected closes are 17,980 to 17,750 and 6370.8859 to 6272.6511.
+            assert [c.get_text(' ', strip=True) for c in selected.select('tbody tr > *')] == [
+                '指定区间 2026-11-17 至 2026-11-20', '-1.28%', '-1.54%', '+0.26']
             failed = (await browser.get('/account/nav', params={'end': '2026-11-01'})).text
             assert '可查区间为 2026-11-12' in failed and 'name="end" type="date" value="2026-11-01"' in failed
             assert not BeautifulSoup(failed, 'html.parser').select('figure[data-chart]')

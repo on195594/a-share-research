@@ -1,6 +1,5 @@
 {% from "_capital_ruling.html" import capital_change, leg_title, review_items, ruling, ruling_notes, window %}
-{% set applicability = recommendation.applicability if recommendation else none %}
-{% set live = applicability and applicability.status in ('current', 'partially_expired') %}
+{% set task = view.task %}
 {% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
 {% set whole = applicability and applicability.status == 'current' %}
 {% set plan = recommendation.comparison.proposed if whole and changes and recommendation.comparison else none %}
@@ -61,14 +60,14 @@
   {% else %}
   <details class="card-fold">
     <summary>查看已到期的改变与当时的裁决</summary>
-    {{ ruling(recommendation, recommendation.changes | selectattr('expired') | list, '当时的建议') }}
+    {{ ruling(recommendation, recommendation.changes | selectattr('expired')) }}
   </details>
   {% endif %}
   {{ review_items(view.remaining_review_items) }}
   {% else %}
   <details class="card-fold">
     <summary>当时的建议</summary>
-    {{ ruling(recommendation, recommendation.changes, '当时的建议') }}
+    {{ ruling(recommendation, recommendation.changes) }}
   </details>
   {{ review_items(view.remaining_review_items, '当时的待复查项与回应') }}
   {% endif %}

@@ -1,36 +1,6 @@
 // Progressive enhancement only: every page works without this script.
 "use strict";
 
-// Local appearance preference (auto / light / dark); theme.js applies the stored choice before paint.
-const THEME_KEY = "asr-theme";
-function applyTheme(mode) {
-  if (mode === "light" || mode === "dark") document.documentElement.dataset.theme = mode;
-  else delete document.documentElement.dataset.theme;
-}
-
-const themeSwitcher = document.getElementById("theme-switcher");
-if (themeSwitcher) {
-  themeSwitcher.hidden = false;
-  const buttons = [...themeSwitcher.querySelectorAll("[data-theme-choice]")];
-  const syncTheme = (mode) => {
-    buttons.forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.themeChoice === mode)));
-  };
-  let initial = "auto";
-  try { initial = localStorage.getItem(THEME_KEY) || "auto"; } catch { /* ignore */ }
-  syncTheme(initial);
-  buttons.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mode = btn.dataset.themeChoice;
-      applyTheme(mode);
-      syncTheme(mode);
-      try {
-        if (mode === "auto") localStorage.removeItem(THEME_KEY);
-        else localStorage.setItem(THEME_KEY, mode);
-      } catch { /* ignore */ }
-    });
-  });
-}
-
 const copyMcp = document.getElementById("copy-mcp");
 if (copyMcp && navigator.clipboard?.writeText) {
   copyMcp.hidden = false;

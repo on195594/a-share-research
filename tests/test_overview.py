@@ -739,6 +739,7 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
     else:
         assert note['response'] == response and all(page.count(part) == 1 for part in response.split('。'))
         assert note['conflict'] == conflict and (conflict is None or conflict in page)
+        assert '决定回应' in page
 
 
 def test_home_does_not_mix_two_policy_windows(scores_harness, monkeypatch):

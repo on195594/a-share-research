@@ -18,8 +18,11 @@
 {% macro plan_cash(p) %}现金变动 <span class="num">{{ p.cash_delta_yuan | decimal_format('+,.2f') }}</span> 元（零息基准）{% endmacro %}
 {% macro net_trade(shares) %}{% if shares > 0 %}买入 <span class="num">{{ shares }}</span> 股{% elif shares < 0 %}卖出 <span class="num">{{ -shares }}</span> 股{% else %}不动{% endif %}{% endmacro %}
 {% macro plan_basis() %}相对不动，按冻结收盘价扣费测算，非收益承诺{% endmacro %}
+{% macro leg_shares(leg) -%}
+<span class="num">{% if leg.status == 'rejected' %}{{ leg.requested_shares }} 股（已拒绝）{% else %}{{ leg.executed_shares }} 股{% endif %}</span>
+{%- endmacro %}
 {% macro leg_title(leg) -%}
-<span{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}<span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }} 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}</span></span>
+<span{% if leg.status == 'rejected' %} class="flag"{% endif %}><span class="trade-side {{ leg.side }}">{{ '买入' if leg.side == 'buy' else '卖出' }}</span> {% if leg.name %}{{ leg.name }} {% endif %}{{ leg_shares(leg) }}</span>
 <a class="code" href="/stock/{{ leg.code }}">{{ leg.code }}</a>
 {% if leg.status == 'adjusted' %}<small class="flag">已调整，原申请 {{ leg.requested_shares }} 股</small>{% endif %}
 {%- endmacro %}
@@ -63,7 +66,7 @@
 </div>
 {% endmacro %}
 {# Frozen rulings always include the original windows and evidence availability. #}
-{% macro ruling(recommendation, changes, plan_label) %}
+{% macro ruling(recommendation, changes) %}
 {% if recommendation.decision == 'keep' %}
 <h3 class="keep-title">维持现状</h3>
 <p>{{ recommendation.keep_reason }}</p>
@@ -74,7 +77,7 @@
   <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
 </dl>
 {% endif %}
-{{ ruling_notes(recommendation, plan_label) }}
+{{ ruling_notes(recommendation, '当时的建议') }}
 {% endmacro %}
 {# What the ruling was weighed against: the prior advice, other plans, kept holdings and the method. #}
 {% macro ruling_notes(recommendation, plan_label) %}
@@ -125,7 +128,7 @@
   <p class="small muted">{{ plan_basis() }}</p>
   {% for alt in recommendation.alternatives %}
   <div class="plan">
-    <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} <span class="num">{{ leg.requested_shares if leg.status == 'rejected' else leg.executed_shares }}</span> 股{% if leg.status == 'rejected' %}（已拒绝）{% endif %}{% endfor %}</strong></p>
+    <p><strong>{% for leg in alt.legs %}{% if not loop.first %} → {% endif %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ leg.name or leg.code }} {{ leg_shares(leg) }}{% endfor %}</strong></p>
     {% for leg in alt.legs if leg.status != 'executable' %}<p class="flag">{{ leg.name or leg.code }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>{% endfor %}
     {{ plan_figures(alt.plan, recommendation.unknowns) }}
     {% if alt.vs_previous is defined %}

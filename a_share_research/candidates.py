@@ -72,8 +72,7 @@ def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:
                 code=code, name=(report and report['name']) or (card and card['name']) or names.get(code),
                 held=code in held, report=report, close=close, close_date=quote['last_close_date'], threshold=limit,
                 distance=Decimal(str(close)) / Decimal(str(limit)) - 1 if close and limit else None,
-                blocked_board=blocked_board, watch=watch,
-                blocker=f'{blocked_board}不可交易' if blocked_board else blocker,
+                watch=watch, blocker=f'{blocked_board}不可交易' if blocked_board else blocker,
                 group='held' if code in held else 'near' if near else 'far',
                 ready=(card is not None and blocker is None and not gaps and code not in held and not untradable
                        and evidence.is_ready(close))))
@@ -84,5 +83,5 @@ def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:
         rows.sort(key=lambda r: (not r['held'], r['distance'] is None, r['distance'] or 0,
                                  -(r['report']['id'] if r['report'] else 0)))
     waiting = Counter(r['blocker'] or '只差价格' for r in rows if r['group'] == 'near' and not r['ready'])
-    return dict(rows=rows, gaps=gaps, waiting=waiting.most_common(), year=str(day.year),
+    return dict(rows=rows, gaps=gaps, waiting=waiting.most_common(), near_distance=ready_set.RERUN_DISTANCE, year=str(day.year),
                 close_date=_shared(r['close_date'] for r in rows), coverage=_shared(r['report'] and r['report']['coverage'] for r in rows))

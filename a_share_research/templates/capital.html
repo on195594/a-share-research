@@ -39,7 +39,7 @@
     <h2 id="decision-title">当时的建议</h2>
     <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
-    {{ ruling(recommendation, recommendation.changes, '当时的建议') }}
+    {{ ruling(recommendation, recommendation.changes) }}
     {{ review_items(view.remaining_review_items) }}
   </section>
   <section class="policy-section">

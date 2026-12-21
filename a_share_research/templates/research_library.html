@@ -196,7 +196,11 @@
   {% else %}
   {% for key, label in group_labels.items() if key in groups %}
   <tbody aria-labelledby="group-{{ key }}">
-    <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}" tabindex="-1">{{ label }} <span class="count">{{ groups[key]|length }}</span>{% if key == 'near' %}<small>已到价，或高出不到 10%</small>{% endif %}<small class="axis" aria-hidden="true">收盘 / 门槛</small></th></tr>
+    <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}" tabindex="-1">
+      {{ label }} <span class="count">{{ groups[key]|length }}</span>
+      {% if key == 'near' %}<small>已到价，或高出门槛不超过 {{ near_distance|decimal_format('.0%') }}</small>{% endif %}
+      <small class="axis" aria-hidden="true">收盘 / 门槛</small>
+    </th></tr>
     {% for c in groups[key] %}{{ row(c) }}{% endfor %}
   </tbody>
   {% endfor %}

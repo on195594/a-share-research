@@ -390,7 +390,7 @@ def test_research_library_missing_verdict_keeps_clickable_report_text():
                    scope_company=None, more=False, previous_url='/research-library', next_url='/research-library')
     table = render('research_library.html', q='', page=1, gaps=[], rows=[dict(
         code='600519', name='贵州茅台', held=False, report=report, close=None, close_date=None,
-        threshold=None, distance=None, blocked_board=None, blocker=None, group='far', watch=None, ready=False)])
+        threshold=None, distance=None, blocker=None, group='far', watch=None, ready=False)])
     for html in (found, table):
         link = BeautifulSoup(html, 'html.parser').select_one('a[href="/reports/7"]')
         assert link and link.get_text(' ', strip=True) == '查看报告 2026-11-22' and 'flag' not in link['class']
@@ -791,11 +791,15 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     rec = conn.execute("""INSERT INTO capital_recommendations
         (request_id,created_at,created_by,snapshot,proposal,ruling) VALUES (?,?,?,?,?,'{}')""",
         ('request', db.now(), owner.key_id, json.dumps(snap), json.dumps({'research': [{'code': star['code']}]}))).lastrowid
-    _publish_candidate_report(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'])},
+    # Exactly 10% above the hurdle belongs to the near group, even on a blocked board.
+    star['valuation_calc']['v2']['support_below'] = 20
+    _publish_candidate_report(conn, star | {'body': dict(summary=star['summary'], stance_calc=star['stance_calc'],
+                                                          valuation_calc=star['valuation_calc'])},
                               f'{rec}:{star["code"]}', requester='capital-decision', intent='capital_followup')
     conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)", (db.now(), json.dumps({'closes': {
         '601899': dict(last_close=zijin['body']['valuation_calc']['close'], last_close_date=zijin['body']['market_date']),
-        '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date'])}})))
+        '002946': dict(last_close=milk['body']['valuation_calc']['close'], last_close_date=milk['body']['market_date']),
+        '688578': dict(last_close=22, last_close_date=milk['body']['market_date'])}})))
 
     response = client.get('/research-library')
     assert response.status_code == 200
@@ -818,6 +822,8 @@ def test_research_library_table_shows_holdings_and_closes_against_the_lower_thre
     groups = {body.select_one('.group th').contents[0].strip(): [a['href'].split('/')[2] for a in body.select('th a')]
               for body in page.select('main tbody')}
     assert groups['持仓'] == ['603606'] and {'002946', '601899'} <= set(groups['接近门槛']) and '600519' in groups['其余']
+    assert '688578' in groups['接近门槛'] and '+10.0%' in row('688578').text
+    assert '不超过 10%' in page.select_one('#group-near').text
     assert [a['href'] for a in page.select('nav[aria-label="公司分组"] a')] == [
         '#' + group['id'] for group in page.select('th[scope="rowgroup"]')]
     # The lead names why each company near its threshold still cannot open.

@@ -323,7 +323,7 @@ def _overview():
 @pages.get("/portfolio/overview")
 @pages.get("/")
 def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
-    def report(conn, view):
+    def report(conn):
         from a_share_research import portfolio_analysis
         from a_share_research.account import LedgerError
 
@@ -338,19 +338,18 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
         return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
-    def json_report(conn, view):
+    def json_report(conn, _view):
         if analysis is None:
             return {}
-        data = report(conn, view)
+        data = report(conn)
         return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
 
     overview = _overview()
 
-    def dashboard(conn, view):
+    def dashboard(conn, _view):
         due = company_data.due_report(datetime.now(db.SHANGHAI).date())
         stale = [c for c in reading.latest_reports(conn) if c["own"] and c["coverage"] and c["coverage"] < due[0]]
-        return dict(recommendation=view.get('recommendation'), task=view.get('task'), **report(conn, view),
-                    stale=stale, due=due, active=reading.active_runs(conn))
+        return dict(**report(conn), stale=stale, due=due, active=reading.active_runs(conn))
 
     return _owner_read(request, "home.html", overview.home_overview, extra=dashboard, json_extra=json_report)
 
