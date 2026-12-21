@@ -253,7 +253,7 @@ def test_evidence_compares_executed_shares_and_accepts_portfolio_review(account)
 def test_evidence_rule_ignores_sleeve_lots_and_accepts_a_standing_plan(account):
     _, _, snapshot = account
 
-    def check(legs, *, net=None, checked=True, tradeoff='代价超过误差', evidence=()):
+    def check(legs, *, net=None, checked=True, tradeoff='代价超过误差', evidence=(), available=()):
         prior = net and ledger.PreviousDecision(1, '2026-11-26', 'change', net, True, '2026-11-26', checked)
         change = rotation()['changes'][0] | dict(legs=[dict(side=s, code=c, shares=n) for s, c, n in legs],
                                                  evidence_ids=[e.id for e in evidence])
@@ -261,20 +261,33 @@ def test_evidence_rule_ignores_sleeve_lots_and_accepts_a_standing_plan(account):
             if leg['side'] == 'buy':
                 leg['framework'] = 'A通用'
         proposal = ledger.Proposal.model_validate(rotation() | dict(changes=[change]))
-        ledger._validate_decision_evidence(
-            replace(snapshot, previous_decision=prior, citable_evidence=tuple(evidence)), proposal,
-            dict(comparison=dict(proposed=dict(tradeoff=tradeoff)),
-                 legs=[dict(side=s, code=c, executed_shares=n) for s, c, n in legs]))
+        frozen = replace(snapshot, previous_decision=prior, citable_evidence=tuple(available or evidence))
+        ruling = dict(comparison=dict(proposed=dict(tradeoff=tradeoff)),
+                      legs=[dict(side=s, code=c, executed_shares=n) for s, c, n in legs])
+        ledger._validate_decision_evidence(frozen, proposal, ruling)
+        return ledger.evidence_requirements(frozen, ruling)
 
     # The funding lots of the sleeve follow prices; the stock plan is unchanged.
-    check([('sell', '515800', 2900), ('buy', '000982', 100)], net={'515800': -2800, '000982': 100})
+    assert check([('sell', '515800', 2900), ('buy', '000982', 100)], net={'515800': -2800, '000982': 100}) == []
     check([('sell', '515800', 2900)])
     # A standing plan needs no new case, unless it was proposed before evidence was required.
     sale = [('sell', '600981', 300)]
-    check(sale, net={'600981': -300})
+    assert check(sale, net={'600981': -300}) == []
     with pytest.raises(ledger.ProposalError, match='代价超过误差'):
         check(sale, net={'600981': -300}, checked=False)
-    check(sale, net={'600981': -300}, checked=False, evidence=[ledger.DecisionEvidence('R1', '600981', '触及第一档', False)])
+    old_stop = ledger.DecisionEvidence('R1', '600981', '触及第一档', False)
+    assert check(sale, net={'600981': -300}, checked=False, evidence=[old_stop]) == [
+        dict(reason='cost_exceeds_error', codes=['600981'], new_only=False, satisfied_by=['R1'])]
+    # Changing the plan on the same ledger needs new evidence; trial and submit agree on which IDs qualify.
+    other = ledger.DecisionEvidence('E1', '000982', '新报告', True)
+    portfolio = ledger.DecisionEvidence('E2', None, '组合回撤', True)
+    pool = [old_stop, other, portfolio]
+    resized = [('sell', '600981', 200)]
+    with pytest.raises(ledger.ProposalError, match=r"换案须引用净股数变化标的 \['600981'\]"):
+        check(resized, net={'600981': -300}, evidence=[old_stop], available=pool)
+    assert check(resized, net={'600981': -300}, evidence=[portfolio], available=pool) == [
+        dict(reason='cost_exceeds_error', codes=['600981'], new_only=False, satisfied_by=['R1', 'E2']),
+        dict(reason='plan_changed_same_ledger', codes=['600981'], new_only=True, satisfied_by=['E2'])]
 
 
 def test_new_positions_keep_the_material_framework(account):

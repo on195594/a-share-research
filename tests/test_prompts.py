@@ -127,14 +127,6 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
     assert asyncio.run(prefixes(cable, BODY[39])) == asyncio.run(prefixes(moutai, report()))
 
 
-def test_capital_prompt_uses_frozen_profile_limits():
-    active = model_profile.load_active()
-    limits = active.profile.limits.model_copy(update={"capital_decision_attempts": 7})
-    frozen = active._replace(profile=active.profile.model_copy(update={"limits": limits}))
-    system = render_capital_system_prompt(frozen)
-    assert "计入 7 轮" in system
-
-
 def test_classifier_text_cannot_redefine_options(tmp_path, monkeypatch):
     keys = research_mcp.ISSUE_CATEGORIES
     asset = tmp_path / "issues.json"
@@ -264,7 +256,7 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
         )._context()
         return (estimates, evidence_files(cable), author_prompt(cable)["prompt"], author_prompt(moutai)["prompt"],
                 research.prior_question(BODY[39]["prior"]), review_prompt(cable, BODY[39]),
-                render_capital_system_prompt(active), capital_decide.proposal_schema(["600519"]),
+                render_capital_system_prompt(), capital_decide.proposal_schema(["600519"]),
                 labels["system_prompt"], labels["prompt"])
 
     def run_submission_and_asymmetric_classifiers():

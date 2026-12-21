@@ -778,6 +778,11 @@ def for_model_ruling(ruling: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Describes priority() in for_model; keep the two together.
+CANDIDATE_ORDER = ('就绪候选（ready=true）在前，按期望年化降序；未就绪候选只供观察，按收盘价与门槛之比升序，'
+                   '立场否决或门槛不全的放最后。stance_actions 与 thresholds 逐项对应，最新在前。')
+
+
 def for_model(material: dict[str, Any]) -> dict[str, Any]:
     """Keep audit evidence on the host. A near miss needs its blockers, not a trade plan."""
     snapshot = material['snapshot']
@@ -814,6 +819,8 @@ def for_model(material: dict[str, Any]) -> dict[str, Any]:
     candidates.sort(key=priority)
     visible = {item['code']: closes[item['code']] for item in candidates}
     projected = material | dict(candidates=candidates, snapshot=snapshot | dict(candidate_closes=visible))
+    if candidates:
+        projected['candidate_order'] = CANDIDATE_ORDER
     if isinstance(held := material.get('holding_cards'), Mapping):
         projected['holding_cards'] = {code: _model_card(card) for code, card in held.items()}
     if (plans := material.get('comparisons')) and plans.get('sell_then_buy'):

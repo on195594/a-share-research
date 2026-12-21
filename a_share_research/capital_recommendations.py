@@ -583,29 +583,41 @@ def switch_basis(prior: Mapping[str, int], net: Mapping[str, int],
     return changed, relevant
 
 
-def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: dict) -> None:
-    if proposal.decision == 'keep':
-        return
-    available = {item.id: item for item in snapshot.citable_evidence or ()}
-    cited = []
-    for i, change in enumerate(proposal.changes):
-        if missing := set(change.evidence_ids) - available.keys():
-            raise ProposalError(f'proposal.changes[{i}].evidence_ids 中 {sorted(missing)} 不在 snapshot.citable_evidence 内')
-        cited.extend(available[key] for key in change.evidence_ids)
-
-    problems = []
+def evidence_requirements(snapshot: Snapshot, ruling: dict) -> list[dict[str, Any]]:
+    """Which citations a plan with these legs must carry, and which evidence IDs would satisfy each."""
+    available = snapshot.citable_evidence or ()
     net = stock_trades(net_trades(ruling['legs']))
     previous = snapshot.previous_decision if snapshot.previous_decision and snapshot.previous_decision.same_ledger else None
     prior = stock_trades(previous.net_shares) if previous else {}
     standing = previous is not None and previous.evidence_checked and net == prior
+    required = []
     if ruling.get('comparison', {}).get('proposed', {}).get('tradeoff') == '代价超过误差' and net and not standing:
-        subjects = {code for code, shares in net.items() if shares < 0} or net.keys()
-        if not any(item.code is None or item.code in subjects for item in cited):
-            problems.append(f'代价超过误差，须引用所卖标的 {sorted(subjects)} 或组合级依据')
+        subjects = sorted({code for code, shares in net.items() if shares < 0} or net.keys())
+        required.append(dict(reason='cost_exceeds_error', codes=subjects, new_only=False,
+                             satisfied_by=[item.id for item in available if item.code is None or item.code in subjects]))
     if previous:
-        changed, relevant = switch_basis(prior, net, {item.id: item.code for item in cited if item.is_new})
-        if changed and not relevant:
-            problems.append(f'账本未变，换案须引用净股数变化标的 {changed} 或组合级的新依据（is_new=true）')
+        changed, relevant = switch_basis(prior, net, {item.id: item.code for item in available if item.is_new})
+        if changed:
+            required.append(dict(reason='plan_changed_same_ledger', codes=changed, new_only=True, satisfied_by=relevant))
+    return required
+
+
+def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: dict) -> None:
+    if proposal.decision == 'keep':
+        return
+    available = {item.id for item in snapshot.citable_evidence or ()}
+    cited = set()
+    for i, change in enumerate(proposal.changes):
+        if missing := set(change.evidence_ids) - available:
+            raise ProposalError(f'proposal.changes[{i}].evidence_ids 中 {sorted(missing)} 不在 snapshot.citable_evidence 内')
+        cited.update(change.evidence_ids)
+
+    problems = []
+    for need in evidence_requirements(snapshot, ruling):
+        if cited.isdisjoint(need['satisfied_by']):
+            problems.append(f"代价超过误差，须引用所卖标的 {need['codes']} 或组合级依据"
+                            if need['reason'] == 'cost_exceeds_error' else
+                            f"账本未变，换案须引用净股数变化标的 {need['codes']} 或组合级的新依据（is_new=true）")
     if problems:
         raise ProposalError('proposal.changes[].evidence_ids ' + '；'.join(problems))
 

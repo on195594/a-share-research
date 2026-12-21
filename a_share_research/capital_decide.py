@@ -14,6 +14,7 @@ from a_share_research import (
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
+from a_share_research.policy.domain import BENCHMARK
 from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
@@ -47,11 +48,11 @@ EVALUATE_LEGS = types.Tool(
 )
 
 
-def render_capital_system_prompt(active_profile: model_profile.ActiveProfile) -> str:
+def render_capital_system_prompt() -> str:
     return render_prompt(
         INSTRUCTION_TEMPLATE,
-        limits=active_profile.profile.limits,
         return_drift_pp=(valuation.RETURN_DRIFT * 100).normalize(),
+        benchmark=BENCHMARK,
     )
 
 
@@ -92,17 +93,18 @@ class CapitalSession:
         self._candidate_evidence = capital_material.candidate_evidence(
             material, (c['code'] for c in model_material['candidates']))
         self._previous_plan = previous_plan
-        self.snapshot, self.parameters, self.material = snapshot, parameters, model_material
+        self.snapshot, self.parameters = snapshot, parameters
         self.candidate_codes = {c['code'] for c in material['candidates']}
         self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
         self.active_profile = active_profile
         self.role = active_profile.profile.role_for[STAGE]
-        self.system_prompt = render_capital_system_prompt(active_profile)
+        self.system_prompt = render_capital_system_prompt()
         self.audit = active_profile.instruction_audit(
-            f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}', 'capital-decide-v1', self.system_prompt,
+            f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}', 'capital-decide-v2', self.system_prompt,
         )
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
+        self.material = model_material | {'model_calls_limit': self.limit}
         self.deadline = time.monotonic() + limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
@@ -164,7 +166,9 @@ class CapitalSession:
                 addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
                 path_prefix='legs',
             )
-            return receipt(capital_material.for_model_ruling(self._rule(legs)))
+            ruling = self._rule(legs)
+            required = capital_recommendations.evidence_requirements(self.snapshot, ruling)
+            return receipt(capital_material.for_model_ruling(ruling) | {'evidence_required': required})
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:

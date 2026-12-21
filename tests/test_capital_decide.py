@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import json
+import re
 
 import anyio
 import pytest
@@ -127,6 +128,9 @@ def scripted(monkeypatch, proposals):
                 assert str(resource.uri) == 'fast://task/context' and resource.mime_type == 'application/json'
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
                 assert (task['task_id'], task['max_attempts']) == (session.task_id, 4)
+                # The frozen budget reaches the model as a material fact; the system prompt stays profile-free.
+                assert json.loads(task['prompt'])['model_calls_limit'] == 4
+                assert task['system_prompt'] == capital_decide.render_capital_system_prompt()
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
                 tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
                 for n, proposal in enumerate(proposals, 1):
@@ -1484,6 +1488,14 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert overview.capital_scores(conn, 'real')['rows'] == []
 
 
+def _keys(value) -> set[str]:
+    if isinstance(value, dict):
+        return set(value).union(*map(_keys, value.values()))
+    if isinstance(value, list):
+        return set().union(*map(_keys, value))
+    return set()
+
+
 def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_prompt_omits_manual_diffing(ready_account, web_module, monkeypatch):
     ctx, _ = ready_account
     conn = ctx.connection
@@ -1533,6 +1545,9 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert vp_rej['adjudication_status'] == 'rejected'
                 assert vp_rej['previous_recommendation_id'] == 1
                 assert vp_rej['expected_net_diff_yuan'] is None
+                # Dropping the standing buy on an unchanged ledger needs new evidence, and none is citable today.
+                assert all_rejected.structured_content['evidence_required'] == [dict(
+                    reason='plan_changed_same_ledger', codes=['601899'], new_only=True, satisfied_by=[])]
 
                 # Adjusted legs -> adjudication_status='adjusted' with executable_adjudicated basis.
                 adjusted = await client.call_tool('evaluate_legs', {'legs': [
@@ -1550,6 +1565,14 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 ]})
                 assert not eval_res.is_error
                 assert eval_res.structured_content['comparison']['proposed']['tradeoff'] == '改善超过误差'
+                assert eval_res.structured_content['evidence_required'] == []
+                # Every field the instructions name reaches the model through material, trial or schema.
+                # Conditional keys: add_ready needs a held card, check_path a near-miss watch candidate.
+                known = (_keys(session.material) | _keys(all_rejected.structured_content) | _keys(eval_res.structured_content)
+                         | _keys(capital_decide.proposal_schema(sorted(session.snapshot.holdings), ['R1']))
+                         | {'evaluate_legs', 'submit_proposal', 'add_ready', 'check_path'})
+                named = set(re.findall(r'\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b', session.system_prompt))
+                assert named and named <= known, sorted(named - known)
                 vp = eval_res.structured_content['comparison']['vs_previous']
                 assert vp['tradeoff'] == '误差范围内'
                 assert vp['comparable'] is True
