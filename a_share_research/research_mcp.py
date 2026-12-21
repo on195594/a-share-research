@@ -195,7 +195,7 @@ def _author_fields(material: Material) -> dict:
     return dict(**flags, prior_anchored=bool(flags["prior"] and anchor.get("same_period_no_events") is True),
                 prior_pure=material.intent == "continuation",
                 years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
-                hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}", max_exit_pe=valuation.MAX_EXIT_PE,
+                hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}",
                 anchor_input_drift_pct=ANCHOR_INPUT_DRIFT_PCT, anchor_hurdle_drift_pct=ANCHOR_HURDLE_DRIFT_PCT,
                 verdicts=report.VERDICTS)
 
@@ -209,7 +209,9 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
                                     budget=_budget_view(model_calls, run_seconds),
-                                    probability_range=valuation.PROBABILITY_RANGE, payout_range=valuation.PAYOUT_RANGE,
+                                    actions=stance.ACTIONS, confidence=forecasts.CONFIDENCE,
+                                    min_forecasts=forecasts.MIN_FORECASTS, risk_statuses=agenda.RISK_STATUSES,
+                                    checkpoint_statuses=agenda.CHECKPOINT_STATUSES,
                                     last_rejection=last_rejection, **_author_fields(material))}
 
 

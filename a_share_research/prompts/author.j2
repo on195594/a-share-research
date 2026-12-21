@@ -10,19 +10,19 @@
 {
   "verdict": "{{ verdicts | join(' | ') }}",
   "valuation": {"basis": "net_profit 或 core_profit", "years": {{ years }}, "scenarios": {"保守": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "中性": {…}, "乐观": {…}}, "payout_pct": 派息率},
-  "stance": {"action": "现在分批 | 等价格 | 回避"},
-  "forecasts": [{"checkpoint": 1, "metric": "T.* 行标识", "period": "{{ next_period }}", "low": 数字, "high": 数字, "confidence": 60 | 75 | 90}],
+  "stance": {"action": "{{ actions | join(' | ') }}"},
+  "forecasts": [{"checkpoint": 1, "metric": "T.* 行标识", "period": "{{ next_period }}", "low": 数字, "high": 数字, "confidence": {{ confidence | join(' | ') }}}],
   "gaps": ["缺少的关键资料"]{% if prior %},
   "prior_status": [{"ref": "risks[0]", "status": "状态", "text": "本期情况，事实句带引用标记"}]{% endif %}{% if events %},
   "sources": [{"id": "公告编号 Dn", "disposition": "included | immaterial | unable"}]{% endif %}
 }
 
 valuation
-- 利润为 {{ years }} 三年，单位亿元；basis 选归母净利润 net_profit 或扣非归母净利润 core_profit。第三年利润保守 ≤ 中性 ≤ 乐观。
+- 利润为 {{ years }} 三年，单位亿元；basis 选归母净利润 net_profit 或扣非归母净利润 core_profit。
 - 中性利润从已发生的数字起算：第一年是已披露累计利润加上按最近单季和往年季节性推出的余下季度；后两年的每一步增量都对应一项已出货、已投产或已签约的业务。管理层目标、规划产能和份额提升放进乐观情景。
-- exit_pe 对应第三年利润，大于 0 且不超过 {{ max_exit_pe }}。中性从公司近五年市盈率 30% 分位 M.pe_ttm_5y_p30 起算（缺这一行就用同业当前市盈率）：利润处在周期高位往下调，盈利质量的改善已体现在财报里才往上调，调了多少、凭哪项事实写进 ## 估值。保守和乐观再从中性向两边展开。
-- probability 各为 {{ probability_range[0] }}–{{ probability_range[1] }}，合计 100。payout_pct 为 {{ payout_range[0] }}–{{ payout_range[1] }}，指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红扣掉再算。
-- 用 valuation 测算最终情景，## 估值 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
+- exit_pe 对应第三年利润。中性从公司近五年市盈率 30% 分位 M.pe_ttm_5y_p30 起算（缺这一行就用同业当前市盈率）：利润处在周期高位往下调，盈利质量的改善已体现在财报里才往上调，调了多少、凭哪项事实写进 ## 估值。保守和乐观再从中性向两边展开。
+- payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红扣掉再算。
+- 用 valuation 测算最终情景，它会指出不合规的输入；## 估值 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 利润难估就把情景拉开。只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
@@ -36,12 +36,12 @@ verdict 评公司本身，现价贵不贵由 stance 表达：
 - 暂不值得：生意在持续变差，或者赚的钱到不了股东手里，便宜也不想持有；stance 选回避。
 
 forecasts
-- 至少给 2 条检查点配预测，检查点不足 2 条就全部配；checkpoint 是检查点列表的序号，从 1 起。
+- 至少给 {{ min_forecasts }} 条检查点配预测，检查点不足 {{ min_forecasts }} 条就全部配；checkpoint 是检查点列表的序号，从 1 起。
 - metric 选下一期定期报告（{{ next_period }}，同单位、同累计口径）里最能检验核心判断的收入、利润率、利润或经营现金流。low、high 是闭区间，confidence 是实际值落在区间内的把握。
 {%- if prior %}
 
 prior_status
-- 对 prior.json 中 risks、checkpoints 的每一条按下标（从 0 起）各判定一次，上次议程的交代只写在这里。risks 用：已发生、仍存在、已缓解、已证伪、无法判断；checkpoints 用：已触发、未触发、未到期、无法判断。
+- 对 prior.json 中 risks、checkpoints 的每一条按下标（从 0 起）各判定一次，上次议程的交代只写在这里。risks 用：{{ risk_statuses | join('、') }}；checkpoints 用：{{ checkpoint_statuses | join('、') }}。
 - text 写本期证据并带引用标记；“无法判断”写缺什么，“未到期”写到期时点，这两种可以不带出处，也不写数字。
 - report.md 按今天的证据重新做决定，风险和检查点重新挑选。
 {%- if prior_anchored %}
