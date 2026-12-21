@@ -191,7 +191,7 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     draft = BODY[39]
     mat.extra.update(catalog={key: item["document"] for key, item in draft["sources"].items()},
                      question=draft["question"], gaps=[])
-    heading = "\n\n# 本次公告目录检索记录（程序记录的查询范围，不是事实来源，不可引证）\n"
+    heading = "\n\n# 本次公告目录检索记录（作者查过的范围，不是事实来源）\n"
 
     # An empty directory record is not proof of a search.
     for extra in ({}, {"announcement_searches": []}):

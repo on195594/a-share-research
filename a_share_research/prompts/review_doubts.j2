@@ -1,6 +1,6 @@
 {%- if doubts %}
 
-# 疑点句（核对线索）
+# 疑点句（核对线索，与其他事实按同一标准核对；句下是所引原文）
 {% for d in doubts %}- {{ d.where }}：{{ d.sentence }}（{{ d.reason }}）
 {%- if d.evidence %}
   所引内容：

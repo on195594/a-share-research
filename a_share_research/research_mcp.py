@@ -106,23 +106,24 @@ class Decision(Input):
 
 
 class Response(Input):
-    issue: Text
-    reply: Text
+    issue: Text = Field(description="复核退回的 issue 编号")
+    reply: Text = Field(description="怎样改正，或据何出处反驳")
 
 
 class SubmitInput(Input):
-    responses: list[Response] | None = None
+    responses: list[Response] | None = Field(default=None, description="复核退回后逐项回应")
 
 
 class ReviewIssue(Input):
-    text: Text
-    evidence: str
+    text: Text = Field(description="依次写错在哪句、正确的是什么、改正后什么会变")
+    evidence: str = Field(description="引用标记，如 [D1 p3 L12-14]、[T.revenue 2026-09-30]、[C.4]，多处用分号隔开；无引文留空")
 
 
 class ReviewInput(Input):
-    agree: bool
-    critique: Text
-    issues: list[ReviewIssue]
+    agree: bool = Field(description="是否同意稿件的主要判断")
+    critique: Text = Field(description="写给读者的 Markdown 意见，至多三段：结论最依赖的假设及最强反证；"
+                                       "证据支持更强还是更弱的结论；稿件里的重要错误")
+    issues: list[ReviewIssue] = Field(description="已查实、须退回改正的错误；没有就传空列表")
 
 
 # The classifier only points the reviewer at sentences to check. It has no authority to return a draft: on fresh reports
