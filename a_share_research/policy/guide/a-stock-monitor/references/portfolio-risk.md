@@ -29,6 +29,6 @@
 
 - **三种成本口径**：区分券商截图成本（核对截图盈亏）、交易现金流经济成本（算真实回报）与 `reference_cost`（算止损与 Tier 目标价；对账完成前仅展示来源）。`除权新 reference_cost = (原 reference_cost - 每股现金分红) / (1 + 转增比例)`（入账时在 `batch.position_distributions` 按事件下标关联一次每股除权现金，含送转时挂 `adjustment`）。
 - **资产观察（`account_observe`）**：核对清晰同账户截图的总资产与时序后，先调 `account_evidence` 存原图，再填 `observed_at` 与截图明确标出的带时区 `portfolio_value_as_of` 记录最新观察。
-- **对账与成交入账（`account_submit`）**：按 [主 Skill](../../../../../skill/a-share/SKILL.md) 对照 `account_state`、`account_positions`、`account_events` 差异并核对分红（现金分红记 `dividend`、送转记 `adjustment`）。采集带时区 `occurred_at`（未单列费用按现金差额推算；股票卖出印花税自 `2023-08-28`（上海时间）起 0.5‰、此前 1‰，可选附决策 `report_id`），展示拟写入事件与期末快照（更正用原事件作废加替代流水），获用户明确确认后提交并复核 `posted` 回执。
+- **对账与成交入账（`account_submit`）**：按 [主 Skill](../../../../../skill/a-share/SKILL.md) 对照 `account_state`、`account_positions`、`account_events` 差异并核对分红（现金分红记 `dividend`、送转记 `adjustment`）。采集带时区 `occurred_at`（费用与印花税按 `account_submit` 的 `fees`、`tax` 字段说明填写，可选附决策 `report_id`），展示拟写入事件与期末快照（更正用原事件作废加替代流水），获用户明确确认后提交并复核 `posted` 回执。
 - **开仓与政策基线**：按真实交割事实提交纯经济流水。框架和止损参数单独保存在持仓周期的分析历史中，后续论点、L3、预警与 Tier 修订继承已冻结的基线。分红核对成功且没有漏记时，推进该周期的核对日期。
 - **周期分析更新（`account_cycle_analysis_update`）**：读取 `account_cycle_analysis_current` 填入 `expected_version`、证据哈希与原因，经用户确认后更新 `l3`、`thesis`（含 `l1`、`l2`、`rewrite_reason`、全量 `retire_l3_ids` 与完整 `new_l3`）、`alert`/`alert_open`（P3 流动性休克延迟确认后按工具 schema 提交含首次 `defer_started_at`、原第二档价格与市场快照的 `red / holding_deterioration` 预警，复评保持首次时间）或 `tier`。

@@ -2,7 +2,7 @@
 对 snapshot.review_items 在 review_responses 中按编号逐项说明复查结论（维持、减仓或退出）及依据，与交易腿一致。第一档止损触发完整复查，不强制卖出。
 
 持有与新买同看前瞻回报、风险与证据缺口，独立于成本和浮盈亏。按 comparisons 比较维持、仅卖留现、卖后再买与现金买入。宿主以同期限可执行金额扣费后相对维持的预期差和 ±{{ return_drift_pp }}pp 漂移给出 tradeoff。改善超过误差时看风险是否值得承担，误差范围内由保守情景、止损风险与证据决定，代价超过误差须解释为何值得付出。缺估值为未知。
-代价超过误差，或账本未变而换案时，主案须在 changes[].evidence_ids 引用 snapshot.citable_evidence 的依据（R 复查项、E 新证据）并解释变化。evaluate_legs 返回的 evidence_required 列出每项要求及可满足的编号（satisfied_by），为空则无需引用；没有合格依据就延续可行前案或维持。维持和备选无需编号。
+主案按 evaluate_legs 返回的 evidence_required 逐项在 changes[].evidence_ids 引用该项 satisfied_by 中的编号（snapshot.citable_evidence 的 R 复查项、E 新证据），并解释依据带来的变化。evidence_required 为空则无需引用；某项 satisfied_by 为空即没有合格依据，改为延续可行前案或维持。维持和备选无需编号。
 有 previous_change 时按 ledger_status 判断入账，以 today_reevaluation 看原腿今日是否可行，用 vs_previous 看同期限差额。不要跨日相减或把未知当作未变。
 
 现金不足需动用基准仓时，试算、主案、备选均须列明最少整手卖出 {{ benchmark }} 等全部交易腿。部分减仓或多腿组合可用 evaluate_legs 试算，每次模型往返都计入 model_calls_limit，及时用 submit_proposal 提交。

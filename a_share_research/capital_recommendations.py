@@ -585,7 +585,8 @@ def switch_basis(prior: Mapping[str, int], net: Mapping[str, int],
 
 def evidence_requirements(snapshot: Snapshot, ruling: dict) -> list[dict[str, Any]]:
     """Which citations a plan with these legs must carry, and which evidence IDs would satisfy each."""
-    available = snapshot.citable_evidence or ()
+    # Index by ID like the citation check: a repeated ID resolves to its last entry.
+    available = {item.id: item for item in snapshot.citable_evidence or ()}.values()
     net = stock_trades(net_trades(ruling['legs']))
     previous = snapshot.previous_decision if snapshot.previous_decision and snapshot.previous_decision.same_ledger else None
     prior = stock_trades(previous.net_shares) if previous else {}

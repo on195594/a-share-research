@@ -17,7 +17,7 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
-    capital_simulation, db, deploy, gate, market, overview, reading, ready_set, report as report_body, research_queries,
+    capital_simulation, db, deploy, gate, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
 from a_share_research.account import evidence, ledger, position_store
@@ -108,8 +108,13 @@ def ready_account(account, monkeypatch):
     return account
 
 
-def scripted(monkeypatch, proposals):
+def scripted(monkeypatch, proposals, *, attempts=4):
     feedback = []
+    if attempts != 4:
+        active = model_profile.load_active()
+        limits = active.profile.limits.model_copy(update={'capital_decision_attempts': attempts})
+        frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
+        monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
 
     async def compare(session):
         async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
@@ -127,9 +132,9 @@ def scripted(monkeypatch, proposals):
                 resource, = (await client.list_resources()).resources
                 assert str(resource.uri) == 'fast://task/context' and resource.mime_type == 'application/json'
                 task = json.loads((await client.read_resource(resource.uri)).contents[0].text)
-                assert (task['task_id'], task['max_attempts']) == (session.task_id, 4)
+                assert (task['task_id'], task['max_attempts']) == (session.task_id, attempts)
                 # The frozen budget reaches the model as a material fact; the system prompt stays profile-free.
-                assert json.loads(task['prompt'])['model_calls_limit'] == 4
+                assert json.loads(task['prompt'])['model_calls_limit'] == attempts
                 assert task['system_prompt'] == capital_decide.render_capital_system_prompt()
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
                 tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
@@ -190,7 +195,7 @@ def test_tick_reads_task_columns_directly(account, monkeypatch):
         "VALUES ('opaque-key','real','2026-11-27',?,?,'queued','[]')",
         (ctx.principal.key_id, db.now()),
     )
-    replies = scripted(monkeypatch, [KEEP])
+    replies = scripted(monkeypatch, [KEEP], attempts=7)
     assert worker.run_once(conn, 'fast') and not replies[0].is_error
     rec = capital_recommendations.get(conn, 1)
     assert (rec['request_id'], rec['account_scope'], rec['close_day'], rec['ledger_version']) == (
@@ -1570,8 +1575,8 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 # Conditional keys: add_ready needs a held card, check_path a near-miss watch candidate.
                 known = (_keys(session.material) | _keys(all_rejected.structured_content) | _keys(eval_res.structured_content)
                          | _keys(capital_decide.proposal_schema(sorted(session.snapshot.holdings), ['R1']))
-                         | {'evaluate_legs', 'submit_proposal', 'add_ready', 'check_path'})
-                named = set(re.findall(r'\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b', session.system_prompt))
+                         | {'evaluate_legs', 'submit_proposal', 'add_ready', 'check_path', 'true'})
+                named = set(re.findall(r'(?<![A-Za-z0-9_])[a-z][a-z0-9_]*(?![A-Za-z0-9_])', session.system_prompt))
                 assert named and named <= known, sorted(named - known)
                 vp = eval_res.structured_content['comparison']['vs_previous']
                 assert vp['tradeoff'] == '误差范围内'

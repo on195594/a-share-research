@@ -37,7 +37,7 @@ class Company(Arguments):
 
 class Report(Arguments):
     report_id: int = Field(gt=0)
-    compact: bool = Field(default=True, description='默认只给摘要、立场和复核意见；false 时展开全文、财务表与原始出处')
+    compact: bool = Field(default=True, description='默认返回精简报告及证据摘要，字段随报告版本和状态而定；false 时展开可用全文、财务表与原始出处')
 
 
 class CapitalRecommendation(Arguments):
@@ -535,9 +535,15 @@ class ResearchReportData(TypedDict):
 
 
 @with_config(_OPEN)
+class CompanyReportItem(TypedDict):
+    id: int
+    path: str
+
+
+@with_config(_OPEN)
 class CompanyReportsData(TypedDict):
     code: str
-    reports: list[dict]
+    reports: list[CompanyReportItem]
     page: int
     more: bool
     path: str
@@ -573,6 +579,19 @@ class ScanReadData(TypedDict):
     summary: NotRequired[dict]
     events: NotRequired[list[dict]]
     notify: NotRequired[list[dict]]
+
+
+@with_config(_OPEN)
+class ScanReceiptData(ScanReadData):
+    request_id: str
+    scan_id: int
+
+
+@with_config(_OPEN)
+class RunReceiptData(TypedDict):
+    run_id: int
+    request_id: str
+    path: str
 
 
 @with_config(_OPEN)
@@ -914,7 +933,7 @@ _TOOLS = (
           access='write', collects=True),
     _tool('capital_scores', Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
     _tool('capital_recommendation', CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
-    _tool('research_request', service.ResearchRequest, Payload, partial(_queue_run, service.request_research), access='write', collects=True),
+    _tool('research_request', service.ResearchRequest, RunReceiptData, partial(_queue_run, service.request_research), access='write', collects=True),
     _tool('research_status', ResearchStatus, ResearchStatusData, _research_status),
     _tool('research_card', Company, ResearchCardData,
           lambda c, a: Payload(data=research_queries.company_card(c.connection, a.code))),
@@ -922,13 +941,13 @@ _TOOLS = (
     _tool('research_reports', CompanyReports, CompanyReportsData, _company_reports),
     _tool('research_company_lookup', CompanyLookup, CompanyLookupData, _company_lookup, collects=True),
     _tool('research_queue', Arguments, ResearchQueueData, _research_queue),
-    _tool('research_scan_request', ScanRequest, Payload, _request_scan, access='write'),
+    _tool('research_scan_request', ScanRequest, ScanReceiptData, _request_scan, access='write'),
     _tool('research_scan_read', ScanRead, ScanReadData, lambda c, a: Payload(data=scans.view(c.connection, a.scan_id, compact=a.compact))),
     _tool('research_scan_weekly', ScanView, ScanWeeklyData, lambda c, a: Payload(data=scans.weekly(c.connection, compact=a.compact))),
-    _tool('research_batch_annual_request', AnnualBatch, Payload, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
+    _tool('research_batch_annual_request', AnnualBatch, AnnualBatchData, lambda c, a: _annual_batch(c, a.year, submit=True), access='write', collects=True),
     _tool('research_batch_list', Arguments, BatchListData, _batch_list),
     _tool('research_batch', BatchRead, BatchData, _batch),
-    _tool('research_batch_request', BatchRequest, Payload, _request_batch, access='write', collects=True),
+    _tool('research_batch_request', BatchRequest, BatchData, _request_batch, access='write', collects=True),
     _tool('research_batch_annual_status', AnnualBatchStatus, AnnualBatchData, lambda c, a: _annual_batch(c, a.year, compact=a.compact)),
     _tool('account_research_coverage', Arguments, TradeRows, _research_coverage),
 )

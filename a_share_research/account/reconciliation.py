@@ -77,7 +77,7 @@ class Snapshot(Opening):
 COMMISSION_CAP, MINIMUM_COMMISSION, VENUE_FEES = Decimal('0.003'), Decimal(5), Decimal('0.0001')
 _STAMP_NOTE = (f'股票卖出印花税按成交日法定税率：{trading_costs.STAMP_TAX_CUT:%Y-%m-%d}（上海时间）起 '
                f'{(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize()}‰，此前 '
-               f'{(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize()}‰；券商单列时照实填写，买入不填')
+               f'{(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize()}‰；券商单列时照实填写，未单列的卖出按该税率推算并注明，买入不填')
 
 
 def charge_ceiling(kind: str, amount: Decimal, occurred_at: datetime) -> Decimal:

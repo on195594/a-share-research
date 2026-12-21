@@ -44,7 +44,7 @@ Text = Annotated[str, Field(min_length=1)]
 class Scenario(Input):
     profit: list[float] = Field(min_length=3, max_length=3)
     exit_pe: float = Field(gt=0, le=valuation.MAX_EXIT_PE)
-    probability: int = Field(ge=5, le=90)
+    probability: int = Field(ge=valuation.PROBABILITY_RANGE[0], le=valuation.PROBABILITY_RANGE[1])
 
 
 Scenarios = create_model("Scenarios", __base__=Input, **dict.fromkeys(valuation.SCENARIOS, (Scenario, ...)))
@@ -54,7 +54,7 @@ class Priced(Input):
     basis: Literal["net_profit", "core_profit"]
     years: list[int] = Field(min_length=3, max_length=3)
     scenarios: Scenarios
-    payout_pct: float = Field(ge=0, le=100)
+    payout_pct: float = Field(ge=valuation.PAYOUT_RANGE[0], le=valuation.PAYOUT_RANGE[1])
 
 
 class NotPriced(Input):

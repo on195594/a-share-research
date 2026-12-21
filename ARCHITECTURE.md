@@ -86,7 +86,7 @@
 
 1. [受理](a_share_research/service.py)：`request_capital_decision` 按资金范围与收盘日复用任务。失败重试原任务；完成后只有新入账或冲销流水才按新账本版本追加。只读已发布研究，不派研。
 2. [冻结](a_share_research/capital_snapshot.py)：采价后复核日期、账户水位和政策激活。合并当期监控提醒与按收盘价和账本止损线判定的价格止损，[提案](a_share_research/capital_decide.py)须逐项回应。缺当期监控仍按账本算风险。
-3. **裁决**：试算、主案、备选共用 `adjudicate_plan`。按冻结持仓逐笔绑定框架，未确认行业框架不开仓，不假定前一笔已获准。方向取净量，[费用](a_share_research/core/trading_costs.py)按原腿先卖后买，用 `Decimal` 结算。只重验紧邻前案的可执行腿和原有效期，维持或全拒绝不向前找。宿主以扣费后预期差和 ±3pp 漂移划分取舍类别，代价超过误差的主案须引用[冻结依据](a_share_research/capital_material.py)；账本未变而改变前案（含维持）的可执行净股数，须引用宿主标定的新依据。两条要求由[同一函数](a_share_research/capital_recommendations.py)算出，试算返回可满足的编号，提交时据此核对。结论和预期未实质变化的重跑报告、重复的复查项（第二档止损除外）不算，避免同样的事实反复推翻决定。维持始终可选。
+3. **裁决**：试算、主案、备选共用 `adjudicate_plan`。按冻结持仓逐笔绑定框架，未确认行业框架不开仓，不假定前一笔已获准。方向取净量，[费用](a_share_research/core/trading_costs.py)按原腿先卖后买，用 `Decimal` 结算。只重验紧邻前案的可执行腿和原有效期，维持或全拒绝不向前找。宿主以扣费后预期差和 ±3pp 漂移划分取舍类别，代价超过误差的主案须引用[冻结依据](a_share_research/capital_material.py)（原样延续已核验的前案除外）；账本未变而改变前案（含维持）的可执行净股数，须引用宿主标定的新依据。两条要求由[同一函数](a_share_research/capital_recommendations.py)算出，试算返回可满足的编号，提交时据此核对。结论和预期未实质变化的重跑报告、重复的复查项（第二档止损除外）不算，避免同样的事实反复推翻决定。维持始终可选。
 4. [提交](a_share_research/capital_decide.py)：事务内复核任务仍在执行、账户水位与有效政策激活未变，将[建议](a_share_research/capital_recommendations.py)与任务完成一起提交。相同 `request_id` 须匹配事实快照、提案、裁决三份规范原文及收盘日、账本版本。
 
 **监控回执怎么取**（[跨入口回归](tests/test_capital_snapshot.py)）：仅推进分红核查不改变水位，同一政策重新激活则使旧回执失效。

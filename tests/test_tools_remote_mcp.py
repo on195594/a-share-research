@@ -178,6 +178,21 @@ def test_web_paths_arrive_as_absolute_links_declared_in_the_output_schema(remote
     assert listed['data']['page_url'] == ORIGIN + f'/stock/{code}'
     assert listed['data']['reports'] and all(item['page_url'] == ORIGIN + item['path'] for item in listed['data']['reports'])
 
+    def declared(schema, node):
+        while '$ref' in node:
+            node = schema['$defs'][node['$ref'].rsplit('/', 1)[1]]
+        return node
+
+    def data_props(name):
+        schema = catalog[name]['outputSchema']
+        return schema, declared(schema, schema['properties']['data'])['properties']
+
+    for name in ('research_reports', 'research_request', 'research_scan_request',
+                 'research_batch_request', 'research_batch_annual_request'):
+        assert data_props(name)[1]['page_url'] == remote_mcp.PAGE_URL, name
+    schema, props = data_props('research_reports')
+    assert declared(schema, declared(schema, props['reports'])['items'])['properties']['page_url'] == remote_mcp.PAGE_URL
+
 
 @pytest.mark.parametrize('version', [LEGACY, MODERN])
 def test_invalid_json_never_records_an_account_observation(remote, database, bind_account, version):

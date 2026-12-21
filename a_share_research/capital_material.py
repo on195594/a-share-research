@@ -447,7 +447,7 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
 
 def _basis(parameters: Mapping[str, Any]) -> dict[str, Any]:
     return dict(cash_annual_return=0.0, benchmark=BENCHMARK, benchmark_annual_return=None,
-                slippage_bps=float(parameters['slippage_bps']), drift_pp=3.0)
+                slippage_bps=float(parameters['slippage_bps']), drift_pp=float(valuation.RETURN_DRIFT * 100))
 
 
 def _rule_adjudication(
@@ -780,7 +780,7 @@ def for_model_ruling(ruling: dict[str, Any]) -> dict[str, Any]:
 
 # Describes priority() in for_model; keep the two together.
 CANDIDATE_ORDER = ('就绪候选（ready=true）在前，按期望年化降序；未就绪候选只供观察，按收盘价与门槛之比升序，'
-                   '立场否决或门槛不全的放最后。stance_actions 与 thresholds 逐项对应，最新在前。')
+                   '立场否决或门槛不全的放最后。未就绪候选的 stance_actions 与 thresholds 逐项对应，最新在前。')
 
 
 def for_model(material: dict[str, Any]) -> dict[str, Any]:
