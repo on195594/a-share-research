@@ -4,39 +4,35 @@
 
 ## 为什么治理架构
 
-**投资决定要能跨越多代界面、模型和运行时，仍然可以追溯。** 用户只有一位，但同一结论会在收盘时指导行动、盘后被追问、数月后被检验。把原裁决当成今天的许可，会让旧建议误导操作；把全局模型档当成研究能力，会让无关升级污染比较。治理的价值在于消除这种跨入口、跨版本的牵连。
-
-**目标是让变化局限在它的责任方。** 围绕研究报告、资金建议、监控回执、入账凭证等已有业务对象组织读写，不新建万能「决策」表。用两种修改检验架构：换入口时不用搬规则；换推理能力时不用改账本、政策、读者和历史。若改的是判断含义，则必须沿[判断归属](#投资决策的判断归属)显式迁移受影响的消费者，不能假装是等价替换。
+同一份建议，收盘时看能否行动，事后查当时依据，到期再看成效。三者共用原件，不共用“当前有效”标记。换入口不搬规则，换模型不改账本、政策或历史。判断含义变化须沿[判断归属](#投资决策的判断归属)核对下游。
 
 ## 一次任务如何运行
 
-1. **入口受理。** [Web](a_share_research/web.py) 是所有者的[主交互界面](DESIGN.md#web-主交互设计)，负责发起任务、呈现状态和核对结果。Pi / Hermes 通过[客户端 Skill](skill/a-share/SKILL.md)与外部 MCP 或 CLI 补充对话、取证和自动化。页面、[外部工具](a_share_research/tools/registry.py)和[定时任务](a_share_research/tools/scheduling.py)按各自身份调用同一业务逻辑，不互借权限。查账、计算、查回执不必启动模型。
-2. **宿主划定边界。** Python 处理器按任务意图和阶段选择材料、模型档、预算、工具与完成条件。外部 MCP 面向用户；[研究](a_share_research/research_mcp.py)和[快槽](a_share_research/fast_mcp.py)用任务私有 MCP。外部授权不传给内部 Agent，记录调用等控制工具不交给模型。
-3. **Pi 执行。** [父进程](a_share_research/runner_process.py)启动 [Node runner](agent-runner/main.ts)。Pi 提供模型调用、Agent 循环、会话和原生工具；runner 适配协议，限制[工作区](agent-runner/workspace.ts)和调用预算。模型在授权范围内选择证据、提出判断。
-4. **宿主验收。** 处理器按任务契约验收，决定拒绝、退回或提交。下游只消费对应的正式结果。比如研究作者交稿不等于发布，资金提案不等于可执行股数，持仓分析不参与资金决定。
+1. **受理。** [Web](a_share_research/web.py)、[外部 MCP](a_share_research/tools/registry.py) 与[定时任务](a_share_research/tools/scheduling.py)按各自身份调用同一业务逻辑。Pi / Hermes 经[客户端 Skill](skill/a-share/SKILL.md)接入。查账、计算、查回执无需模型。
+2. **授权。** Python 处理器按任务和阶段选择材料、模型档、预算、工具与完成条件。[研究](a_share_research/research_mcp.py)和[快槽](a_share_research/fast_mcp.py)使用任务私有 MCP，不继承外部授权，不向模型开放记录调用等控制工具。
+3. **执行。** [父进程](a_share_research/runner_process.py)启动 [Node runner](agent-runner/main.ts)，适配协议并限制[工作区](agent-runner/workspace.ts)和预算。Pi 提供模型调用、Agent 循环、会话和原生工具。
+4. **验收。** 处理器按契约拒绝、退回或提交。下游只消费正式结果，作者交稿不等于发布，资金提案不等于可执行股数。
 
 ## 能力与替换边界
 
-一项能力由**要回答的问题、可见材料与工具、交付结果、允许的副作用、评估样本**界定。由任务处理器装配，不另建插件注册服务或通用工作流。多个任务可以共用实现，不能因此共用权限。
-
-**以核对项目回款为例。** 偶发疑问先由 Pi 读原件；若反复把交付当回款，材料齐全就改对应方法卡，缺少验收披露就补取证工具。只有需要独立授权、预算或交付物时才考虑新任务。先用发生过误判的样本和正常样本对照，证实能改变判断再推广；不因新增分析方法就加页面、改开仓规则或新建常驻 Agent。
+按问题、可见证据与工具、交付物、副作用和评估样本界定能力。处理器可共用实现，不共用权限。反复把交付当回款时，已有披露就改方法卡，缺材料就补取证工具；需要独立授权、预算或交付物才拆任务。
 
 | 变化 | 归属与现行替换方式 |
 |---|---|
-| 如何完成任务 | 客户端 Skill 由宿主发现；服务端由处理器明确提供任务指令，不加载个人技能目录。[任务模板](a_share_research/prompts/)与[持仓分析固定指令](a_share_research/prompts/portfolio_system.md)随镜像发布。Skill 不等同于一种文件格式。 |
-| 如何分析一类生意 | [方法卡](method-cards/)按问题检索，不绑定模型。生产随镜像更新，[研究开始时](a_share_research/research.py)固定可检索目录。 |
-| 可以调用什么 | 工具实现和契约随代码发布，宿主按任务和阶段授权。工具描述、方法卡、模型输出都不能扩权。 |
-| 由谁推理 | [模型档](a_share_research/model_profile.json)分作者、复核、资金、持仓。公告默认跟随作者，也能单独固定；引文和复核问题分别选分类器。[按用途覆写](docs/operations.md#模型配置)不改变任务权限。 |
-| 什么可以生效 | [判断契约](a_share_research/contract.py)标识研究语义版本，不授予买入资格。资格与风控由程序裁决；政策实现随代码发布，线上风险参数调整与[激活](docs/operations.md#账户与政策)仅限所有者本人。 |
+| 如何完成任务 | 客户端 Skill 由宿主发现；服务端处理器显式提供[任务指令](#指令事实与程序契约)，不加载个人技能目录。 |
+| 如何分析生意 | [方法卡](method-cards/)按问题检索，不绑定模型。[研究开始时](a_share_research/research.py)固定可检索目录。 |
+| 可以调用什么 | 宿主按任务和阶段授权。文案、方法卡、模型输出不能扩权。 |
+| 由谁推理 | [模型档](a_share_research/model_profile.json)按用途选择生成模型与分类器。[覆写与回切](docs/operations.md#模型配置)不改变权限，也不回退宿主 Pi。 |
+| 什么可以生效 | [判断契约](a_share_research/contract.py)标识研究语义版本。买入资格与风控由程序裁决；线上风险参数调整与[激活](docs/operations.md#账户与政策)仅限所有者本人。 |
 
-**替换在任务之间生效。** 普通排队只固定意图；[扫描](a_share_research/scans.py)在认领事务里选档，分批不重选。[配置写锁](a_share_research/model_profile.py)保护执行中的研究、扫描、快槽及待恢复研究。Python 选定 Pi 主包和预期版本，[Node](agent-runner/runtime.ts)核对实际加载的包、版本和能力。回退业务镜像不会回退宿主 Pi。
+指令、方法卡、工具和政策实现随镜像发布。模型档在任务间切换：[写锁](a_share_research/model_profile.py)保护执行中的研究、扫描、快槽和待恢复研究，[扫描](a_share_research/scans.py)认领时选档，分批不重选。Python 选定 Pi 主包，[Node](agent-runner/runtime.ts)核对实际加载的包、版本与能力。
 
 ### 指令、事实与程序契约
 
 - [任务指令](a_share_research/prompts/)说明要回答什么、怎样反证、须交付什么。处理器显式传参，研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)只负责展示证据，与指令共用渲染规则，不共用模板目录和缓存。标题、单位、引用等[交付语法](a_share_research/memo.py)必须与[核验](a_share_research/checking.py)一致。
 - [工具说明](a_share_research/prompts/tools/)按任务描述用途、参数语义与副作用。外部 MCP 另有[发现指引](a_share_research/prompts/remote_mcp.j2)。Pi 直接使用宿主声明的工具和参数 schema；例如[资金提案](a_share_research/capital_recommendations.py)的数量和字数限制由工具契约提供，不在任务里再写一份。判断哪些错误值得提交只看[复核指令](a_share_research/prompts/review_system.j2)。共用证据只标出处和缺口，不给复核员下发作者的取证指令。
 - 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
-- [运行时文案](agent-runner/prompts/)随镜像发布。[研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对文案并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执，内部控制工具不交给模型。
+- [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。
 
 ### 三种身份不能互换
 
@@ -51,7 +47,7 @@
 | 问题 | 从哪里改 | 常见误判 |
 |---|---|---|
 | 成交、现金和持仓 | [账本](a_share_research/account/ledger.py)与[持仓周期](a_share_research/account/cycle_store.py) | 资产截图、建议、模拟 |
-| 当前监控 | [account_view.current_monitor](a_share_research/policy/account_view.py) | 最新回执不一定有效；不得用它替换指定的历史回执 |
+| 当前监控 | [account_view.is_current_monitor](a_share_research/policy/account_view.py)核回执类型、账户水位、有效政策身份与激活号 | [查当前、查历史、据此试算](#资金决定回路)的取法不同 |
 | 公司质量与价格 | [研究](docs/research.md#估值与立场)分别给公司分档和价格立场，[stance](a_share_research/stance.py)取单卡门槛 | 持仓成本、事后收益、用现价高低给公司分档 |
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py)按分档、立场等筛选机会理由 | 没有提示不等于禁止开仓 |
 | 个股买入资格 | 新仓看[同期双卡](docs/judgment-validation.md#同期盲研与开仓就绪)，加仓由 [capital_material](a_share_research/capital_material.py) 查当前有效盲研单卡的立场与价格 | 公司分档、排序、近价、二检名额、检查点均不能代替资格判断 |
@@ -62,11 +58,11 @@
 
 [同一镜像](compose.yaml)：Web、慢槽（研究、扫描、初筛）、[快槽](#快槽执行器)（资金决定、[独立持仓分析](#独立持仓分析)、空闲记分），共用 SQLite WAL。Web、MCP、定时任务和模型工具可裁剪展示，不得另算。
 
-- **单向依赖**：[分层测试](tests/test_layering.py)约束无环和业务隔离。账本、盲研核心和候选发现不依赖政策，盲研核心不依赖账户；政策不反调资金或入口。快照不读展示层。
+- **单向依赖**：[分层测试](tests/test_layering.py)检查导入无环。账本、盲研核心和候选发现不直接导入政策，盲研核心不直接导入账户；政策不反调资金或入口，资金快照不依赖总览。
 - **边界校验**：请求、模型输出、存储读回时校验，内部复用已验证对象。缺失、合法空值、损坏分开处理，意外错误不得伪装成无数据。
 - **事实只存一份**：财务表、历史序列和公告原文按内容编号存入 [`facts`](a_share_research/facts.py)，写入后不改；报告和已结束任务的材料只留引用，读取时还原，缺失或损坏即报错。运行中的材料整份留在任务行，结束时才分离。
 - **短事务**：行情和模型在写锁外；提交在锁内复核所依赖的权限和版本，变化时重取或拒绝。[账户凭证](a_share_research/account/evidence.py)按内容哈希存放，入账只查原件在场，备份和完整性检查重算哈希。
-- **不存两份状态**：账本、政策回执和建议冻结原文，当前状态从事实推导。旧格式只在读取边界解释，不用今天的政策、行情或模型补写。
+- **历史不补写**：冻结原文，当前状态另算。读旧记录和幂等重试沿用原格式，不补今天的政策、行情或模型判断。
 
 ## 快槽执行器
 
@@ -89,11 +85,14 @@
 ## 资金决定回路
 
 1. [受理](a_share_research/service.py)：`request_capital_decision` 按资金范围与收盘日复用任务。失败重试原任务；完成后只有新入账或冲销流水才按新账本版本追加。只读已发布研究，不派研。
-2. [冻结](a_share_research/capital_snapshot.py)：采价后复核日期、账户水位和政策激活。最新监控须匹配水位（仅分红核查进度除外）、政策身份和激活号；失配不回捞，风险仍按账本算。宿主将当期监控的复查提醒与按收盘价和账本止损线判定的价格止损合为清单随快照冻结，[提案](a_share_research/capital_decide.py)须按编号逐项回应。
+2. [冻结](a_share_research/capital_snapshot.py)：采价后复核日期、账户水位和政策激活。合并当期监控提醒与按收盘价和账本止损线判定的价格止损，[提案](a_share_research/capital_decide.py)须逐项回应。缺当期监控仍按账本算风险。
 3. **裁决**：试算、主案、备选共用 `adjudicate_plan`。按冻结持仓逐笔绑定框架，未确认行业框架不开仓，不假定前一笔已获准。方向取净量，[费用](a_share_research/core/trading_costs.py)按原腿先卖后买，用 `Decimal` 结算。只重验紧邻前案的可执行腿和原有效期，维持或全拒绝不向前找。宿主以扣费后预期差和 ±3pp 漂移划分取舍类别，代价超过误差的主案须引用[冻结依据](a_share_research/capital_material.py)；账本未变而改变前案（含维持）的可执行净股数，须引用宿主标定的新依据。结论和预期未实质变化的重跑报告、重复的复查项（第二档止损除外）不算，避免同样的事实反复推翻决定。维持始终可选。
-4. [提交](a_share_research/capital_recommendations.py)：事务内确认任务仍在执行，绑定账户、账本与持仓资料水位、有效政策激活号均未变，才将 `snapshot`（事实）、`proposal`（主张）、`ruling`（裁决）与任务完成原子提交。相同 `request_id` 必须匹配三份规范原文、收盘日和账本版本。
+4. [提交](a_share_research/capital_decide.py)：事务内复核任务仍在执行、账户水位与有效政策激活未变，将[建议](a_share_research/capital_recommendations.py)与任务完成一起提交。相同 `request_id` 须匹配事实快照、提案、裁决三份规范原文及收盘日、账本版本。
 
-[回归例](tests/test_capital_snapshot.py)：同一政策重新激活后，旧监控在总览、持仓和资金快照中同时失效，按 ID 仍可查。若各处不一致，先查谁绕过了 `current_monitor`，不要再加一个“过期”字段。
+**监控回执怎么取**（[跨入口回归](tests/test_capital_snapshot.py)）：仅推进分红核查不改变水位，同一政策重新激活则使旧回执失效。
+
+- 资金快照和知仓快照用 `current_monitor`，只验最新一份，失配不回捞。[总览](a_share_research/overview.py)保留最新原件，按[同一判据](#投资决策的判断归属)展示失效原因。
+- 历史详情按编号取原件，不要求现在有效。[定仓和情景试算](a_share_research/policy/service.py)新请求也按指定编号取，但须通过当前判据，且原风险参数与生效版本一致。
 
 ## 行情网关与 TuShare Provider
 
@@ -103,16 +102,11 @@ Python 应用的外部网络访问收在 [core/providers](a_share_research/core/
 
 ## 从一次决定到下一次改进
 
-写入沿用任务处理器，读取从已有权威记录组合，只有产生新判断才启动 Agent。以资金建议为例，不要求其他业务实现同一套接口。
+[首页、建议详情和复盘](a_share_research/overview.py)分别回答三个问题。Web、MCP 与定时摘要可以按权限裁剪，同一时点的事实和行动条件不能因入口而异。
 
-| 要回答的问题 | 责任方与读取依据 | 哪些变化不能传过去 |
-|---|---|---|
-| 做完了吗 | [受理与查回](a_share_research/service.py)按原任务查排队、执行、失败和结果引用 | 任务完成不代表建议仍可用；新任务失败不抹掉上次结果 |
-| 当时为何这样决定 | [资金决定回路](#资金决定回路)按建议编号取快照、提案、裁决；沿原引用取研究报告、监控及依据 | 今天的研究、价格和政策不能补写旧证据；缺引用就说明缺失 |
-| 现在还适用吗 | [查询](a_share_research/overview.py)按入账变化、各项有效期和[有效政策](a_share_research/policy/account_view.py)判断；政策身份或激活号失配、无法核实均撤下当前建议，保留冻结裁决 | 不用任务状态、风险提示文案或单一「有效」标志推测；不重新裁决，不回捞更早的建议 |
-| 结果如何 | [建议记分](a_share_research/capital_scoring.py)按原建议跟踪模拟，对照[实际账户](a_share_research/account/nav.py)与已入账凭证 | 不把模拟当成交，不把事后结果喂回原判断；回查单笔不改变聚合样本 |
-
-Web、工具和定时摘要只在各自授权内取所需部分。**允许文字和详略不同，不允许同一身份、时点和依据下出现不同事实或行动条件。** 追问先按原编号只读查证；需要新研究时显式发起独立任务，保留来路，不把私有上下文带进盲研。
+- **现在能用吗？** 最新任务失败不抹掉上次建议。快照后有入账或冲销、改变全部过期、政策身份或激活号不符或无法核实时，建议不再适用。入账以批次号为界，旧快照缺批次号才按时间比较。部分到期逐项标明，不重新裁决或回捞。
+- **当时为什么？** 按建议编号取原裁决及其引用，不拿新报告补缺。新研究单独受理，私有上下文不进盲研。
+- **结果怎样？** [模拟](a_share_research/capital_scoring.py)按原建议推进；[成交匹配与增值](docs/judgment-validation.md#资金建议记分与成交匹配)跨建议计算，查单笔也沿用全组匹配结果。
 
 ## 演进路线
 

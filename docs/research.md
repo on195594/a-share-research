@@ -2,13 +2,11 @@
 
 [研究任务](../ARCHITECTURE.md#一次任务如何运行)中，作者选择证据、论证价值与反证，独立复核员核对会改变决定的错误。程序管信息隔离、计算与发布。
 
-- **任务指令**：作者和复核员各有自己的目标、工作区权限和交付要求。盲研、独立二检和知仓的差别由宿主控制输入，不靠提示词要求模型忘记已见材料。
-- **投资方法**：可跨公司或模型复用的分析框架放在[方法卡](../method-cards/)。[方法目录](../a_share_research/research_tools.py)合并已核查的盲研纠错方法与稳定卡片，作者按需检索。方法说明如何分析，不能证明本公司的事实。
-- **判断语义**：调整写法或移除特定模型的纠偏指令，用[能力对照](judgment-validation.md#能力对照)验证；改变分档、立场或复核阻断的含义，先核对[下游判断](../ARCHITECTURE.md#投资决策的判断归属)和[记分契约](judgment-validation.md#判断记分与稳定性)。
+[指令与方法卡](../ARCHITECTURE.md#指令事实与程序契约)分工：指令限定任务目标和交付；[方法目录](../a_share_research/research_tools.py)合并已核查的盲研纠错方法与稳定卡片，作者按需检索。方法不作公司证据。改变分档、立场或复核阻断的含义，先核对[下游判断](../ARCHITECTURE.md#投资决策的判断归属)和[记分契约](judgment-validation.md#判断记分与稳定性)。
 
 ## 谁能看到什么
 
-[受理](../a_share_research/service.py)时冻结 `runs.intent`，重试按原意图还原，不从可选字段猜。正式报告和盲研选样共用 [research_queries](../a_share_research/research_queries.py)。
+[受理](../a_share_research/service.py)时冻结 `runs.intent`，由宿主隔离输入。重试按[原意图](../a_share_research/report.py)还原。旧 `capital_followup` 可读，失败任务仍可重试，但[盲研分派](../a_share_research/research_queries.py)不再接受该类型。
 
 - **盲研**：当轮公开证据、方法、同模式前报与历史纠错。隔离账户、知仓结论、资金建议、成交与事后成绩。
 - **[独立二检](judgment-validation.md#同期盲研与开仓就绪)**：重新取材，可见方法与待核披露，不继承问题、前报、估值锚或纠错。

@@ -482,12 +482,9 @@ def test_total_only_observation_cannot_value_an_unpriced_holding(ledger_monitor)
     assert receipt['result']['account']['denominator_freshness_status'] == 'unknown'
 
 
-def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_monitor, monkeypatch):
-    book, _, active, _ = ledger_monitor
-    path, conn, principal, _, _ = book
-    now = NOW.replace(hour=16)
-
+def stub_close(monkeypatch, clock):
     def collect(capture, action, database):
+        now = clock()
         capture.now, capture.quote_day = now, now.date()
         capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
                                                       quote_time='15:00:00', source='sina')}
@@ -497,10 +494,29 @@ def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_moni
         return capture
 
     monkeypatch.setattr(service, '_collect', collect)
+
+
+def assert_holdings_monitor(conn, receipt):
+    snapshot = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    if receipt is None:
+        assert snapshot['monitor'] is None
+        assert '本次持仓周期暂无可引用的监控评估' in snapshot['gaps']
+    else:
+        result = receipt['result']
+        assert snapshot['monitor'] == dict(evaluation_id=receipt['id'], as_of=result['as_of'],
+                                           stop_risk_pct=result['holdings'][0]['stop_risk_pct'])
+
+
+def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_monitor, monkeypatch):
+    book, _, active, _ = ledger_monitor
+    path, conn, principal, _, _ = book
+    now = NOW.replace(hour=16)
+    stub_close(monkeypatch, lambda: now)
     monitor = service.evaluate_monitor(conn, principal, path, 'monitor', active['id'])
     source = monitor['capture_context']['source']
     alerts = overview.portfolio_overview(conn)['attention']
     assert any(alerts.values())
+    assert_holdings_monitor(conn, monitor)
     assert source['analysis_versions'] == {'legacy:1': 0}
     for version in (1, 2):
         brief = service.evaluate_daily_brief(conn, principal, path, f'brief-{version}', active['id'])
@@ -513,12 +529,14 @@ def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_moni
         assert cycle_store.current(conn, 'a', 'legacy:1') == latest
         assert service.watermarks(conn) == source
         assert overview.portfolio_overview(conn)['attention'] == alerts
+        assert_holdings_monitor(conn, monitor)
         now += timedelta(days=1)
     sized = service.position_size(conn, principal, path, 'size', active['id'], monitor_evaluation_id=monitor['id'],
                                   proposal=dict(code='600002', price=10, framework='A'))
     assert sized['result']['status'] == 'ready'
     cycle_store.update(conn, 'a', 'legacy:1', request(book[1:], [open_alert()], version=2), actor_key_id=principal.key_id)
     assert service.watermarks(conn)['analysis_versions'] == {'legacy:1': 3}
+    assert_holdings_monitor(conn, None)
     assert overview.portfolio_overview(conn)['attention'] is None
 
 
@@ -659,18 +677,7 @@ def test_last_close_falls_back_to_full_history_only_for_an_empty_window(monkeypa
 def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkeypatch):
     book, _, active, _ = ledger_monitor
     path, conn, principal, _, _ = book
-    now = NOW.replace(hour=16)
-
-    def collect(capture, action, database):
-        capture.now, capture.quote_day = now, now.date()
-        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
-                                                      quote_time='15:00:00', source='sina')}
-        if action == 'daily_brief':
-            capture.histories = {'600001': monitor_engine.DividendHistory(rows=[], status='ok',
-                                                                          source='tushare.dividend', fetched_at=now)}
-        return capture
-
-    monkeypatch.setattr(service, '_collect', collect)
+    stub_close(monkeypatch, lambda: NOW.replace(hour=16))
     mon1 = service.evaluate_monitor(conn, principal, path, 'mon-1', active['id'])
     brief = service.evaluate_daily_brief(conn, principal, path, 'brief-1', active['id'])
     hcheck = service.evaluate_holdings_check(conn, principal, path, 'hc-1', active['id'])
@@ -691,16 +698,19 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
                                        proposal=dict(sales={'600001': 50}, fees='5'))
 
     observe(book)
+    assert_holdings_monitor(conn, None)
     assert account_view.current_monitor(conn) is None
     assert overview.portfolio_overview(conn)['attention'] is None
     mon2 = service.evaluate_monitor(conn, principal, path, 'mon-2', active['id'])
     assert account_view.current_monitor(conn)['id'] == mon2['id']
+    assert_holdings_monitor(conn, mon2)
     with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
         service.position_size(conn, principal, path, 'stale-parent-after-obs', active['id'],
                               monitor_evaluation_id=mon1['id'], proposal=dict(code='600002', price=10, framework='A'))
 
     act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
                              request_id='reactivate', reason='same-identity')
+    assert_holdings_monitor(conn, None)
     assert account_view.current_monitor(conn) is None
     assert overview.portfolio_overview(conn)['attention'] is None
     with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
@@ -746,20 +756,13 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     active2 = registry.activate(conn, manifest['identity'], expected_id=active['id'],
                                 request_id='expiring-policy', reason='expiry-test')
 
-    def collect(capture, action, database):
-        capture.now = datetime.fromisoformat(clock[0])
-        capture.quote_day = capture.now.date()
-        capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=capture.now.date().isoformat(),
-                                                      quote_time='15:00:00', source='sina')}
-        return capture
-
-    monkeypatch.setattr(service, '_collect', collect)
+    stub_close(monkeypatch, lambda: datetime.fromisoformat(db.now()))
     mon = service.evaluate_monitor(conn, principal, path, 'mon-exp', active2['id'])
     assert account_view.active_activation(conn)['id'] == active2['id']
     assert account_view.current_monitor(conn)['id'] == mon['id']
     assert overview.portfolio_overview(conn)['attention'] is not None
     assert overview.company_overview(conn, '600001')['policy']['current'] is True
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor']['evaluation_id'] == mon['id']
+    assert_holdings_monitor(conn, mon)
 
     # Advance clock past effective_to without modifying ledger or policy activations.
     clock[0] = (now + timedelta(hours=2)).isoformat()
@@ -767,7 +770,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     assert account_view.current_monitor(conn) is None
     assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.company_overview(conn, '600001')['policy']['current'] is False
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=clock[0])['monitor'] is None
+    assert_holdings_monitor(conn, None)
 
     lib = candidates.library(conn)
     assert any('板块权限未核实' in gap and '不在生效期' in gap for gap in lib['gaps'])
