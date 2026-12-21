@@ -209,6 +209,7 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
                                     budget=_budget_view(model_calls, run_seconds),
+                                    probability_range=valuation.PROBABILITY_RANGE, payout_range=valuation.PAYOUT_RANGE,
                                     last_rejection=last_rejection, **_author_fields(material))}
 
 

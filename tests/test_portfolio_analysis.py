@@ -67,6 +67,9 @@ def test_bound_book_snapshot_redacts_cash_and_shares(bound_book, quotes):
     assert (line.price, f.assets, line.contribution, f.gain) == (11, 11100, 100, 100)
     model = gate.canonical(f.model_input())
     assert '11100' not in model and '10000' not in model and 'shares' not in model
+    # Every derived field the model reads arrives with its definition.
+    assert f.model_input()['fields'].keys() <= f.model_input()['positions'][0].keys()
+    assert all(f.model_input()['fields'].values())
 
 
 def test_clock_skew_rechecks_whole_batch_once(quotes, monkeypatch):

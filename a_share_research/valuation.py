@@ -12,6 +12,8 @@ HURDLE_RATE = Decimal("0.10")  # expected annual return behind the v2 hurdle pri
 STRETCHED_RATE = Decimal("0.03")
 RETURN_DRIFT = Decimal("0.03")  # Same-material annual-return sensitivity in capital comparisons.
 MAX_EXIT_PE = 200
+PROBABILITY_RANGE = (5, 90)  # Whole percent per scenario; the three sum to 100.
+PAYOUT_RANGE = (0, 100)  # Percent of the first two years' profit still paid to a buyer.
 
 
 class CalculationError(ValueError):
@@ -88,8 +90,8 @@ def pricing_problems(value: dict, table: list[dict]) -> list[str]:
             out.append(f"valuation.scenarios.{name} 须为 {{profit: [三年利润数字], exit_pe: 退出倍数, probability: 发生概率}}")
             continue
         weight = scenario.get("probability")
-        if type(weight) is not int or not 5 <= weight <= 90:
-            out.append(f"{name}.probability 须为 5–90 的整数（%），表示你认为该情景发生的概率")
+        if type(weight) is not int or not PROBABILITY_RANGE[0] <= weight <= PROBABILITY_RANGE[1]:
+            out.append(f"{name}.probability 须为 {PROBABILITY_RANGE[0]}–{PROBABILITY_RANGE[1]} 的整数（%），表示你认为该情景发生的概率")
         else:
             weights.append(weight)
         profit = scenario.get("profit")
@@ -105,8 +107,8 @@ def pricing_problems(value: dict, table: list[dict]) -> list[str]:
     if len(terminal) == 3 and not terminal[0] <= terminal[1] <= terminal[2]:
         out.append("Y3 利润须满足 保守 ≤ 中性 ≤ 乐观；退出倍数不要求单调")
     payout = _assumption(value.get("payout_pct"))
-    if payout is None or not 0 <= payout <= 100:
-        out.append("valuation.payout_pct 须为 0–100 的派息率数字（%）")
+    if payout is None or not PAYOUT_RANGE[0] <= payout <= PAYOUT_RANGE[1]:
+        out.append(f"valuation.payout_pct 须为 {PAYOUT_RANGE[0]}–{PAYOUT_RANGE[1]} 的派息率数字（%）")
     return out
 
 

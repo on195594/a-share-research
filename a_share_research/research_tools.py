@@ -21,7 +21,7 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research import workspace
 from a_share_research.material import financial_table
-from a_share_research.prompts import render_prompt
+from a_share_research.formats import render_format
 
 log = logging.getLogger(__name__)
 
@@ -152,7 +152,7 @@ CONTINUATION_MARK = re.compile(r"续表|续上表|接上页|[（(]续[）)]")
 AMOUNT_CELL = re.compile(r"\d{1,3}(?:,\d{3})+|\d+\.\d+")
 ROW_LABEL = re.compile(r"[，。；]|[：:]\s*$|分类\s*$"
                        r"|(?:现金流|损益|综合收益|所有者|股东权益|利润分配|专项储备)(?!.*表\s*$)")
-# Market ratios are not amounts; market_ratio_guidance.j2 words what to do instead.
+# Market ratios are not amounts; formats/market_ratio_guidance.j2 words what to do instead.
 MARKET_RATIOS = ("M.pb", "M.dv_ttm")
 OPERATION_NAMES = {"difference": "差额", "sum": "合计", "growth_pct": "相对变动率",
                    "change_pct": "相对变动率", "ratio": "比值", "ratio_pct": "比值（百分比）",
@@ -533,7 +533,7 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
         norm_values = [val * CURRENCY_UNITS[u] / CURRENCY_UNITS[unit] for val, u in zip(decimals, units)]
     else:
         refs = [item.get("ref", "") for item in inputs]  # peer rows keep the M.* suffix
-        guides = [render_prompt("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
+        guides = [render_format("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
                   if any(ref.endswith(key) for ref in refs)]
         verb = "加总" if operation == "sum" else "比较"
         raise valuations.CalculationError("；".join([f"计算输入单位不同（{'、'.join(dict.fromkeys(units))}），不能直接{verb}", *guides]))

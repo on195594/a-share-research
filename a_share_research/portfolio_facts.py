@@ -6,7 +6,7 @@ from decimal import Decimal
 import json
 from time import sleep
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import db, market
 from a_share_research.account import ledger, nav
@@ -53,8 +53,11 @@ class Line(BaseModel):
     value: Decimal | None
     floating: Decimal | None
     contribution: Decimal | None
-    weight_pct: Decimal | None = None
-    contribution_pp: Decimal | None = None
+    weight_pct: Decimal | None = Field(default=None, description='占总资产百分比')
+    contribution_pp: Decimal | None = Field(default=None, description='较上一交易日收盘总资产的贡献百分点')
+
+
+MODEL_FIELDS = ('weight_pct', 'contribution_pp')  # Derived fields the model reads with their definitions.
 
 
 class Facts(BaseModel):
@@ -81,8 +84,9 @@ class Facts(BaseModel):
         return dict(session=self.session, captured_at=self.captured_at, cash_pct=None if self.cash_pct is None else str(self.cash_pct),
                     gaps=self.gaps,
                     unposted=self.unposted, positions=[line.model_dump(mode='json', include={
-                        'code', 'cost', 'price', 'quote_at', 'source', 'weight_pct', 'contribution_pp',
-                    }) | {'held': bool(line.shares)} for line in self.lines])
+                        'code', 'cost', 'price', 'quote_at', 'source', *MODEL_FIELDS,
+                    }) | {'held': bool(line.shares)} for line in self.lines],
+                    fields={name: Line.model_fields[name].description for name in MODEL_FIELDS})
 
 
 def _quote_batch(codes, halts):
