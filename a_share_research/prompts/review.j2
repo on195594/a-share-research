@@ -4,7 +4,7 @@
 # decision.json
 {{ decision }}
 
-{{ program_valuation }}
+{% if summary %}{% include "program_valuation.j2" %}{% endif %}
 {%- include "review_doubts.j2" %}
 {%- if searches %}
 

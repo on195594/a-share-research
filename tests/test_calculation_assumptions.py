@@ -161,7 +161,6 @@ def test_assumptions_and_mixed_units_are_visible_in_the_existing_citation_ui():
 
 
 def stress_problems(m, text, row):
-    m.extra["question"] = "利润压力测试"
     report = {"verdict": "需要谨慎", "summary": "需要谨慎：测试。", "answer": [{"text": text, "cites": [{"ref": row["id"]}]}]}
     return [p["problem"] for p in checking.check(report, m) if p["where"] == "answer[0]"]
 
@@ -206,7 +205,7 @@ def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
     # Run 262 checkpoints[1]: "全年检查线约110.00亿元" was sent back for lacking "假设……测算为".
     m, row = stress()
     result = row["values"]["result"]
-    m.extra["question"] = "利润压力测试"
+
     def problems(text):
         report = {"verdict": "需要谨慎", "summary": "需要谨慎：测试。", "answer": [{"text": "测试。", "cites": []}],
                   "checkpoints": [{"text": text, "cites": [{"ref": row["id"]}]}]}

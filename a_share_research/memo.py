@@ -166,7 +166,7 @@ class MemoParser:
 def parse(memo: str, decision: dict, material: Material) -> Parsed:
     """Resolve the frozen text in document order. Each paragraph has one stable memo[n] location."""
     parser = MemoParser(material)
-    names = {title: key for key, title in HEADINGS.items() if key != "answer" or material.extra.get("question")}
+    names = {title: key for key, title in HEADINGS.items() if key != "answer" or material.question}
     head, sections = _sections(memo)
     index: list[dict] = []
     claims: dict[str, list[dict]] = {"body": [], "answer": []}
@@ -224,7 +224,7 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
         draft["valuation"] = priced | {"not_priced": whole("valuation")}
     else:
         draft["valuation"] = priced | {"rationale": groups.get("valuation", [])}
-    if "answer" in names.values():
+    if "answer" in groups:
         draft["answer"] = claims["answer"]
     if "prior_status" in decision:
         draft["prior_status"] = []

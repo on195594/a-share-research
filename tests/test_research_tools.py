@@ -322,7 +322,6 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
 def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_path):
     from contextlib import closing
     from a_share_research import research_mcp
-    from a_share_research.drafts import program_valuation
 
     material = deepcopy(MATERIAL)
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
@@ -346,7 +345,7 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         receipt = session._call('submit', {}).structured_content
         result = session._call("classify_result", memos.classified(receipt)).structured_content
         assert result == {'status': 'review', **research_mcp.review_prompt(
-            material, session.submission, doubts=[], valuation=program_valuation(session.draft, material))}
+            material, session.submission, doubts=[], draft=session.draft)}
         assert '盈利质量' not in result["prompt"]
         # Submitting moved to a new stage, which persisted the tool evidence.
         saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])

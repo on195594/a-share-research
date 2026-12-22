@@ -7,7 +7,8 @@ from copy import deepcopy
 from mcp import Client
 import pytest
 
-from a_share_research import db, drafts, model_profile, prompts, research, research_mcp, valuation
+from a_share_research import db, model_profile, prompts, research_mcp, valuation
+from a_share_research.report import ContinuationRun, DiscoveryScreenRun, DiscoveryTrigger, UserQuestionRun
 from a_share_research.capital_decide import render_capital_system_prompt
 from a_share_research.research_tools import method_cards
 from a_share_research.workspace import Submission, evidence_files
@@ -22,15 +23,16 @@ def author_prompt(mat, *, model_calls=40, run_seconds=1800):
 
 def review_prompt(mat, draft):
     submission = Submission(draft["summary"], json.dumps({"verdict": draft["verdict"]}, ensure_ascii=False), "0" * 64)
-    return research_mcp.review_prompt(mat, submission, valuation=drafts.program_valuation(draft, mat), doubts=[])
+    return research_mcp.review_prompt(mat, submission, draft=draft, doubts=[])
 
 
 def test_render_prompts_from_captured_material():
     mat = material()
     draft = BODY[39]
+    mat.request = UserQuestionRun(question=draft["question"])
     mat.extra.update(
         catalog={key: item["document"] for key, item in draft["sources"].items()},
-        question=draft["question"], prior=draft["prior"],
+        prior=draft["prior"],
         events=[row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
                 if row["code"] == mat.code[:6]],
     )
@@ -64,11 +66,14 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
                 review_prompt(case, draft))
 
     baseline = stages(mat)
-    for field, value in (("question", draft["question"]), ("prior", draft["prior"]),
+    for field, value in (("request", UserQuestionRun(question=draft["question"])), ("prior", draft["prior"]),
                          ("events", events), ("method_catalog", cards)):
         case = deepcopy(mat)
         assert value
-        case.extra[field] = value
+        if field == "request":
+            case.request = value
+        else:
+            case.extra[field] = value
         rendered = stages(case)
         assert [p["system_prompt"] for p in rendered] == [p["system_prompt"] for p in baseline], field
         assert rendered[0]["prompt"] != baseline[0]["prompt"], field
@@ -194,7 +199,8 @@ def test_material_block_boundaries():
     assert files["company.md"].startswith(f"# {mat.name}（{mat.code}）")
     assert "本次问题" not in files["company.md"] and not any(f.startswith("tables/") for f in files)
     mat.table = BODY[37]["table"]
-    mat.extra.update(question=BODY[39]["question"], prior=BODY[39]["prior"],
+    mat.request = UserQuestionRun(question=BODY[39]["question"])
+    mat.extra.update(prior=BODY[39]["prior"],
                      prior_source_urls=["https://example.com/secret-prior-url.pdf"])
     files = evidence_files(mat)
     missing = next(r for r in mat.table if not r["values"])
@@ -212,13 +218,13 @@ def test_material_block_boundaries():
         **BODY[39]["prior"],
         "valuation_anchor": {"same_period_no_events": True},
     }
-    anchored_mat.intent = "continuation"
+    anchored_mat.request = ContinuationRun()
     anchored_pure = author_prompt(anchored_mat)["prompt"]
     assert "valuation_anchor" in anchored_pure
     assert "样本" not in anchored_pure
 
     # A custom question uses the persisted run intent.
-    anchored_mat.intent = "user_question"
+    anchored_mat.request = UserQuestionRun()
     anchored_custom = author_prompt(anchored_mat)["prompt"]
     assert "valuation_anchor" in anchored_custom and anchored_custom != anchored_pure
     assert "样本" not in anchored_custom
@@ -227,8 +233,8 @@ def test_material_block_boundaries():
 def test_review_prompt_shows_recorded_announcement_searches_only():
     mat = material()
     draft = BODY[39]
-    mat.extra.update(catalog={key: item["document"] for key, item in draft["sources"].items()},
-                     question=draft["question"], gaps=[])
+    mat.request = UserQuestionRun(question=draft["question"])
+    mat.extra.update(catalog={key: item["document"] for key, item in draft["sources"].items()}, gaps=[])
     baseline = review_prompt(mat, draft)
     author = author_prompt(mat)
 
@@ -257,15 +263,44 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     assert author_prompt(mat) == author
 
 
-def test_program_valuation_and_event_question():
+def test_review_renders_the_programs_valuation_only_for_priced_drafts():
     mat = material()
-    assert drafts.program_valuation(None, mat) == ""
-    report_body = {"valuation": assumptions()}
-    text = drafts.program_valuation(report_body, mat)
-    summary = valuation.program_summary(report_body["valuation"], mat.table, mat.market_date)
-    assert json.dumps(summary, ensure_ascii=False) in text
-    assert "hurdle_price" in text and "C.n" in text
-    assert research.EVENT_QUESTION and "events" in research.EVENT_QUESTION
+    draft = BODY[39] | {"valuation": assumptions()}
+    summary = valuation.program_summary(draft["valuation"], mat.table, mat.market_date)
+    def payloads(draft):
+        return [json.loads(line) for line in review_prompt(mat, draft)["prompt"].splitlines() if line.startswith("{")]
+
+    assert summary in payloads(draft)
+    assert summary not in payloads(draft | {"valuation": None})
+
+
+def test_discovery_instructions_can_be_removed_without_changing_evidence_or_acceptance(monkeypatch):
+    from jinja2 import ChoiceLoader, DictLoader
+    from a_share_research import checking, memo
+    from support import memos
+
+    mat = deepcopy(MATERIAL)
+    trigger = DiscoveryTrigger(source="forecast", announced="2026-01-23", period="2025-12-31", yoy=1.0,
+                               acceleration=1.0, dynamic_pe=8.3, windfall={"min_growth": .5, "max_pe": 15})
+    mat.request = DiscoveryScreenRun(trigger=trigger)
+    files = evidence_files(mat)
+    original = author_prompt(mat)["prompt"]
+    assert all(s in original for s in ("2026-01-23", "2025-12-31", "50%", "15"))
+    assert not mat.question and files == evidence_files(MATERIAL)
+    for text in ("是否高于600亿元？", ""):
+        loader = ChoiceLoader([DictLoader({"discovery_question.j2": text}), prompts._ENV.loader])
+        with monkeypatch.context() as swap:
+            swap.setattr(prompts, "_ENV", prompts._ENV.overlay(loader=loader))
+            changed = author_prompt(mat)["prompt"]
+            assert changed != original and (not text or text in changed)
+            assert evidence_files(mat) == files
+            parsed = memo.parse(memos.TEXT, memos.decision(mat), mat)
+            assert not parsed.problems and "answer" not in parsed.draft
+            assert not checking.check(parsed.draft, mat)
+            for claim in ("经营现金流高于600亿元。", "扣非增速≥50%。", "PE <15。"):
+                bad = report(risks=[{"text": claim, "cites": [{"ref": "T.op_cash"}]}])
+                assert [p["where"] for p in checking.check(bad, mat)] == ["risks[0]"]
+    assert author_prompt(mat)["prompt"] == original
 
 
 def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):
@@ -291,7 +326,7 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
             1, ["关于计提资产减值准备的公告"], active, [].append, pi_runtime=runner_process.resolve_pi_runtime(),
         )._context()
         return (estimates, evidence_files(cable), author_prompt(cable)["prompt"], author_prompt(moutai)["prompt"],
-                research.prior_question(BODY[39]["prior"]), review_prompt(cable, BODY[39]),
+                review_prompt(cable, BODY[39]),
                 render_capital_system_prompt(), capital_decide.proposal_schema(["600519"]),
                 labels["system_prompt"], labels["prompt"])
 

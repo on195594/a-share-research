@@ -84,7 +84,7 @@ def test_mixed_schemas_preserve_card_forecasts_and_all_scoring_samples(scored_co
     conn, path, legacy, current = scored_company
     freeze_opportunity(conn)
 
-    prior = dict(prior=dict(report_id=99, period="2026-03-31", question_added=False),
+    prior = dict(prior=dict(report_id=99, period="2026-03-31"),
                  prior_status=[dict(ref="risks[0]", status="无法判断", text="尚无回款明细")])
     fields = (*report.CARD_FIELDS, "table", "prior_status")
     projection = research_queries.report_fields_sql(fields)
@@ -127,7 +127,7 @@ def test_mixed_schemas_preserve_card_forecasts_and_all_scoring_samples(scored_co
 
 def test_unrecorded_prior_status_does_not_take_the_first_empty_agenda_slot(scored_company):
     conn, path, legacy, current = scored_company
-    prior = dict(report_id=99, period="2026-03-31", question_added=False)
+    prior = dict(report_id=99, period="2026-03-31")
     for i, body in enumerate((legacy, current | {"prior_status": []}), 1):
         conn.execute("UPDATE reports SET body=? WHERE id=?", (json.dumps(body | {"prior": prior}), i))
     conn.commit()

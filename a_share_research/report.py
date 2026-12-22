@@ -36,19 +36,16 @@ class _Run(BaseModel, extra="forbid", strict=True, frozen=True):
         return {"intent": self.intent, "payload": payload}
 
 
-class _QuestionWithHoldings(_Run):
-    question: str = ""
+class _CompanyRun(_Run):
     holdings_context: bool = False
     holdings_snapshot: dict | None = None
     parent_report_id: int | None = None
-
-
-class _CompanyRun(_QuestionWithHoldings):
     company_query: str | None = None
 
 
 class UserQuestionRun(_CompanyRun):
     intent: Literal["user_question"] = "user_question"
+    question: str = ""
 
 
 class ContinuationRun(_CompanyRun):
@@ -166,13 +163,6 @@ class Failure(TypedDict):
 class Prior(TypedDict):
     report_id: int
     period: str
-    question_added: bool
-
-
-class SavedPrior(TypedDict):
-    report_id: int
-    period: str
-    question_added: NotRequired[bool]
 
 
 class Model(TypedDict):
@@ -425,7 +415,7 @@ class _HistoricalFields(TypedDict, total=False):
 
 @with_config(extra="allow", allow_inf_nan=False, hide_input_in_errors=True)
 class StoredReport(_StoredFields, _HistoricalFields, total=False):
-    prior: SavedPrior
+    prior: Prior
     sources: dict[str, SavedSource]
 
 
@@ -438,7 +428,7 @@ class Report(ReportFields, _HistoricalFields):
     checkpoints: list[Item]
     open_questions: list[OpenQuestion]
     prior_status: list[PriorStatus]
-    prior: SavedPrior | None
+    prior: Prior | None
     parent_report_id: int | None
     stance: Stance | None
     stance_calc: StanceCalc | None

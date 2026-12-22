@@ -33,22 +33,10 @@ PAGE_REF = re.compile(r"第\s*\d+(?:\s*[、,，和及至~—–-]+\s*\d+)*\s*页
 CODE_TOKEN = re.compile(
     r"(?<![A-Za-z0-9.])(?!(?:RMB|CNY|USD|US|HKD|HK|EUR|JPY|GBP|ROE|ROA|ROIC|PE|PB|PS|EPS|BPS|DPS|TTM)-?\d)"
     r"[A-Za-z]{2,}-?\d[A-Za-z0-9-]*(?![.\d]|\s*(?:%|％|倍|(?:万亿|亿|万)?元|个百分点|美元|港元))", re.I)
-_VALUE = r"(?P<value>[-−+]?\d[\d,]*(?:\.\d+)?)(?![\d.,])\s*"
-_UNIT = r"(?P<unit>(?:万亿|亿|万)?元|个百分点|[%％]|倍|天|(?!\s*[\w%％]))"
-QUESTION_THRESHOLD = re.compile(
-    r"(?:阈值|门槛|低于|高于|不低于|不高于|小于|大于|不小于|不大于|超过|跌破|突破|[<>≤≥]=?)\s*" + _VALUE + _UNIT)
-# The same threshold written with a trailing comparative: "保持在150亿元以上".
-TRAILING_THRESHOLD = re.compile(_VALUE + r"(?P<unit>(?:万亿|亿|万)?元|个百分点|[%％]|倍|天)?\s*(?:以上|以下|之上|之下)")
-
-
-def _threshold_key(match: re.Match) -> tuple[Decimal, str]:
-    # Preserve sign and unit; no rounding tolerance or unit conversion grants an exemption.
-    return (Decimal(match["value"].replace(",", "").replace("−", "-")),
-            (match["unit"] or "").replace("％", "%"))
 
 
 def _scrub_text(text: str, material: Material, linked: dict[str, dict]) -> str:
-    """Only the explicit threshold occurrence is a question term; equal factual amounts still need sources."""
+    """Exclude identifiers and evidenced time windows, never amounts found in task wording."""
     # Session counts are measurement windows, not financial values. Derive them from
     # the cited calculation's actual stored daily series; never whitelist the numeral.
     windows, names = set(), set()
@@ -81,15 +69,6 @@ def _scrub_text(text: str, material: Material, linked: dict[str, dict]) -> str:
     # Index names ("中证800") are identifiers when a cited row in the chain is measured against that index.
     if names:
         text = re.sub("(?:" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?![\d.])", " ", text)
-    # Only request inputs can set a threshold. Never read it back from a generated instruction.
-    patterns = (QUESTION_THRESHOLD, TRAILING_THRESHOLD)
-    terms = set()
-    if material.extra.get("question_source") == "request":
-        terms = {_threshold_key(m) for pattern in patterns for m in pattern.finditer(material.extra["question"])}
-    elif trap := material.extra.get("windfall"):
-        terms = {(Decimal(trap["growth_pct"]), "%"), (Decimal(str(trap["max_pe"])), "")}
-    for pattern in patterns:
-        text = pattern.sub(lambda m: " " if _threshold_key(m) in terms else m[0], text)
     text = CODE_TOKEN.sub(" ", PAGE_REF.sub(" ", REPORT_ID.sub(" ", text)))
     return _without_codes(text, material)
 
@@ -189,7 +168,7 @@ def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dic
     """True when cites reference post-prior disclosures/estimates (or unread sources on custom questions)."""
     rows = {r["id"]: r for r in material.table}
     researched = _valid_iso_date(anchor.get("researched"))
-    allow_unread = material.intent != "continuation"
+    allow_unread = not material.pure_continuation
     prior_urls = set(material.extra.get("prior_source_urls") or [])
 
     def doc_qualifies(src: str) -> bool:
@@ -252,7 +231,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
         researched = anchor.get("researched") or "上次研究日"
         required_evidence = (
             f"公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
-            if material.intent == "continuation"
+            if material.pure_continuation
             else f"公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
         )
         return [{
@@ -314,7 +293,7 @@ def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
     researched = anchor.get("researched") or "上次研究日"
     required_evidence = (
         f"公告日（announced）晚于 {researched} 的新披露或新财报期/预告快报行"
-        if material.intent == "continuation"
+        if material.pure_continuation
         else f"公告日（announced）晚于 {researched} 的新披露、新财报期/预告快报行，或基线报告未读过的原始出处"
     )
     return [{
@@ -378,7 +357,7 @@ def check(report: dict, material: Material) -> list[dict]:
     summary_rows = {}
     summary_candidates = []
     sections = ["risks", "checkpoints", "body"]
-    if material.extra.get("question") or report.get("answer"):
+    if "answer" in report:
         sections.append("answer")
     if problem := forecasts.count_problem(report.get("checkpoints")):
         problems.append({"where": "checkpoints", "problem": problem})

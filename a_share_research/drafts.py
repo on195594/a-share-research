@@ -1,17 +1,6 @@
-"""Draft presentation and projections for reviewed delivery."""
-import json
+"""Projections for reviewed delivery."""
 
-from a_share_research import report as report_body, valuation
-from a_share_research.material import Material
-from a_share_research.prompts import render_prompt
-
-
-def program_valuation(report: dict | None, material: Material) -> str:
-    """The valuation the report page shows for this draft, so judgments about price use the program's numbers."""
-    summary = valuation.program_summary((report or {}).get("valuation"), material.table, material.market_date)
-    if summary is None:
-        return ""
-    return render_prompt("program_valuation.j2", summary=json.dumps(summary, ensure_ascii=False))
+from a_share_research import report as report_body
 
 
 def published(report: dict) -> dict:

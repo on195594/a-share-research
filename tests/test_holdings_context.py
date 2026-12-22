@@ -306,9 +306,9 @@ def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, 
 
     def stages(material):
         return (research_mcp.author_prompt(material),
-                research_mcp.review_prompt(material, submission, valuation='', doubts=[]),
+                research_mcp.review_prompt(material, submission, draft={}, doubts=[]),
                 # A fresh runner after interruption can start with the follow-up rather than the initial review.
-                research_mcp.review_prompt(material, submission, valuation='', doubts=[], previous=[]))
+                research_mcp.review_prompt(material, submission, draft={}, doubts=[], previous=[]))
 
     blind = deepcopy(MATERIAL)
     aware = deepcopy(MATERIAL)

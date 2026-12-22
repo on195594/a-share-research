@@ -13,7 +13,7 @@ from bs4 import BeautifulSoup
 from markupsafe import escape
 
 from a_share_research import db, reading
-from a_share_research.research import _prior_report, _research_context, prior_question
+from a_share_research.research import _prior_report, _research_context
 from a_share_research.reading import since_prior
 from support import memos
 from support.continuation import read_body, BODY, RECORDS, load
@@ -41,16 +41,12 @@ def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agend
     prior = _prior_report(conn, "600519.SH", 999)
     assert prior is not None and prior["report_id"] == 11
     assert prior["announcement_searches"] == []  # No recorded cutoff on this older report.
-    question = prior_question(prior)
-    assert prior["period"] in question and "None" not in question and prior["researched"] not in question
     assert prior["risks"] == [item["text"] for item in BODY[11]["risks"]]
     assert "verdict" not in prior and "summary" not in prior
     # 东方电缆: the continuation 39 is the latest; from 39's own run only 37 is earlier.
     assert (_prior_report(conn, "603606.SH", 999) or {}).get("report_id") == 39
     assert (_prior_report(conn, "603606.SH", 56) or {}).get("report_id") == 37
     assert _prior_report(conn, "603606.SH", 53) is None
-    # The older automatic wording and its frozen label still load independently of the current template.
-    assert BODY[39]["prior"]["question_added"] and BODY[39]["question"] != prior_question(BODY[39]["prior"])
 
 
 def test_followups_on_a_report_see_its_checkpoints_with_citations(conn):
@@ -69,8 +65,6 @@ def test_continuation_window_preserves_scoped_search_dates_for_the_subject(conn)
         assert baseline["period"] == "2026-06-30"
         assert [(s["query"], s["until"], s["truncated"]) for s in baseline["announcement_searches"]] == [
             ("", "2026-10-27", False), ("中标", "2026-10-27", True)]
-        question = prior_question(baseline)
-        assert baseline["period"] in question and "2026-10-27" in question and peer["until"] not in question
 
 
 def test_home_lists_own_research_and_counts_batch_only_companies(conn):
@@ -292,19 +286,18 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(c
     assert corrected is not None and "valuation_anchor" not in corrected
 
 
-@pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
-    ('continuation', {}, 11, True), ('continuation', {'parent_report_id': 8}, 8, True),
-    ('batch_screen', {}, 11, True),
-    # Copying the default prompt is still a user request, not an automatically added question.
-    ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, False),
-    ('user_question', {'question': '经营现金流改善了吗？'}, 11, False),
-    ('user_question', {'parent_report_id': 8, 'question': prior_question({'period': '2026-06-30'})}, None, False),
+@pytest.mark.parametrize(('intent', 'request_args', 'expected_prior'), [
+    ('continuation', {}, 11), ('continuation', {'parent_report_id': 8}, 8),
+    ('batch_screen', {}, 11),
+    # A former automatic question can be submitted verbatim as a user request.
+    ('user_question', {'question': BODY[39]['question']}, 11),
+    ('user_question', {'parent_report_id': 8, 'question': '经营现金流改善了吗？'}, None),
 ])
-def test_run_intent_controls_default_question_and_explicit_continuation_parent(
-        tmp_path, monkeypatch, intent, request_args, expected_prior, question_added):
+def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda(
+        tmp_path, monkeypatch, intent, request_args, expected_prior):
     from copy import deepcopy
     from a_share_research import checking, research, research_mcp, service
-    from a_share_research.report import BatchScreenRun
+    from a_share_research.report import BatchScreenRun, ContinuationRun
     from support.reports import MATERIAL, SALES
 
     conn = db.migrate_database(tmp_path / 'continuation.db')
@@ -322,40 +315,43 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     research.execute(conn, run)
     row = conn.execute('SELECT intent, status, body FROM runs JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
     assert row['status'] == 'done'
-    assert material.intent == row['intent'] == intent
+    assert material.request.intent == row['intent'] == intent
     body = json.loads(row['body'])
     if expected_prior is not None:
-        assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30', 'question_added': question_added}
-        assert material.extra['question_source'] == ('prior' if question_added else 'request')
+        assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30'}
+        assert body['prior_status']
         # Same-period priced variant: the annual report was available but absent from the prior's source URLs.
         prior = material.extra['prior']
         assert material.doc.announced < prior['researched'] and material.doc.url not in material.extra['prior_source_urls']
         prior['valuation_anchor'] = {'same_period_no_events': True, 'researched': prior['researched']}
         prompt = research_mcp.author_prompt(material)['prompt']
         pure = deepcopy(material)
-        pure.intent = 'continuation'
+        pure.request = ContinuationRun()
         assert (prompt == research_mcp.author_prompt(pure)['prompt']) is (intent == 'continuation')
         changed = {'valuation': {'not_priced': {'cites': [SALES]}}}
         drift = checking._prior_valuation_drift(changed, material)
         assert [p['where'] for p in drift] == (['valuation.not_priced'] if intent == 'continuation' else [])
     else:
         assert 'prior' not in body and material.extra['context'][0]['report_id'] == request_args['parent_report_id']
-    assert body['question'] == (request_args.get('question') or prior_question(material.extra['prior']))
+    assert body['question'] == request_args.get('question', '')
+    assert bool(body.get('answer')) is bool(body['question'])
+    assert 'question' not in material.snapshot()['data']['extra']
     conn.close()
 
 
-def test_blind_requests_drop_a_stored_question_and_discovery_renders_its_own():
-    from a_share_research import report as report_body, research
+def test_replay_gather_never_imports_historical_instructions_or_prior_behind_the_request():
+    from copy import deepcopy
+    from scripts import replay_research
+    from support.reports import MATERIAL
 
-    legacy = {'question': '经营现金流改善了吗？'}  # Finished runs still hold this server-rendered payload.
-    for intent in ('batch_screen', 'blind_second_check'):
-        fields = research._request_question(report_body.stored_run_request(intent, legacy), None, False)
-        assert fields['question_source'] is None and not fields['question']
-    trigger = report_body.DiscoveryTrigger(source='forecast', announced='2026-01-23', period='2025-12-31', yoy=1.0,
-                                           acceleration=1.0, dynamic_pe=20.0, one_off=True)
-    fields = research._request_question(report_body.DiscoveryScreenRun(trigger=trigger), BODY[39]["prior"], True)
-    assert fields['question_source'] == 'discovery'
-    assert all(d.isoformat() in fields['question'] for d in (trigger.announced, trigger.period))
+    original = deepcopy(MATERIAL)
+    original.extra.update(catalog={"D0": original.doc.info()}, question=BODY[39]["question"], prior=BODY[39]["prior"],
+                          announcement_searches=BODY[39]["announcement_searches"], gaps=["缺少分部数据"])
+    snapshot = json.loads(json.dumps(original.snapshot()))
+    replayed, tools = replay_research.accepted(snapshot)
+    assert replayed.extra == {"catalog": original.extra["catalog"], "sources": {}, "gaps": ["缺少分部数据"]}
+    assert not tools and not replayed.question and replayed.pages == original.pages
+    assert snapshot["data"]["extra"]["question"] == BODY[39]["question"]
 
 
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):
@@ -401,8 +397,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     assert "prior" not in body
     assert seen["extra"]["context"] == []
     assert [e["url"] for e in seen["extra"]["events"]] == ["https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"]
-    assert seen["extra"]["question_source"] == "event"
-    assert seen["extra"]["question"] == research.EVENT_QUESTION
+    assert not body["question"] and "answer" not in body
     prompt = seen["prompt"]
     # Pending scan events reach the model.
     for kept in ("重大进展公告", "https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"):

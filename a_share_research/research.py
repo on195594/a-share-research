@@ -16,7 +16,6 @@ from a_share_research import (
 )
 from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
-from a_share_research.prompts import render_prompt
 from a_share_research import workspace
 from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
@@ -146,7 +145,6 @@ def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, paren
     return _agenda(conn, row) if row else None
 
 
-EVENT_QUESTION = render_prompt("event_question.j2").rstrip("\n")
 FINANCIAL_CHECKS = ("T.roe", "T.core_profit", "T.op_cash", "T.capex", "T.fcf")
 
 
@@ -234,12 +232,6 @@ def scan_events(conn, material: Material, frozen: list[dict]) -> list[dict]:
     return result
 
 
-def prior_question(prior: dict) -> str:
-    """The question a continuation asks when the user brought none."""
-    cutoff = max((s["until"] for s in prior.get("announcement_searches", []) if s.get("until")), default=None)
-    return render_prompt("continuation_question.j2", period=prior["period"], cutoff=cutoff).rstrip("\n")
-
-
 def publish(conn, run_id: int, material: Material, period: str, passed: bool,
             verdict: str | None, body: dict, *, judgment: dict) -> None:
     """Save the report and finish its run together, so a crash never leaves one without the other."""
@@ -298,24 +290,6 @@ def _causes(exc: BaseException | None):
     while exc is not None:
         yield exc
         exc = exc.__cause__ or exc.__context__
-
-
-def _request_question(request: report_body.RunRequest, prior: dict | None, has_events: bool) -> dict:
-    """Freeze the origin and any screening thresholds alongside, not inside, the rendered question."""
-    if isinstance(request, report_body.DiscoveryScreenRun) and request.trigger:
-        event = request.trigger
-        trap = event.windfall
-        thresholds = {"growth_pct": round(trap.min_growth * 100), "max_pe": trap.max_pe} if trap else None
-        question = render_prompt("discovery_question.j2", event=event, trap=thresholds, one_off=event.one_off)
-        return dict(question_source="discovery", question=question.strip(), windfall=thresholds)
-    if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.CapitalFollowupRun)):
-        if request.question:
-            return dict(question_source="request", question=request.question)
-    if prior:
-        return dict(question_source="prior", question=prior_question(prior))
-    if has_events:
-        return dict(question_source="event", question=EVENT_QUESTION)
-    return dict(question_source=None, question="")
 
 
 @dataclass
@@ -407,7 +381,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     attempt.identity = expected_identity
     if resume:
         attempt.material = material = Material.from_snapshot(snapshot)
-        material.intent = request.intent
+        material.request = request
         return ResearchSession(conn, run_id, material, deadline=deadline, effective_model_call_limit=remaining,
                                active_profile=active, resume=resume, pi_runtime=pi_runtime), parent_id
 
@@ -417,7 +391,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     with runner_process.time_left(deadline):
         loaded = gather(run["code"])
     attempt.material = material = loaded
-    material.intent = request.intent
+    material.request = request
     if stock_codes.normalize_key(material.code) != run["company_key"] or material.doc.code != material.code:
         raise ResearchError("材料与目标公司不一致")
     if holdings:
@@ -439,7 +413,6 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
             material.extra["events"] = events
         if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
             anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
-    material.extra.update(_request_question(request, material.extra.get("prior"), bool(material.extra.get("events"))))
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
     with runner_process.time_left(deadline):
         workspace.preload(material)
@@ -476,7 +449,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         "table": material.table, "market_date": material.market_date,
         "calls": conn.execute("SELECT count(*) FROM calls WHERE run_id=?", (run_id,)).fetchone()[0],
         "review_audit": session.review_audit(),
-        "question": material.extra.get("question", ""), "parent_report_id": parent_id,
+        "question": material.question, "parent_report_id": parent_id,
         "sources": {k: {"document": v["document"], "pages": v["read_pages"], "read_pages": reads.get(k, []),
                         **({"disposition": dispositions[k]} if k in dispositions else {})}
                     for k, v in registry.items() if k == "D0" or v["read_pages"] or k in dispositions},
@@ -490,8 +463,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
     if "series" in material.extra:
         body["series"] = material.extra["series"]
     if prior := material.extra.get("prior"):
-        body["prior"] = {"report_id": prior["report_id"], "period": prior["period"],
-                         "question_added": material.extra["question_source"] == "prior"}
+        body["prior"] = {"report_id": prior["report_id"], "period": prior["period"]}
     if events := material.extra.get("events"):
         body["events"] = events
     if (unanswered := open_questions(problems, reviewed)) is not None:

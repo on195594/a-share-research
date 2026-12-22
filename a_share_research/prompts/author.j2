@@ -1,8 +1,9 @@
 {% set next_period = next_period or "下一期" -%}
 {% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
-{% endif %}{% if question %}本次问题见 company.md，答在 ## {{ headings.answer }}。
-{% endif %}{% if events %}逐份按 company.md 待核查公告的 source 用 read_disclosure 载入、read 核对原文，再定它是否改变你的数字或行动。
+{% endif %}{% if question %}用户原问见 company.md，答在 ## {{ headings.answer }}。题设不是事实出处；比较时给出有据的实际值，说明是否达到题设条件。
+{% endif %}{% if discovery %}{% with event=discovery, trap=discovery.windfall, one_off=discovery.one_off %}{% include "discovery_question.j2" %}{% endwith %}
+{% endif %}{% if events %}逐份按 company.md 待核查公告的 source 用 read_disclosure 载入、read 核对原文，再判断它是否改变估值、行动或检查点。
 {% endif %}{% if holdings %}{% include "holdings_task.j2" %}
 {% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}，取证、撰写、复核、修订共用。
 {% endif %}
@@ -43,7 +44,7 @@ forecasts
 prior_status
 - 对 prior.json 中 risks、checkpoints 的每一条按下标（从 0 起）各判定一次，上次议程的交代只写在这里。risks 用：{{ risk_statuses | join('、') }}；checkpoints 用：{{ checkpoint_statuses | join('、') }}。
 - text 写本期证据并带引用标记；“无法判断”写缺什么，“未到期”写到期时点，这两种可以不带出处，也不写数字。
-- report.md 按今天的证据重新做决定，风险和检查点重新挑选。
+- 以 prior.json 的报告期和逐项公告检索范围为基线，判断新披露或更正是否改变盈利、估值或行动条件。report.md 的风险和检查点重新挑选。
 {%- if prior_anchored %}
 - prior.json 的 valuation_anchor 已计入上述旧议程。上次研究日之后的新披露（含新财报期或研究日后预告快报行）{% if not prior_pure %}或基线报告未读过的原始出处{% endif %}改变了盈利或估值假设，就在 ## {{ headings.valuation }} 引用它并按新情景重调 valuation 完整重估（改判 not_priced 亦须引用新依据）；否则维持定价状态与 basis，中性第三年利润与退出倍数相对锚点在 ±{{ anchor_input_drift_pct }}% 内、门槛价在 ±{{ anchor_hurdle_drift_pct }}% 内。
 {%- endif %}

@@ -129,7 +129,7 @@ def test_legacy_defaults_preserve_missing_identity_and_original_fields():
     ({'valuation_calc': {'close': '12.3'}}, 'valuation_calc.close'),
     ({'valuation_calc': {'zones': {'support_below': 12.3, 'stretched_above': 17, 'inverted': 0}}},
      'valuation_calc.zones.inverted'),
-    ({'prior': {'report_id': '1', 'period': '2025-12-31', 'question_added': False}}, 'prior.report_id'),
+    ({'prior': {'report_id': '1', 'period': '2025-12-31'}}, 'prior.report_id'),
     ({'parent_report_id': False}, 'parent_report_id'),
     ({'table': [{'id': 'T.revenue', 'label': '营业总收入', 'unit': '亿元', 'values': {'2025-12-31': 1720.54}}]},
      'table.0.values.2025-12-31'),

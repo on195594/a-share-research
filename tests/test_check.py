@@ -9,6 +9,7 @@ import pytest
 from a_share_research.workspace import evidence_files
 from a_share_research.material import Material, ResearchError
 from a_share_research.checking import check
+from a_share_research.report import ContinuationRun, UserQuestionRun
 from a_share_research.sources import Document
 from support.reports import MATERIAL, SALES, SALES_ROW, load_material, report
 
@@ -123,89 +124,17 @@ def test_checkpoint_thresholds_must_come_from_cited_figures():
     assert [p["where"] for p in check(legacy, MATERIAL)] == ["checkpoints"]
 
 
-def test_question_thresholds_and_report_ids_are_terms_not_claims():
+@pytest.mark.parametrize("question", ["高于600亿元？", "能否达到600亿元？", "经营现金流600亿元是否属实？"])
+def test_question_wording_never_exempts_a_number_from_source_checks(question):
     material = deepcopy(MATERIAL)
-    material.extra.update(question="相对报告37，经营现金流是否仍高于600亿元？", question_source="request")
-    ok = report(answer=[{"text": "相对报告37，经营现金流615.22亿元，仍高于600亿元。", "cites": [{"ref": "T.op_cash"}]}])
-    assert check(ok, material) == []
-    # Rendering the same threshold in a host template cannot relax source verification.
-    generated = deepcopy(material)
-    generated.extra["question_source"] = "prior"
-    assert [p["where"] for p in check(ok, generated)] == ["answer[0]"]
-    # Mutation: a figure the question does not set as a threshold still needs a source.
-    bad = report(answer=[{"text": "相对报告37，经营现金流580.00亿元，低于600亿元。", "cites": [{"ref": "T.op_cash"}]}])
-    assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
-    # Mutation: a report id is dropped only as an identifier; the same digits as a figure are still checked.
-    bad = report(answer=[{"text": "经营现金流占营收约37%。", "cites": [{"ref": "T.op_cash"}]}])
-    assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
-
-
-def test_discovery_thresholds_survive_wording_changes_and_snapshot_restore(monkeypatch):
-    from a_share_research import research
-    from a_share_research.report import DiscoveryScreenRun, DiscoveryTrigger, WindfallThresholds
-
-    # Use a PE boundary above 12: smaller unitless integers are already exempt as calendar terms.
-    trigger = DiscoveryTrigger(source="forecast", announced="2026-01-23", period="2025-12-31", yoy=1.0,
-                               acceleration=1.0, dynamic_pe=8.3, windfall=WindfallThresholds(min_growth=.5, max_pe=15))
-    request = DiscoveryScreenRun(trigger=trigger)
-    mat = deepcopy(MATERIAL)
-    mat.extra.update(research._request_question(request, None, False))
-    assert "50%" in mat.extra["question"] and "15" in mat.extra["question"]
-    monkeypatch.setattr(research, "render_prompt", lambda *a, **kw: "是否高于600亿元？")
-    mat.extra.update(research._request_question(request, None, False))
-    restored = load_material(json.loads(json.dumps(mat.snapshot(), ensure_ascii=False)))
+    material.request = UserQuestionRun(question=question)
 
     def problems(text):
-        return check(report(answer=[{"text": text, "cites": [{"ref": "T.op_cash"}]}]), restored)
+        return check(report(answer=[{"text": text, "cites": [{"ref": "T.op_cash"}]}]), material)
 
-    assert not problems("扣非增速≥50% 且 PE <15。")
-    for claim in ("高于600亿元。", "扣非增速≥51%。", "PE <16。", "扣非增速为50%。"):
+    assert not problems("相对报告37，经营现金流615.22亿元，超过题设门槛。")
+    for claim in ("经营现金流高于600亿元。", "经营现金流为600亿元。", "经营现金流保持在600亿元以上。", "现金流占比37%。"):
         assert [p["where"] for p in problems(claim)] == ["answer[0]"], claim
-
-
-def test_facts_supplied_in_the_question_still_need_sources():
-    material = deepcopy(MATERIAL)
-    material.extra.update(question="经营现金流由924.64亿元降至600.50亿元的原因是什么？", question_source="request")
-    bad = report(answer=[{"text": "经营现金流降至600.50亿元。", "cites": [{"ref": "T.op_cash"}]}])
-    assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
-
-
-@pytest.mark.parametrize("section", ["answer", "summary"])
-@pytest.mark.parametrize("text", ["经营现金流600亿元。", "经营现金流600亿元，未高于600亿元。"])
-def test_repeating_a_question_threshold_does_not_exempt_the_same_factual_amount(section, text):
-    # Boundary mutation of the real Moutai amounts: 600 is not the recorded 615.22.
-    material = deepcopy(MATERIAL)
-    material.extra.update(question="相对报告37，经营现金流是否仍高于600亿元？", question_source="request")
-    draft = report(answer=[{"text": "经营现金流615.22亿元。", "cites": [{"ref": "T.op_cash"}]}])
-    draft[section] = (draft["verdict"] + "：" + text if section == "summary"
-                      else [{"text": text, "cites": [{"ref": "T.op_cash"}]}])
-    problems = check(draft, material)
-    assert len(problems) == 1 and "数字 600 " in problems[0]["problem"]
-    assert problems[0]["where"] == ("summary" if section == "summary" else "answer[0]")
-
-
-@pytest.mark.parametrize("threshold", ["600万元", "600%", "-600亿元", "600.1亿元"])
-def test_threshold_exemption_keeps_unit_sign_and_exact_value(threshold):
-    material = deepcopy(MATERIAL)
-    material.extra.update(question="经营现金流是否高于600亿元？", question_source="request")
-    draft = report(answer=[{"text": f"经营现金流低于{threshold}。", "cites": [{"ref": "T.op_cash"}]}])
-    assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
-
-
-@pytest.mark.parametrize("prefix", ["大于", "小于", "不大于", "不小于", "高于", "低于", "不高于", "不低于"])
-def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
-    material = deepcopy(MATERIAL)
-    material.extra.update(question=f"相对报告37，经营现金流是否{prefix}150亿元？", question_source="request")
-    draft = report(answer=[{"text": f"相对报告37，经营现金流615.22亿元，{prefix}150.00亿元。",
-                            "cites": [{"ref": "T.op_cash"}]}])
-    assert check(draft, material) == []
-
-
-def test_unrecognized_threshold_units_are_not_silently_treated_as_unitless():
-    material = deepcopy(MATERIAL)
-    material.extra.update(question="经营现金流是否高于600美元？", question_source="request")
-    draft = report(answer=[{"text": "经营现金流低于600港元。", "cites": [{"ref": "T.op_cash"}]}])
-    assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
 
 
 def test_page_references_and_product_codes_are_identifiers_not_figures():
@@ -218,19 +147,6 @@ def test_page_references_and_product_codes_are_identifiers_not_figures():
                  "销售费用约rmb100亿元。", "ROE15.2%。", "PE30倍。", "EPS2.35元。", "ABC1002万元。", "XY15%。"):
         bad = report(answer=[{"text": text, "cites": [SALES_ROW]}])
         assert [p["where"] for p in check(bad, MATERIAL)] == ["answer[0]"], text
-
-
-def test_trailing_comparative_repeats_a_question_threshold():
-    # Captured run 62: the question set "高于150亿元"; the checkpoint wrote "保持在150亿元以上".
-    material = deepcopy(MATERIAL)
-    material.extra.update(question="在手订单是否仍高于150亿元？", question_source="request")
-    draft = report(answer=[{"text": "经营现金流615.22亿元，订单能否保持在150亿元以上仍待核查。",
-                            "cites": [{"ref": "T.op_cash"}]}])
-    assert check(draft, material) == []
-    # Mutation: another value or unit with the same trailing word is still a claim.
-    for text in ("订单保持在160亿元以上。", "订单保持在150万元以上。"):
-        bad = report(answer=[{"text": text, "cites": [{"ref": "T.op_cash"}]}])
-        assert [p["where"] for p in check(bad, material)] == ["answer[0]"], text
 
 
 SPLIT = json.loads((Path(__file__).parent / "data" / "split-table-amounts.json").read_text())
@@ -302,13 +218,13 @@ def test_note_number_above_an_amount_is_not_part_of_it():
     assert [p['where'] for p in check(bad, material())] == ['body[0]']
 
 
-def _anchored_case(*, same_period_no_events=True, intent="continuation", prior_urls=()):
+def _anchored_case(*, same_period_no_events=True, request=ContinuationRun(), prior_urls=()):
     from copy import deepcopy
     from a_share_research import forecasts, valuation
     from support.valuation import assumptions, material as val_material
 
     mat = val_material()
-    mat.intent = intent
+    mat.request = request
     base_val = assumptions()
     calc = valuation.compute(base_val, mat.table, mat.market_date)
     prior_period = max([mat.doc.period] + [p for r in mat.table if r["id"].startswith("T.") for p in r["values"]])
@@ -410,7 +326,7 @@ def test_prior_valuation_anchor_allows_within_tolerance_and_blocks_each_drift():
     assert f"±{checking.ANCHOR_HURDLE_DRIFT_PCT}%" in probs[0]["problem"]
     assert "重新调用" not in probs[0]["problem"] and "基线报告未读过的原始出处" not in probs[0]["problem"]
     custom_mat = deepcopy(mat)
-    custom_mat.intent = "user_question"
+    custom_mat.request = UserQuestionRun()
     custom_probs = check(bad_hurdle, custom_mat)
     assert "基线报告未读过的原始出处" in custom_probs[0]["problem"] and "重新调用" not in custom_probs[0]["problem"]
 
@@ -492,7 +408,7 @@ def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_
     assert [p["where"] for p in check(cited_stale_calc, stale_forecast)] == ["valuation.rationale"]
 
     # A custom question can use an unread source to justify revaluation.
-    custom_mat, _ = _anchored_case(intent="user_question", prior_urls=[
+    custom_mat, _ = _anchored_case(request=UserQuestionRun(), prior_urls=[
         "https://example.com/old.pdf",
         mat.doc.url,
     ])

@@ -16,7 +16,6 @@ from pydantic import BaseModel, Field, PositiveInt, ValidationError, create_mode
 from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
 from a_share_research.checking import ANCHOR_HURDLE_DRIFT_PCT, ANCHOR_INPUT_DRIFT_PCT, check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
-from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
@@ -195,11 +194,13 @@ def _holdings_status(material: Material) -> str | None:
 
 def _author_fields(material: Material) -> dict:
     """Only the author sees this request's agenda and the program's valuation constraints."""
-    flags = {key: bool(material.extra.get(key)) for key in ("question", "prior", "events")}
-    anchor = (material.extra.get("prior") or {}).get("valuation_anchor") or {}
+    prior = material.extra.get("prior")
+    anchor = (prior or {}).get("valuation_anchor") or {}
     base = forecasts.base_period(material.table)
-    return dict(**flags, prior_anchored=bool(flags["prior"] and anchor.get("same_period_no_events") is True),
-                prior_pure=material.intent == "continuation",
+    request = material.request
+    return dict(question=bool(material.question), prior=bool(prior), events=bool(material.extra.get("events")),
+                discovery=request.trigger if isinstance(request, report.DiscoveryScreenRun) else None,
+                prior_anchored=anchor.get("same_period_no_events") is True, prior_pure=material.pure_continuation,
                 years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
                 hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}",
                 anchor_input_drift_pct=ANCHOR_INPUT_DRIFT_PCT, anchor_hurdle_drift_pct=ANCHOR_HURDLE_DRIFT_PCT,
@@ -223,13 +224,14 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
                                     last_rejection=last_rejection, **_author_fields(material))}
 
 
-def review_prompt(material: Material, submission: Submission, *, valuation: str, doubts: list[dict],
+def review_prompt(material: Material, submission: Submission, *, draft: dict, doubts: list[dict],
                   previous: list[dict] | None = None, responses: list[dict] | None = None) -> dict[str, str]:
     """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
     template = "review.j2" if previous is None else "review_followup.j2"
+    summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
     return {"system_prompt": render_prompt("review_system.j2"),
             "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
-                                    program_valuation=valuation, doubts=doubts, previous=previous or [],
+                                    summary=summary, doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
                                     responses=responses or [], holdings=_holdings_status(material),
                                     searches=material.extra.get("announcement_searches") or [])}
 
@@ -370,7 +372,7 @@ class ResearchSession:
         calls = limits.model_calls if self.effective_model_call_limit is None else min(
             self.effective_model_call_limit, limits.model_calls)
         rejection = self._public_rejection()
-        return {"run_id": self.run_id, "question": self.material.extra.get("question", ""),
+        return {"run_id": self.run_id,
                 **author_prompt(self.material, model_calls=calls, run_seconds=limits.run_seconds,
                                 last_rejection=rejection),
                 "workspace": {"author": str(self.workspace.author), "review": str(self.workspace.review),
@@ -433,7 +435,7 @@ class ResearchSession:
         if answers is None or not _support_answered(answers, cited, uncited):
             # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
-            return self._start_review([{"where": e.where, "sentence": e.text, "reason": DOUBT_TEXTS["unverified"],
+            return self._start_review([{"where": e.where, "sentence": e.text, "reason": "unverified",
                                         "evidence": memo.evidence_text(e.cites, self.material)} for e in (*self.parsed.entries, *uncited.values())])
         self.classify_paths.append("support:classified")
         doubts = []
@@ -441,10 +443,10 @@ class ResearchSession:
             p = answers[key]["probabilities"]
             if p["contradicted"] < DOUBT_AT and p["absent"] < ABSENT_AT:
                 continue
-            reason = DOUBT_TEXTS["contradicted"] if p["contradicted"] >= DOUBT_AT else DOUBT_TEXTS["absent"]
+            reason = "contradicted" if p["contradicted"] >= DOUBT_AT else "absent"
             doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p["consistent"], 2),
                            "evidence": memo.evidence_text(entry.cites, self.material), "reason": reason})
-        doubts += [{"where": e.where, "sentence": e.text, "reason": DOUBT_TEXTS["uncited"], "evidence": ""}
+        doubts += [{"where": e.where, "sentence": e.text, "reason": "uncited", "evidence": ""}
                    for key, e in uncited.items() if answers[key]["probability"] >= UNCITED_AT]
         return self._start_review(doubts)
 
@@ -452,7 +454,7 @@ class ResearchSession:
         self.doubts = doubts
         self._stage("review")
         self._review_calls = 0
-        prompts = review_prompt(self.material, self.submission, valuation=program_valuation(self.draft, self.material),
+        prompts = review_prompt(self.material, self.submission, draft=self.draft,
                                 doubts=doubts, previous=self.blocking, responses=self.responses)
         return {"status": "review", **prompts}
 

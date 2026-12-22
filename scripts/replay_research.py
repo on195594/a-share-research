@@ -39,32 +39,27 @@ def _rows(name: str, result) -> list[dict]:
 
 
 def accepted(snapshot: dict) -> tuple[Material, list[dict]]:
-    """The material as the run was accepted, and the original evidence calls."""
-    data = deepcopy(snapshot["data"])
-    extra = data["extra"]
-    tools = extra.pop("tools", [])
-    for key in ("announcement_searches", "methods_used", "read_pages"):
-        extra.pop(key, None)
+    """Recover gather's inputs, not the old author's instructions or session state."""
+    material = Material.from_snapshot(deepcopy(snapshot))
+    extra = material.extra
+    tools = extra.get("tools", [])
     added = {row["id"] for t in tools if not t["error"] and t["tool"] in TABLE_TOOLS for row in _rows(t["tool"], t["result"])}
-    table = [row for row in data["table"] if row["id"] not in added and not row["id"].startswith("C.")]
+    material.table = [row for row in material.table if row["id"] not in added and not row["id"].startswith("C.")]
     tool_names = {t["tool"] for t in tools}
-    extra["gaps"] = [g for g in extra.get("gaps", []) if g.split("：")[0] not in tool_names and "公告检索超过" not in g]
+    gaps = [g for g in extra.get("gaps", []) if g.split("：")[0] not in tool_names and "公告检索超过" not in g]
     # gather catalogues the company's own periodic reports; announcement and peer searches add the rest.
     held = extra.get("sources", {})
     catalog = {}
     for key, info in extra["catalog"].items():
-        if key == "D0" or (info.get("code") == data["code"] and info.get("period")
+        if key == "D0" or (info.get("code") == material.code and info.get("period")
                            and not any(w in info.get("title", "") for w in sources.PERIODIC_SKIP_WORDS)):
             # The hash read during the run lets the PDF cache serve the same bytes again.
             known = (held.get(key) or {}).get("document", {})
             catalog[key] = info | {k: known[k] for k in ("sha256", "retrieved_at") if known.get(k)}
-    extra["catalog"] = catalog
     events = {e.get("source") for e in extra.get("events", [])}
-    extra["sources"] = {k: v for k, v in held.items() if k in events}
-    material = Material(
-        code=data["code"], name=data["name"], doc=Document(**data["doc"]),
-        pages={int(n): t for n, t in data["pages"].items()}, raw_pages={int(n): t for n, t in data["raw_pages"].items()},
-        table=table, market_date=data["market_date"], extra=extra)
+    material.extra = {"catalog": catalog, "gaps": gaps,
+                      "sources": {k: v for k, v in held.items() if k in events},
+                      **{k: extra[k] for k in ("series", "region_mix", "ownership") if k in extra}}
     return material, tools
 
 
@@ -95,7 +90,7 @@ def replay(conn, original_id: int) -> int:
     snapshot = facts.load_material(conn, row["material"])
     material, tools = accepted(snapshot)
     material = _with_pages(material)
-    extra = material.extra
+    extra = snapshot["data"]["extra"]
     run_id = db.create_run(conn, row["code"], intent=row["intent"], payload=json.loads(row["request"] or "{}"))
     # Keeps replays out of cards, blind samples and charts.
     db.update_run(conn, run_id, replay_of=original_id)

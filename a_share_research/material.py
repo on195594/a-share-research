@@ -10,7 +10,7 @@ import pandas as pd
 from a_share_research import db, sources, evidence
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.formats import render_format
-from a_share_research.report import RunIntent
+from a_share_research.report import ContinuationRun, RunRequest, UserQuestionRun
 from a_share_research.sources import Document
 
 # (id, label, unit, statement, column, divisor)
@@ -87,7 +87,16 @@ class Material:
     table: list[dict]
     market_date: str
     extra: dict = field(default_factory=dict)
-    intent: RunIntent | None = None  # Run metadata, outside the stored material snapshot.
+    # Loaded from runs on both start and resume. Neither the request nor instructions are evidence.
+    request: RunRequest | None = None
+
+    @property
+    def question(self) -> str:
+        return self.request.question if isinstance(self.request, UserQuestionRun) else ""
+
+    @property
+    def pure_continuation(self) -> bool:
+        return isinstance(self.request, ContinuationRun)
 
     def snapshot(self) -> dict:
         data = {

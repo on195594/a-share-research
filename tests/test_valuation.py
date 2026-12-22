@@ -366,7 +366,6 @@ def test_v2_probability_contract(weights, needle):
 def _tool_material():
     mat = Material(BODY['code'], BODY['name'], Document(**BODY['document']), {}, {},
                    deepcopy(BODY['table']), BODY['market_date'])
-    mat.extra['question'] = '近期可以买入吗？参考价格是多少'
     return mat
 
 
@@ -465,6 +464,6 @@ def test_tool_and_report_reject_invalid_probabilities_even_on_cache_hits(weights
 def test_program_summary_matches_the_page_price():
     mat = _tool_material()
     rep = _tool_draft([], '参考买入上限采用程序生成的门槛价。')
-    block = drafts.program_valuation(rep, mat)
-    assert '"hurdle_price": 30.5' in block and '"close": 36.03' in block
-    assert drafts.program_valuation({'valuation': {'not_priced': {}}}, mat) == ''
+    summary = valuation.program_summary(rep['valuation'], mat.table, mat.market_date)
+    assert summary['hurdle_price'] == 30.5 and summary['close'] == 36.03
+    assert valuation.program_summary({'not_priced': {}}, mat.table, mat.market_date) is None

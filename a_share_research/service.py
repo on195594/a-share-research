@@ -185,11 +185,12 @@ def submit(conn, code: str, request_id: str, *, name: str | None = None,
             raise RequestError("盲研究不能携带持仓快照")
         run_request = report_body.BlindSecondCheckRun()
     else:
-        shared = {"question": question, "parent_report_id": parent_report_id, "holdings_snapshot": holdings_snapshot}
+        shared = {"parent_report_id": parent_report_id, "holdings_snapshot": holdings_snapshot,
+                  "company_query": company_query}
         if holdings_context is not None:
             shared["holdings_context"] = holdings_context
-        model = report_body.UserQuestionRun if question else report_body.ContinuationRun
-        run_request = model.model_validate(shared | {"company_query": company_query})
+        run_request = (report_body.UserQuestionRun.model_validate(shared | {"question": question})
+                       if question else report_body.ContinuationRun.model_validate(shared))
     key = request_key(requester, request_id) if requester is not None else request_id
     return _queue_submission(conn, code, key, name, run_request)
 

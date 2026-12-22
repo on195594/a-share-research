@@ -116,8 +116,17 @@ def test_memo_needs_the_required_headings_and_forecast_targets():
     assert any("预测重复" in p["problem"] for p in problems)
 
 
+def test_user_request_requires_one_nonempty_answer_without_duplicate_rejections():
+    mat = material()
+    mat.request = UserQuestionRun(question="如何验证收入？")
+    _, missing = parsed(memo_text(), m=mat)
+    assert [p["where"] for p in missing] == ["memo"] and memo.HEADINGS["answer"] in missing[0]["problem"]
+    _, empty = parsed(memo_text() + f"\n## {memo.HEADINGS['answer']}\n", m=mat)
+    assert [p["where"] for p in empty] == ["answer"]
+
+
 def test_answer_keeps_its_intro_and_checks_evidence_sentence_by_sentence(session):
-    session.material.extra["question"] = "如何验证收入？"
+    session.material.request = UserQuestionRun(question="如何验证收入？")
     intro = "下文分项讨论。"
     fact = "年报营业总收入为 5235.69 亿元。[T.revenue 2025-12-31]"
     text = memo_text() + f"\n## 回答\n{intro}\n\n{fact}"
@@ -199,7 +208,7 @@ def test_classifier_failure_turns_every_cited_sentence_into_a_doubt(session, con
     assert session.classify_paths == ["support:error_all_doubtful"]
     cited = [e.where for e in session.parsed.entries if e.cites]
     assert [d["where"] for d in session.doubts] == cited and cited
-    assert {d["reason"] for d in session.doubts} == {research_mcp.DOUBT_TEXTS["unverified"]}
+    assert {d["reason"] for d in session.doubts} == {"unverified"}
     assert research_mcp.DOUBT_TEXTS["unverified"] in receipt["prompt"]
     errors = conn.execute("SELECT error FROM calls WHERE run_id=? AND step='classify'", (session.run_id,)).fetchall()
     assert errors and all(e[0] for e in errors)
@@ -212,7 +221,7 @@ def test_classifier_only_points_the_reviewer_at_a_sentence(session, contradicted
     receipt = submit(session, memo_text().replace("## 经营\n", f"## 经营\n{wrong}[T.revenue]\n"))
     receipt = session._classify_result({"results": [answers(r, contradicted, absent, only=wrong) for r in receipt["requests"]]})
     assert receipt["status"] == "review"  # however sure, it never sends the draft back itself
-    expected = [(wrong, research_mcp.DOUBT_TEXTS[reason])] if reason else []
+    expected = [(wrong, reason)] if reason else []
     assert [(d["sentence"], d["reason"]) for d in session.doubts] == expected
 
 
@@ -221,9 +230,9 @@ def test_doubts_go_to_review_with_their_evidence(session):
     receipt = session._classify_result({"results": [answers(r, 0.1, 0.6, uncited=0.9) for r in receipt["requests"]]})
     assert receipt["status"] == "review"
     reasons = [d["reason"] for d in session.doubts]
-    assert reasons.count(research_mcp.DOUBT_TEXTS["uncited"]) == 1 and len(reasons) == 1 + len([e for e in session.parsed.entries if e.cites])
+    assert reasons.count("uncited") == 1 and len(reasons) == 1 + len([e for e in session.parsed.entries if e.cites])
     # The reviewer reads what each doubt cites, and from which document, without opening the files.
-    assert "23,277,230,794.55" in receipt["prompt"] and "所引内容" in receipt["prompt"]
+    assert "23,277,230,794.55" in receipt["prompt"] and research_mcp.DOUBT_TEXTS["uncited"] in receipt["prompt"]
     assert "季度报告》第" in receipt["prompt"]
 
 
@@ -317,7 +326,7 @@ def _moutai() -> Material:
 
 
 def test_blind_second_check_workspace_has_no_prior_agenda_or_question(conn, monkeypatch):
-    followup = _restored(conn, monkeypatch, UserQuestionRun())
+    followup = _restored(conn, monkeypatch, UserQuestionRun(question="如何验证收入？"))
     assert (followup.workspace.author / "prior.json").exists()
     assert "## 本次问题" in (followup.workspace.author / "company.md").read_text(encoding="utf-8")
 
@@ -526,7 +535,8 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
     from a_share_research import worker
 
     monkeypatch.setenv("GIT_COMMIT", "same-version")
-    session = _restored(conn, monkeypatch, BlindSecondCheckRun())
+    question = "营业收入和现金流是否同向变化？"
+    session = _restored(conn, monkeypatch, UserQuestionRun(question=question))
     run = session.run_id
     memos.write(session)
     db.log_call(conn, run, "author", identity={"pi_version": "1.9.1"})
@@ -561,6 +571,8 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
     monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must use frozen material"))
 
     def revise_after_resume(resumed):
+        assert question in (resumed.workspace.author / "company.md").read_text()
+        assert "question" not in resumed.material.snapshot()["data"]["extra"]
         ctx = resumed._context()
         assert ctx["system_prompt"] == research_mcp.author_prompt(resumed.material)["system_prompt"]
         assert rejected2["critique"] in ctx["prompt"]
@@ -593,6 +605,7 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
         conn.execute("SELECT body FROM reports WHERE run_id=?", (run,)).fetchone()[0], conn,
     )
     assert (status, error) == ("done", None)
+    assert body["question"] == question and body["answer"]
     assert "本期合并经营现金流波动" in body["memo"]
     assert len(body["review_audit"]["rounds"]) == 3
 
@@ -890,7 +903,7 @@ def test_shared_evidence_failures_sync_facts_without_author_guidance(session, mo
         )
 
 
-def test_review_doubt_reasons_come_from_prompt_resource_and_partial_reply_falls_back(session, tmp_path, monkeypatch):
+def test_doubt_wording_only_reaches_review_not_audit_even_on_partial_reply(session, tmp_path, monkeypatch):
     from a_share_research import prompts, reviewing
 
     custom = {
@@ -913,7 +926,7 @@ def test_review_doubt_reasons_come_from_prompt_resource_and_partial_reply_falls_
     del partial[0]["answers"][next(iter(partial[0]["answers"]))]
     fallback = session._classify_result({"results": partial})
     assert fallback["status"] == "review" and session.classify_paths[-1] == "support:error_all_doubtful"
-    assert session.doubts and {d["reason"] for d in session.doubts} == {custom["unverified"]}
+    assert session.doubts and {d["reason"] for d in session.doubts} == {"unverified"}
     assert custom["unverified"] in fallback["prompt"]
 
     session._review({"agree": False, "critique": "补核引文", "issues": [{"text": "核实收入期间", "evidence": "[T.revenue]"}]})
@@ -924,9 +937,10 @@ def test_review_doubt_reasons_come_from_prompt_resource_and_partial_reply_falls_
     receipt2 = session._submit({"responses": [{"issue": "R1.1", "reply": "已核实。[T.revenue 2026-09-30]"}]})
     classified = session._classify_result({"results": [answers(r, 0.7, 0.1, uncited=0.8) for r in receipt2["requests"]]})
     assert classified["status"] == "review"
-    assert {d["reason"] for d in session.doubts} == {custom["contradicted"], custom["uncited"]}
+    assert all(custom[key] in classified["prompt"] for key in ("contradicted", "uncited"))
     session._review(memos.APPROVE)
     monkeypatch.setattr(research_mcp, "DOUBT_TEXTS", {k: f"后续改版：{k}" for k in research_mcp.DOUBT_REASONS})
     projected_rounds = reviewing.audit_view(session.review_audit())["rounds"]
-    assert {d["reason"] for d in projected_rounds[0]["doubts"]} == {custom["unverified"]}
-    assert {d["reason"] for d in projected_rounds[-1]["doubts"]} == {custom["contradicted"], custom["uncited"]}
+    assert {d["reason"] for d in projected_rounds[0]["doubts"]} == {"unverified"}
+    assert {d["reason"] for d in projected_rounds[-1]["doubts"]} == {"contradicted", "uncited"}
+    assert "提示资源：" not in json.dumps(session.review_audit(), ensure_ascii=False)

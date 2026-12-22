@@ -29,10 +29,10 @@
 
 ### 指令、事实与程序契约
 
-**解耦验收看替换结果，不看文件后缀。** 固定请求、证据、模型输出和时点，只改措辞再回切；允许指令、工具说明、审计摘要和忠实保存的展示文本变化。若工具参数结构、数字是否需要举证、报告来源标记或裁决随之变化，就是反向依赖。改字段、权限或判断含义不是改措辞，须沿业务契约验证。模型实际会怎样回答另做[能力对照](docs/judgment-validation.md#能力对照)。
+**解耦验收看替换结果，不看文件后缀。** 固定请求、证据、模型输出和时点，只改措辞再回切；允许指令、工具说明、审计摘要和忠实保存的展示文本变化。若工具参数结构、报告必填章节、数字是否需要举证、疑点分类或裁决随之变化，就是反向依赖。改字段、权限或判断含义不是改措辞，须沿业务契约验证。模型实际会怎样回答另做[能力对照](docs/judgment-validation.md#能力对照)。
 
-- **指令与事实。** [任务指令](a_share_research/prompts/)说明任务、反证与交付；研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)和工具回执给值、口径、约束与缺口，例如实际冲突的行标识和单位；怎样换算归工具说明。业务规则不读取渲染结果。[研究入口](a_share_research/research.py)选定问题来源并随材料冻结；发布按来源标记自动续问，用户照抄默认句仍是用户提问。[数字核验](a_share_research/checking.py)只从原始请求和结构化初筛条件取得比较门槛。旧报告不重判。
-- **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。判断哪些错误值得提交只看[复核指令](a_share_research/prompts/review_system.j2)。
+- **指令与事实。** [任务指令](a_share_research/prompts/)说明任务、反证与交付；研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)和工具回执给值、口径、约束与缺口，例如实际冲突的行标识和单位；怎样换算归工具说明。[研究入口](a_share_research/research.py)启动和恢复都使用冻结请求，不把指令写进证据。只有用户原问要求单独回答；续研、公告与初筛使用旧议程、公告处置和结构化触发条件，不生成代用户提问的文案。[数字核验](a_share_research/checking.py)不从问句或任务说明提取豁免。
+- **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。复核疑点存原因代码，对应说明和程序估值只在[复核指令](a_share_research/prompts/review.j2)中组装。
 - **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。[工具说明](a_share_research/prompts/tools/)含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py) 在导出 schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)把角色绑定到字段，只写入 `description`，不修改领域模型。数量、费率等从程序传入。外部另有[发现指引](a_share_research/prompts/remote_mcp.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
 - 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
 - [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。

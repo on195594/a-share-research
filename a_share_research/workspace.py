@@ -177,7 +177,7 @@ def evidence_files(material: Material) -> dict[str, str]:
     files = {"company.md": render_format(
         "workspace_company.j2", name=material.name, code=material.code, market_date=material.market_date,
         ownership=material.extra.get("ownership"), region_mix=material.extra.get("region_mix"),
-        question=material.extra.get("question"), context=material.extra.get("context"),
+        question=material.question, context=material.extra.get("context"),
         gaps=material.extra.get("gaps"), events=material.extra.get("events"),
         holdings_snapshot=holdings_projection(material.extra.get("holdings_snapshot")))}
     if prior := material.extra.get("prior"):

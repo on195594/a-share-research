@@ -206,7 +206,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
   const workspace = workspaceDirs(`workspace-${sessionSeq}`);
   const respond = mockMcpResponder({
     contextUri: "research://run/context",
-    context: { run_id: 1, question: "initial question",
+    context: { run_id: 1,
       system_prompt: "author instructions", prompt: "initial question initial material",
       remaining_ms: options.remainingMs ?? 600_000, effective_model_call_limit: options.budget ?? 30,
       profile_sha256: (options.profile ?? profile).sha256, ...researchTools, workspace, ...options.context },

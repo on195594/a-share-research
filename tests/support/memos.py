@@ -30,7 +30,7 @@ def decision(material):
 
 
 def write(session, text=TEXT, **fields):
-    if session.material.extra.get("question"):
+    if session.material.question:
         text += "\n## 回答\n观察现金流回收。[T.op_cash]\n"
     (session.workspace.author / "report.md").write_text(text)
     (session.workspace.author / "decision.json").write_text(json.dumps(decision(session.material) | fields))

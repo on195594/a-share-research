@@ -324,7 +324,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
 
     def reviewed(session):
         material = session.material
-        seen['question'], seen['events'] = material.extra['question'], material.extra['events']
+        seen['events'] = material.extra['events']
         seen['prompt'] = (session.workspace.author / 'company.md').read_text()
         listed, = seen['events']
         if disposition == 'immaterial':
@@ -356,11 +356,9 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
     monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
     research.execute(connection, run)
     body = json.loads(connection.execute('SELECT body FROM reports WHERE run_id=?', (run,)).fetchone()[0])
+    assert not body['question'] and 'answer' not in body
     if disposition == 'immaterial':
-        assert body['prior']['question_added'] is True
-        assert seen['question'] == research.prior_question(body['prior'])
-    else:
-        assert seen['question'] == research.EVENT_QUESTION
+        assert set(body['prior']) == {'report_id', 'period'} and 'prior_status' in body
     listed, = seen['events']
     assert listed['url'] == event['url'] and (listed['source'] == 'D0') == primary
     assert event['url'] in seen['prompt'] and 'holding' not in seen['prompt']
