@@ -11,18 +11,19 @@ from jsonschema.exceptions import best_match
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
-from pydantic import BaseModel, Field, PositiveInt, ValidationError, create_model
+from pydantic import BaseModel, Field, PositiveInt, ValidationError, field_validator
 
 from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
 from a_share_research.checking import ANCHOR_HURDLE_DRIFT_PCT, ANCHOR_INPUT_DRIFT_PCT, check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.evidence import EvidenceError, citation_errors
-from a_share_research.material import Material
+from a_share_research.material import METRICS, Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import load_texts, render_prompt, tool_wording
-from a_share_research.research_tools import EVIDENCE_TOOLS, TOOL_SCHEMAS, EvidenceSession
+from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
+from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LEVEL, EvidenceSession, OperandArgs
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp, runner_process
+from a_share_research.valuation import Priced
 from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, evidence_sha256, load_document
 
 log = logging.getLogger(__name__)
@@ -40,25 +41,17 @@ class Input(BaseModel, extra="forbid", strict=True):
 Text = Annotated[str, Field(min_length=1)]
 
 
-class Scenario(Input):
-    profit: list[float] = Field(min_length=3, max_length=3)
-    exit_pe: float = Field(gt=0, le=valuation.MAX_EXIT_PE)
-    probability: int = Field(ge=valuation.PROBABILITY_RANGE[0], le=valuation.PROBABILITY_RANGE[1])
-
-
-Scenarios = create_model("Scenarios", __base__=Input, **dict.fromkeys(valuation.SCENARIOS, (Scenario, ...)))
-
-
-class Priced(Input):
-    basis: Literal[*valuation.PROFIT_BASES]
-    years: list[int] = Field(min_length=3, max_length=3)
-    scenarios: Scenarios
-    payout_pct: float = Field(ge=valuation.PAYOUT_RANGE[0], le=valuation.PAYOUT_RANGE[1])
-
-
 class NotPriced(Input):
     not_priced: Literal[True]
-    next_evidence: Text
+    next_evidence: valuation.NextEvidence
+
+    @field_validator("not_priced", mode="before")
+    @classmethod
+    def boolean_marker(cls, value):
+        # Literal[True] alone also accepts the JSON number 1.
+        if type(value) is not bool:
+            raise ValueError("not_priced 须为布尔值")
+        return value
 
 
 class Trigger(Input):
@@ -146,8 +139,10 @@ _SUBMISSION_WORDING = tool_wording("tools/submission.fields.json", {
     "review": (ReviewInput, ("agree", "critique", "issues")),
     "issue": (ReviewIssue, ("text", "evidence")),
 })
-SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True, schema_generator=_SUBMISSION_WORDING)
-REVIEW_SCHEMA = strict_tool_schema(ReviewInput, omit_optional_nulls=True, schema_generator=_SUBMISSION_WORDING)
+SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True, schema_generator=schema_for(
+    _SUBMISSION_WORDING["submit"], _SUBMISSION_WORDING["response"]))
+REVIEW_SCHEMA = strict_tool_schema(ReviewInput, schema_generator=schema_for(
+    _SUBMISSION_WORDING["review"], _SUBMISSION_WORDING["issue"]))
 CLASSIFY_RESULT_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["results"],
     "properties": {"results": {"type": "array", "items": {
@@ -159,6 +154,28 @@ CLASSIFY_RESULT_SCHEMA = {
 }
 
 _DESCRIPTIONS = load_texts("tools/research.json", *EVIDENCE_TOOLS, "submit", "review_submit")
+_FIELDS = tool_wording("tools/research.fields.json", {
+    "industry_trend": (EVIDENCE_TOOLS["industry_trend"], ("level",)),
+    "peers": (EVIDENCE_TOOLS["peers"], ("level",)),
+    "valuation": (Priced, tuple(Priced.model_fields)),
+    "scenario": (valuation.Scenario, tuple(valuation.Scenario.model_fields)),
+    "calculate": (EVIDENCE_TOOLS["calculate"], tuple(EVIDENCE_TOOLS["calculate"].model_fields)),
+    "operand": (OperandArgs, tuple(OperandArgs.model_fields)),
+}, templates={
+    "industry_trend.level": {"level": TREND_LEVEL},
+    "peers.level": {"level": PEER_LEVEL},
+})
+_EVIDENCE_WORDING = {
+    "industry_trend": schema_for(_FIELDS["industry_trend"]),
+    "peers": schema_for(_FIELDS["peers"]),
+    "valuation": schema_for(_FIELDS["valuation"], _FIELDS["scenario"]),
+    "calculate": schema_for(_FIELDS["calculate"], _FIELDS["operand"]),
+}
+TOOL_SCHEMAS = {
+    name: strict_tool_schema(model, schema_generator=_EVIDENCE_WORDING[name])
+    if name in _EVIDENCE_WORDING else strict_tool_schema(model)
+    for name, model in EVIDENCE_TOOLS.items()
+}
 CONTROL_TOOLS = [
     types.Tool(name="submit", input_schema=SUBMIT_SCHEMA, description=_DESCRIPTIONS["submit"]),
     types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=_DESCRIPTIONS["review_submit"]),
@@ -209,13 +226,15 @@ def _author_fields(material: Material) -> dict:
 
 def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None,
                   last_rejection: dict | None = None) -> dict[str, str]:
+    labels = {key: label for key, label, *_ in METRICS}
     latest = max(material.extra.get("catalog", {}).items(), key=lambda item: item[1].get("period", ""), default=None)
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
-    return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS, headings=memo.HEADINGS),
+    return {"system_prompt": render_prompt("author_system.j2", headings=memo.HEADINGS),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
-                                    headings=memo.HEADINGS, bases=valuation.PROFIT_BASES, scenarios=valuation.SCENARIOS,
+                                    headings=memo.HEADINGS, bases={key: labels[key] for key in valuation.PROFIT_BASES},
+                                    scenarios=valuation.SCENARIOS, no_evidence=sorted(agenda.NO_EVIDENCE),
                                     dispositions=get_args(report.Disposition), operators=stance.OPERATORS,
                                     budget=_budget_view(model_calls, run_seconds),
                                     actions=stance.ACTIONS, confidence=forecasts.CONFIDENCE,

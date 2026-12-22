@@ -48,6 +48,39 @@ def test_retired_capital_followup_is_readable_but_cannot_be_requeued(web):
     assert conn.total_changes == before
 
 
+def test_retry_normalizes_only_the_captured_empty_continuation_question(web):
+    from pydantic import ValidationError
+    from a_share_research.report import ContinuationRun
+
+    request, csrf = browser_request(web)
+    conn = web.conn
+    saved, = conn.execute("SELECT request FROM runs WHERE id=53 AND intent='continuation'").fetchone()
+    assert json.loads(saved)['question'] == ''
+    with pytest.raises(ValidationError, match='question'):
+        ContinuationRun.model_validate({'question': ''})
+    db.update_run(conn, 53, status='failed')
+    response = web.retry_run(request, 53, csrf=csrf)
+    assert response.status_code == 303
+    retried = service.retry_run(conn, 53)
+    assert response.headers['location'] == f'/runs/{retried}'
+    row = conn.execute('SELECT intent, request FROM runs WHERE id=?', (retried,)).fetchone()
+    assert row['intent'] == 'continuation' and json.loads(row['request']) == {}
+    assert conn.execute('SELECT request FROM runs WHERE id=53').fetchone()[0] == saved
+
+
+def test_retry_rejects_a_conflicting_continuation_question_without_dispatch(web):
+    request, csrf = browser_request(web)
+    conn = web.conn
+    question = '现金流改善了吗？'
+    db.update_run(conn, 53, status='failed', request=json.dumps({'question': question}))
+    assert service.retry_view(reading.run(conn, 53)) is None
+    before = conn.total_changes
+    response = web.retry_run(request, 53, csrf=csrf)
+    assert response.status_code == 409 and '研究请求' in response.body.decode()
+    assert question not in response.body.decode()
+    assert conn.total_changes == before
+
+
 def test_library_redisplays_research_without_dispatch_until_confirmed(server, monkeypatch):
     conn, client, url = server
     origin = {'Origin': url}
@@ -257,13 +290,16 @@ def test_web_rerun_uses_independent_check_for_unheld_valid_card(server, tmp_path
                            positions={'600001': 100}, cash='9000')
     assert accounts.submit(book, batch)['status'] == 'posted'
 
-    today = datetime.now(db.SHANGHAI).date()
+    # The new request must follow the 09:15 completion even when CI runs before market open.
+    rerun_at = datetime.now(db.SHANGHAI).replace(hour=10, minute=0, second=0, microsecond=0)
+    today = rerun_at.date()
     valid_until = (today + timedelta(days=180)).isoformat()
     body = {'stance_calc': {'action': '等价格', 'price': 50.0, 'valid_until': valid_until}}
 
     def add_report(code, name, *, intent, hour, identity='{"contract":26}'):
-        started = datetime.combine(today, datetime.min.time(), tzinfo=db.SHANGHAI).replace(hour=hour)
+        started = rerun_at.replace(hour=hour)
         finished = started.replace(minute=15)
+        monkeypatch.setattr(db, 'now', finished.isoformat)
         run = db.create_run(conn, code, status='done', intent=intent, created_at=started.isoformat())
         db.update_run(conn, run, finished_at=finished.isoformat(), identity=identity)
         ticker = f'{code}.SH' if code.startswith('6') else f'{code}.SZ'
@@ -277,6 +313,7 @@ def test_web_rerun_uses_independent_check_for_unheld_valid_card(server, tmp_path
     add_report('600001', '示例持仓', intent='batch_screen', hour=8)
     # Non-held company with an unresolved major announcement (card status = '待复核').
     add_report('000002', '示例待复核', intent='batch_screen', hour=8)
+    monkeypatch.setattr(db, 'now', rerun_at.isoformat)
     scan_id = conn.execute(
         "INSERT INTO scans(status, requested_at, started_at, finished_at, summary) VALUES ('done', ?, ?, ?, '{}')",
         (db.now(), db.now(), db.now()),
@@ -315,8 +352,9 @@ def test_web_rerun_uses_independent_check_for_unheld_valid_card(server, tmp_path
     run_id = int(first.headers['location'].split('/')[-1])
     row = conn.execute('SELECT intent, request FROM runs WHERE id=?', (run_id,)).fetchone()
     assert row['intent'] == 'blind_second_check' and json.loads(row['request']) == {}
-    finished = datetime.now(db.SHANGHAI)
-    db.update_run(conn, run_id, status='done', finished_at=finished.isoformat(), identity='{"contract":26}')
+    finished = rerun_at + timedelta(minutes=15)
+    monkeypatch.setattr(db, 'now', finished.isoformat)
+    db.update_run(conn, run_id, status='done', finished_at=db.now(), identity='{"contract":26}')
     insert_captured_report(conn, run_id, '600036.SH', '示例制造', '2026-09-30', True, '需要谨慎', body)
     card = research_queries.card_or_none(conn, '600036')
     assert ready_set.period_evidence(conn, card, today).status == '已独立二检'

@@ -11,12 +11,14 @@ from pydantic import ValidationError
 
 from a_share_research import api_keys, db, fast_mcp, gate, market, model_profile, portfolio_evidence, portfolio_facts, runner_process, service
 from a_share_research.account import ledger
+from a_share_research.prompts import load_texts
 from a_share_research.runner_mcp import receipt, record_call_tool, tool
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = 'portfolio'
 INSTRUCTION_SOURCE = 'a_share_research/prompts/portfolio_system.md'
+FIELD_SOURCE = 'portfolio.fields.json'
 INSTRUCTION_VERSION = 'portfolio-v1'  # Task contract. The digest distinguishes text revisions.
 MAX_EVIDENCE_READS = 12
 AUDIT = record_call_tool([STAGE])
@@ -120,7 +122,8 @@ class AnalysisSession:
         self.system_prompt = _load_instruction()
         self.pi_runtime = pi_runtime
         self.audit = active.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
-        self.prompt = gate.canonical(facts.model_input())
+        fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
+        self.prompt = gate.canonical(facts.model_input() | {'fields': fields})
         self.evidence = portfolio_evidence.Evidence(facts)
         self.reads = 0
         self.deadline = time.monotonic() + active.profile.limits.portfolio_run_seconds

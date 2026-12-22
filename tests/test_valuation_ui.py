@@ -204,14 +204,16 @@ def test_report_market_snapshot_dedupes_close_merges_pe_bands_and_skips_empty_gr
                   comparison={'old': None}, retry={'label': '重试原研究问题', 'note': ''})
     assert '<dt>收盘价</dt>' not in html  # already shown in stance-snapshot
     assert '近 5 年 PE TTM 30/50/70 分位' in html and 'class="pe-bands"' in html
-    assert f'>{RECORD["verdict"]}：' not in html and '利润与现金流匹配。' in html
+    assert f">{body['summary']}</p>" in html  # Do not rewrite the frozen summary of a legacy card.
 
     # When only M.close is present and stance already shows it, no empty snapshot box renders.
+    body['summary'] = '利润与现金流匹配。'
     only_close = [r for r in market if r['id'] == 'M.close']
     empty_html = render('report.html', report=RECORD | {'passed': True}, body=body,
                         rows={r['id']: r for r in body['table']}, fin=[], market=only_close,
                         comparison={'old': None}, retry={'label': '重试原研究问题', 'note': ''})
     assert 'aria-label="估值快照' not in empty_html
+    assert f">{body['summary']}</p>" in empty_html and f'>{RECORD["verdict"]}：' not in empty_html
 
     # Missing valid_until on 等价格 never leaves empty parentheses or dangling label.
     del body['stance_calc']['valid_until']

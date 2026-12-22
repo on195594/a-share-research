@@ -7,7 +7,7 @@ from decimal import Decimal
 
 import pandas as pd
 
-from a_share_research import db, sources, evidence
+from a_share_research import db, evidence, gate, sources
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.formats import render_format
 from a_share_research.report import ContinuationRun, RunRequest, UserQuestionRun
@@ -97,6 +97,17 @@ class Material:
     @property
     def pure_continuation(self) -> bool:
         return isinstance(self.request, ContinuationRun)
+
+    def replay_start(self) -> dict:
+        """Mark append-only prefixes and the D0 pages held before workspace preload."""
+        catalog = self.extra.get("catalog", {})
+        start = {"rows": len(self.table), "gaps": len(self.extra.get("gaps", [])), "catalog": list(catalog),
+                 "pages": list(self.pages), "raw_pages": list(self.raw_pages)}
+        # A corrupted but in-range count or a reassigned source must not admit later evidence.
+        identities = [(doc.get("url"), doc.get("sha256")) for doc in catalog.values()]
+        events = [(event["id"], event["source"]) for event in self.extra.get("events", [])]
+        start["sha256"] = gate.digest([start, identities, events])
+        return start
 
     def snapshot(self) -> dict:
         data = {

@@ -415,20 +415,23 @@ def test_calculate_multi_operand_sum_and_rendering():
     ("macro", {"series": "pmi", "count": 0}),
     ("macro", {"series": "pmi", "count": 25}),
     ("macro", {"series": "pmi", "count": 2.0}),
+    ("macro", {"series": "pmi", "count": None}),
     ("announcements", {"code": "600900", "days": 551}),
     ("announcements", {"code": "600900", "days": True}),
     ("announcements", {"code": "600900", "query": "长" * 41}),
 ])
-def test_condition_and_announcement_bounds_are_enforced_by_tool_schema(name, args):
+def test_condition_and_announcement_bounds_are_enforced_by_tool_schema(name, args, monkeypatch):
     """conditions.macro and sources.announcements trust the validated tool arguments."""
-    from a_share_research.research_tools import TOOL_VALIDATORS
+    from a_share_research.research_tools import ResearchTools, ToolInputError
 
-    assert not TOOL_VALIDATORS[name].is_valid(args)
+    monkeypatch.setattr(ResearchTools, name, lambda *a, **kw: pytest.fail("invalid arguments reached the provider"))
+    with pytest.raises(ToolInputError):
+        ResearchTools(deepcopy(MATERIAL), None).run(name, args)
 
 
 def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
     from jsonschema import Draft202012Validator
-    from a_share_research.research_tools import TOOL_SCHEMAS, TOOL_VALIDATORS
+    from a_share_research.research_mcp import TOOL_SCHEMAS
 
     assert len(TOOL_SCHEMAS) == 12
     for schema in TOOL_SCHEMAS.values():
@@ -437,7 +440,7 @@ def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
         assert '"null"' not in dumped
         assert '"$ref"' not in dumped
         assert schema["additionalProperties"] is False
-    calc_validator = TOOL_VALIDATORS["calculate"]
+    calc_validator = Draft202012Validator(TOOL_SCHEMAS["calculate"])
     assert calc_validator.is_valid({
         "label": "合计", "operation": "sum",
         "left": {"assumption": "税率", "value": 0.25, "unit": "倍"},

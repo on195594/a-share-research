@@ -9,7 +9,7 @@ import pytest
 
 from a_share_research import checking, evidence, valuation
 from a_share_research.material import Material
-from a_share_research.research_tools import calculate
+from a_share_research.research_tools import ResearchTools, calculate
 from a_share_research.sources import Document
 from support.reports import load_material
 
@@ -161,7 +161,7 @@ def test_assumptions_and_mixed_units_are_visible_in_the_existing_citation_ui():
 
 
 def stress_problems(m, text, row):
-    report = {"verdict": "需要谨慎", "summary": "需要谨慎：测试。", "answer": [{"text": text, "cites": [{"ref": row["id"]}]}]}
+    report = {"verdict": "需要谨慎", "summary": "测试。", "answer": [{"text": text, "cites": [{"ref": row["id"]}]}]}
     return [p["problem"] for p in checking.check(report, m) if p["where"] == "answer[0]"]
 
 
@@ -189,7 +189,7 @@ def test_factual_support_wins_over_identical_assumption_only_where_available():
     m.table.append(flat)
     text = f"归母净利润为{amount}亿元。"
     cites = [{"ref": flat["id"]}]
-    draft = {"summary": "需要谨慎：" + text, "body": [{"text": text, "cites": cites}]}
+    draft = {"summary": text, "body": [{"text": text, "cites": cites}]}
     def assumed():
         errors, rows = evidence.check_citations(cites, m.source_registry(), m.table)
         assert not errors
@@ -207,7 +207,7 @@ def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
     result = row["values"]["result"]
 
     def problems(text):
-        report = {"verdict": "需要谨慎", "summary": "需要谨慎：测试。", "answer": [{"text": "测试。", "cites": []}],
+        report = {"verdict": "需要谨慎", "summary": "测试。", "answer": [{"text": "测试。", "cites": []}],
                   "checkpoints": [{"text": text, "cites": [{"ref": row["id"]}]}]}
         return [p["problem"] for p in checking.check(report, m) if p["where"] == "checkpoints[0]"]
     assert not any("显式假设" in p for p in problems(f"全年检查线约{result}亿元。"))
@@ -215,13 +215,15 @@ def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
 
 
 def test_identical_pricing_inputs_reuse_rows_and_scenario_returns_come_from_compute():
-    from a_share_research.research_tools import ResearchTools
     sample = DATA["000651"]
     m = material("000651")
     tools = ResearchTools(m, None)
     rows = tools.run("valuation", {"valuation": sample["valuation"]})
     reworded = sample["valuation"] | {"rationale": [{"text": "改写理由", "cites": []}]}
-    assert tools.run("valuation", {"valuation": reworded}) == rows and len(m.table) == len(sample["table"]) + 10
+    # A new toolkit also reuses the frozen rows after a revision of the memo.
+    resumed = ResearchTools(m, None)
+    assert resumed.run("valuation", {"valuation": valuation.pricing_inputs(reworded)}) == rows
+    assert len(m.table) == len(sample["table"]) + 10
     calc = valuation.compute(sample["valuation"] | {"rationale": [{"text": "复算", "cites": []}]}, sample["table"], sample["market_date"])
     for name in valuation.SCENARIOS:
         total = next(r for r in rows if r["calculation"].get("scenario") == name and r["calculation"]["metric"] == "total_return")
@@ -243,8 +245,8 @@ def test_split_calculation_survives_storage_citations_and_chaining():
     from support.reports import report
     m = material()
     operands = [{'source': 'D2', 'page': 171, 'line': 21, 'end_line': 23, 'value': value, 'unit': '元'} for value in ('2682208991.65', '2740768580.00')]
-    row = calculate(m.table, '资产组差额', 'difference', *operands, material=m)
-    m.table.append(row)
+    row = ResearchTools(m, None).run('calculate', {
+        'label': '资产组差额', 'operation': 'difference', 'left': operands[0], 'right': operands[1]})
     restored = load_material(json.loads(json.dumps(m.snapshot())))
     stored = restored.table[-1]
     for actual, expected in zip(stored['calculation']['inputs'], operands):

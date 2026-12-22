@@ -4,6 +4,11 @@ from datetime import date
 from decimal import Decimal, DecimalException, InvalidOperation, localcontext
 import re
 from statistics import median
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, Field, ValidationError, create_model
+
+from a_share_research.core.json_schema import validation_message
 
 RULE = "valuation-v1"
 RULE_V2 = "valuation-v2"  # shadow rule: probability-weighted expected return, scored beside v1 by A3
@@ -19,6 +24,38 @@ PAYOUT_RANGE = (0, 100)  # Percent of the first two years' profit still paid to 
 
 class CalculationError(ValueError):
     """An unsupported calculation or missing input the author can correct."""
+
+
+class _Input(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    pass
+
+
+class Scenario(_Input):
+    profit: list[float] = Field(min_length=3, max_length=3)
+    exit_pe: float = Field(gt=0, le=MAX_EXIT_PE)
+    probability: int = Field(ge=PROBABILITY_RANGE[0], le=PROBABILITY_RANGE[1])
+
+
+Scenarios = create_model("Scenarios", __base__=_Input, **dict.fromkeys(SCENARIOS, (Scenario, ...)))
+
+
+class Priced(_Input):
+    basis: Literal[*PROFIT_BASES]
+    years: list[int] = Field(min_length=3, max_length=3)
+    scenarios: Scenarios
+    payout_pct: float = Field(ge=PAYOUT_RANGE[0], le=PAYOUT_RANGE[1])
+
+
+class _PricedReport(Priced):
+    rationale: list[dict] = Field(min_length=1)
+
+
+NextEvidence = Annotated[str, Field(pattern=r"\S")]
+
+
+class _UnpricedReport(_Input):
+    not_priced: dict
+    next_evidence: NextEvidence
 
 
 def years(table: list[dict]) -> list[int]:
@@ -46,70 +83,33 @@ def annual_return(total: Decimal, cost: Decimal, years: Decimal) -> Decimal:
         return (total / cost) ** (1 / years) - 1
 
 
-def _assumption(value) -> Decimal | None:
-    return finite_number(value) if isinstance(value, (int, float, Decimal)) else None
-
-
 def problems(value, table: list[dict]) -> list[str]:
-    """Structure only; prose citations and figures use checking's ordinary item checks."""
-    if not isinstance(value, dict):
-        return ["valuation 须为三情景对象，或 {not_priced: {text, cites}, next_evidence: 非空文字}"]
-    if "not_priced" in value:
-        out = []
-        if set(value) != {"not_priced", "next_evidence"}:
-            out.append("不足以定价时 valuation 只填 not_priced 与 next_evidence，不混入情景字段")
-        if not isinstance(value.get("not_priced"), dict):
-            out.append("valuation.not_priced 须为 {text: 原因, cites: [出处]}，出处照常核查")
-        if not isinstance(value.get("next_evidence"), str) or not value["next_evidence"].strip():
-            out.append("valuation.next_evidence 须填写最有价值的下一项证据（非空文字）")
-        return out
-    out = []
-    if set(value) != {"basis", "years", "scenarios", "payout_pct", "rationale"}:
-        out.append("valuation 情景对象只含 basis、years、scenarios、payout_pct、rationale 五项")
-    if not isinstance(value.get("rationale"), list) or not value["rationale"]:
-        out.append("valuation.rationale 须至少一条 {text: 支撑假设的事实与推理, cites: [出处]}")
-    return out + pricing_problems(value, table)
+    """The memo supplies the rationale or unpriced explanation. Checking verifies its citations."""
+    try:
+        if isinstance(value, dict) and "not_priced" in value:
+            _UnpricedReport.model_validate(value)
+            return []
+        priced = _PricedReport.model_validate(value)
+    except ValidationError as exc:
+        return ["valuation." + validation_message(exc.errors(include_input=False))]
+    return pricing_problems(priced, table)
 
 
-def pricing_problems(value: dict, table: list[dict]) -> list[str]:
+def pricing_problems(value: Priced, table: list[dict]) -> list[str]:
+    """Financial constraints on a structurally validated Priced input."""
     out = []
-    if value.get("basis") not in PROFIT_BASES:
-        out.append("valuation.basis 可用 net_profit（归母净利）或 core_profit（扣非归母净利），单位亿元")
     expected = years(table)
     if not expected:
         out.append("财务表缺少年报期间，无法确定三情景 years")
-    elif value.get("years") != expected or not all(type(y) is int for y in value["years"]):
+    elif value.years != expected:
         out.append(f"valuation.years 须为最新年报年之后三年：{expected}")
-    scenarios = value.get("scenarios")
-    if not isinstance(scenarios, dict) or set(scenarios) != set(SCENARIOS):
-        out.append("valuation.scenarios 须且仅含 保守、中性、乐观 三个情景")
-        scenarios = scenarios if isinstance(scenarios, dict) else {}
-    terminal, weights = [], []
-    for name in SCENARIOS:
-        scenario = scenarios.get(name)
-        if not isinstance(scenario, dict) or set(scenario) != {"profit", "exit_pe", "probability"}:
-            out.append(f"valuation.scenarios.{name} 须为 {{profit: [三年利润数字], exit_pe: 退出倍数, probability: 发生概率}}")
-            continue
-        weight = scenario.get("probability")
-        if type(weight) is not int or not PROBABILITY_RANGE[0] <= weight <= PROBABILITY_RANGE[1]:
-            out.append(f"{name}.probability 须为 {PROBABILITY_RANGE[0]}–{PROBABILITY_RANGE[1]} 的整数（%），表示你认为该情景发生的概率")
-        else:
-            weights.append(weight)
-        profit = scenario.get("profit")
-        if not isinstance(profit, list) or len(profit) != 3 or any(_assumption(p) is None for p in profit):
-            out.append(f"{name}.profit 须为 {expected} 对应的三个有限数字，单位亿元")
-        else:
-            terminal.append(_assumption(profit[2]))
-        pe = _assumption(scenario.get("exit_pe"))
-        if pe is None or not 0 < pe <= MAX_EXIT_PE:
-            out.append(f"{name}.exit_pe 须为第 Y3 年利润对应的退出市盈率，0 < 倍数 ≤ {MAX_EXIT_PE}")
-    if len(weights) == 3 and sum(weights) != 100:
-        out.append(f"三个情景的 probability 之和须为 100，当前为 {sum(weights)}")
-    if len(terminal) == 3 and not terminal[0] <= terminal[1] <= terminal[2]:
-        out.append("Y3 利润须满足 保守 ≤ 中性 ≤ 乐观；退出倍数不要求单调")
-    payout = _assumption(value.get("payout_pct"))
-    if payout is None or not PAYOUT_RANGE[0] <= payout <= PAYOUT_RANGE[1]:
-        out.append(f"valuation.payout_pct 须为 {PAYOUT_RANGE[0]}–{PAYOUT_RANGE[1]} 的派息率数字（%）")
+    scenarios = [getattr(value.scenarios, name) for name in SCENARIOS]
+    total = sum(s.probability for s in scenarios)
+    if total != 100:
+        out.append(f"三个情景的 probability 之和须为 100，当前为 {total}")
+    terminal = [s.profit[-1] for s in scenarios]
+    if terminal != sorted(terminal):
+        out.append(f"Y3 利润须满足 {' ≤ '.join(SCENARIOS)}；退出倍数不要求单调")
     return out
 
 
@@ -355,13 +355,12 @@ def consensus(rows: list[dict], years: list[int], as_of: str, *, coverage=None) 
                           if coverage is not None else None})
 
 
-PRICING_FIELDS = ("basis", "years", "scenarios", "payout_pct")
 PROGRAM_OPERATION = "valuation_v2"
 
 
 def pricing_inputs(value) -> dict | None:
     """The fields that determine program prices; rationale wording can change without repricing."""
-    return {k: deepcopy(value.get(k)) for k in PRICING_FIELDS} if isinstance(value, dict) and "not_priced" not in value else None
+    return {k: deepcopy(value.get(k)) for k in Priced.model_fields} if isinstance(value, dict) and "not_priced" not in value else None
 
 
 def program_rows(priced: dict, table: list[dict], market_date: str) -> list[dict]:

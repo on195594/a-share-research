@@ -237,17 +237,15 @@ def _ensure_active_run_kind(kind: str, intent: str | None = None) -> None:
         raise RequestError(RETIRED_RUN_MESSAGE, 410)
 
 
-_READ_ONLY_INTENTS = {
-    'feedback': '纠错核查已下线，历史核查只读',
-    'capital_followup': '资金追研已下线，历史任务只读',
-}
-
-
 def retry_view(run) -> dict | None:
     """Only offer a retry when the original intent can still be submitted."""
-    if run['intent'] in _READ_ONLY_INTENTS or run['replay_of'] is not None:
+    if run['replay_of'] is not None:
         return None
-    label = '重试原研究问题' if (json.loads(run['request'] or '{}') or {}).get('question') else '重新运行这次研究'
+    try:
+        request = report_body.executable_run_request(run['intent'], run['request'])
+    except ValueError:
+        return None
+    label = '重试原研究问题' if isinstance(request, report_body.UserQuestionRun) and request.question else '重新运行这次研究'
     note = '重试会新建独立任务，结果不回填本批次，该候选在批次中仍显示失败、不可选；调用上限按普通研究计算。'
     return {'label': label, 'note': note if run['batch_id'] is not None else None}
 
@@ -259,8 +257,10 @@ def retry_run(conn, run_id: int) -> int:
     if run is None:
         raise RequestError('任务不存在', 404)
     _ensure_active_run_kind(run['kind'], run['intent'])
-    if reason := _READ_ONLY_INTENTS.get(run['intent']):
-        raise RequestError(reason, 410)
+    try:
+        run_request = report_body.executable_run_request(run['intent'], run['request'])
+    except ValueError as exc:
+        raise RequestError(str(exc), 410 if run['intent'] in report_body.READ_ONLY_INTENTS else 409) from None
     if run['status'] != 'failed' or run['replay_of'] is not None:
         raise RequestError('仅支持重试已失败的研究任务', 409)
     key = f'web-retry:{run_id}'
@@ -273,8 +273,6 @@ def retry_run(conn, run_id: int) -> int:
                 raise RequestError('重试编号已用于不同任务', 409)
             retried = previous['id']
         else:
-            payload = json.loads(run['request'] or '{}') or {}
-            run_request = report_body.stored_run_request(run["intent"], payload)
             retried = _queue_submission(conn, run["company_key"], key, run["name"], run_request)
         # Scan events follow the retry, so their pending state tracks the task that can still finish.
         conn.execute('UPDATE scan_events SET run_id=? WHERE run_id=?', (retried, run_id))

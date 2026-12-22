@@ -5,6 +5,7 @@ from decimal import Decimal
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from a_share_research import checking, drafts, memo, research_mcp, research, stance, valuation
 from a_share_research.material import Material
@@ -351,11 +352,13 @@ def test_v2_rolls_with_close_and_date_like_v1():
     assert valuation.at(STORED[2]['valuation_calc'], 30, '2026-11-03')['v2'] is None
 
 
-@pytest.mark.parametrize('weights,needle', [((25, 50, 30), '之和须为 100'), ((0, 50, 50), '5–90'),
-                                            ((95, 3, 2), '5–90'), ((25.0, 50, 25), '整数'), (('25', 50, 25), '整数')])
-def test_v2_probability_contract(weights, needle):
-    draft = with_probabilities(assumptions(), weights)
-    assert any(needle in p for p in valuation.problems(draft, BODY['table']))
+def test_v2_probability_contract():
+    assert not valuation.problems(with_probabilities(assumptions(), (5, 90, 5)), BODY['table'])
+    wrong_sum = with_probabilities(assumptions(), (25, 50, 30))
+    assert any('之和须为 100' in p for p in valuation.problems(wrong_sum, BODY['table']))
+    for weights in ((0, 50, 50), (95, 3, 2), (25.0, 50, 25), ('25', 50, 25)):
+        draft = with_probabilities(assumptions(), weights)
+        assert any('保守.probability' in p for p in valuation.problems(draft, BODY['table'])), weights
     missing = assumptions()
     del missing['scenarios']['乐观']['probability']
     assert any('probability' in p for p in valuation.problems(missing, BODY['table']))
@@ -369,13 +372,67 @@ def _tool_material():
     return mat
 
 
+def _tool_price():
+    price = assumptions()
+    del price['rationale']
+    return price
+
+
 def _tool_draft(rows, text):
-    return {'verdict': '值得继续研究', 'summary': '值得继续研究：测试。', 'valuation': assumptions(),
+    return {'verdict': '值得继续研究', 'summary': '测试。', 'valuation': assumptions(),
             'answer': [{'text': text, 'cites': [{'ref': r['id']} for r in rows]}]}
 
 
 def _answer_problems(rep, mat):
     return [p for p in checking.check(rep, mat) if p['where'] == 'answer[0]']
+
+
+def test_tool_prices_only_the_machine_inputs_accepted_in_decision():
+    mat = _tool_material()
+    tool = ResearchTools(mat, None)
+    decision = memos.decision(mat)
+    price = _tool_price()
+    parsed = research_mcp.Decision.model_validate(decision | {'valuation': price})
+    rows = tool.run('valuation', {'valuation': price})
+    assert rows[0]['calculation']['valuation'] == parsed.valuation.model_dump()
+    frozen = deepcopy(mat.table)
+    for extra in ({'unknown': 0}, {'rationale': assumptions()['rationale']}, {'not_priced': True}):
+        with pytest.raises(ValidationError):
+            research_mcp.Decision.model_validate(decision | {'valuation': price | extra})
+        with pytest.raises(ValueError, match=next(iter(extra))):
+            tool.run('valuation', {'valuation': price | extra})
+    assert research_mcp.Decision.model_validate(decision).valuation.not_priced
+    with pytest.raises(ValueError, match='not_priced'):
+        tool.run('valuation', {'valuation': decision['valuation']})
+    assert valuation.problems(price, mat.table)  # Published valuations also need the memo's rationale.
+    assert mat.table == frozen
+
+
+@pytest.mark.parametrize('change', [{'not_priced': 1}, {'next_evidence': ' '}, report()['valuation']])
+def test_unpriced_marker_and_explanation_are_separate_inputs(change):
+    mat = _tool_material()
+    decision = memos.decision(mat)
+    unpriced = decision['valuation']
+    assert valuation.problems(unpriced, mat.table)
+    with pytest.raises(ValidationError):
+        research_mcp.Decision.model_validate_json(json.dumps(decision | {'valuation': unpriced | change}))
+    assert valuation.problems(report()['valuation'] | {'next_evidence': ' '}, mat.table)
+
+
+def test_cached_price_still_checks_the_fiscal_years():
+    mat = _tool_material()
+    tool = ResearchTools(mat, None)
+    price = _tool_price()
+    rows = tool.run('valuation', {'valuation': price})
+    before = deepcopy(rows)
+    price['scenarios']['中性']['profit'][0] = 0
+    assert rows == before
+    # Retain the old calculations but move the table's latest annual period forward.
+    profit = next(row for row in mat.table if row['id'] == 'T.net_profit')
+    profit['values']['2026-12-31'] = profit['values']['2025-12-31']
+    with pytest.raises(valuation.CalculationError, match='years'):
+        tool.run('valuation', {'valuation': _tool_price()})
+    assert mat.table[-len(rows):] == before
 
 
 def test_nonpositive_historical_peak_keeps_only_the_implied_profit_anchor():
@@ -385,14 +442,14 @@ def test_nonpositive_historical_peak_keeps_only_the_implied_profit_anchor():
         for period in cells:
             if period.endswith('-12-31'):
                 cells[period] = '0'
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': assumptions()})
+    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
     metrics = {r['calculation'].get('metric') for r in rows}
     assert 'implied_profit' in metrics and 'implied_vs_peak' not in metrics
 
 
 def test_tool_rows_equal_program_wait_price_and_are_citable():
     mat = _tool_material()
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': assumptions()})
+    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
     price, _ = stance.wait_price(assumptions(), BODY['table'], BODY['market_date'])
     calc = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
     assert [r['id'] for r in rows] == [f'C.{n}' for n in range(4, 14)] and rows == mat.table[-10:]
@@ -417,7 +474,7 @@ def test_tool_rows_equal_program_wait_price_and_are_citable():
 ])
 def test_changed_scenarios_cannot_keep_old_price(change):
     mat = _tool_material()
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': assumptions()})
+    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
     rep = _tool_draft(rows, '参考买入上限约为30.50元。')
     rep['valuation'] = change(rep['valuation'])
     problems = _answer_problems(rep, mat)
@@ -428,10 +485,10 @@ def test_changed_scenarios_cannot_keep_old_price(change):
 def test_stale_price_through_a_derived_calculation_is_caught():
     mat = _tool_material()
     tools = ResearchTools(mat, None)
-    hurdle = tools.run('valuation', {'valuation': assumptions()})[0]
+    hurdle = tools.run('valuation', {'valuation': _tool_price()})[0]
     gap = tools.run('calculate', {'label': '现价高于门槛价', 'operation': 'difference',
                                   'left': {'ref': 'M.close', 'period': BODY['market_date']}, 'right': {'ref': hurdle['id']}})
-    rep = {'verdict': '值得继续研究', 'summary': '值得继续研究：测试。', 'valuation': assumptions(),
+    rep = {'verdict': '值得继续研究', 'summary': '测试。', 'valuation': assumptions(),
            'answer': [{'text': f"现价高于门槛价{gap['values']['result']}元。", 'cites': [{'ref': gap['id']}]}]}
     assert _answer_problems(rep, mat) == []
     rep['valuation'] = with_probabilities(rep['valuation'], (5, 90, 5))
@@ -442,7 +499,7 @@ def test_tool_errors_are_actionable():
     mat = _tool_material()
     with pytest.raises(ValueError, match='not_priced'):
         ResearchTools(mat, None).run('valuation', {'valuation': {'not_priced': {'text': 'x', 'cites': []}}})
-    broken = assumptions()
+    broken = _tool_price()
     broken['scenarios']['保守']['probability'] = 80
     with pytest.raises(ValueError, match='probability'):
         ResearchTools(mat, None).run('valuation', {'valuation': broken})
@@ -456,7 +513,7 @@ def test_tool_and_report_reject_invalid_probabilities_even_on_cache_hits(weights
     tool.run('valuation', {'valuation': valuation.pricing_inputs(valid)})
     invalid = with_probabilities(assumptions(), weights)
     with pytest.raises(valuation.CalculationError, match='probability'):
-        tool.run('valuation', {'valuation': invalid})
+        tool.run('valuation', {'valuation': valuation.pricing_inputs(invalid)})
     assert valuation.problems(invalid, mat.table)
     assert valuation.program_summary(invalid, mat.table, mat.market_date) is None
 

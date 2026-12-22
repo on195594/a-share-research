@@ -23,7 +23,7 @@ import fastText from "../prompts/fast.json" with { type: "json" };
 import researchText from "../prompts/research.json" with { type: "json" };
 import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
-import { researchSampling, runResearch } from "../research.ts";
+import { RESEARCH_SAMPLING, runResearch } from "../research.ts";
 import type { Classifier } from "../research.ts";
 import { createRuntime, loadPi, resolveModels, resolveClassifiers } from "../runtime.ts";
 import { Confinement } from "../workspace.ts";
@@ -687,6 +687,11 @@ test("worker-advertised tool names drive author and review tools and malformed c
   assert.deepEqual(await w.run(), { status: "complete" });
   const author = ["compute_fact", "fetch_fact", "send_draft", ...fileTools].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [author, author, ["compute_fact", "decide", "grep", "read"]]);
+  for (const request of w.requests) {
+    for (const tool of pi.ai.getCurrentTools(request.messages)) {
+      if (toolNames.includes(tool.name)) assert.deepEqual(tool.constrainedSampling, RESEARCH_SAMPLING);
+    }
+  }
 
   const nudged = worker([{ text: "draft" }, ["send_draft"], { text: "opinion" }, ["decide"]],
     name => name === "send_draft" ? review : done, { toolNames, context: { stage_tools }, memory: true });
@@ -1406,14 +1411,24 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.deepEqual(context.workspace.author_writable, authorWritable);
           assert.ok((await stat(join(context.workspace.author, "company.md"))).isFile());
           assert.ok((await stat(join(context.workspace.review, "company.md"))).isFile());
-          const plain = ["valuation"];
-          // record_call and classify_result are runner plumbing; the model never sees them.
-          const modelTools = declared.filter(tool => !["record_call", "classify_result", "record_read"].includes(tool.name));
-          const strict = strictOf(modelTools.map(tool => ({
+          const visible = new Set([...author.evidence, author.submit, ...reviewStage.evidence, reviewStage.submit]);
+          const modelTools = declared.filter(tool => visible.has(tool.name)).map(tool => ({
             name: tool.name, description: tool.description ?? "", parameters: tool.inputSchema,
-            ...researchSampling(tool.inputSchema),
-          })));
-          assert.deepEqual(strict, Object.fromEntries(modelTools.map(tool => [tool.name, !plain.includes(tool.name)])));
+            constrainedSampling: RESEARCH_SAMPLING,
+          }));
+          assert.deepEqual(strictOf(modelTools), Object.fromEntries(modelTools.map(tool => [tool.name, true])));
+          const wire = convertResponsesTools(modelTools, { supportsStrictMode: true });
+          const price = wire.find(tool => tool.name === "valuation");
+          assert.ok(price?.type === "function");
+          type ObjectField = { properties: Record<string, ObjectField>; required: string[]; additionalProperties: boolean };
+          const valuation = (price.parameters as ObjectField).properties.valuation;
+          assert.deepEqual(valuation.required, ["basis", "years", "scenarios", "payout_pct"]);
+          const scenarios = valuation.properties.scenarios;
+          assert.deepEqual(scenarios.required, ["保守", "中性", "乐观"]);
+          for (const scenario of Object.values(scenarios.properties)) {
+            assert.deepEqual(scenario.required, ["profit", "exit_pe", "probability"]);
+            assert.equal(scenario.additionalProperties, false);
+          }
           const result = await client.callTool("calculate", {
             label: "经营现金流差额", operation: "difference",
             left: { ref: "T.op_cash", period: "2025-12-31" }, right: { ref: "T.op_cash", period: "2024-12-31" },

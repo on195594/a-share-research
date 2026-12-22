@@ -61,7 +61,7 @@ DECISION = {"verdict": "需要谨慎", "valuation": {"not_priced": True, "next_e
 
 def memo_text(core_cite: str = CORE_PROFIT_LINES) -> str:
     return f"""## 结论
-需要谨慎：前三季度扣非归母净利润 232.77 亿元，同比下降 18.89%。[{core_cite}]
+前三季度扣非归母净利润 232.77 亿元，同比下降 18.89%。[{core_cite}]
 
 ## 经营
 前三季度营业收入 3800.99 亿元。[T.revenue 2026-09-30]
@@ -89,7 +89,7 @@ def parsed(text: str, decision: dict = DECISION, m: Material | None = None) -> t
 def test_line_citation_must_hold_the_figure_it_supports():
     result, problems = parsed(memo_text())
     assert problems == []
-    assert result.draft["summary"].startswith("需要谨慎：前三季度扣非")
+    assert result.draft["summary"] == "前三季度扣非归母净利润 232.77 亿元，同比下降 18.89%。"
     quote = result.draft["body"][0]["cites"][0]["quote"]
     assert "扣除非经常性损益" in quote and "23,277,230,794.55" in quote
 
@@ -104,6 +104,27 @@ def test_line_citation_must_hold_the_figure_it_supports():
         _, problems = parsed(memo_text(core_cite=invalid))
         assert any("格式无效" in p["problem"] for p in problems)
     assert memo.parse_marks("[待核]", material()) == ("[待核]", [], [])
+
+
+def test_verdict_belongs_only_in_the_decision_not_a_second_memo_label(session):
+    decision = DECISION | {"verdict": "值得继续研究"}
+    text = memo_text()
+    for label in ("需要谨慎：", "暂不值得: ", "值得继续研究："):
+        receipt = submit(session, text.replace("## 结论\n", "## 结论\n" + label), decision)
+        assert receipt["status"] == "rejected" and receipt["stage"] == "check"
+        assert [p["where"] for p in receipt["problems"]] == ["summary"]
+        assert "verdict" in receipt["problems"][0]["problem"]
+
+    prose = text.replace("## 结论\n", "## 结论\n需要谨慎看待利润降幅：")
+    assert submit(session, prose, decision)["status"] == "classify"
+    assert session.draft["verdict"] == decision["verdict"] and session.draft["memo"] == prose
+    assert session.draft["summary"].startswith("需要谨慎看待利润降幅：")
+
+
+def test_empty_conclusion_still_requires_a_reason():
+    text = memo_text()
+    _, problems = parsed(text.replace(text.splitlines()[1], ""))
+    assert [p["where"] for p in problems] == ["summary"]
 
 
 def test_memo_needs_the_required_headings_and_forecast_targets():
@@ -756,6 +777,8 @@ def test_current_buy_publishes_host_valuation_and_stance(conn, monkeypatch):
     research.execute(conn, run)
     card = research_queries.company_card(conn, "603606")
     body = service.report_view(conn, card["report_id"])["report"]
+    assert card["verdict"] == body["verdict"] == memos.decision(m)["verdict"]
+    assert card["summary"] == body["summary"] == "现金转化仍需核对。"
     assert card["stance_calc"] == body["stance_calc"] == memos.decision(m)["stance"]
     assert card["stance_calc"]["action"] == "现在分批"
     assert card["valuation_calc"]["v2"]["support_below"] == valuation.compute(

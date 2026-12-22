@@ -11,7 +11,7 @@ from a_share_research.core import stock_codes
 from a_share_research.core.json_schema import validation_message
 from a_share_research.evidence import CheckedFigure, SupportCandidate, normalize_currency_unit
 from a_share_research.material import Material
-from a_share_research.report import SourceDoc, VERDICTS, citing_items
+from a_share_research.report import SourceDoc, citing_items
 
 REF_IN_TEXT = re.compile(r"(?<![A-Za-z])(?:[TM]\.[a-z_]+|C\.\d+|P\d{6}\.[TM]\.[a-z_]+|X\.(?:forecast|express)\.\d{6})")
 
@@ -350,8 +350,6 @@ def check(report: dict, material: Material) -> list[dict]:
     problems = _disposition_problems(report, material.extra.get("events", []), registry,
                                      material.extra.get("read_pages", {}))
     summary = report.get("summary", "")
-    if not summary.startswith(tuple(VERDICTS)):
-        problems.append({"where": "summary", "problem": "summary 必须以结论词开头"})
     if REF_IN_TEXT.search(summary):
         problems.append({"where": "summary", "problem": "summary 含出处编号"})
     summary_rows = {}

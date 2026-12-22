@@ -134,14 +134,44 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
     assert asyncio.run(prefixes(cable, BODY[39])) == asyncio.run(prefixes(moutai, report()))
 
 
+def test_runner_gets_closed_objects_and_the_decision_pricing_contract(scan_db):
+    from a_share_research.core.json_schema import strict_tool_schema
+
+    async def declared():
+        mat = material()
+        session = research_mcp.ResearchSession(scan_db, db.create_run(scan_db, mat.code, status="running"), mat)
+        async with Client(session._server) as client:
+            context = json.loads((await client.read_resource(research_mcp.CONTEXT_URI)).contents[0].text)
+            visible = {name for stage in context["stage_tools"].values() for name in (*stage["evidence"], stage["submit"])}
+            return {t.name: t.input_schema for t in (await client.list_tools()).tools if t.name in visible}
+
+    def structure(node):
+        if isinstance(node, list):
+            return [structure(v) for v in node]
+        if not isinstance(node, dict):
+            return node
+        if node.get("type") == "object":
+            assert node["properties"] and node["additionalProperties"] is False
+        return {k: structure(v) for k, v in node.items() if k != "description"}
+
+    tools = asyncio.run(declared())
+    assert {"submit", "review_submit", "valuation", "calculate"} <= tools.keys()
+    price = structure(tools)["valuation"]["properties"]["valuation"]
+    options = strict_tool_schema(research_mcp.Decision)["properties"]["valuation"]["anyOf"]
+    assert price in options
+    assert price["required"] == ["basis", "years", "scenarios", "payout_pct"]
+    assert tuple(price["properties"]["scenarios"]["properties"]) == valuation.SCENARIOS
+
+
 def test_tool_wording_is_not_part_of_validation_models(tmp_path):
     from a_share_research import capital_decide
     from a_share_research.core.json_schema import strict_tool_schema
+    from a_share_research.research_tools import EVIDENCE_TOOLS
     from a_share_research.tools.registry import visible_tools
 
     # Pydantic also exports class docstrings, including those on nested models.
     models = {research_mcp.SubmitInput, research_mcp.ReviewInput, capital_decide.ProposalInput,
-              *(tool.arguments for tool in visible_tools())}
+              *EVIDENCE_TOOLS.values(), *(tool.arguments for tool in visible_tools())}
     for model in models:
         assert '"description":' not in json.dumps(model.model_json_schema()), model
 
@@ -152,11 +182,89 @@ def test_tool_wording_is_not_part_of_validation_models(tmp_path):
     wording = prompts.tool_wording(str(asset), {
         "issue": (research_mcp.ReviewIssue, ("text",)), "review": (research_mcp.ReviewInput, ("critique",)),
     })
-    revised = strict_tool_schema(research_mcp.ReviewInput, schema_generator=wording)
+    revised = strict_tool_schema(research_mcp.ReviewInput, schema_generator=prompts.schema_for(*wording.values()))
     props = revised["properties"]
     assert props["issues"]["items"]["properties"]["text"].pop("description") == "修订版"
     assert props["critique"].pop("description") == "短评"
     assert revised == strict_tool_schema(research_mcp.ReviewInput)
+
+
+def test_external_descriptions_preserve_order_and_nested_references(tmp_path, monkeypatch):
+    from a_share_research.tools import registry
+
+    def without_descriptions(node):
+        node.pop("description", None)
+        return node
+
+    for tool in registry.visible_tools():
+        schema = tool.describe()["input_schema"]
+        bare = json.loads(json.dumps(schema), object_hook=without_descriptions)
+        assert json.dumps(bare) == json.dumps(tool.arguments.model_json_schema()), tool.name
+
+    submit = registry.TOOLS["account_submit"]
+    original = submit.describe()
+    schema = original["input_schema"]
+    event = schema["$defs"]["Event"]
+    assert schema["$defs"]["Batch"]["properties"]["events"]["items"] == {"$ref": "#/$defs/Event"}
+    assert event["description"] and event["properties"]["tax"]["description"] and "{{" not in json.dumps(event)
+    cycle = registry.TOOLS["account_cycle_analysis_initialize"].describe()["input_schema"]
+    assert cycle["$defs"]["CycleBaselineInitRequest"]["description"]
+
+    asset = tmp_path / "event.json"
+    asset.write_text(json.dumps({"event.tax": "仅税额", "event": "新说明"}))
+    changed = prompts.tool_wording(str(asset), {"event": (registry.ledger.Event, (None, "tax"))})
+    with monkeypatch.context() as swap:
+        swap.setitem(registry._ARGUMENT_WORDING, "event", changed["event"])
+        expected = deepcopy(original)
+        updated = expected["input_schema"]["$defs"]["Event"]
+        updated["description"] = "新说明"
+        updated["properties"]["tax"]["description"] = "仅税额"
+        assert json.dumps(submit.describe()) == json.dumps(expected)
+    assert submit.describe() == original
+
+
+def test_calculation_guidance_reaches_each_operand_without_changing_the_contract():
+    from a_share_research.core.json_schema import strict_tool_schema
+    from a_share_research.research_tools import EVIDENCE_TOOLS
+
+    schema = deepcopy(research_mcp.TOOL_SCHEMAS["calculate"])
+    props = schema["properties"]
+    for field in ("operation", "label", "holding_years", "left", "right", "more"):
+        assert props[field].pop("description")
+    for operand in (props["left"], props["right"], props["more"]["items"]):
+        for field in operand["properties"].values():
+            assert field.pop("description")
+    assert json.dumps(schema) == json.dumps(strict_tool_schema(EVIDENCE_TOOLS["calculate"]))
+
+
+def test_reused_tool_arguments_keep_their_own_descriptions(tmp_path):
+    from a_share_research.research_tools import EVIDENCE_TOOLS
+
+    names = ("industry_trend", "peers")
+    assert EVIDENCE_TOOLS[names[0]] is EVIDENCE_TOOLS[names[1]]
+    asset = tmp_path / "levels.json"
+    asset.write_text(json.dumps({"peers.level": "同业", "industry_trend.level": "行业"}))
+    wording = prompts.tool_wording(str(asset), {name: (EVIDENCE_TOOLS[name], ("level",)) for name in names})
+    for name, default, replacement in zip(names, ("l2", "l3"), ("行业", "同业"), strict=True):
+        level = research_mcp.TOOL_SCHEMAS[name]["properties"]["level"]
+        assert f"默认 {default}" in level["description"]
+        revised = EVIDENCE_TOOLS[name].model_json_schema(schema_generator=prompts.schema_for(wording[name]))
+        assert revised["properties"]["level"]["description"] == replacement
+        assert "description" not in EVIDENCE_TOOLS[name].model_json_schema()["properties"]["level"]
+    with pytest.raises(ValueError):
+        prompts.schema_for(*wording.values())
+
+
+def test_plain_field_descriptions_are_literal_even_beside_templates(tmp_path):
+    asset = tmp_path / "fields.json"
+    literal = "保留 {{ unknown }} 与 {% if plain %}"
+    asset.write_text(json.dumps({"review.critique": "{{ limit }} 字", "review.agree": literal}))
+    wording = prompts.tool_wording(str(asset), {
+        "review": (research_mcp.ReviewInput, ("agree", "critique")),
+    }, templates={"review.critique": {"limit": 20}})
+    schema = research_mcp.ReviewInput.model_json_schema(schema_generator=prompts.schema_for(wording["review"]))
+    assert schema["properties"]["agree"]["description"] == literal
+    assert schema["properties"]["critique"]["description"] == "20 字"
 
 
 def test_report_headings_follow_the_parser_contract(monkeypatch):
@@ -169,6 +277,27 @@ def test_report_headings_follow_the_parser_contract(monkeypatch):
     changed = memos.TEXT.replace("## 检查点", "## 跟踪项")
     assert not memo.parse(changed, memos.decision(mat), mat).problems
     assert memo.parse(memos.TEXT, memos.decision(mat), mat).problems
+
+
+def test_author_explains_only_the_programs_choices(monkeypatch):
+    from typing import Literal
+    from a_share_research import report as reports, stance
+
+    mat = material()
+    mat.extra["events"] = [row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
+                           if row["code"] == mat.code[:6]]
+    original = author_prompt(mat)["prompt"]
+    assert "归母净利润 net_profit" in original and "扣非归母净利润 core_profit" in original
+    with monkeypatch.context() as swap:
+        swap.setattr(valuation, "PROFIT_BASES", ("core_profit", "revenue"))
+        swap.setattr(reports, "VERDICTS", ("甲档", "乙档", "丙档"))
+        swap.setattr(stance, "ACTIONS", ("建仓", "候价", "放弃"))
+        swap.setattr(reports, "Disposition", Literal["used", "minor", "missing"])
+        revised = author_prompt(mat)["prompt"]
+        assert "营业总收入 revenue" in revised and "扣非归母净利润 core_profit" in revised
+        assert all(word not in revised for word in ("net_profit", "需要谨慎", "等价格", "included", "immaterial", "unable"))
+        assert all(revised.count(word) >= 2 for word in ("乙档", "候价", "used"))
+    assert author_prompt(mat)["prompt"] == original
 
 
 def test_classifier_text_cannot_redefine_options(tmp_path, monkeypatch):
@@ -286,6 +415,8 @@ def test_discovery_instructions_can_be_removed_without_changing_evidence_or_acce
     files = evidence_files(mat)
     original = author_prompt(mat)["prompt"]
     assert all(s in original for s in ("2026-01-23", "2025-12-31", "50%", "15"))
+    task = original.removesuffix(author_prompt(MATERIAL)["prompt"])
+    assert "？" not in task and "持续" in task
     assert not mat.question and files == evidence_files(MATERIAL)
     for text in ("是否高于600亿元？", ""):
         loader = ChoiceLoader([DictLoader({"discovery_question.j2": text}), prompts._ENV.loader])

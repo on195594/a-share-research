@@ -20,9 +20,7 @@ def test_card_carries_saved_verdict_risks_checkpoints_and_closing_values():
     body = report['body']
     card = reading.card(report, read_body(body))
     assert card['verdict'] == '需要谨慎'
-    # The verdict prefix is dropped only because the scale beside it already says it.
-    assert body['summary'].startswith('需要谨慎：') and body['summary'].endswith(card['summary'])
-    assert not card['summary'].startswith('需要谨慎')
+    assert card['summary'] == body['summary']
     assert card['risks'] == [r['text'] for r in body['risks']]
     assert card['checkpoints'] == [c['text'] for c in body['checkpoints']]
     table = {r['id']: r for r in body['table']}

@@ -67,10 +67,10 @@ def test_bound_book_snapshot_redacts_cash_and_shares(bound_book, quotes):
     assert (line.price, f.assets, line.contribution, f.gain) == (11, 11100, 100, 100)
     model = gate.canonical(f.model_input())
     assert '11100' not in model and '10000' not in model and 'shares' not in model
-    # Every derived field the model reads arrives with its definition.
-    fields = f.model_input()['fields']
-    assert fields.keys() == {'weight_pct', 'contribution_pp'} and fields.keys() <= f.model_input()['positions'][0].keys()
-    assert all(fields.values())
+    assert 'fields' not in f.model_input()
+    assert all(field.description is None for field in facts.Line.model_fields.values())
+    position, = f.model_input()['positions']
+    assert (position['weight_pct'], position['contribution_pp']) == ('9.9099', '0.9091')
 
 
 def test_clock_skew_rechecks_whole_batch_once(quotes, monkeypatch):
@@ -678,6 +678,10 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
     raw_b = raw_a + '\n补充要求：单列最大持仓的现金流反证与改判触发条件。'.encode()
     path = tmp_path / analysis.INSTRUCTION_SOURCE
     path.parent.mkdir(parents=True)
+    alternate = tmp_path / 'alternate.fields.json'
+    revised = {'contribution_pp': '相对前收总资产的贡献（百分点）', 'weight_pct': '总资产中的占比（%）'}
+    alternate.write_text(json.dumps(revised), encoding='utf-8')
+    field_source = analysis.FIELD_SOURCE
     monkeypatch.setattr(analysis, 'ROOT', tmp_path)
     monkeypatch.setenv('GIT_COMMIT', 'fixed-commit')
     monkeypatch.setattr(sources, 'reports', lambda code, **kw: [sources.Document(
@@ -685,11 +689,18 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
         pages=['经营现金流与资本开支核对'])])
     monkeypatch.setattr(sources, 'announcements', lambda code, **kw: ([], {}))
     observed = []
+    expected = snapshot(bound_book).model_input()
 
     def respond(session):
         ctx = session._context()
         system = ctx.pop('system_prompt')
-        observed.append((system.encode(), {k: v for k, v in ctx.items() if k not in ('remaining_ms', 'task_id')}))
+        data = json.loads(ctx.pop('prompt'))
+        fields = data.pop('fields')
+        assert fields.keys() == {'weight_pct', 'contribution_pp'} <= data['positions'][0].keys()
+        assert all(fields.values())
+        assert data == expected
+        stable = {k: v for k, v in ctx.items() if k not in ('remaining_ms', 'task_id')}
+        observed.append((system.encode(), stable, fields))
         path.write_bytes(b'changed during call')
         assert session._context()['system_prompt'] == system
         meta = {'pi_version': session.pi_runtime.version, 'future_key': 1, 'instruction': {'source': 'forged'},
@@ -710,8 +721,9 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
 
     before = state()
     monkeypatch.setattr(runner_process, 'run_fast', respond)
-    for n, raw in enumerate((raw_a, raw_b, raw_a)):
+    for n, raw in enumerate((raw_a, raw_b, raw_a, raw_a)):
         path.write_bytes(raw)
+        monkeypatch.setattr(analysis, 'FIELD_SOURCE', str(alternate) if n == 2 else field_source)
         task = analysis.request(conn, actor, request_id=f'swap-{n}')
         assert analysis.run_one(conn)
         assert analysis.request(conn, actor, task_id=task['task_id'])['body'] == ANSWER
@@ -727,8 +739,10 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
             }
         assert not any(key in calls for key in ('forged', 'account_id', 'shares', 'positions', ANSWER, raw.decode()))
         assert state() == before
-    assert [system for system, _ in observed] == [raw_a, raw_b, raw_a]
-    assert observed[0][1] == observed[1][1] == observed[2][1]
+    _, stable, original = observed[0]
+    assert original != revised
+    assert observed == [(raw_a, stable, original), (raw_b, stable, original),
+                        (raw_a, stable, revised), (raw_a, stable, original)]
 
 
 @pytest.mark.parametrize('failure', ['truncated', 'whitespace', 'budget', 'revoked'])

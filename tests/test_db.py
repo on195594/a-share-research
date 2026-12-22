@@ -320,12 +320,12 @@ def test_typed_run_intents_round_trip_without_redundant_json(tmp_path):
     with closing(db.migrate_database(tmp_path / "app.db")) as conn:
         with pytest.raises(TypeError, match="run_request"):
             db.create_run(conn, doc.code, run_request={"intent": "user_question"})
-        for retired in ("price", "diagnostic", "feedback"):
+        for retired in ("price", "diagnostic", "feedback", "capital_followup"):
             with pytest.raises(ValidationError):
                 adapter.validate_python({"intent": retired})
         for intent, payload in (
             ("user_question", {"holdings_context": True}), ("continuation", {"parent_report_id": 7}),
-            ("capital_followup", {"question": "经营现金流是否改善？"}), ("event_review", {"events": [event]}),
+            ("event_review", {"events": [event]}),
             ("batch_screen", {}), ("blind_second_check", {}), ("discovery_screen", {"events": [event]}),
         ):
             request = adapter.validate_python(payload | {"intent": intent})
@@ -335,7 +335,7 @@ def test_typed_run_intents_round_trip_without_redundant_json(tmp_path):
             assert row["intent"] == intent and json.loads(row["request"]) == payload
             assert row["parent_report_id"] == payload.get("parent_report_id")
             assert not row["is_feedback"]
-            assert report.stored_run_request(intent, json.loads(row["request"])) == request
+            assert report.executable_run_request(intent, row["request"]) == request
             if intent in {"batch_screen", "blind_second_check", "discovery_screen", "event_review"}:
                 for key in ("holdings_context", "holdings_snapshot", "question", "parent_report_id", "feedback"):
                     with pytest.raises(ValidationError, match="extra_forbidden"):

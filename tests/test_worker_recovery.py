@@ -197,7 +197,8 @@ def test_resumed_run_clears_error_on_success(conn):
     assert row(conn, run_id)["error"] == db.AUTO_RESUME_ERROR
     # Research passed branch clears error
     research.publish(conn, run_id, MATERIAL, "2025-12-31", True, "值得继续研究",
-                     {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period, "summary": "值得继续研究"},
+                     {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
+                      "verdict": "值得继续研究", "summary": "现金流降幅有待核实。"},
                      judgment=model_profile.judgment_identity())
     finished = row(conn, run_id)
     assert finished["status"] == "done"

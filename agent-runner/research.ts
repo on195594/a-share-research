@@ -36,18 +36,7 @@ type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
 export type Classifier = Pick<CodingAgent.ModelRuntime, "classify">;
 type ClassifyRequest = { context: { state: JsonObject; questions: JsonObject } };
 
-// pi's strict conversion closes an object that declares no properties to {}, and Codex rejects the request outright.
-export function researchSampling(schema: unknown): Pick<AgentTool, "constrainedSampling"> {
-  return declaresEveryObject(schema) ? { constrainedSampling: { type: "json_schema", strict: "prefer" } } : {};
-}
-
-function declaresEveryObject(schema: unknown): boolean {
-  if (Array.isArray(schema)) return schema.every(declaresEveryObject);
-  if (typeof schema !== "object" || schema === null) return true;
-  const node = schema as Record<string, unknown>;
-  if (node.type === "object" && node.properties === undefined) return false;
-  return Object.values(node).every(declaresEveryObject);
-}
+export const RESEARCH_SAMPLING = { type: "json_schema", strict: "prefer" } as const;
 
 function terminalResult(payload: JsonObject): AgentToolResult {
   return {
@@ -118,7 +107,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       if (!declared) throw new RunnerError(1, `Missing ${label} tool ${name}`);
       return {
         name: declared.name, label: declared.name, description: declared.description ?? "",
-        parameters: declared.inputSchema, ...researchSampling(declared.inputSchema),
+        parameters: declared.inputSchema, constrainedSampling: RESEARCH_SAMPLING,
         execute: (_id, args, signal) => execute(args as Record<string, unknown>, signal),
       };
     }

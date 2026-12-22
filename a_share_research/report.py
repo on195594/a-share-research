@@ -26,6 +26,10 @@ class PublicDisclosureEvent(BaseModel):
 
 RunIntent = Literal["user_question", "continuation", "event_review", "batch_screen", "discovery_screen",
                     "blind_second_check", "capital_followup", "feedback"]
+READ_ONLY_INTENTS = {
+    "feedback": "纠错核查已下线，历史核查只读",
+    "capital_followup": "资金追研已下线，历史任务只读",
+}
 
 
 class _Run(BaseModel, extra="forbid", strict=True, frozen=True):
@@ -89,27 +93,33 @@ class BlindSecondCheckRun(_Run):
     intent: Literal["blind_second_check"] = "blind_second_check"
 
 
-class CapitalFollowupRun(_Run):
-    intent: Literal["capital_followup"] = "capital_followup"
-    question: str = ""
-
-
 RunRequest = Annotated[
     UserQuestionRun | ContinuationRun | EventReviewRun | BatchScreenRun | DiscoveryScreenRun
-    | BlindSecondCheckRun | CapitalFollowupRun,
+    | BlindSecondCheckRun,
     Field(discriminator="intent"),
 ]
 _RUN_ADAPTER = TypeAdapter(RunRequest)
 
 
-def stored_run_request(intent: RunIntent, payload: dict) -> RunRequest:
-    """Restore a frozen request using its relational intent, including pre-v32 receipts."""
-    fields = {k: v for k, v in payload.items() if v is not None and k != "independent"}
-    if intent in ("blind_second_check", "batch_screen", "discovery_screen", "event_review"):
-        fields.pop("question", None)  # Old server-rendered questions are outside the blind write contract.
-    if intent == "blind_second_check":
-        fields.pop("company_query", None)
-    return _RUN_ADAPTER.validate_python(fields | {"intent": intent})
+def executable_run_request(intent: RunIntent, raw: str | None) -> RunRequest:
+    """Admit a saved request for retry, replay or execution without exposing rejected inputs."""
+    if reason := READ_ONLY_INTENTS.get(intent):
+        raise ValueError(reason)
+    try:
+        payload = gate.loads_strict(raw) if raw is not None else None
+        if payload is not None and not isinstance(payload, dict):
+            raise ValueError("研究请求须为对象")
+        # Normalize historical defaults only when reading storage. Never discard a real continuation question.
+        fields = {k: v for k, v in (payload or {}).items() if v is not None and k != "independent"}
+        if intent == "continuation" and fields.get("question") == "":
+            del fields["question"]
+        if intent in ("blind_second_check", "batch_screen", "discovery_screen", "event_review"):
+            fields.pop("question", None)  # Server-rendered before the blind write contract.
+        if intent == "blind_second_check":
+            fields.pop("company_query", None)
+        return _RUN_ADAPTER.validate_python(fields | {"intent": intent})
+    except ValueError:
+        raise ValueError("已存研究请求格式无效或与任务类型不符，请重新发起。") from None
 
 
 class Document(TypedDict, total=False):

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_typeddict
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
+from pydantic.json_schema import GenerateJsonSchema
 
 from a_share_research import api_keys, batches, db, overview, portfolio_analysis, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
@@ -20,7 +21,7 @@ from a_share_research.account.positions import Text
 from a_share_research.core import trading_costs
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.policy import account_view, registry as policies, service as policy_service
-from a_share_research.prompts import load_texts, tool_wording
+from a_share_research.prompts import load_texts, schema_for, tool_wording
 from a_share_research.tools import scheduling
 from a_share_research.tools import Context, ToolError, domain_error, validation_message
 
@@ -683,11 +684,14 @@ _ARGUMENT_WORDING = tool_wording("tools/external.fields.json", {
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
     "event": (ledger.Event, (None, "tax")),
-}, commission=(reconciliation.COMMISSION_CAP * 1000).normalize(),
-   minimum=reconciliation.MINIMUM_COMMISSION, venue=(reconciliation.VENUE_FEES * 1000).normalize(),
-   cut=trading_costs.STAMP_TAX_CUT.date().isoformat(),
-   rate=(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize(),
-   previous=(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize())
+}, templates={
+    "event": dict(commission=(reconciliation.COMMISSION_CAP * 1000).normalize(),
+                  minimum=reconciliation.MINIMUM_COMMISSION, venue=(reconciliation.VENUE_FEES * 1000).normalize()),
+    "event.tax": dict(cut=trading_costs.STAMP_TAX_CUT.date().isoformat(),
+                      rate=(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize(),
+                      previous=(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize()),
+})
+_NESTED_ROLES = {"account_cycle_analysis_initialize": "cycle_baseline", "account_submit": "event"}
 
 
 @dataclass(frozen=True)
@@ -710,8 +714,10 @@ class Tool:
         return self.access == 'write'
 
     def describe(self) -> dict:
+        role = _NESTED_ROLES.get(self.name, self.name)
+        generator = schema_for(_ARGUMENT_WORDING[role]) if role in _ARGUMENT_WORDING else GenerateJsonSchema
         return dict(name=self.name, version=1, description=_DESCRIPTIONS[self.name],
-                    input_schema=self.arguments.model_json_schema(schema_generator=_ARGUMENT_WORDING),
+                    input_schema=self.arguments.model_json_schema(schema_generator=generator),
                     output_schema=self.result.model_json_schema(),
                     access=self.access, collects=self.collects, idempotent=self.idempotent,
                     errors=['invalid_arguments', 'forbidden', 'not_found', 'conflict', 'unavailable', 'timeout'])

@@ -35,7 +35,7 @@ CASH = {"page": 10, "quote": "主要是本期公司控股子公司贵州茅台�
 def report(**changes):
     base = {
         "verdict": "需要谨慎",
-        "summary": "需要谨慎：2025年营业总收入1720.54亿元，低于上年。",
+        "summary": "2025年营业总收入1720.54亿元，低于上年。",
         "valuation": {"not_priced": {"text": "仅有收入与经营现金流，缺少利润基期，暂不足以定价。",
                                       "cites": [{"ref": "T.op_cash"}]},
                       "next_evidence": "补齐归母净利润与股本口径"},

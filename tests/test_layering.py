@@ -131,7 +131,7 @@ def test_task_mcp_and_runner_boundaries(graph):
     capital_domain = {"capital_recommendations.py", "capital_snapshot.py", "capital_material.py", "capital_scoring.py"}
     assert "prompts.py" not in graph["research.py"]  # Orchestration delegates wording to the task MCP.
     evidence_domain = {"material.py", "workspace.py", "memo.py", "checking.py", "evidence.py", "research_tools.py",
-                       "drafts.py", "report.py"}
+                       "drafts.py", "report.py", "valuation.py", "portfolio_facts.py"}
     for path in capital_domain | evidence_domain | {"account/reconciliation.py", "account/cycle_models.py"}:
         assert "prompts.py" not in _reachable(graph, path), f"{path} transitively imports prompts.py"
     assert not (_reachable(graph, "prompts.py") & (

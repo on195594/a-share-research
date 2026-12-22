@@ -46,6 +46,8 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
         body = report_body.load_report_body(parent["body"], conn)
         content = body["stored"] if parent["passed"] else body.get("facts", {})
         claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", "risks", "business", "financial", "memo")}
+        if parent["passed"]:
+            claims["verdict"] = content.get("verdict")
         # Retired methods must not return through automatic same-company context.
         if parent["id"] != parent_id:
             claims["methods"] = None
@@ -316,14 +318,9 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     if conn.execute("SELECT 1 FROM reports WHERE run_id=?", (run_id,)).fetchone():
         raise ResearchError("恢复时研究身份或工作区材料不一致，请重新发起研究")
     try:
-        payload = json.loads(run["request"] or "{}")
-        if payload is None:
-            payload = {}
-        if not isinstance(payload, dict):
-            raise ValueError("研究请求须为对象")
-        request = report_body.stored_run_request(run["intent"], payload)
-    except ValueError:
-        raise runner_process.RunnerError("pipeline_error", "已存研究请求格式无效，请重新发起。") from None
+        request = report_body.executable_run_request(run["intent"], run["request"])
+    except ValueError as exc:
+        raise runner_process.RunnerError("pipeline_error", str(exc)) from None
     parent_id = holdings_snapshot = None
     if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun)):
         parent_id, holdings_snapshot = request.parent_report_id, request.holdings_snapshot
@@ -414,6 +411,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
             anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
+    material.extra["replay_start"] = material.replay_start()
     with runner_process.time_left(deadline):
         workspace.preload(material)
     db.update_run(conn, run_id, code=material.code, name=material.name)

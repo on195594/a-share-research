@@ -15,7 +15,7 @@ from a_share_research import (
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
 from a_share_research.policy.portfolio_scenario import Leg
-from a_share_research.prompts import load_texts, render_prompt, tool_wording
+from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
 log = logging.getLogger(__name__)
@@ -38,7 +38,8 @@ _PROPOSAL_WORDING = tool_wording("tools/proposal.fields.json", {
     "change": (capital_recommendations.Change[capital_recommendations.RequestedLeg], (
         "funding_source", "destination", "reason_vs_keep", "evidence_ids", "invalidating_evidence", "valid_until")),
     "alternative": (capital_recommendations.Alternative[capital_recommendations.RequestedLeg], ("verdict",)),
-}, keep_reason_chars=capital_recommendations.KEEP_REASON_CHARS)
+}, templates={"proposal.keep_reason": {"keep_reason_chars": capital_recommendations.KEEP_REASON_CHARS}})
+_PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
 
 
 class EvaluateLegsInput(capital_recommendations.Fields):
@@ -66,7 +67,7 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
     Optional fields are declared without their null branch: strict decoding fills every optional field, and pi
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
-    schema = strict_tool_schema(ProposalInput, omit_optional_nulls=True, schema_generator=_PROPOSAL_WORDING)
+    schema = strict_tool_schema(ProposalInput, omit_optional_nulls=True, schema_generator=_PROPOSAL_SCHEMA)
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)

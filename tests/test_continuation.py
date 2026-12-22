@@ -203,6 +203,26 @@ def test_continuation_answer_is_never_folded_and_company_card_links_to_it(conn):
     assert f'href="/reports/39#answer">相对上次（资料至 {body["prior"]["period"]}）的风险与检查点复核' in stock
 
 
+@pytest.mark.parametrize("target", [None, "prior-status", "claim-memo-1"])
+def test_company_prior_link_has_a_target_in_the_saved_report(web, owner_request, target):
+    body = BODY[39] | {"prior_status": [], "question": "", "answer": []}
+    body["evidence_index"] = [{"section": "summary", "heading": "结论", "text": body["summary"], "cites": []}]
+    if target == "prior-status":
+        body["prior_status"] = [{"ref": "risks[0]", "status": "无法判断", "text": "缺少后续披露。"}]
+    if target == "claim-memo-1":
+        body["answer"] = BODY[39]["answer"][:1]
+        body["evidence_index"].append({"section": "answer", "heading": "回答", **body["answer"][0]})
+    web.conn.execute("UPDATE reports SET body=? WHERE id=39", (json.dumps(body),))
+    stock = BeautifulSoup(web.stock_page(owner_request("/stock/603606"), "603606").body, "html.parser")
+    page = BeautifulSoup(web.report_page(owner_request("/reports/39"), 39).body, "html.parser")
+    links = [a["href"] for a in stock.select(".card-actions a") if "相对上次" in a.get_text()]
+    if target is None:
+        assert not page.select("#answer, #prior-status") and not links
+    else:
+        link, = links
+        assert link.startswith("/reports/39") and link.endswith(f"#{target}") and page.find(id=target)
+
+
 def test_report_header_compares_with_the_parent_and_links_it_only_when_finished(web, owner_request):
     def header(report_id):
         response = web.report_page(owner_request(f"/reports/{report_id}"), report_id)
@@ -313,10 +333,14 @@ def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda
 
     monkeypatch.setattr(research.runner_process, 'run_research', memos.reviewed)
     research.execute(conn, run)
-    row = conn.execute('SELECT intent, status, body FROM runs JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
+    row = conn.execute('SELECT intent, status, reports.id, verdict, body FROM runs '
+                       'JOIN reports ON reports.run_id=runs.id WHERE runs.id=?', (run,)).fetchone()
     assert row['status'] == 'done'
     assert material.request.intent == row['intent'] == intent
     body = json.loads(row['body'])
+    claims = _research_context(conn, material.code, row['id'])[0]['claims_to_recheck']
+    assert claims['summary'] == body['summary'] == '现金转化仍需核对。'
+    assert claims['verdict'] == row['verdict'] == body['verdict'] == '需要谨慎'
     if expected_prior is not None:
         assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30'}
         assert body['prior_status']
@@ -339,19 +363,131 @@ def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda
     conn.close()
 
 
-def test_replay_gather_never_imports_historical_instructions_or_prior_behind_the_request():
+@pytest.mark.parametrize("legacy", [True, False])
+def test_replay_gather_never_imports_historical_instructions_or_prior_behind_the_request(legacy):
     from copy import deepcopy
     from scripts import replay_research
     from support.reports import MATERIAL
 
     original = deepcopy(MATERIAL)
     original.extra.update(catalog={"D0": original.doc.info()}, question=BODY[39]["question"], prior=BODY[39]["prior"],
-                          announcement_searches=BODY[39]["announcement_searches"], gaps=["缺少分部数据"])
+                          gaps=["缺少分部数据"])
+    if not legacy:
+        original.extra["replay_start"] = original.replay_start()
+        original.extra["announcement_searches"] = BODY[39]["announcement_searches"]
     snapshot = json.loads(json.dumps(original.snapshot()))
     replayed, tools = replay_research.accepted(snapshot)
     assert replayed.extra == {"catalog": original.extra["catalog"], "sources": {}, "gaps": ["缺少分部数据"]}
     assert not tools and not replayed.question and replayed.pages == original.pages
     assert snapshot["data"]["extra"]["question"] == BODY[39]["question"]
+
+
+def test_replay_restores_the_preload_boundary_independent_of_tool_results_and_wording(scan_db, monkeypatch):
+    from copy import deepcopy
+    from a_share_research import facts, research, workspace
+    from scripts import replay_research
+    from support.reports import MATERIAL
+
+    material = deepcopy(MATERIAL)
+    gaps = ["公告检索超过范围", "公告检索高于范围", "financials：初始缺口"]
+    material.extra.update(catalog={"D0": material.doc.info()}, gaps=gaps.copy())
+    run = db.create_run(scan_db, material.code, intent="continuation")
+
+    def preload(held):
+        held.extra["gaps"].append("未能预载")
+        held.pages[1] = held.raw_pages[1] = held.doc.title
+
+    def reviewed(session):
+        # A cached same-company lookup returns the original rows without appending them.
+        assert not session._call("financials", {"code": "600519"}).is_error
+        memos.reviewed(session)
+
+    monkeypatch.setattr(research, "gather", lambda code: material)
+    monkeypatch.setattr(workspace, "preload", preload)
+    monkeypatch.setattr(research.runner_process, "run_research", reviewed)
+    research.execute(scan_db, run)
+    row = scan_db.execute("SELECT status, error, material FROM runs WHERE id=?", (run,)).fetchone()
+    assert row["status"] == "done", row["error"]
+    snapshot = facts.load_material(scan_db, row["material"])
+    data = snapshot["data"]
+    data["extra"]["gaps"].append("公告检索高于上限")
+    data["table"].append(dict(data["table"][0], id="P600900.T.revenue"))
+    data["extra"]["catalog"]["D2"] = material.doc.info() | {"url": "https://example.org/later.pdf"}
+    replayed, tools = replay_research.accepted(snapshot)
+    assert replayed.extra["gaps"] == gaps
+    assert replayed.table == MATERIAL.table and tools
+    assert replayed.pages == MATERIAL.pages and replayed.raw_pages == MATERIAL.raw_pages
+    assert replayed.extra["catalog"] == {"D0": material.doc.info()}
+    assert data["extra"]["gaps"][-1] == "公告检索高于上限"
+
+
+@pytest.mark.parametrize("damage", ["legacy", "row_limit", "gap_type", "catalog", "pages", "pdf"])
+def test_replay_rejects_unverifiable_inputs_before_writing(scan_db, monkeypatch, damage):
+    from copy import deepcopy
+    from a_share_research import evidence, sources
+    from scripts import replay_research
+    from support.reports import MATERIAL
+
+    original = deepcopy(MATERIAL)
+    original.doc.sha256 = "a" * 64
+    original.extra["catalog"] = {"D0": original.doc.info()}
+    if damage != "legacy":
+        start = original.extra["replay_start"] = original.replay_start()
+        if damage == "row_limit":
+            start["rows"] -= 1
+        elif damage == "gap_type":
+            start["gaps"] = False
+        elif damage == "catalog":
+            original.extra["catalog"]["D1"] = original.doc.info() | {"url": "https://example.org/later.pdf"}
+            start["catalog"].append("D1")
+        elif damage == "pages":
+            start["pages"] = [999]
+    original.extra["tools"] = [{"tool": "financials", "arguments": {}, "result": original.table, "error": False}]
+    run = db.create_run(scan_db, original.code, status="done", intent="continuation")
+    db.save_material(scan_db, run, original.snapshot())
+
+    def load_pdf(doc):
+        if damage != "pdf":
+            pytest.fail("Unexpected PDF read")
+        doc.sha256 = "b" * 64
+        return doc
+
+    monkeypatch.setattr(sources, "load", load_pdf)
+    before = scan_db.total_changes
+    error, message = (SystemExit, "年报 PDF") if damage == "pdf" else (evidence.EvidenceError, "起点")
+    with pytest.raises(error, match=message):
+        replay_research.replay(scan_db, run)
+    assert scan_db.total_changes == before
+
+
+@pytest.mark.parametrize(("intent", "message"), [
+    ("capital_followup", "已下线"), ("feedback", "已下线"), ("continuation", "研究请求"),
+])
+def test_non_executable_requests_stop_before_replay_or_worker_fetches(scan_db, monkeypatch, intent, message):
+    from copy import deepcopy
+    from a_share_research import research, service
+    from scripts import replay_research
+    from support.reports import MATERIAL
+
+    def unexpected(*args):
+        pytest.fail("An ineligible request reached evidence gathering or model execution")
+
+    monkeypatch.setattr(research.sources, "load", unexpected)
+    monkeypatch.setattr(research, "gather", unexpected)
+    monkeypatch.setattr(research.runner_process, "run_research", unexpected)
+    original = deepcopy(MATERIAL)
+    original.extra["catalog"] = {"D0": original.doc.info()}
+    run = db.create_run(scan_db, original.code, intent=intent, payload={"question": "经营现金流改善了吗？"})
+    db.save_material(scan_db, run, original.snapshot())
+    before = scan_db.total_changes
+    with pytest.raises(SystemExit, match=message):
+        replay_research.replay(scan_db, run)
+    assert scan_db.total_changes == before
+
+    research.execute(scan_db, run)
+    view = service.run_view(scan_db, run_id=run)
+    assert view["status"] == "failed" and message in view["error"]
+    assert view["budget"]["model_calls_recorded"] == 0
 
 
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):

@@ -59,7 +59,7 @@ def test_cited_calculation_supports_its_verified_inputs_and_input_periods():
 
 
 def test_reference_ids_in_text_are_flagged():
-    bad = report(summary="需要谨慎：营业总收入1720.54亿元（出处：T.revenue）。")
+    bad = report(summary="营业总收入1720.54亿元（出处：T.revenue）。")
     assert [p["where"] for p in check(bad, MATERIAL)] == ["summary"]
 
 
@@ -255,7 +255,7 @@ def _anchored_case(*, same_period_no_events=True, request=ContinuationRun(), pri
     profit_val = next(iter(next(r for r in mat.table if r["id"] == "T.net_profit")["values"].values()))
     draft = {
         "verdict": "需要谨慎",
-        "summary": f"需要谨慎：归母净利润{profit_val}亿元。",
+        "summary": f"归母净利润{profit_val}亿元。",
         "risks": [{"text": "盈利承压。", "cites": [{"ref": "T.net_profit"}]}],
         "body": [{"text": "业务保持稳定。", "cites": [{"ref": "T.revenue"}]},
                  {"text": f"归母净利润{profit_val}亿元。", "cites": [{"ref": "T.net_profit"}]}],

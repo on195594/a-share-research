@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 from a_share_research import evidence
 from a_share_research.material import Material
+from a_share_research.report import VERDICTS
 from a_share_research.workspace import MAX_LINES, page_text
 
 HEADINGS = {"summary": "结论", "stance": "立场", "valuation": "估值", "risks": "风险",
@@ -215,7 +216,13 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
             continue
         checkpoints[target]["forecast"] = {k: v for k, v in forecast.items() if k != "checkpoint"}
     conclusion = groups.get("summary")
-    draft: dict = {"verdict": decision["verdict"], "summary": conclusion[0]["text"] if conclusion else "",
+    summary = conclusion[0]["text"] if conclusion else ""
+    if conclusion is not None and not summary.strip():
+        parser.problems.append({"where": "summary", "problem": "结论首段缺少理由"})
+    # An explicit rating label duplicates a decision field, irrespective of the chosen rating.
+    elif re.split("[:：]", summary, maxsplit=1)[0].strip() in VERDICTS:
+        parser.problems.append({"where": "summary", "problem": "结论首段重复了 decision.verdict 的评级标签"})
+    draft: dict = {"verdict": decision["verdict"], "summary": summary,
                    "memo": memo, "evidence_index": index, "gaps": decision.get("gaps", []),
                    "risks": groups.get("risks", []), "body": claims["body"], "checkpoints": checkpoints,
                    "stance": decision["stance"] | whole("stance")}

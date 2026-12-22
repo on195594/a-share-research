@@ -282,6 +282,121 @@ def test_continuation_lists_events_in_catalog_with_financial_checks(conn):
     assert 'financial_checks' in company and 'read_disclosure' in research_mcp.author_prompt(material)['prompt']
 
 
+def _event_snapshot(conn):
+    from support.reports import MATERIAL
+
+    material = deepcopy(MATERIAL)
+    raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
+    doc = sources.announcement_document(raw, '600519')
+    event = dict(id=1, code='600519', kind='major_risk', title=doc.title, url=doc.url, announced=doc.announced)
+    material.extra['catalog'] = {'D0': material.doc.info()}
+    material.extra['events'] = research.scan_events(conn, material, [event])
+    assert material.extra['catalog']['D1']['period'] == ''
+    material.extra['replay_start'] = material.replay_start()
+    # An unrelated same-company search hit and a peer's periodic report were not accepted events.
+    other = doc.info() | {'title': '其他临时公告', 'url': doc.url + '?other'}
+    material.extra['catalog'].update(D2=other, D3=BODY['sources']['D1']['document'])
+    material.extra['sources'] = {'D2': {'document': other, 'pages': {1: other['title']}, 'raw_pages': {}}}
+    material.extra['read_pages'] = {'D2': [1]}
+    return material
+
+
+@pytest.mark.parametrize('disposition', ['included', 'immaterial', 'unable'])
+def test_replay_can_read_only_the_bound_notice_or_leave_it_unread(scan_db, monkeypatch, disposition):
+    from a_share_research import facts
+    from scripts import replay_research
+
+    material = _event_snapshot(scan_db)
+    event, = material.extra['events']
+    request = EventReviewRun(events=[report.event_context(event)])
+    run = db.create_run(scan_db, material.code, status='done', **request.db_fields())
+    if disposition == 'unable':
+        # The old author read D1. Only its identity belongs to the next run.
+        held = material.extra['catalog']['D1'] | {'sha256': 'b' * 64}
+        material.extra['sources']['D1'] = {'document': held, 'pages': {1: event['title']}, 'raw_pages': {}}
+        material.extra['read_pages']['D1'] = [1]
+    db.save_material(scan_db, run, facts.pack_material(scan_db, material.snapshot()))
+    fetched = []
+
+    def fetch(doc):
+        fetched.append(doc.url)
+        doc.pages = doc.raw_pages = [doc.title]
+        return doc
+
+    def reviewed(session):
+        assert not session.material.extra.get('read_pages') and not session.material.extra['sources']
+        text = memos.TEXT
+        if disposition != 'unable':
+            result = session._call('read_disclosure', {'source': 'D1', 'count': 1})
+            if result.is_error:
+                pytest.fail(str(result.structured_content))
+            session._call('record_read', {'source': 'D1', 'page': 1})
+            if disposition == 'included':
+                text += "## 公告\n公司已披露相关公告。[D1 p1 L1]\n"
+        memos.reviewed(session, text, sources=[{'id': 'D1', 'disposition': disposition}])
+
+    monkeypatch.setattr(sources, 'load', lambda doc: doc)
+    monkeypatch.setattr(sources, 'fetch', fetch)
+    monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
+    replay = replay_research.replay(scan_db, run)
+    assert not research.scan_events(scan_db, material, [])
+    row = scan_db.execute('SELECT u.replay_of, u.status, u.error, u.material, r.body FROM runs u '
+                          'LEFT JOIN reports r ON r.run_id=u.id WHERE u.id=?', (replay,)).fetchone()
+    assert (row['replay_of'], row['status']) == (run, 'done'), row['error']
+    extra = facts.load_material(scan_db, row['material'])['data']['extra']
+    assert set(extra['catalog']) == {'D0', 'D1'} and 'D2' not in extra['sources']
+    body = json.loads(row['body'])
+    assert body['events'][0]['evidence']['state'] == disposition
+    assert body['sources']['D1']['read_pages'] == ([] if disposition == 'unable' else [1])
+    if disposition == 'unable':
+        assert not fetched and not extra['sources'] and extra['catalog']['D1']['sha256'] == 'b' * 64
+    else:
+        assert fetched == [event['url']]
+        assert extra['tools'][0]['live']
+        again = replay_research.replay(scan_db, replay)
+        saved = scan_db.execute('SELECT status, material FROM runs WHERE id=?', (again,)).fetchone()
+        assert saved['status'] == 'done' and fetched == [event['url']] * 2
+        assert not facts.load_material(scan_db, saved['material'])['data']['extra']['tools'][0]['live']
+
+
+@pytest.mark.parametrize('source', ['D2', 'D3'])
+def test_replay_refuses_a_notice_bound_to_another_document(scan_db, source):
+    from a_share_research.evidence import EvidenceError
+    from scripts import replay_research
+
+    material = _event_snapshot(scan_db)
+    material.extra['events'][0]['source'] = source
+    with pytest.raises(EvidenceError, match=source):
+        replay_research.accepted(material.snapshot())
+
+
+@pytest.mark.parametrize('conflict', ['search_hit', 'request', 'hash'])
+def test_replay_cannot_replace_a_frozen_event_with_a_search_hit(scan_db, monkeypatch, conflict):
+    from a_share_research.evidence import EvidenceError
+    from scripts import replay_research
+
+    material = _event_snapshot(scan_db)
+    event, = material.extra['events']
+    frozen = report.event_context(event)
+    if conflict == 'request':
+        frozen['url'] += '?other'
+    request = EventReviewRun(events=[frozen])
+    run = db.create_run(scan_db, material.code, status='done', **request.db_fields())
+    other = material.extra['catalog']['D2']
+    if conflict == 'search_hit':
+        event.update(source='D2', title=other['title'], url=other['url'])
+    elif conflict == 'hash':
+        doc = material.extra['catalog']['D1']
+        doc['sha256'] = 'b' * 64
+        material.extra['sources']['D1'] = {'document': doc | {'sha256': 'a' * 64}, 'pages': {}, 'raw_pages': {}}
+    db.save_material(scan_db, run, material.snapshot())
+    monkeypatch.setattr(sources, 'load', lambda doc: pytest.fail('Unexpected PDF read'))
+    before = scan_db.total_changes
+    with pytest.raises(EvidenceError, match='公告|sha256'):
+        replay_research.replay(scan_db, run)
+    assert scan_db.total_changes == before
+
+
 def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):
     complete_cards_at(conn)
     priced(conn)
@@ -300,7 +415,9 @@ def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):
 
 @pytest.mark.parametrize('primary,disposition', [(True, 'included'), (False, 'unable'), (False, 'immaterial')])
 def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, monkeypatch, primary, disposition):
+    from a_share_research import facts
     from a_share_research.evidence import report_source_view
+    from scripts import replay_research
     from support.reports import MATERIAL
     connection = db.migrate_database(tmp_path / 'event-run.db')
     if disposition == 'immaterial':
@@ -361,6 +478,10 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
         assert set(body['prior']) == {'report_id', 'period'} and 'prior_status' in body
     listed, = seen['events']
     assert listed['url'] == event['url'] and (listed['source'] == 'D0') == primary
+    saved, = connection.execute('SELECT material FROM runs WHERE id=?', (run,)).fetchone()
+    restored, _ = replay_research.accepted(facts.load_material(connection, saved))
+    assert restored.extra['catalog'][listed['source']]['url'] == event['url']
+    assert not restored.extra['sources'] and 'read_pages' not in restored.extra
     assert event['url'] in seen['prompt'] and 'holding' not in seen['prompt']
     recorded, = body['events']
     assert recorded['evidence']['state'] == disposition

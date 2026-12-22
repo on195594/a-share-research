@@ -367,7 +367,7 @@ def test_public_research_and_open_disclosures_survive_an_unavailable_account(web
     page = html(web.stock_page(owner_request(f'/stock/{code}'), code))
     research = company['research']
     announcement = company['announcements'][0]
-    for value in (research['verdict'], reading.without_verdict(research['summary'], research['verdict']), research['current']['current_zone'],
+    for value in (research['verdict'], research['summary'], research['current']['current_zone'],
                   research['current']['last_close_date'], research['zone_note'], research['period'], research['path'],
                   announcement['title'], announcement['source_url'], *company['account_gaps']):
         assert value in page

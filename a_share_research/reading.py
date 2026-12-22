@@ -518,20 +518,12 @@ CARD_DIMENSIONS = (
 CARD_MARKET = (('M.pe_ttm', '市盈率'), ('M.pb', '市净率'), ('M.dv_ttm', '股息率'))
 
 
-def without_verdict(summary: str, verdict: str | None) -> str:
-    """Summaries often open with the verdict that the page already shows on its scale."""
-    summary = summary.strip()
-    if verdict and summary[len(verdict):len(verdict) + 1] in ('：', ':', '，') and summary.startswith(verdict):
-        return summary[len(verdict) + 1:].lstrip()
-    return summary
-
-
 def report_judgment(report, body: report_body.Report) -> dict:
     """Use the same frozen judgment in the report and its company card."""
     passed = bool(report['passed'])
     verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
     return dict(passed=passed, verdict=verdict,
-                summary=without_verdict(body.get('summary') or '', verdict) if passed else '',
+                summary=(body.get('summary') or '') if passed else '',
                 stance=stance_decision(body['stance'], body['stance_calc'], body['valuation_calc']) if passed else None)
 
 
@@ -580,20 +572,27 @@ def card(report, body: report_body.Report, last_passed=None, *, checks: list[dic
     calc = body['valuation_calc'] if passed else None
     period_label = (f"{latest[2:4]}年{charts.CUMULATIVE.get(latest[5:], latest[5:])}"
                     if latest and len(latest) >= 7 and latest[:4].isdigit() else (latest or None))
+    links = _memo_links(report['id'], body) if passed else {}
+    prior = body['prior'] if passed else None
+    prior_url = None
+    if prior:
+        if body['prior_status']:
+            prior_url = item_link(report['id'], 'prior-status')
+        elif body.get('evidence_index'):
+            prior_url = links.get('answer')
+        elif body.get('answer'):
+            prior_url = item_link(report['id'], 'answer')
     return {'id': report['id'], 'code': report['code'], 'name': report['name'], **judgment,
             'consensus': calc.get('consensus') if calc else None,
             'risks': texts('risks'), 'checkpoints': texts('checkpoints'), 'dims': dims,
-            'checks': check_views, 'links': _memo_links(report['id'], body) if passed else {},
+            'checks': check_views, 'links': links,
             'open_questions': body['open_questions'] if passed else [],
             'boundary': stances.on_boundary(calc) if passed else None,
             'flip_distance': stances.flip_distance(calc) if passed else None,
             'stance_market_date': day if passed else None,
             'period': period_label, 'created_at': created_at, 'coverage': coverage,
             'market_date': day, 'last_passed': dict(last_passed) if last_passed else None,
-            # A continuation restates the prior report's risks and checkpoints with sources:
-            # item by item in prior_status, or at the end of the answer in reports before that field.
-            'prior': body['prior'] if passed else None,
-            'prior_status': passed and bool(body['prior_status'])}
+            'prior': prior, 'prior_url': prior_url}
 
 
 def decision_change(conn, head, card, comparison) -> dict | None:

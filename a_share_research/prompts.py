@@ -24,21 +24,33 @@ def load_texts(resource: str, *keys: str) -> dict[str, str]:
     return {key: values[key] for key in keys}
 
 
+type FieldWording = tuple[type[BaseModel], dict[str | None, str]]
+
+
 def tool_wording(resource: str, bindings: dict[str, tuple[type[BaseModel], tuple[str | None, ...]]],
-                 **facts: object) -> type[GenerateJsonSchema]:
-    """Bind public roles to model fields (None describes the object), before Pydantic emits $refs."""
-    slots = {model: {name: f"{role}.{name}" if name else role for name in names}
-             for role, (model, names) in bindings.items()}
+                 *, templates: dict[str, dict[str, object]] | None = None) -> dict[str, FieldWording]:
+    """Keep each role independent, even when two tools have the same argument type."""
+    slots = {role: {name: f"{role}.{name}" if name else role for name in names}
+             for role, (_, names) in bindings.items()}
     texts = load_texts(resource, *(key for fields in slots.values() for key in fields.values()))
-    if facts:
-        texts = {k: _ENV.from_string(v).render(**facts) for k, v in texts.items()}
+    for key, facts in (templates or {}).items():
+        texts[key] = _ENV.from_string(texts[key]).render(**facts)
+    return {role: (model, {name: texts[key] for name, key in slots[role].items()})
+            for role, (model, _) in bindings.items()}
+
+
+def schema_for(*roles: FieldWording) -> type[GenerateJsonSchema]:
+    """One role per model in this export. Pydantic shares nested definitions across references."""
+    slots = dict(roles)
+    if len(slots) != len(roles):
+        raise ValueError("Conflicting roles for one model in a single schema")
 
     class ToolSchema(GenerateJsonSchema):
         def model_schema(self, schema):
             node = super().model_schema(schema)
-            for name, key in slots.get(schema["cls"], {}).items():
+            for name, text in slots.get(schema["cls"], {}).items():
                 target = node if name is None else node["properties"][name]
-                target["description"] = texts[key]
+                target["description"] = text
             return node
 
     return ToolSchema

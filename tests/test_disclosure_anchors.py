@@ -88,6 +88,18 @@ def test_forecast_bounds_become_citable_rows(tmp_path, monkeypatch):
     assert load_material(json.loads(json.dumps(held.snapshot()))).table == held.table
 
 
+def test_replay_keeps_only_the_forecast_rows_bound_to_the_frozen_event(tmp_path, monkeypatch):
+    from scripts import replay_research
+
+    held, item, _ = listed(tmp_path, monkeypatch, FORECAST)
+    held.extra["events"] = [item]
+    held.extra["replay_start"] = held.replay_start()
+    initial = held.table.copy()
+    held.table.extend([initial[0] | {"id": "X.other"}, initial[1] | {"id": "C.1"}])
+    replayed, _ = replay_research.accepted(held.snapshot())
+    assert replayed.table == initial
+
+
 @pytest.mark.parametrize("variant,note", [(None, "口径：与营业总收入一致"), ("mismatch", "口径不符"),
                                           ("no-income", "口径未能核实")])
 def test_express_points_carry_the_revenue_basis(tmp_path, monkeypatch, variant, note):

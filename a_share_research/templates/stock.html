@@ -67,7 +67,7 @@
   {% if card %}
   {{ full_card(card, due, company.research) }}
   <div class="actions card-actions">
-    {% if card.prior %}<a class="link" href="{{ card.id | item_link('prior-status') if card.prior_status else card.links.answer or card.id | item_link('answer') }}">相对上次（资料至 {{ card.prior.period }}）的风险与检查点复核</a>{% endif %}
+    {% if card.prior_url %}<a class="link" href="{{ card.prior_url }}">相对上次（资料至 {{ card.prior.period }}）的风险与检查点复核</a>{% endif %}
     <a class="link" href="/reports/{{ card.id }}#more">追问或请求核查</a>
     <a class="link" href="#records">全部 {{ reports | length }} 份报告</a>
   </div>

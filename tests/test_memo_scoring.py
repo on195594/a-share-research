@@ -20,7 +20,7 @@ from support.valuation import BODY, assumptions, material
 def versions():
     m = material()
     risk = BODY["risks"][0]
-    text = memos.TEXT.replace("需要谨慎：现金转化仍需核对。", BODY["summary"] + "[T.profit_yoy]")
+    text = memos.TEXT.replace("现金转化仍需核对。", BODY["summary"].removeprefix("需要谨慎：") + "[T.profit_yoy]")
     text = text.replace("现金流波动。", risk["text"] + "[T.fcf 2026-06-30]")
     pricing = valuation.pricing_inputs(assumptions())
     decision = memos.decision(m) | {"valuation": pricing}

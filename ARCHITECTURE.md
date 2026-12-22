@@ -33,7 +33,7 @@
 
 - **指令与事实。** [任务指令](a_share_research/prompts/)说明任务、反证与交付；研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)和工具回执给值、口径、约束与缺口，例如实际冲突的行标识和单位；怎样换算归工具说明。[研究入口](a_share_research/research.py)启动和恢复都使用冻结请求，不把指令写进证据。只有用户原问要求单独回答；续研、公告与初筛使用旧议程、公告处置和结构化触发条件，不生成代用户提问的文案。[数字核验](a_share_research/checking.py)不从问句或任务说明提取豁免。
 - **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。复核疑点存原因代码，对应说明和程序估值只在[复核指令](a_share_research/prompts/review.j2)中组装。
-- **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。[工具说明](a_share_research/prompts/tools/)含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py) 在导出 schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)把角色绑定到字段，只写入 `description`，不修改领域模型。数量、费率等从程序传入。外部另有[发现指引](a_share_research/prompts/remote_mcp.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
+- **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。[工具说明](a_share_research/prompts/tools/)含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py)在导出 Schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)按本次工具的角色绑定字段，只写入 `description`。同一参数类型可在不同工具中有不同说明。仅显式指定的字段按模板渲染，数量、费率等从程序传入。[估值试算与提交](a_share_research/valuation.py)共用定价输入契约，报告的论据另从正文取得；研究工具不再根据 Schema 形状切换采样方式。外部另有[发现指引](a_share_research/prompts/remote_mcp.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
 - 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
 - [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。
 
@@ -82,7 +82,7 @@
 
 - **指令由处理器指定。** [AnalysisSession](a_share_research/portfolio_analysis.py)在任务开始时读取一次，缺失、越界、空白或损坏即失败，不回退到内嵌副本。替换时用[相同事实和公开证据](tests/test_portfolio_analysis.py)核对请求、拒绝行为和结果去向。
 - **事实由程序算。** [portfolio_facts](a_share_research/portfolio_facts.py) 核绑定账本与版本，未核实即停止；经[行情网关](#行情网关与-tushare-provider)按行情源标注时间取价；过期、超前或跨公司行动的价格拒用，不把新账本与旧价拼接，缺价不报依赖它的合计。逐股当日贡献含清仓与分红，合计须与扣除净入金的账户盈亏核对。空仓或全部缺价不调模型。采价和推理在锁外，提交前复核权限、绑定与版本。
-- **模型只见去标识事实。** 标的、每股数据、占比、时点和缺口；不见账户标识、绝对金额、凭证、交易理由与聊天，不读研报、持仓论点、监控、资金建议和上次分析。[按需取证](a_share_research/portfolio_evidence.py)只开公开数据源，限本轮持仓及对照。
+- **模型只见去标识事实。** [字段说明](a_share_research/prompts/portfolio.fields.json)由持仓分析会话在发送前加入，不进入事实模型或落库快照。模型可见标的、每股数据、占比、时点和缺口；不见账户标识、绝对金额、凭证、交易理由与聊天，不读研报、持仓论点、监控、资金建议和上次分析。[按需取证](a_share_research/portfolio_evidence.py)只开公开数据源，限本轮持仓及对照。
 - **结果不回流。** 不写账本、研究、监控或资金决定，不影响开仓资格与记分。之后入账即标过期；查回须核当前账户访问权。
 
 ## 资金决定回路

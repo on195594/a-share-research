@@ -12,7 +12,7 @@ from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
 from support.continuation import insert_captured_report
-from a_share_research.report import BlindSecondCheckRun, CapitalFollowupRun, UserQuestionRun
+from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
     capital_simulation, db, deploy, gate, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
@@ -321,14 +321,14 @@ def test_split_opening_uses_material_framework_even_after_rejection(ready_accoun
 def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
     ctx, _ = account
     conn = ctx.connection
-    old = CapitalFollowupRun(question=CARD_GAPS[0])
-    run_id = publish_sample(conn, SAMPLES[0], request=old)
+    run_id = publish_sample(conn, SAMPLES[0])
+    db.update_run(conn, run_id, intent='capital_followup', request=json.dumps({'question': CARD_GAPS[0]}))
     assert service.run_input_mode(conn, run_id) == 'blind'
     code = SAMPLES[0]['code'][:6]
     report_id, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run_id,)).fetchone()
     assert research_queries.company_card(conn, code)['report_id'] == report_id
     with pytest.raises(research_queries.RequestError, match='盲研分派'):
-        research_queries.enqueue_blind_run(conn, 'retired', code=code, run_request=old)
+        research_queries.enqueue_blind_run(conn, 'retired', code=code, run_request=UserQuestionRun(question=CARD_GAPS[0]))
 
 
 def test_model_ranks_ready_and_watch_separately_and_does_not_promote_a_veto():

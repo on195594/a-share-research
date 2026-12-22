@@ -4,7 +4,7 @@ import json
 from a_share_research import agenda, forecasts
 
 TEXT = """## 结论
-需要谨慎：现金转化仍需核对。[T.op_cash]
+现金转化仍需核对。[T.op_cash]
 ## 立场
 首批之后观察现金流。[T.op_cash]
 ## 估值

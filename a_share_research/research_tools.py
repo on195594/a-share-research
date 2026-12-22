@@ -9,45 +9,55 @@ import time
 from copy import deepcopy
 from pathlib import Path
 from decimal import Decimal, DecimalException, ROUND_HALF_UP, localcontext
-from typing import Any, Literal
+from typing import Annotated, Literal
 
-from jsonschema import Draft202012Validator, validators
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import MISSING, BaseModel, Field, PositiveInt, ValidationError
 
 from a_share_research import report as report_body
 from a_share_research import conditions, db, evidence, market, research_queries, sources, valuation as valuations
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.core.json_schema import strict_tool_schema
+from a_share_research.core.json_schema import validation_message
 from a_share_research import workspace
 from a_share_research.material import financial_table
 
 log = logging.getLogger(__name__)
 
-class _StrictArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+TREND_LEVEL = "l2"
+PEER_LEVEL = "l3"
+MAX_LABEL_CHARS = 160
+MAX_ASSUMPTION_CHARS = 200
+MAX_HOLDING_YEARS = 50
+MAX_MORE_OPERANDS = 10
+OPERATION_NAMES = {"difference": "差额", "sum": "合计", "multiply": "乘积", "growth_pct": "相对变动率",
+                   "change_pct": "相对变动率", "ratio": "比值", "ratio_pct": "比值（百分比）",
+                   "annual_return": "持有期复合年化回报"}
 
 
-class _OperandArgs(_StrictArgs):
-    ref: str | None = None
-    period: str | None = None
-    source: str | None = None
-    page: int | None = Field(default=None, ge=1)
-    line: int | None = Field(default=None, ge=1)
-    end_line: int | None = Field(default=None, ge=1)
-    value: str | float | None = None
-    unit: str | None = None
-    label: str | None = None
-    assumption: str | None = Field(default=None, min_length=1, max_length=200)
+class _StrictArgs(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
+    pass
+
+
+class OperandArgs(_StrictArgs):
+    ref: str | MISSING = MISSING
+    period: str | MISSING = MISSING
+    source: str | MISSING = MISSING
+    page: PositiveInt | MISSING = MISSING
+    line: PositiveInt | MISSING = MISSING
+    end_line: PositiveInt | MISSING = MISSING
+    value: str | float | MISSING = MISSING
+    unit: str | MISSING = MISSING
+    label: str | MISSING = MISSING
+    assumption: Annotated[str, Field(min_length=1, max_length=MAX_ASSUMPTION_CHARS)] | MISSING = MISSING
 
 
 class _MacroArgs(_StrictArgs):
     series: Literal["pmi", "money", "financing", "lpr", "shibor", "cpi", "ppi", "us_treasury", "usdcnh"]
-    count: int | None = Field(default=None, ge=1, le=24)
+    count: Annotated[int, Field(ge=1, le=24)] | MISSING = MISSING
 
 
 class _CommoditiesArgs(_StrictArgs):
-    exchange: Literal["SHFE", "DCE", "CZCE", "INE", "GFEX"] | None = None
+    exchange: Literal["SHFE", "DCE", "CZCE", "INE", "GFEX"] | MISSING = MISSING
 
 
 class _CommodityArgs(_StrictArgs):
@@ -60,13 +70,13 @@ class _ResearchMethodsArgs(_StrictArgs):
 
 class _AnnouncementsArgs(_StrictArgs):
     code: str = Field(pattern=stock_codes.KEY_PATTERN)
-    query: str | None = Field(default=None, max_length=40)
-    days: int | None = Field(default=None, ge=1, le=550)
+    query: Annotated[str, Field(max_length=40)] | MISSING = MISSING
+    days: Annotated[int, Field(ge=1, le=550)] | MISSING = MISSING
 
 
 class _PeersArgs(_StrictArgs):
     code: str = Field(pattern=stock_codes.KEY_PATTERN)
-    level: Literal["l1", "l2", "l3"] | None = None
+    level: Literal["l1", "l2", "l3"] | MISSING = MISSING
 
 
 class _DisclosuresArgs(_StrictArgs):
@@ -75,43 +85,40 @@ class _DisclosuresArgs(_StrictArgs):
 
 class _ReadDisclosureArgs(_StrictArgs):
     source: str
-    query: str | None = Field(default=None, max_length=120)
-    page: int | None = Field(default=None, ge=1)
-    count: int | None = Field(default=None, ge=1, le=5)
+    query: Annotated[str, Field(max_length=120)] | MISSING = MISSING
+    page: PositiveInt | MISSING = MISSING
+    count: Annotated[int, Field(ge=1, le=5)] | MISSING = MISSING
 
 
 class _ValuationArgs(_StrictArgs):
-    valuation: dict[str, Any]
+    valuation: valuations.Priced
 
 
 class _CalculateArgs(_StrictArgs):
-    label: str
-    operation: Literal["difference", "sum", "multiply", "growth_pct", "change_pct", "ratio", "ratio_pct", "annual_return"]
-    holding_years: float | None = Field(default=None, gt=0, le=50)
-    left: _OperandArgs
-    right: _OperandArgs
-    more: list[_OperandArgs] | None = Field(default=None, min_length=1, max_length=10)
+    label: str = Field(min_length=1, max_length=MAX_LABEL_CHARS)
+    operation: Literal[*OPERATION_NAMES]
+    holding_years: Annotated[float, Field(gt=0, le=MAX_HOLDING_YEARS)] | MISSING = MISSING
+    left: OperandArgs
+    right: OperandArgs
+    more: Annotated[list[OperandArgs], Field(min_length=1, max_length=MAX_MORE_OPERANDS)] | MISSING = MISSING
 
 
 COMPUTE_TOOLS = {
     "valuation": _ValuationArgs,
     "calculate": _CalculateArgs,
 }
-TOOL_SCHEMAS = {
-    name: strict_tool_schema(model, omit_optional_nulls=True)
-    for name, model in {
-        "industry_trend": _PeersArgs,
-        "macro": _MacroArgs,
-        "commodities": _CommoditiesArgs,
-        "commodity": _CommodityArgs,
-        "research_methods": _ResearchMethodsArgs,
-        "announcements": _AnnouncementsArgs,
-        "peers": _PeersArgs,
-        "disclosures": _DisclosuresArgs,
-        "read_disclosure": _ReadDisclosureArgs,
-        "financials": _DisclosuresArgs,
-        **COMPUTE_TOOLS,
-    }.items()
+EVIDENCE_TOOLS = {
+    "industry_trend": _PeersArgs,
+    "macro": _MacroArgs,
+    "commodities": _CommoditiesArgs,
+    "commodity": _CommodityArgs,
+    "research_methods": _ResearchMethodsArgs,
+    "announcements": _AnnouncementsArgs,
+    "peers": _PeersArgs,
+    "disclosures": _DisclosuresArgs,
+    "read_disclosure": _ReadDisclosureArgs,
+    "financials": _DisclosuresArgs,
+    **COMPUTE_TOOLS,
 }
 
 
@@ -151,9 +158,6 @@ CONTINUATION_MARK = re.compile(r"续表|续上表|接上页|[（(]续[）)]")
 AMOUNT_CELL = re.compile(r"\d{1,3}(?:,\d{3})+|\d+\.\d+")
 ROW_LABEL = re.compile(r"[，。；]|[：:]\s*$|分类\s*$"
                        r"|(?:现金流|损益|综合收益|所有者|股东权益|利润分配|专项储备)(?!.*表\s*$)")
-OPERATION_NAMES = {"difference": "差额", "sum": "合计", "growth_pct": "相对变动率",
-                   "change_pct": "相对变动率", "ratio": "比值", "ratio_pct": "比值（百分比）",
-                   "multiply": "乘积", "annual_return": "持有期复合年化回报"}
 
 
 # Shortcut: scan existing report JSON; add an index only when measured history size needs it.
@@ -422,10 +426,10 @@ def _operand(side: dict, rows: dict, material) -> dict:
     clean = {k: v for k, v in side.items() if v is not None and v != ""}
     if "assumption" in side:
         if (set(side) != {"assumption", "value", "unit"}
-                or not isinstance(side["assumption"], str) or not 1 <= len(side["assumption"].strip()) <= 200
+                or not isinstance(side["assumption"], str) or not 1 <= len(side["assumption"].strip()) <= MAX_ASSUMPTION_CHARS
                 or not isinstance(side["unit"], str) or not side["unit"].strip()
                 or valuations.finite_number(side["value"]) is None):
-            raise valuations.CalculationError("假设输入仅用 {assumption: 非空说明, value: 有限数字, unit: 单位}，不得混入事实出处")
+            raise valuations.CalculationError("假设输入须有非空说明、有限数值和单位，不能混入事实出处")
         return {"assumption": side["assumption"].strip(), "label": side["assumption"].strip(),
                 "value": str(valuations.finite_number(side["value"])), "unit": side["unit"].strip(), "period": "假设"}
     if set(clean) <= {"ref", "period"} and "ref" in clean and not (set(side) - {"ref", "period", "source", "page", "line", "value", "unit", "label"}):
@@ -471,7 +475,7 @@ def _operand(side: dict, rows: dict, material) -> dict:
                 **({"end_line": side["end_line"]} if "end_line" in side else {}),
                 "period": str(side.get("period") or loc), "label": str(side.get("label") or loc),
                 "value": str(num), "unit": unit}
-    raise valuations.CalculationError("计算输入须为 {ref, period} 或原文行 {source, page, line, unit, value(该行有多个数字时必填)}")
+    raise valuations.CalculationError("计算输入须为表格或前序计算行、原文行或显式假设，不能混用不同来源的字段")
 
 
 def _line_operand(side: dict, material) -> dict:
@@ -495,17 +499,17 @@ def _line_operand(side: dict, material) -> dict:
 
 def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *,
               material=None, holding_years=None, more=None) -> dict:
-    if not isinstance(label, str) or not 1 <= len(label) <= 160:
-        raise valuations.CalculationError("计算名称须为 1–160 字")
+    if not isinstance(label, str) or not 1 <= len(label) <= MAX_LABEL_CHARS:
+        raise valuations.CalculationError(f"计算名称须为 1–{MAX_LABEL_CHARS} 字")
     if more is not None:
         if operation != "sum":
             raise valuations.CalculationError("more 仅用于 sum 合计")
-        if not isinstance(more, list) or not 1 <= len(more) <= 10:
-            raise valuations.CalculationError("more 须为 1–10 项计算输入数组")
+        if not isinstance(more, list) or not 1 <= len(more) <= MAX_MORE_OPERANDS:
+            raise valuations.CalculationError(f"more 须为 1–{MAX_MORE_OPERANDS} 项计算输入数组")
     years = valuations.finite_number(holding_years)
     if operation == "annual_return":
-        if years is None or not 0 < years <= 50:
-            raise valuations.CalculationError("annual_return 须传 holding_years：大于0、不超过50年的有限数字")
+        if years is None or not 0 < years <= MAX_HOLDING_YEARS:
+            raise valuations.CalculationError(f"annual_return 须传 holding_years：大于0、不超过{MAX_HOLDING_YEARS}年的有限数字")
     elif holding_years is not None:
         raise valuations.CalculationError("holding_years 仅用于 annual_return")
     rows = {r["id"]: r for r in table}
@@ -651,10 +655,16 @@ class ResearchTools:
         return found
 
     def run(self, name: str, args: dict) -> dict | list:
-        if name not in TOOL_VALIDATORS:
+        if name not in EVIDENCE_TOOLS:
             raise ToolInputError(f"未知工具 {name}")
-        if problem := next(TOOL_VALIDATORS[name].iter_errors(args), None):
-            raise ToolInputError(f"{problem.json_path}: {problem.message}")
+        try:
+            parsed = EVIDENCE_TOOLS[name].model_validate(args)
+        except ValidationError as exc:
+            error = valuations.CalculationError if name in COMPUTE_TOOLS else ToolInputError
+            raise error("$." + validation_message(exc.errors(include_input=False))) from None
+        if isinstance(parsed, _ValuationArgs):
+            # Frozen rows are the price cache. Check the fiscal years before reusing them.
+            return self.valuation(parsed.valuation)
         if "code" in args and name != "commodity":
             try:
                 stock_codes.to_tushare_stock_code(args["code"])
@@ -662,6 +672,7 @@ class ResearchTools:
                 raise ToolInputError(str(exc)) from exc
         key = json.dumps([name, args], sort_keys=True, ensure_ascii=False)
         if key not in self.cache:
+            # Preserve numeric tokens for exact disclosure checks and Decimal arithmetic.
             self.cache[key] = getattr(self, name)(**args)
         return self.cache[key]
 
@@ -680,7 +691,7 @@ class ResearchTools:
                 self.material.table.append(row)
         return rows
 
-    def industry_trend(self, code: str, level: str = "l2"):
+    def industry_trend(self, code: str, level: str = TREND_LEVEL):
         from a_share_research.industry import industry_trend
         result = industry_trend(code, level)
         rows = self._condition_rows(result['rows'])
@@ -716,7 +727,7 @@ class ResearchTools:
         self.material.table.extend(result["changes"].values())
         return {"rows": rows, **result, "basis": "主力连续收盘（换月未复权），不是现货价格或可实现投资收益"}
 
-    def peers(self, code: str, level: str = "l3"):
+    def peers(self, code: str, level: str = PEER_LEVEL):
         result = sources.industry_peers(code, level)
         if len(result["members"]) > 80:
             result |= {"members": result["members"][:80], "truncated": True}
@@ -827,13 +838,10 @@ class ResearchTools:
         self.material.table.append(row)
         return row
 
-    def valuation(self, valuation: dict):
-        # Rationale wording does not change prices: reuse rows already priced from the same inputs.
-        priced = valuations.pricing_inputs(valuation)
-        if priced is None:
-            raise valuations.CalculationError("valuation 须为三情景对象（basis、years、scenarios、payout_pct）；not_priced 不测算价格")
-        if errors := valuations.pricing_problems(priced, self.material.table):
+    def valuation(self, valuation: valuations.Priced):
+        if errors := valuations.pricing_problems(valuation, self.material.table):
             raise valuations.CalculationError("；".join(errors))
+        priced = valuation.model_dump()
         if existing := [r for r in self.material.table
                         if (r.get("calculation") or {}).get("operation") == valuations.PROGRAM_OPERATION
                         and r["calculation"].get("valuation") == priced]:
@@ -841,13 +849,6 @@ class ResearchTools:
         rows = valuations.program_rows(priced, self.material.table, self.material.market_date)
         self.material.table.extend(rows)
         return rows
-
-
-# JSON Schema integer also accepts 1.0, but slicing and day counts require Python integers.
-ToolValidator = validators.extend(Draft202012Validator, type_checker=Draft202012Validator.TYPE_CHECKER.redefine(
-    "integer", lambda checker, value: type(value) is int))
-TOOL_VALIDATORS = {name: ToolValidator(schema) for name, schema in TOOL_SCHEMAS.items()}
-EVIDENCE_TOOLS = TOOL_SCHEMAS.keys()
 
 
 def workspace_digest(conn, run_id: int, snapshot: dict) -> str:
