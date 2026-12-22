@@ -41,7 +41,8 @@ def test_prior_report_skips_real_feedback_and_replays_and_carries_only_the_agend
     prior = _prior_report(conn, "600519.SH", 999)
     assert prior is not None and prior["report_id"] == 11
     assert prior["announcement_searches"] == []  # No recorded cutoff on this older report.
-    assert "公告检索截止日未记录" in prior_question(prior)
+    question = prior_question(prior)
+    assert prior["period"] in question and "None" not in question and prior["researched"] not in question
     assert prior["risks"] == [item["text"] for item in BODY[11]["risks"]]
     assert "verdict" not in prior and "summary" not in prior
     # 东方电缆: the continuation 39 is the latest; from 39's own run only 37 is earlier.
@@ -69,7 +70,7 @@ def test_continuation_window_preserves_scoped_search_dates_for_the_subject(conn)
         assert [(s["query"], s["until"], s["truncated"]) for s in baseline["announcement_searches"]] == [
             ("", "2026-10-27", False), ("中标", "2026-10-27", True)]
         question = prior_question(baseline)
-        assert "2026-06-30 财报" in question and "公告检索至 2026-10-27" in question
+        assert baseline["period"] in question and "2026-10-27" in question and peer["until"] not in question
 
 
 def test_home_lists_own_research_and_counts_batch_only_companies(conn):
@@ -294,7 +295,8 @@ def test_agenda_attaches_valuation_anchor_only_for_priced_v2_and_isolates_urls(c
 @pytest.mark.parametrize(('intent', 'request_args', 'expected_prior', 'question_added'), [
     ('continuation', {}, 11, True), ('continuation', {'parent_report_id': 8}, 8, True),
     ('batch_screen', {}, 11, True),
-    ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, True),
+    # Copying the default prompt is still a user request, not an automatically added question.
+    ('user_question', {'question': prior_question({'period': '2026-06-30'})}, 11, False),
     ('user_question', {'question': '经营现金流改善了吗？'}, 11, False),
     ('user_question', {'parent_report_id': 8, 'question': prior_question({'period': '2026-06-30'})}, None, False),
 ])
@@ -324,12 +326,15 @@ def test_run_intent_controls_default_question_and_explicit_continuation_parent(
     body = json.loads(row['body'])
     if expected_prior is not None:
         assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30', 'question_added': question_added}
+        assert material.extra['question_source'] == ('prior' if question_added else 'request')
         # Same-period priced variant: the annual report was available but absent from the prior's source URLs.
         prior = material.extra['prior']
         assert material.doc.announced < prior['researched'] and material.doc.url not in material.extra['prior_source_urls']
         prior['valuation_anchor'] = {'same_period_no_events': True, 'researched': prior['researched']}
         prompt = research_mcp.author_prompt(material)['prompt']
-        assert ('基线报告未读过的原始出处' in prompt) is (intent != 'continuation')
+        pure = deepcopy(material)
+        pure.intent = 'continuation'
+        assert (prompt == research_mcp.author_prompt(pure)['prompt']) is (intent == 'continuation')
         changed = {'valuation': {'not_priced': {'cites': [SALES]}}}
         drift = checking._prior_valuation_drift(changed, material)
         assert [p['where'] for p in drift] == (['valuation.not_priced'] if intent == 'continuation' else [])
@@ -344,10 +349,13 @@ def test_blind_requests_drop_a_stored_question_and_discovery_renders_its_own():
 
     legacy = {'question': '经营现金流改善了吗？'}  # Finished runs still hold this server-rendered payload.
     for intent in ('batch_screen', 'blind_second_check'):
-        assert research._request_question(report_body.stored_run_request(intent, legacy)) == ''
+        fields = research._request_question(report_body.stored_run_request(intent, legacy), None, False)
+        assert fields['question_source'] is None and not fields['question']
     trigger = report_body.DiscoveryTrigger(source='forecast', announced='2026-01-23', period='2025-12-31', yoy=1.0,
                                            acceleration=1.0, dynamic_pe=20.0, one_off=True)
-    assert '一次性' in research._request_question(report_body.DiscoveryScreenRun(trigger=trigger))
+    fields = research._request_question(report_body.DiscoveryScreenRun(trigger=trigger), BODY[39]["prior"], True)
+    assert fields['question_source'] == 'discovery'
+    assert all(d.isoformat() in fields['question'] for d in (trigger.announced, trigger.period))
 
 
 def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(conn, monkeypatch):
@@ -393,6 +401,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     assert "prior" not in body
     assert seen["extra"]["context"] == []
     assert [e["url"] for e in seen["extra"]["events"]] == ["https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"]
+    assert seen["extra"]["question_source"] == "event"
     assert seen["extra"]["question"] == research.EVENT_QUESTION
     prompt = seen["prompt"]
     # Pending scan events reach the model.

@@ -75,9 +75,6 @@ class Snapshot(Opening):
 # Statutory ceilings on one trade's charges: commission at most 3‰ with the customary 5 yuan minimum, transfer and
 # exchange fees within 0.1‰, and stamp duty on sells only at the rate in force on the trade date.
 COMMISSION_CAP, MINIMUM_COMMISSION, VENUE_FEES = Decimal('0.003'), Decimal(5), Decimal('0.0001')
-_STAMP_NOTE = (f'股票卖出印花税按成交日法定税率：{trading_costs.STAMP_TAX_CUT:%Y-%m-%d}（上海时间）起 '
-               f'{(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize()}‰，此前 '
-               f'{(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize()}‰；券商单列时照实填写，未单列的卖出按该税率推算并注明，买入不填')
 
 
 def charge_ceiling(kind: str, amount: Decimal, occurred_at: datetime) -> Decimal:
@@ -86,12 +83,6 @@ def charge_ceiling(kind: str, amount: Decimal, occurred_at: datetime) -> Decimal
 
 
 class Event(Value):
-    """一条账本事件，字段按 kind 组合：
-    buy/sell 填 code、正 shares 与 price，佣金与过户费填 fees、卖出印花税填 tax，省略 cash（现金变动由程序按股数×价格及费税计算）；
-    fees+tax 不超过成交额的法定上限（佣金≤3‰且最低5元、过户与经手费≤0.1‰、卖出印花税）；
-    dividend 填 code 与税后到账 cash；adjustment 填 code 与非零 shares（送转）；
-    deposit/withdrawal/fee/cash_income 只填正 cash、不带 code，fee 只记不属于某笔成交的扣款。"""
-
     kind: Literal['buy', 'sell', 'dividend', 'adjustment', 'deposit', 'withdrawal', 'fee', 'cash_income']
     code: Code | None = None
     occurred_at: datetime
@@ -99,7 +90,7 @@ class Event(Value):
     shares: StrictInt = 0
     price: Annotated[Money, Field(ge=0)] = Decimal(0)
     fees: Annotated[Money, Field(ge=0)] = Decimal(0)
-    tax: Annotated[Money, Field(ge=0, description=_STAMP_NOTE)] = Decimal(0)
+    tax: Annotated[Money, Field(ge=0)] = Decimal(0)
     cash: Annotated[Money, Field(ge=0)] = Decimal(0)
     report_id: Annotated[StrictInt, Field(gt=0)] | None = None
     purpose: Literal['investment', 'stop_loss', 'rebalance'] = 'investment'

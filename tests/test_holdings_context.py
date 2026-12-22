@@ -290,18 +290,18 @@ def test_snapshot_renders_for_research_without_account_identity_and_saves_snapsh
     assert restored.extra['holdings_snapshot'] == held and evidence_files(restored)['company.md'] == block
 
 
-@pytest.mark.parametrize('status, fact, task', [
-    ('held', '受理时在仓。', '逐条检验在仓论点的前提今天是否仍成立，证据削弱或证伪了哪条就直说。'),
-    ('unheld', '受理时未持有本公司。', None),
-    ('unverified', '受理时持仓状态未能核实。', '持仓状态未能核实，按未知处理。'),
+@pytest.mark.parametrize('status, fact', [
+    ('held', '受理时在仓。'),
+    ('unheld', '受理时未持有本公司。'),
+    ('unverified', '受理时持仓状态未能核实。'),
 ])
-def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, fact, task):
+def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, fact, monkeypatch):
     from copy import deepcopy
-    from a_share_research import research_mcp
+    from jinja2 import ChoiceLoader, DictLoader
+    from a_share_research import prompts, research_mcp
     from a_share_research.workspace import Submission
     from support.reports import MATERIAL
 
-    rule = '企业价值与等待价只由公司基本面和估值得出，与持仓成本、买入日期、持有天数和仓位无关。'
     submission = Submission('待审正文', '{}', '0' * 64)
 
     def stages(material):
@@ -314,16 +314,16 @@ def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, 
     aware = deepcopy(MATERIAL)
     aware.extra |= {'holdings_context': True, 'holdings_snapshot': SNAPSHOT | {'status': status}}
     company = evidence_files(aware)['company.md']
-    assert fact in company and rule not in company and (task is None or task not in company)
-    for seen, unseen in zip(stages(aware), stages(blind)):
-        # Same cacheable system prefix; only the user prompt of a holdings-aware run carries the task.
-        assert seen['system_prompt'] == unseen['system_prompt']
-        assert rule in seen['prompt'] and '知仓研究' in seen['prompt']
-        if task:
-            assert task in seen['prompt']
-        else:
-            assert '逐条检验' not in seen['prompt'] and '按未知处理' not in seen['prompt']
-        assert '知仓' not in unseen['prompt'] and rule not in unseen['prompt']
+    rule = prompts.render_prompt('holdings_task.j2', holdings=status).strip()
+    assert rule and fact in company and rule not in company
+    original, unseen = stages(aware), stages(blind)
+    loader = ChoiceLoader([DictLoader({'holdings_task.j2': '替换：{{ holdings }}'}), prompts._ENV.loader])
+    monkeypatch.setattr(prompts, '_ENV', prompts._ENV.overlay(loader=loader))
+    for before, after, blind_stage in zip(original, stages(aware), unseen, strict=True):
+        assert before['system_prompt'] == after['system_prompt'] == blind_stage['system_prompt']
+        assert rule in before['prompt'] and rule not in blind_stage['prompt']
+        assert rule not in after['prompt'] and f'替换：{status}' in after['prompt']
+    assert stages(blind) == unseen and evidence_files(aware)['company.md'] == company
 
 
 def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):

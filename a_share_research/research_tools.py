@@ -21,7 +21,6 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import strict_tool_schema
 from a_share_research import workspace
 from a_share_research.material import financial_table
-from a_share_research.formats import render_format
 
 log = logging.getLogger(__name__)
 
@@ -152,8 +151,6 @@ CONTINUATION_MARK = re.compile(r"续表|续上表|接上页|[（(]续[）)]")
 AMOUNT_CELL = re.compile(r"\d{1,3}(?:,\d{3})+|\d+\.\d+")
 ROW_LABEL = re.compile(r"[，。；]|[：:]\s*$|分类\s*$"
                        r"|(?:现金流|损益|综合收益|所有者|股东权益|利润分配|专项储备)(?!.*表\s*$)")
-# Market ratios are not amounts; formats/market_ratio_guidance.j2 words what to do instead.
-MARKET_RATIOS = ("M.pb", "M.dv_ttm")
 OPERATION_NAMES = {"difference": "差额", "sum": "合计", "growth_pct": "相对变动率",
                    "change_pct": "相对变动率", "ratio": "比值", "ratio_pct": "比值（百分比）",
                    "multiply": "乘积", "annual_return": "持有期复合年化回报"}
@@ -374,7 +371,7 @@ def _check_unit(unit: str, cite: dict, registry: dict, value: Decimal) -> None:
     source = registry[source_id]
     located = evidence.figure_positions(cite | {"source": source_id}, registry, value)
     if not located or not located[1]:
-        raise valuations.CalculationError("无法在引文中定位该数值，请指定含完整原数的行号范围")
+        raise valuations.CalculationError("所引行号范围中无法定位完整原数")
     layer, positions = located
     # Every quoted occurrence must carry the unit: an excerpt joining two tables cannot lend one to the other.
     for page, index, rest in positions:
@@ -483,7 +480,7 @@ def _line_operand(side: dict, material) -> dict:
     text = workspace.page_text(material, source, side["page"]) if material is not None else None
     first, last = side["line"], side.get("end_line", side["line"])
     if not first <= last < first + workspace.MAX_LINES:
-        raise valuations.CalculationError(f"请按顺序指定最多 {workspace.MAX_LINES} 行原文")
+        raise valuations.CalculationError(f"原文行号范围须按顺序且不超过 {workspace.MAX_LINES} 行")
     quote = evidence.cited_lines(text, first, last) if text is not None else None
     if quote is None:
         raise valuations.CalculationError(f"工作区原文中没有 {source} 第 {side['page']} 页第 {side['line']} 行")
@@ -491,7 +488,7 @@ def _line_operand(side: dict, material) -> dict:
     if side.get("value") in (None, ""):
         figures = set(evidence.signed_numbers(quote))
         if len(figures) != 1:
-            raise valuations.CalculationError(f"{source} 第 {side['page']} 页第 {side['line']} 行有 {len(figures)} 个数字，请用 value 写明取哪个原数")
+            raise valuations.CalculationError(f"{source} 第 {side['page']} 页第 {side['line']} 行有 {len(figures)} 个数字，缺少原数 value")
         side["value"] = str(figures.pop())
     return side
 
@@ -532,11 +529,9 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
         unit = max(units, key=lambda u: CURRENCY_UNITS[u])
         norm_values = [val * CURRENCY_UNITS[u] / CURRENCY_UNITS[unit] for val, u in zip(decimals, units)]
     else:
-        refs = [item.get("ref", "") for item in inputs]  # peer rows keep the M.* suffix
-        guides = [render_format("market_ratio_guidance.j2", ratio=key) for key in MARKET_RATIOS
-                  if any(ref.endswith(key) for ref in refs)]
+        operands = "、".join(f"{item.get('ref', i)}（{item['unit']}）" for i, item in enumerate(inputs, 1))
         verb = "加总" if operation == "sum" else "比较"
-        raise valuations.CalculationError("；".join([f"计算输入单位不同（{'、'.join(dict.fromkeys(units))}），不能直接{verb}", *guides]))
+        raise valuations.CalculationError(f"计算输入单位不同：{operands}，不能直接{verb}")
     normalized_inputs = [{"value": str(val), "unit": orig if scaling else unit} for val, orig in zip(norm_values, units)]
     a, b = norm_values[0], norm_values[1]
     if operation == "difference":
@@ -751,7 +746,7 @@ class ResearchTools:
     def read_disclosure(self, source: str, query: str = "", page: int = 1, count: int = 3):
         catalog = self.material.extra["catalog"]
         if source not in catalog:
-            raise ToolInputError("文档未列出，请先调用 disclosures 或 announcements")
+            raise ToolInputError(f"文档 {source} 未列入本次披露目录")
         # Fetch into a candidate: neither a new PDF nor conflicting pages may mutate old evidence.
         doc = deepcopy(self.documents.get(source) or sources.Document(**catalog[source]))
         existing = self.material.source_registry().get(source, {})
@@ -828,7 +823,7 @@ class ResearchTools:
         try:
             row = calculate(self.material.table, **args, material=self.material)
         except DecimalException as exc:
-            raise valuations.CalculationError("计算超出可表示的数值范围，请核对单位、金额和持有年数") from exc
+            raise valuations.CalculationError("计算超出可表示的数值范围") from exc
         self.material.table.append(row)
         return row
 

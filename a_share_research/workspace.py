@@ -14,7 +14,7 @@ from pathlib import Path
 
 from a_share_research import db, evidence, sources
 from a_share_research.formats import render_format
-from a_share_research.material import Material, ResearchError, holdings_projection
+from a_share_research.material import PB_AGGREGATE_GAP, Material, ResearchError, holdings_projection
 
 # Paths the author may create or change, relative to its workspace. Everything else is host evidence.
 AUTHOR_WRITABLE = ("notes/", "report.md", "decision.json")
@@ -189,7 +189,8 @@ def evidence_files(material: Material) -> dict[str, str]:
         if group == "calculations":
             text = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n"
         else:
-            text = render_format("table_rows.j2", table=rows, market_date=material.market_date) + "\n"
+            text = render_format("table_rows.j2", table=rows, market_date=material.market_date,
+                                 pb_gap=f"{PB_AGGREGATE_GAP:.0%}") + "\n"
         files[f"tables/{group}.{'jsonl' if group == 'calculations' else 'md'}"] = text
     registry = material.source_registry()
     index = []

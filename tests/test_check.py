@@ -125,9 +125,13 @@ def test_checkpoint_thresholds_must_come_from_cited_figures():
 
 def test_question_thresholds_and_report_ids_are_terms_not_claims():
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "相对报告37，经营现金流是否仍高于600亿元？"
+    material.extra.update(question="相对报告37，经营现金流是否仍高于600亿元？", question_source="request")
     ok = report(answer=[{"text": "相对报告37，经营现金流615.22亿元，仍高于600亿元。", "cites": [{"ref": "T.op_cash"}]}])
     assert check(ok, material) == []
+    # Rendering the same threshold in a host template cannot relax source verification.
+    generated = deepcopy(material)
+    generated.extra["question_source"] = "prior"
+    assert [p["where"] for p in check(ok, generated)] == ["answer[0]"]
     # Mutation: a figure the question does not set as a threshold still needs a source.
     bad = report(answer=[{"text": "相对报告37，经营现金流580.00亿元，低于600亿元。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
@@ -136,9 +140,32 @@ def test_question_thresholds_and_report_ids_are_terms_not_claims():
     assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
 
 
+def test_discovery_thresholds_survive_wording_changes_and_snapshot_restore(monkeypatch):
+    from a_share_research import research
+    from a_share_research.report import DiscoveryScreenRun, DiscoveryTrigger, WindfallThresholds
+
+    # Use a PE boundary above 12: smaller unitless integers are already exempt as calendar terms.
+    trigger = DiscoveryTrigger(source="forecast", announced="2026-01-23", period="2025-12-31", yoy=1.0,
+                               acceleration=1.0, dynamic_pe=8.3, windfall=WindfallThresholds(min_growth=.5, max_pe=15))
+    request = DiscoveryScreenRun(trigger=trigger)
+    mat = deepcopy(MATERIAL)
+    mat.extra.update(research._request_question(request, None, False))
+    assert "50%" in mat.extra["question"] and "15" in mat.extra["question"]
+    monkeypatch.setattr(research, "render_prompt", lambda *a, **kw: "是否高于600亿元？")
+    mat.extra.update(research._request_question(request, None, False))
+    restored = load_material(json.loads(json.dumps(mat.snapshot(), ensure_ascii=False)))
+
+    def problems(text):
+        return check(report(answer=[{"text": text, "cites": [{"ref": "T.op_cash"}]}]), restored)
+
+    assert not problems("扣非增速≥50% 且 PE <15。")
+    for claim in ("高于600亿元。", "扣非增速≥51%。", "PE <16。", "扣非增速为50%。"):
+        assert [p["where"] for p in problems(claim)] == ["answer[0]"], claim
+
+
 def test_facts_supplied_in_the_question_still_need_sources():
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "经营现金流由924.64亿元降至600.50亿元的原因是什么？"
+    material.extra.update(question="经营现金流由924.64亿元降至600.50亿元的原因是什么？", question_source="request")
     bad = report(answer=[{"text": "经营现金流降至600.50亿元。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(bad, material)] == ["answer[0]"]
 
@@ -148,7 +175,7 @@ def test_facts_supplied_in_the_question_still_need_sources():
 def test_repeating_a_question_threshold_does_not_exempt_the_same_factual_amount(section, text):
     # Boundary mutation of the real Moutai amounts: 600 is not the recorded 615.22.
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "相对报告37，经营现金流是否仍高于600亿元？"
+    material.extra.update(question="相对报告37，经营现金流是否仍高于600亿元？", question_source="request")
     draft = report(answer=[{"text": "经营现金流615.22亿元。", "cites": [{"ref": "T.op_cash"}]}])
     draft[section] = (draft["verdict"] + "：" + text if section == "summary"
                       else [{"text": text, "cites": [{"ref": "T.op_cash"}]}])
@@ -160,7 +187,7 @@ def test_repeating_a_question_threshold_does_not_exempt_the_same_factual_amount(
 @pytest.mark.parametrize("threshold", ["600万元", "600%", "-600亿元", "600.1亿元"])
 def test_threshold_exemption_keeps_unit_sign_and_exact_value(threshold):
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "经营现金流是否高于600亿元？"
+    material.extra.update(question="经营现金流是否高于600亿元？", question_source="request")
     draft = report(answer=[{"text": f"经营现金流低于{threshold}。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
 
@@ -168,7 +195,7 @@ def test_threshold_exemption_keeps_unit_sign_and_exact_value(threshold):
 @pytest.mark.parametrize("prefix", ["大于", "小于", "不大于", "不小于", "高于", "低于", "不高于", "不低于"])
 def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
     material = deepcopy(MATERIAL)
-    material.extra["question"] = f"相对报告37，经营现金流是否{prefix}150亿元？"
+    material.extra.update(question=f"相对报告37，经营现金流是否{prefix}150亿元？", question_source="request")
     draft = report(answer=[{"text": f"相对报告37，经营现金流615.22亿元，{prefix}150.00亿元。",
                             "cites": [{"ref": "T.op_cash"}]}])
     assert check(draft, material) == []
@@ -176,7 +203,7 @@ def test_chinese_comparative_threshold_prefixes_are_exempt(prefix):
 
 def test_unrecognized_threshold_units_are_not_silently_treated_as_unitless():
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "经营现金流是否高于600美元？"
+    material.extra.update(question="经营现金流是否高于600美元？", question_source="request")
     draft = report(answer=[{"text": "经营现金流低于600港元。", "cites": [{"ref": "T.op_cash"}]}])
     assert [p["where"] for p in check(draft, material)] == ["answer[0]"]
 
@@ -196,7 +223,7 @@ def test_page_references_and_product_codes_are_identifiers_not_figures():
 def test_trailing_comparative_repeats_a_question_threshold():
     # Captured run 62: the question set "高于150亿元"; the checkpoint wrote "保持在150亿元以上".
     material = deepcopy(MATERIAL)
-    material.extra["question"] = "在手订单是否仍高于150亿元？"
+    material.extra.update(question="在手订单是否仍高于150亿元？", question_source="request")
     draft = report(answer=[{"text": "经营现金流615.22亿元，订单能否保持在150亿元以上仍待核查。",
                             "cites": [{"ref": "T.op_cash"}]}])
     assert check(draft, material) == []

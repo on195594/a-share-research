@@ -8,6 +8,7 @@ from statistics import median
 RULE = "valuation-v1"
 RULE_V2 = "valuation-v2"  # shadow rule: probability-weighted expected return, scored beside v1 by A3
 SCENARIOS = ("保守", "中性", "乐观")
+PROFIT_BASES = ("net_profit", "core_profit")
 HURDLE_RATE = Decimal("0.10")  # expected annual return behind the v2 hurdle price
 STRETCHED_RATE = Decimal("0.03")
 RETURN_DRIFT = Decimal("0.03")  # Same-material annual-return sensitivity in capital comparisons.
@@ -72,7 +73,7 @@ def problems(value, table: list[dict]) -> list[str]:
 
 def pricing_problems(value: dict, table: list[dict]) -> list[str]:
     out = []
-    if value.get("basis") not in ("net_profit", "core_profit"):
+    if value.get("basis") not in PROFIT_BASES:
         out.append("valuation.basis 可用 net_profit（归母净利）或 core_profit（扣非归母净利），单位亿元")
     expected = years(table)
     if not expected:
@@ -116,7 +117,7 @@ def json_numbers(value):
     if isinstance(value, Decimal):
         result = float(value)
         if not (-float('inf') < result < float('inf')):
-            raise CalculationError("情景测算数值超出 JSON 可表示范围，请核对假设")
+            raise CalculationError("情景测算数值超出 JSON 可表示范围")
         return result
     if isinstance(value, dict):
         return {key: json_numbers(item) for key, item in value.items()}
@@ -138,7 +139,7 @@ def _cell(table: list[dict], ref: str, period: str) -> Decimal:
     raw = row.get("exact_values", {}).get(period, row.get("values", {}).get(period))
     value = finite_number(raw)
     if value is None:
-        raise CalculationError(f"缺少有效的 {ref}[{period}]，请补齐报告财务或行情表")
+        raise CalculationError(f"缺少有效的 {ref}[{period}]")
     return value
 
 

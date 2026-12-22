@@ -40,13 +40,14 @@ def test_render_prompts_from_captured_material():
     assert mat.code in files["company.md"] and mat.name in files["company.md"] and mat.code not in author["system_prompt"]
     assert draft["question"] in files["company.md"] and json.loads(files["prior.json"]) == draft["prior"]
     assert "decision.json" in author["system_prompt"] and "submit" in author["system_prompt"]
-    assert "本次研究总预算：最多 40 次模型调用、总时长 30 分钟" in author["prompt"]
+    assert "40" in author["prompt"] and "30 分钟" in author["prompt"]
     reviewed = review_prompt(mat, draft)
     assert reviewed.keys() == {"system_prompt", "prompt"} and reviewed["system_prompt"]
     assert draft["summary"] in reviewed["prompt"] and draft["summary"] not in reviewed["system_prompt"]
     assert "draft_sha256" not in reviewed["prompt"] and "material_sha256" not in reviewed["prompt"]
     # The captured catalog has a filing after the starting annual report; only the user prompt names it.
-    assert author["prompt"].startswith("起始年报之后已有更新定期报告 ") and "起始年报之后" not in author["system_prompt"]
+    latest = max(mat.extra["catalog"].values(), key=lambda doc: doc["period"])["period"]
+    assert latest > mat.doc.period and latest in author["prompt"] and latest not in author["system_prompt"]
     assert '"prior_status"' in author["prompt"] and '"prior_status"' not in author["system_prompt"]
 
 
@@ -72,13 +73,14 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
         assert [p["system_prompt"] for p in rendered] == [p["system_prompt"] for p in baseline], field
         assert rendered[0]["prompt"] != baseline[0]["prompt"], field
         if field == "method_catalog":
-            assert rendered[0]["prompt"].startswith(f"本次可检索的分析方法卡：{cards[0]['title']}。")
+            assert cards[0]["title"] in rendered[0]["prompt"]
             assert cards[0]["title"] not in rendered[1]["prompt"]
 
     # Budget overrides alter only the user prompt, never the cacheable system prompt.
-    smaller_budget = stages(mat, model_calls=12, run_seconds=900)
+    smaller_budget = stages(mat, model_calls=17, run_seconds=913)
     assert smaller_budget[0]["system_prompt"] == baseline[0]["system_prompt"]
-    assert "最多 12 次模型调用、总时长 15 分钟" in smaller_budget[0]["prompt"]
+    for value in ("17", "913 秒"):
+        assert smaller_budget[0]["prompt"].count(value) > baseline[0]["prompt"].count(value)
 
     # Use the same captured table with the latest year removed to exercise the dynamic valuation years.
     earlier = deepcopy(mat)
@@ -125,6 +127,43 @@ def test_two_stage_prefix_bytes_match_across_companies(scan_db):
     cable, moutai = material(), deepcopy(MATERIAL)
     assert cable.code != moutai.code and cable.name != moutai.name and cable.table != moutai.table
     assert asyncio.run(prefixes(cable, BODY[39])) == asyncio.run(prefixes(moutai, report()))
+
+
+def test_tool_wording_is_not_part_of_validation_models(tmp_path):
+    from a_share_research import capital_decide
+    from a_share_research.core.json_schema import strict_tool_schema
+    from a_share_research.tools.registry import visible_tools
+
+    # Pydantic also exports class docstrings, including those on nested models.
+    models = {research_mcp.SubmitInput, research_mcp.ReviewInput, capital_decide.ProposalInput,
+              *(tool.arguments for tool in visible_tools())}
+    for model in models:
+        assert '"description":' not in json.dumps(model.model_json_schema()), model
+
+    review = research_mcp.REVIEW_SCHEMA["properties"]
+    assert review["critique"]["description"] and review["issues"]["items"]["properties"]["text"]["description"]
+    asset = tmp_path / "review.json"
+    asset.write_text(json.dumps({"issue.text": "修订版", "review.critique": "短评"}))
+    wording = prompts.tool_wording(str(asset), {
+        "issue": (research_mcp.ReviewIssue, ("text",)), "review": (research_mcp.ReviewInput, ("critique",)),
+    })
+    revised = strict_tool_schema(research_mcp.ReviewInput, schema_generator=wording)
+    props = revised["properties"]
+    assert props["issues"]["items"]["properties"]["text"].pop("description") == "修订版"
+    assert props["critique"].pop("description") == "短评"
+    assert revised == strict_tool_schema(research_mcp.ReviewInput)
+
+
+def test_report_headings_follow_the_parser_contract(monkeypatch):
+    from a_share_research import memo
+    from support import memos
+
+    mat = deepcopy(MATERIAL)
+    monkeypatch.setitem(memo.HEADINGS, "checkpoints", "跟踪项")
+    assert "## 跟踪项" in author_prompt(mat)["system_prompt"]
+    changed = memos.TEXT.replace("## 检查点", "## 跟踪项")
+    assert not memo.parse(changed, memos.decision(mat), mat).problems
+    assert memo.parse(memos.TEXT, memos.decision(mat), mat).problems
 
 
 def test_classifier_text_cannot_redefine_options(tmp_path, monkeypatch):
@@ -175,14 +214,13 @@ def test_material_block_boundaries():
     }
     anchored_mat.intent = "continuation"
     anchored_pure = author_prompt(anchored_mat)["prompt"]
-    assert "prior.json 的 valuation_anchor 已计入上述旧议程" in anchored_pure
-    assert "基线报告未读过的原始出处" not in anchored_pure
+    assert "valuation_anchor" in anchored_pure
     assert "样本" not in anchored_pure
 
     # A custom question uses the persisted run intent.
     anchored_mat.intent = "user_question"
     anchored_custom = author_prompt(anchored_mat)["prompt"]
-    assert "或基线报告未读过的原始出处" in anchored_custom
+    assert "valuation_anchor" in anchored_custom and anchored_custom != anchored_pure
     assert "样本" not in anchored_custom
 
 
@@ -191,14 +229,14 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     draft = BODY[39]
     mat.extra.update(catalog={key: item["document"] for key, item in draft["sources"].items()},
                      question=draft["question"], gaps=[])
-    heading = "\n\n# 本次公告目录检索记录（作者查过的范围，不是事实来源）\n"
+    baseline = review_prompt(mat, draft)
+    author = author_prompt(mat)
 
     # An empty directory record is not proof of a search.
     for extra in ({}, {"announcement_searches": []}):
         case = deepcopy(mat)
         case.extra.update(extra)
-        prompt = review_prompt(case, draft)["prompt"]
-        assert "公告目录检索" not in prompt and draft["summary"] in prompt
+        assert review_prompt(case, draft) == baseline
 
     # Captured 603606 directory searches, plus one explicitly truncated variant.
     searches = deepcopy(draft["announcement_searches"])
@@ -206,19 +244,17 @@ def test_review_prompt_shows_recorded_announcement_searches_only():
     mat.extra["announcement_searches"] = [*searches, truncated]
     prompts = review_prompt(mat, draft)
     prompt = prompts["prompt"]
-    section = prompt[prompt.index(heading):]
-    lines = section.removeprefix(heading).split("\n")
-    assert section.startswith(heading) and lines[:3] == [
-        "- 603606：2026-04-30 至 2026-10-27，全部标题，扫描目录 7 条，未截断",
-        "- 603606：2026-04-30 至 2026-10-27，标题关键词「中标」，扫描目录 2 条，未截断",
-        "- 603606：2026-04-30 至 2026-10-27，标题关键词「更正」，扫描目录 150 条，超出扫描上限，结果被截断",
-    ]
-    assert "样本" not in prompt + prompts["system_prompt"] and "公告目录检索" not in prompts["system_prompt"]
+    assert prompts["system_prompt"] == baseline["system_prompt"]
+    for search in mat.extra["announcement_searches"]:
+        assert any(all(str(search[key]) in line for key in ("code", "since", "until", "query", "scanned"))
+                   for line in prompt.splitlines())
     assert mat.extra["announcement_searches"] == [*searches, truncated]  # Rendering does not mutate material.
+    untruncated = deepcopy(mat)
+    untruncated.extra["announcement_searches"][-1]["truncated"] = False
+    assert review_prompt(untruncated, draft)["prompt"] != prompt
 
     # Author stage keeps its inputs; the record only enters review.
-    author = author_prompt(mat)
-    assert "公告目录检索记录" not in author["system_prompt"] + author["prompt"]
+    assert author_prompt(mat) == author
 
 
 def test_program_valuation_and_event_question():
@@ -229,7 +265,7 @@ def test_program_valuation_and_event_question():
     summary = valuation.program_summary(report_body["valuation"], mat.table, mat.market_date)
     assert json.dumps(summary, ensure_ascii=False) in text
     assert "hurdle_price" in text and "C.n" in text
-    assert "events" in research.EVENT_QUESTION and "影响" in research.EVENT_QUESTION
+    assert research.EVENT_QUESTION and "events" in research.EVENT_QUESTION
 
 
 def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):

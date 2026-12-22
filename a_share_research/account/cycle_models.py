@@ -127,7 +127,6 @@ class CycleAnalysisState(Value):
 
 
 class CycleBaselineInitRequest(Value):
-    """The service freezes the active policy's identity and coefficients for this framework."""
     expected_account_version: Version
     expected_version: Version | None = None
     evidence_hashes: list[Text] = Field(min_length=1)

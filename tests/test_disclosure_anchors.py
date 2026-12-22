@@ -239,8 +239,11 @@ def test_market_ratios_cannot_mix_with_amounts(ratio, operation):
     day = FINANCIAL_DATA["market"]["trade_date"]
     rows = table + [{**r, "id": f"P600519.{r['id']}"} for r in table if r["id"] == ratio]  # peer-prefixed copy
     for ref in (ratio, f"P600519.{ratio}"):
-        with pytest.raises(ValueError, match=rf"单位不同.*{ratio} 是.*(ratio|ratio_pct)"):
+        with pytest.raises(ValueError, match="单位不同") as error:
             calculate(rows, "混用", operation, {"ref": ref, "period": day}, {"ref": "M.total_mv", "period": day})
+        for key in (ref, "M.total_mv"):
+            unit = next(r["unit"] for r in rows if r["id"] == key)
+            assert f"{key}（{unit}）" in str(error.value)
 
 
 def basis_table(code, **market):
@@ -270,7 +273,8 @@ def test_pb_basis_names_the_source_period_and_share_base():
     byd = {r["id"]: r for r in basis_table("002594")}
     assert byd["M.pb"]["basis_meta"]["matched_period"] == "2026-09-30" and byd["M.pb"]["basis_meta"]["matched_by"] == "bps"
     assert byd["M.pb"]["basis_meta"]["aggregate_differs"] is True
-    assert "净资产金额直接引用 T.equity_parent" in basis_block(list(byd.values()))
+    note = basis_block(list(byd.values()))
+    assert "M.total_mv ÷ M.pb" in note and "T.equity_parent" in note
     # Marked variant: the source PB still uses the half-year BPS although the Q3 report is in the table.
     stale = {r["id"]: r for r in basis_table("603606", pb=round(36.5 / 10.2527, 4))}
     assert stale["M.pb"]["basis_meta"]["matched_period"] == "2026-06-30"
@@ -344,7 +348,9 @@ def test_compatible_market_ratio_arithmetic_is_kept():
     assert spread["unit"] == "倍"
     with pytest.raises(ValueError) as error:  # Unrelated unit mismatches carry no market guidance.
         calculate(table, "无关", "difference", {"ref": "M.pe_ttm", "period": day}, {"ref": "M.close", "period": day})
-    assert "M." not in str(error.value)
+    message = str(error.value)
+    assert "M.pe_ttm" in message and "M.close" in message
+    assert "M.pb" not in message and "M.dv_ttm" not in message
 
 
 def capital_rows(captured):

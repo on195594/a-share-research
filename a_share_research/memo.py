@@ -12,7 +12,8 @@ from a_share_research import evidence
 from a_share_research.material import Material
 from a_share_research.workspace import MAX_LINES, page_text
 
-ANSWER = "回答"
+HEADINGS = {"summary": "结论", "stance": "立场", "valuation": "估值", "risks": "风险",
+            "checkpoints": "检查点", "answer": "回答"}
 BRACKET = re.compile(r"\[([^\[\]\n]{1,300})\]")
 LINE_CITE = re.compile(r"(D\d+)\s*p(\d+)\s*L(\d+)(?:\s*[-–~]\s*L?(\d+))?")
 REF_CITE = re.compile(r"((?:[TMCX]|P\d{6})\.[^\s;；,，]+)(?:\s+([^\s;；,，]+))?")
@@ -70,12 +71,12 @@ def _line_cite(m: re.Match, material: Material) -> tuple[dict | None, str | None
     if text is None:
         return None, f"{label}：{source} 第 {page} 页不在工作区原文中"
     if last - first + 1 > MAX_LINES:
-        return None, f"{label}：一次最多引 {MAX_LINES} 行，请只引支撑该句的行"
+        return None, f"{label}：一次最多引 {MAX_LINES} 行"
     quote = evidence.cited_lines(text, first, last)
     if quote is None:
         return None, f"{label}：{source} 第 {page} 页没有第 {first}–{last} 行"
     if len(re.sub(r"\s+", "", quote)) < evidence.MIN_QUOTE:
-        return None, f"{label}：所引行不足 {evidence.MIN_QUOTE} 字，请连同写明指标名称的行一起引用"
+        return None, f"{label}：所引行不足 {evidence.MIN_QUOTE} 字"
     return {"source": source, "page": page, "first": first, "last": last, "quote": quote}, None
 
 
@@ -165,9 +166,7 @@ class MemoParser:
 def parse(memo: str, decision: dict, material: Material) -> Parsed:
     """Resolve the frozen text in document order. Each paragraph has one stable memo[n] location."""
     parser = MemoParser(material)
-    names = {"结论": "summary", "立场": "stance", "估值": "valuation", "风险": "risks", "检查点": "checkpoints"}
-    if material.extra.get("question"):
-        names[ANSWER] = "answer"
+    names = {title: key for key, title in HEADINGS.items() if key != "answer" or material.extra.get("question")}
     head, sections = _sections(memo)
     index: list[dict] = []
     claims: dict[str, list[dict]] = {"body": [], "answer": []}
@@ -209,7 +208,7 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
     for forecast in decision.get("forecasts") or []:
         target = forecast["checkpoint"] - 1
         if not 0 <= target < len(checkpoints):
-            parser.problems.append({"where": "decision.forecasts", "problem": f"forecasts 指向第 {forecast['checkpoint']} 条检查点，但 ## 检查点 只有 {len(checkpoints)} 条"})
+            parser.problems.append({"where": "decision.forecasts", "problem": f"forecasts 指向第 {forecast['checkpoint']} 条检查点，但 ## {HEADINGS['checkpoints']} 只有 {len(checkpoints)} 条"})
             continue
         if "forecast" in checkpoints[target]:
             parser.problems.append({"where": "decision.forecasts", "problem": f"第 {target + 1} 条检查点的预测重复"})
@@ -225,7 +224,7 @@ def parse(memo: str, decision: dict, material: Material) -> Parsed:
         draft["valuation"] = priced | {"not_priced": whole("valuation")}
     else:
         draft["valuation"] = priced | {"rationale": groups.get("valuation", [])}
-    if ANSWER in names:
+    if "answer" in names.values():
         draft["answer"] = claims["answer"]
     if "prior_status" in decision:
         draft["prior_status"] = []

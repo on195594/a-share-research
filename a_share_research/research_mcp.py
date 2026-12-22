@@ -3,7 +3,7 @@ import json
 import logging
 import sqlite3
 import time
-from typing import Annotated, Any, Literal, NoReturn
+from typing import Annotated, Any, Literal, NoReturn, get_args
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -20,7 +20,7 @@ from a_share_research.drafts import program_valuation
 from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.material import Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import load_texts, render_prompt
+from a_share_research.prompts import load_texts, render_prompt, tool_wording
 from a_share_research.research_tools import EVIDENCE_TOOLS, TOOL_SCHEMAS, EvidenceSession
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp, runner_process
@@ -51,7 +51,7 @@ Scenarios = create_model("Scenarios", __base__=Input, **dict.fromkeys(valuation.
 
 
 class Priced(Input):
-    basis: Literal["net_profit", "core_profit"]
+    basis: Literal[*valuation.PROFIT_BASES]
     years: list[int] = Field(min_length=3, max_length=3)
     scenarios: Scenarios
     payout_pct: float = Field(ge=valuation.PAYOUT_RANGE[0], le=valuation.PAYOUT_RANGE[1])
@@ -91,7 +91,7 @@ class PriorStatus(Input):
 
 class Disposition(Input):
     id: Text
-    disposition: Literal["included", "immaterial", "unable"]
+    disposition: report.Disposition
 
 
 class Decision(Input):
@@ -106,24 +106,23 @@ class Decision(Input):
 
 
 class Response(Input):
-    issue: Text = Field(description="复核退回的 issue 编号")
-    reply: Text = Field(description="怎样改正，或据何出处反驳")
+    issue: Text
+    reply: Text
 
 
 class SubmitInput(Input):
-    responses: list[Response] | None = Field(default=None, description="复核退回后逐项回应")
+    responses: list[Response] | None = None
 
 
 class ReviewIssue(Input):
-    text: Text = Field(description="依次写错在哪句、正确的是什么、改正后什么会变")
-    evidence: str = Field(description="引用标记，如 [D1 p3 L12-14]、[T.revenue 2026-09-30]、[C.4]，多处用分号隔开；无引文留空")
+    text: Text
+    evidence: str
 
 
 class ReviewInput(Input):
-    agree: bool = Field(description="是否同意稿件的主要判断")
-    critique: Text = Field(description="写给读者的 Markdown 意见，至多三段：结论最依赖的假设及最强反证；"
-                                       "证据支持更强还是更弱的结论；稿件里的重要错误")
-    issues: list[ReviewIssue] = Field(description="已查实、须退回改正的错误；没有就传空列表")
+    agree: bool
+    critique: Text
+    issues: list[ReviewIssue]
 
 
 # The classifier only points the reviewer at sentences to check. It has no authority to return a draft: on fresh reports
@@ -142,8 +141,14 @@ ISSUE_CATEGORIES = ("fact", "basis", "calculation", "omission", "judgment", "gap
 ISSUE_CRITERIA = load_texts("classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
 BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
 
-SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True)
-REVIEW_SCHEMA = strict_tool_schema(ReviewInput, omit_optional_nulls=True)
+_SUBMISSION_WORDING = tool_wording("tools/submission.fields.json", {
+    "submit": (SubmitInput, ("responses",)),
+    "response": (Response, ("issue", "reply")),
+    "review": (ReviewInput, ("agree", "critique", "issues")),
+    "issue": (ReviewIssue, ("text", "evidence")),
+})
+SUBMIT_SCHEMA = strict_tool_schema(SubmitInput, omit_optional_nulls=True, schema_generator=_SUBMISSION_WORDING)
+REVIEW_SCHEMA = strict_tool_schema(ReviewInput, omit_optional_nulls=True, schema_generator=_SUBMISSION_WORDING)
 CLASSIFY_RESULT_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["results"],
     "properties": {"results": {"type": "array", "items": {
@@ -207,8 +212,10 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
-    return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS),
+    return {"system_prompt": render_prompt("author_system.j2", verdicts=report.VERDICTS, headings=memo.HEADINGS),
             "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
+                                    headings=memo.HEADINGS, bases=valuation.PROFIT_BASES, scenarios=valuation.SCENARIOS,
+                                    dispositions=get_args(report.Disposition), operators=stance.OPERATORS,
                                     budget=_budget_view(model_calls, run_seconds),
                                     actions=stance.ACTIONS, confidence=forecasts.CONFIDENCE,
                                     min_forecasts=forecasts.MIN_FORECASTS, risk_statuses=agenda.RISK_STATUSES,
@@ -455,12 +462,12 @@ class ResearchSession:
 
     def _review(self, args: dict) -> dict:
         if self.stage != "review" or self.submission is None or self.reviewed_seq is not None or self._pending:
-            raise ReviewFormatError("请先提交一份通过机械核查、等待复核的报告")
+            raise ReviewFormatError("当前没有已通过机械核查的待复核稿件")
         issues = []
         for i, issue in enumerate(args["issues"]):
             cites, errors = self._review_citations(issue["evidence"])
             if issue["evidence"].strip() and not cites and not errors:
-                errors.append("请使用有效引用标记或留空")
+                errors.append("非空 evidence 缺少有效引用标记")
             if errors:
                 raise ReviewFormatError(f"issues[{i}].evidence：" + "；".join(errors))
             issues.append({"id": f"R{len(self.review_rounds) + 1}.{i + 1}", "text": issue["text"],

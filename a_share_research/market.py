@@ -359,7 +359,7 @@ def _upstream_query(pro, api: str, params: dict) -> pd.DataFrame:
             row = conn.execute("SELECT created_at FROM tushare_cache WHERE key='shibor_lpr:last-call'").fetchone()
             if row and at < datetime.fromisoformat(row[0]) + timedelta(seconds=3601):
                 retry = datetime.fromisoformat(row[0]) + timedelta(seconds=3601)
-                raise SourceError(f"LPR 每小时一次，冷却至 {retry.isoformat()}；请先使用其他宏观系列，勿重复查询")
+                raise SourceError(f"LPR 每小时一次，冷却至 {retry.isoformat()}")
             conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES ('shibor_lpr:last-call', '{}', ?)", (at.isoformat(),))
     if api in CONDITION_APIS:
         global _condition_last_call

@@ -65,7 +65,7 @@ def test_wait_price_is_program_owned_and_must_be_coherent():
     price, problem = stance.wait_price(assumptions(), BODY['table'], BODY['market_date'])
     assert problem is None and price == pytest.approx(30.502715198880022)
     assert stance_problems(wait) == []
-    assert any('不要填写' in p for p in stance_problems(wait | {'price': 30}))
+    assert any('price' in p for p in stance_problems(wait | {'price': 30}))
     assert any('未定价' in p for p in stance_problems(wait, valuation_value=report()['valuation']))
     # Mutation: the same close against a 30% smaller market value clears the hurdle, so waiting is incoherent.
     cheap = deepcopy(BODY['table'])

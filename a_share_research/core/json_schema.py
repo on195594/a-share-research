@@ -1,6 +1,7 @@
 """Pydantic schema and validation messages for model-facing tools."""
 
 from pydantic import BaseModel
+from pydantic.json_schema import GenerateJsonSchema
 
 
 def inline_json_schema_defs(schema: dict) -> dict:
@@ -33,9 +34,10 @@ def omit_null(node):
     return {key: omit_null(value) for key, value in node.items()}
 
 
-def strict_tool_schema(model: type[BaseModel], *, omit_optional_nulls: bool = False) -> dict:
+def strict_tool_schema(model: type[BaseModel], *, omit_optional_nulls: bool = False,
+                       schema_generator: type[GenerateJsonSchema] = GenerateJsonSchema) -> dict:
     """Inline a strict tool model's schema, optionally representing nullable defaults by omission."""
-    schema = inline_json_schema_defs(model.model_json_schema())
+    schema = inline_json_schema_defs(model.model_json_schema(schema_generator=schema_generator))
     return omit_null(schema) if omit_optional_nulls else schema
 
 

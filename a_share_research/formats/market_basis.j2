@@ -15,7 +15,7 @@
 程序用本表近四期 {{ p }}M.close ÷ {{ p }}T.bps 与 {{ p }}M.total_mv ÷ {{ p }}T.equity_parent 均不能复算该值，分母所属期间未能核实
 {%- endif -%}
 {%- if b.aggregate_differs -%}
-。{{ p }}M.close ÷ {{ p }}T.bps 与 {{ p }}M.total_mv ÷ {{ p }}T.equity_parent 相差超过 1%（两种算法的股本口径不同），净资产金额直接引用 {{ p }}T.equity_parent，不用市值 ÷ M.pb 推算
+。{{ p }}M.close ÷ {{ p }}T.bps 与 {{ p }}M.total_mv ÷ {{ p }}T.equity_parent 相差超过 {{ pb_gap }}（两种算法的股本口径不同），{{ p }}T.equity_parent 是归母净资产原值，{{ p }}M.total_mv ÷ {{ p }}M.pb 是推算值
 {%- endif -%}
 ）
 {%- elif b.ratio == "dv_ttm" -%}
@@ -23,7 +23,7 @@
 {%- if b.dividends == "same" -%}
 程序用 {{ p }}M.dps_ttm ÷ {{ p }}M.close 复算一致
 {%- elif b.dividends == "differs" -%}
-程序用 {{ p }}M.dps_ttm ÷ {{ p }}M.close 复算与之相差超过 1%，数据源可能按分红所属报告期或其他股本口径统计；近 12 个月实际已实施的分红以 {{ p }}M.dps_ttm 及其所列除权日为准
+程序用 {{ p }}M.dps_ttm ÷ {{ p }}M.close 复算与之相差超过 1%，数据源可能按分红所属报告期或其他股本口径统计；{{ p }}M.dps_ttm 按所列除权日统计近 12 个月实际已实施的分红
 {%- elif b.dividends.startswith("conflict:") -%}
 分红记录在除权日 {{ b.dividends[9:] }} 有多条金额不同的实施记录，程序未汇总
 {%- else -%}

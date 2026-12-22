@@ -192,7 +192,7 @@ def problems(stance, table: list[dict], value, market_date: str) -> list[str]:
         allowed.add("add_trigger")
     if set(stance) != allowed:
         out.append("stance 只含 action、text、cites；现在分批可另带 add_trigger"
-                   + ("；等价格的价格由程序按估值计算，不要填写" if action == "等价格" else ""))
+                   + ("；等价格的 price 由程序按估值计算，不属于输入字段" if action == "等价格" else ""))
     if "add_trigger" in allowed:
         out += trigger_problems(stance["add_trigger"], table)
     if action == "等价格":

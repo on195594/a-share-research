@@ -81,9 +81,14 @@ def _scrub_text(text: str, material: Material, linked: dict[str, dict]) -> str:
     # Index names ("中证800") are identifiers when a cited row in the chain is measured against that index.
     if names:
         text = re.sub("(?:" + "|".join(map(re.escape, sorted(names, key=len, reverse=True))) + r")(?![\d.])", " ", text)
-    question = str(material.extra.get("question") or "")
-    terms = {_threshold_key(m) for pattern in (QUESTION_THRESHOLD, TRAILING_THRESHOLD) for m in pattern.finditer(question)}
-    for pattern in (QUESTION_THRESHOLD, TRAILING_THRESHOLD):
+    # Only request inputs can set a threshold. Never read it back from a generated instruction.
+    patterns = (QUESTION_THRESHOLD, TRAILING_THRESHOLD)
+    terms = set()
+    if material.extra.get("question_source") == "request":
+        terms = {_threshold_key(m) for pattern in patterns for m in pattern.finditer(material.extra["question"])}
+    elif trap := material.extra.get("windfall"):
+        terms = {(Decimal(trap["growth_pct"]), "%"), (Decimal(str(trap["max_pe"])), "")}
+    for pattern in patterns:
         text = pattern.sub(lambda m: " " if _threshold_key(m) in terms else m[0], text)
     text = CODE_TOKEN.sub(" ", PAGE_REF.sub(" ", REPORT_ID.sub(" ", text)))
     return _without_codes(text, material)
@@ -369,7 +374,7 @@ def check(report: dict, material: Material) -> list[dict]:
     if not summary.startswith(tuple(VERDICTS)):
         problems.append({"where": "summary", "problem": "summary 必须以结论词开头"})
     if REF_IN_TEXT.search(summary):
-        problems.append({"where": "summary", "problem": "summary 中不要写出处编号"})
+        problems.append({"where": "summary", "problem": "summary 含出处编号"})
     summary_rows = {}
     summary_candidates = []
     sections = ["risks", "checkpoints", "body"]
@@ -416,7 +421,7 @@ def check(report: dict, material: Material) -> list[dict]:
                 continue
             cites = item.get("cites") or []
             if REF_IN_TEXT.search(item["text"]):
-                problems.append({"where": where, "problem": "text 中不要写出处编号"})
+                problems.append({"where": where, "problem": "text 含出处编号"})
             status = item.get("status")
             figures = evidence.checked_numbers(item["text"])
             restates_own = bool(figures) and all(evidence.figure_support(f, own) for f in figures)

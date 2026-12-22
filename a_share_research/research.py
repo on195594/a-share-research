@@ -300,15 +300,22 @@ def _causes(exc: BaseException | None):
         exc = exc.__cause__ or exc.__context__
 
 
-def _request_question(request: report_body.RunRequest) -> str:
-    """The question a fresh run asks; replays keep the one frozen in their material."""
+def _request_question(request: report_body.RunRequest, prior: dict | None, has_events: bool) -> dict:
+    """Freeze the origin and any screening thresholds alongside, not inside, the rendered question."""
     if isinstance(request, report_body.DiscoveryScreenRun) and request.trigger:
-        trigger = request.trigger.model_dump(mode="json", exclude_defaults=True)
-        return render_prompt("discovery_question.j2", event=trigger, trap=trigger.get("windfall"),
-                             one_off=request.trigger.one_off).strip()
+        event = request.trigger
+        trap = event.windfall
+        thresholds = {"growth_pct": round(trap.min_growth * 100), "max_pe": trap.max_pe} if trap else None
+        question = render_prompt("discovery_question.j2", event=event, trap=thresholds, one_off=event.one_off)
+        return dict(question_source="discovery", question=question.strip(), windfall=thresholds)
     if isinstance(request, (report_body.UserQuestionRun, report_body.ContinuationRun, report_body.CapitalFollowupRun)):
-        return request.question
-    return ""
+        if request.question:
+            return dict(question_source="request", question=request.question)
+    if prior:
+        return dict(question_source="prior", question=prior_question(prior))
+    if has_events:
+        return dict(question_source="event", question=EVENT_QUESTION)
+    return dict(question_source=None, question="")
 
 
 @dataclass
@@ -417,7 +424,6 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         # The frozen acceptance snapshot joins the run's material.
         material.extra["holdings_context"] = True
         material.extra["holdings_snapshot"] = holdings_snapshot
-    material.extra["question"] = _request_question(request)
     independent = isinstance(request, report_body.BlindSecondCheckRun)
     material.extra["context"] = [] if independent else _research_context(
         conn, material.code, parent_id, holdings=holdings)
@@ -425,18 +431,15 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings, parent_id=parent_id)):
             material.extra["prior"] = prior
             material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
-            if not material.extra["question"]:
-                material.extra["question"] = prior_question(prior)
         with runner_process.time_left(deadline):
             frozen = (request.events if isinstance(request, (report_body.EventReviewRun, report_body.DiscoveryScreenRun))
                       else [])
             events = scan_events(conn, material, [event.model_dump() for event in frozen])
         if events:
             material.extra["events"] = events
-            if not material.extra["question"]:
-                material.extra["question"] = EVENT_QUESTION
         if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
             anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
+    material.extra.update(_request_question(request, material.extra.get("prior"), bool(material.extra.get("events"))))
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
     with runner_process.time_left(deadline):
         workspace.preload(material)
@@ -488,8 +491,7 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         body["series"] = material.extra["series"]
     if prior := material.extra.get("prior"):
         body["prior"] = {"report_id": prior["report_id"], "period": prior["period"],
-                         "question_added": (material.intent == "continuation"
-                                            or material.extra.get("question") == prior_question(prior))}
+                         "question_added": material.extra["question_source"] == "prior"}
     if events := material.extra.get("events"):
         body["events"] = events
     if (unanswered := open_questions(problems, reviewed)) is not None:

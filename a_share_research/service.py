@@ -22,14 +22,10 @@ class ResearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     code: str = Field(pattern=stock_codes.KEY_PATTERN)
     request_id: str = Field(min_length=1, max_length=128)
-    question: str = Field(default="", max_length=4000,
-                          description="公开研究问题，不写股数、成本等账户信息；需结合持仓时设 holdings_context=true，由服务冻结持仓快照")
+    question: str = Field(default="", max_length=4000)
     parent_report_id: int | None = Field(default=None, gt=0)
     holdings_context: bool = False
-    independent: bool = Field(
-        default=False,
-        description="仅在候选处于‘缺独立二检’或‘首卡未覆盖重大披露’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
-    )
+    independent: bool = False
 
 
 def requester(conn: sqlite3.Connection, principal: api_keys.Principal) -> str:

@@ -1,7 +1,7 @@
 {% set next_period = next_period or "下一期" -%}
 {% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
-{% endif %}{% if question %}本次问题见 company.md，答在 ## 回答。
+{% endif %}{% if question %}本次问题见 company.md，答在 ## {{ headings.answer }}。
 {% endif %}{% if events %}逐份按 company.md 待核查公告的 source 用 read_disclosure 载入、read 核对原文，再定它是否改变你的数字或行动。
 {% endif %}{% if holdings %}{% include "holdings_task.j2" %}
 {% endif %}{% if budget %}本次研究总预算：最多 {{ budget.model_calls }} 次模型调用、总时长 {{ budget.run_duration }}，取证、撰写、复核、修订共用。
@@ -9,30 +9,30 @@
 # decision.json
 {
   "verdict": "{{ verdicts | join(' | ') }}",
-  "valuation": {"basis": "net_profit 或 core_profit", "years": {{ years }}, "scenarios": {"保守": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "中性": {…}, "乐观": {…}}, "payout_pct": 派息率},
+  "valuation": {"basis": "{{ bases | join(' 或 ') }}", "years": {{ years }}, "scenarios": {"{{ scenarios[0] }}": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "{{ scenarios[1] }}": {…}, "{{ scenarios[2] }}": {…}}, "payout_pct": 派息率},
   "stance": {"action": "{{ actions | join(' | ') }}"},
   "forecasts": [{"checkpoint": 1, "metric": "T.* 行标识", "period": "{{ next_period }}", "low": 数字, "high": 数字, "confidence": {{ confidence | join(' | ') }}}],
   "gaps": ["缺少的关键资料"]{% if prior %},
   "prior_status": [{"ref": "risks[0]", "status": "状态", "text": "本期情况，事实句带引用标记"}]{% endif %}{% if events %},
-  "sources": [{"id": "公告编号 Dn", "disposition": "included | immaterial | unable"}]{% endif %}
+  "sources": [{"id": "公告编号 Dn", "disposition": "{{ dispositions | join(' | ') }}"}]{% endif %}
 }
 
 valuation
 - 利润为 {{ years }} 三年，单位亿元；basis 选归母净利润 net_profit 或扣非归母净利润 core_profit。
 - 中性利润从已发生的数字起算：第一年是已披露累计利润加上按最近单季和往年季节性推出的余下季度；后两年的每一步增量都对应一项已出货、已投产或已签约的业务。管理层目标、规划产能和份额提升放进乐观情景。
-- exit_pe 对应第三年利润。中性从公司近五年市盈率 30% 分位 M.pe_ttm_5y_p30 起算（缺这一行就用同业当前市盈率）：利润处在周期高位往下调，盈利质量的改善已体现在财报里才往上调，调了多少、凭哪项事实写进 ## 估值。保守和乐观再从中性向两边展开。
+- exit_pe 对应第三年利润。中性从公司近五年市盈率 30% 分位 M.pe_ttm_5y_p30 起算（缺这一行就用同业当前市盈率）：利润处在周期高位往下调，盈利质量的改善已体现在财报里才往上调，调了多少、凭哪项事实写进 ## {{ headings.valuation }}。保守和乐观再从中性向两边展开。
 - payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红扣掉再算。
-- 用 valuation 测算最终情景，它会指出不合规的输入；## 估值 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
+- 用 valuation 测算最终情景，它会指出不合规的输入；## {{ headings.valuation }} 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 利润难估就把情景拉开。只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
-- 现在分批：现价值得开始建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": ">= 或 <=", "value": 数字} 指定后续加仓条件。
+- 现在分批：现价值得开始建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": "{{ operators | join(' 或 ') }}", "value": 数字} 指定后续加仓条件。
 - 等价格：已定价，且现价高于程序按期望年化 {{ hurdle_pct }}% 算出的门槛价。
 - 回避：没有持有的理由。
 
 verdict 评公司本身，现价贵不贵由 stance 表达：
 - 值得继续研究：靠什么赚钱、未来三年利润由什么决定都看得清，中性情景有已披露的经营结果支撑，价格合适就愿意持有。
-- 需要谨慎：有一件已经发生的事足以推翻中性情景，而现有资料判断不了它会不会；或者中性利润明显高于最近四个季度，靠的却是还没有产出的项目或还没有出现的修复。在 ## 结论 写明是哪件事、看到什么就能解除。行业周期、客户集中、竞争这类常态风险已经算进情景，不归这一档。
+- 需要谨慎：有一件已经发生的事足以推翻中性情景，而现有资料判断不了它会不会；或者中性利润明显高于最近四个季度，靠的却是还没有产出的项目或还没有出现的修复。在 ## {{ headings.summary }} 写明是哪件事、看到什么就能解除。行业周期、客户集中、竞争这类常态风险已经算进情景，不归这一档。
 - 暂不值得：生意在持续变差，或者赚的钱到不了股东手里，便宜也不想持有；stance 选回避。
 
 forecasts
@@ -45,7 +45,7 @@ prior_status
 - text 写本期证据并带引用标记；“无法判断”写缺什么，“未到期”写到期时点，这两种可以不带出处，也不写数字。
 - report.md 按今天的证据重新做决定，风险和检查点重新挑选。
 {%- if prior_anchored %}
-- prior.json 的 valuation_anchor 已计入上述旧议程。上次研究日之后的新披露（含新财报期或研究日后预告快报行）{% if not prior_pure %}或基线报告未读过的原始出处{% endif %}改变了盈利或估值假设，就在 ## 估值 引用它并按新情景重调 valuation 完整重估（改判 not_priced 亦须引用新依据）；否则维持定价状态与 basis，中性第三年利润与退出倍数相对锚点在 ±{{ anchor_input_drift_pct }}% 内、门槛价在 ±{{ anchor_hurdle_drift_pct }}% 内。
+- prior.json 的 valuation_anchor 已计入上述旧议程。上次研究日之后的新披露（含新财报期或研究日后预告快报行）{% if not prior_pure %}或基线报告未读过的原始出处{% endif %}改变了盈利或估值假设，就在 ## {{ headings.valuation }} 引用它并按新情景重调 valuation 完整重估（改判 not_priced 亦须引用新依据）；否则维持定价状态与 basis，中性第三年利润与退出倍数相对锚点在 ±{{ anchor_input_drift_pct }}% 内、门槛价在 ±{{ anchor_hurdle_drift_pct }}% 内。
 {%- endif %}
 {%- endif %}
 {%- if events %}

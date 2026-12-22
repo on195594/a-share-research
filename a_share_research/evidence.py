@@ -357,11 +357,11 @@ def _quote_error(cite, source):
     """Say which part of an unmatched quote citation to fix, as tool errors do."""
     source_id, page, quote = cite.get("source", "D0"), cite.get("page"), cite.get("quote")
     if not source or source["state"] == "listed":
-        return f"来源 {source_id} 未读取（仅目录或不存在），不能引证；请引用已读来源"
+        return f"来源 {source_id} 未读取（仅目录或不存在），不能引证"
     if type(page) is not int or page < 1 or not isinstance(quote, str) or len(re.sub(r"\s+", "", quote)) < MIN_QUOTE:
         return f"{source_id} 原文出处须含整数 page 和至少 {MIN_QUOTE} 字的 quote 原文摘录"
-    return (f"{source_id} 第 {page} 页及相邻页找不到引文「{quote[:30]}」；请逐字摘录已读原文，"
-            f"不连续处用……分隔且每段至少 {MIN_SEGMENT} 字，不要拼接表格单元或改写")
+    return (f"{source_id} 第 {page} 页及相邻页找不到引文「{quote[:30]}」；引文须逐字匹配原文，"
+            f"……分隔的各段至少 {MIN_SEGMENT} 字")
 
 
 def check_citations(cites, registry, table) -> tuple[list[str], dict[str, dict]]:
@@ -394,7 +394,7 @@ def check_citations(cites, registry, table) -> tuple[list[str], dict[str, dict]]
             if str(cite["ref"]).startswith("C."):
                 periods.update(i.get("period") for i in ((row or {}).get("calculation") or {}).get("inputs", []))
             if row is None or (cite.get("period") and cite["period"] not in periods):
-                errors.append(f"所引数据行或期间不存在：{cite.get('ref')}；请使用已存行及其实际期间")
+                errors.append(f"所引数据行或期间不存在：{cite.get('ref')}")
         else:
             source_id = cite.get("source", "D0")
             source = registry.get(source_id) if isinstance(source_id, str) else None

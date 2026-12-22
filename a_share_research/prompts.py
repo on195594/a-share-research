@@ -1,6 +1,9 @@
 """Render task instructions with only the settings supplied by their owner."""
 from pathlib import Path
 
+from pydantic import BaseModel
+from pydantic.json_schema import GenerateJsonSchema
+
 from a_share_research import gate
 from a_share_research.formats import text_environment
 
@@ -19,3 +22,23 @@ def load_texts(resource: str, *keys: str) -> dict[str, str]:
     if any(not isinstance(v, str) or not v.strip() for v in values.values()):
         raise ValueError(f"{resource}: expected non-empty text")
     return {key: values[key] for key in keys}
+
+
+def tool_wording(resource: str, bindings: dict[str, tuple[type[BaseModel], tuple[str | None, ...]]],
+                 **facts: object) -> type[GenerateJsonSchema]:
+    """Bind public roles to model fields (None describes the object), before Pydantic emits $refs."""
+    slots = {model: {name: f"{role}.{name}" if name else role for name in names}
+             for role, (model, names) in bindings.items()}
+    texts = load_texts(resource, *(key for fields in slots.values() for key in fields.values()))
+    if facts:
+        texts = {k: _ENV.from_string(v).render(**facts) for k, v in texts.items()}
+
+    class ToolSchema(GenerateJsonSchema):
+        def model_schema(self, schema):
+            node = super().model_schema(schema)
+            for name, key in slots.get(schema["cls"], {}).items():
+                target = node if name is None else node["properties"][name]
+                target["description"] = texts[key]
+            return node
+
+    return ToolSchema

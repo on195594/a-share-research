@@ -6,6 +6,7 @@ import binascii
 import re
 from contextlib import nullcontext
 from datetime import date, datetime
+from decimal import Decimal
 from dataclasses import dataclass
 from functools import cache, partial
 from pathlib import Path
@@ -14,11 +15,12 @@ from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_type
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
 
 from a_share_research import api_keys, batches, db, overview, portfolio_analysis, reading, research_queries, scans, service
-from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store
+from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
+from a_share_research.core import trading_costs
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.policy import account_view, registry as policies, service as policy_service
-from a_share_research.prompts import load_texts
+from a_share_research.prompts import load_texts, tool_wording
 from a_share_research.tools import scheduling
 from a_share_research.tools import Context, ToolError, domain_error, validation_message
 
@@ -37,7 +39,7 @@ class Company(Arguments):
 
 class Report(Arguments):
     report_id: int = Field(gt=0)
-    compact: bool = Field(default=True, description='默认返回精简报告及证据摘要，字段随报告版本和状态而定；false 时展开可用全文、财务表与原始出处')
+    compact: bool = True
 
 
 class CapitalRecommendation(Arguments):
@@ -47,10 +49,9 @@ class CapitalRecommendation(Arguments):
 class ResearchSearch(Arguments):
     q: str = Field(max_length=100)
     code: str | None = Field(default=None, pattern=r'^[0-9]{6}$')
-    section: Literal['memo', 'risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = Field(
-        default=None, description='只搜报告的这一部分，memo 为备忘录正文；省略则搜全部')
-    history: bool = Field(default=False, description='true 时连同历史报告一起检索；默认只查各公司当前盲研')
-    whole_library: bool = Field(default=False, description='true 时不按查询中的公司名收窄，检索全库')
+    section: Literal['memo', 'risks', 'checkpoints', 'answer', 'business', 'financial', 'stance', 'prior_status'] | None = None
+    history: bool = False
+    whole_library: bool = False
     page: int = Field(default=1, ge=1, le=10000)
 
 
@@ -59,7 +60,7 @@ class CompanyLookup(Arguments):
 
 
 class CompanyReports(Company):
-    include_holdings: bool = Field(default=False, description='true 时同时列出知仓研究报告')
+    include_holdings: bool = False
     page: int = Field(default=1, ge=1, le=1000)
 
 
@@ -81,8 +82,8 @@ class AnnualBatchStatus(AnnualBatch):
 
 
 class ResearchStatus(Arguments):
-    run_id: int | None = Field(default=None, gt=0, description='与 request_id 二选一')
-    request_id: str | None = Field(default=None, min_length=1, max_length=128, description='与 run_id 二选一')
+    run_id: int | None = Field(default=None, gt=0)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
     compact: bool = True
 
 
@@ -136,10 +137,9 @@ class Account(Arguments):
 
 
 class PortfolioAnalysis(Arguments):
-    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = Field(
-        default=None, description='发起分析时生成的唯一编号；结果未知时沿用原号重试，主动重新分析才换号')
-    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1, description='已受理任务的编号，只读查回状态和原报告')
-    latest: bool = Field(default=False, description='true 时只读当前绑定账户最近一次持仓分析，不新建任务')
+    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
+    task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
+    latest: bool = False
 
     @model_validator(mode='after')
     def _one_selector(self):
@@ -674,6 +674,22 @@ class TradeRows(BaseModel):
     rows: list[dict]
 
 
+_ARGUMENT_WORDING = tool_wording("tools/external.fields.json", {
+    "research_report": (Report, ("compact",)),
+    "research_search": (ResearchSearch, ("section", "history", "whole_library")),
+    "research_reports": (CompanyReports, ("include_holdings",)),
+    "research_request": (service.ResearchRequest, ("question", "independent")),
+    "research_status": (ResearchStatus, ("run_id", "request_id")),
+    "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest")),
+    "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
+    "event": (ledger.Event, (None, "tax")),
+}, commission=(reconciliation.COMMISSION_CAP * 1000).normalize(),
+   minimum=reconciliation.MINIMUM_COMMISSION, venue=(reconciliation.VENUE_FEES * 1000).normalize(),
+   cut=trading_costs.STAMP_TAX_CUT.date().isoformat(),
+   rate=(Decimal(str(trading_costs.STAMP_TAX_RATE)) * 1000).normalize(),
+   previous=(trading_costs.STAMP_TAX_RATE_BEFORE_CUT * 1000).normalize())
+
+
 @dataclass(frozen=True)
 class Tool:
     name: str
@@ -695,7 +711,8 @@ class Tool:
 
     def describe(self) -> dict:
         return dict(name=self.name, version=1, description=_DESCRIPTIONS[self.name],
-                    input_schema=self.arguments.model_json_schema(), output_schema=self.result.model_json_schema(),
+                    input_schema=self.arguments.model_json_schema(schema_generator=_ARGUMENT_WORDING),
+                    output_schema=self.result.model_json_schema(),
                     access=self.access, collects=self.collects, idempotent=self.idempotent,
                     errors=['invalid_arguments', 'forbidden', 'not_found', 'conflict', 'unavailable', 'timeout'])
 

@@ -1,0 +1,17 @@
+{
+  "account_portfolio_analysis.request_id": "发起分析时生成的唯一编号；结果未知时沿用原号重试，主动重新分析才换号",
+  "account_portfolio_analysis.task_id": "已受理任务的编号，只读查回状态和原报告",
+  "account_portfolio_analysis.latest": "true 时只读当前绑定账户最近一次持仓分析，不新建任务",
+  "cycle_baseline": "The service freezes the active policy's identity and coefficients for this framework.",
+  "event": "一条账本事件，字段按 kind 组合：\nbuy/sell 填 code、正 shares 与 price，佣金与过户费填 fees、卖出印花税填 tax，省略 cash（现金变动由程序按股数×价格及费税计算）；\nfees+tax 不超过成交额的法定上限（佣金≤{{ commission }}‰且最低{{ minimum }}元、过户与经手费≤{{ venue }}‰、卖出印花税）；\ndividend 填 code 与税后到账 cash；adjustment 填 code 与非零 shares（送转）；\ndeposit/withdrawal/fee/cash_income 只填正 cash、不带 code，fee 只记不属于某笔成交的扣款。",
+  "event.tax": "股票卖出印花税按成交日法定税率：{{ cut }}（上海时间）起 {{ rate }}‰，此前 {{ previous }}‰；券商单列时照实填写，未单列的卖出按该税率推算并注明，买入不填",
+  "research_search.section": "只搜报告的这一部分，memo 为备忘录正文；省略则搜全部",
+  "research_search.history": "true 时连同历史报告一起检索；默认只查各公司当前盲研",
+  "research_search.whole_library": "true 时不按查询中的公司名收窄，检索全库",
+  "research_request.question": "公开研究问题，不写股数、成本等账户信息；需结合持仓时设 holdings_context=true，由服务冻结持仓快照",
+  "research_request.independent": "仅在候选处于‘缺独立二检’或‘首卡未覆盖重大披露’需补做无议题开仓盲研二检时设为 true（须保持 question 为空，且不得与 parent_report_id 或 holdings_context 同时使用），常规研究勿传",
+  "research_status.run_id": "与 request_id 二选一",
+  "research_status.request_id": "与 run_id 二选一",
+  "research_report.compact": "默认返回精简报告及证据摘要，字段随报告版本和状态而定；false 时展开可用全文、财务表与原始出处",
+  "research_reports.include_holdings": "true 时同时列出知仓研究报告"
+}

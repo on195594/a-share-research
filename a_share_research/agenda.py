@@ -20,7 +20,7 @@ def problems(value, prior: dict) -> list[dict]:
     wanted = expected_refs(prior)
     if not isinstance(value, list):
         return [{"where": "prior_status", "problem": "接续研究必须提供 prior_status 数组，逐项覆盖："
-                 + ("、".join(wanted) or "旧议程为空，请给 []")}]
+                 + ("、".join(wanted) or "旧议程为空，预期 []")}]
     found, seen = [], set()
     for i, item in enumerate(value):
         where = f"prior_status[{i}]"
