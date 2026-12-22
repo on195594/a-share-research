@@ -67,9 +67,9 @@ def _research(conn, code: str) -> dict:
     from a_share_research import reading, service, worker
 
     who = service.requester(conn, _actor(conn, "owner"))
-    service.request_research(conn, who, "trial", code)
+    task = service.request_research(conn, who, "trial", code)
     worker.run_once(conn, "slow")
-    run = conn.execute("SELECT id, status, error, identity FROM runs WHERE request_id='trial'").fetchone()
+    run = conn.execute("SELECT id, status, error, identity FROM runs WHERE id=?", (task["run_id"],)).fetchone()
     report = conn.execute("SELECT id FROM reports WHERE run_id=? AND passed=1", (run["id"],)).fetchone()
     return dict(task_id=run["id"], status=run["status"], error=run["error"], identity=json.loads(run["identity"] or "{}"),
                 usage=reading.run_usage(conn, run["id"]),

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import announcement_labels, capital_scoring, db, runner_process
+from a_share_research import announcement_labels, api_keys, capital_scoring, companies, db, runner_process, worker
 from test_capital_decide import KEEP, account, scripted  # noqa: F401
 
 
@@ -61,3 +61,12 @@ def test_capital_trial_repeats_a_decided_close_without_seeing_that_decision(tria
     assert shown == [None]
     with pytest.raises(db.sqlite3.IntegrityError, match='append-only'):
         conn.execute('DELETE FROM capital_recommendations')
+
+
+def test_research_trial_reports_the_run_it_requested(trial, conn, monkeypatch):
+    api_keys.create(conn, 'trial-owner', role='owner')
+    monkeypatch.setattr(companies, 'company', lambda code: {'code': '600000.SH', 'zwjc': '示例股份'})
+    monkeypatch.setattr(worker, 'run_once', lambda conn, lane: conn.execute(
+        "UPDATE runs SET status='failed', error='停在这里' WHERE status='queued'"))
+    outcome = trial._research(conn, '600000')
+    assert (outcome['status'], outcome['error'], outcome['result']) == ('failed', '停在这里', None)
