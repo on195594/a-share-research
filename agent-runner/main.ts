@@ -1,19 +1,20 @@
 console.log = console.error;
 import { parseArgs } from "node:util";
 import type { Readable, Writable } from "node:stream";
-import type { McpClient } from "@earendil-works/pi-mcp";
-import { createRuntime, loadPi, resolveClassifiers, resolveModels, resolveRole } from "./runtime.ts";
-import type { Pi } from "./runtime.ts";
+import { cleanupSessionResources } from "@earendil-works/pi-ai";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import { McpClient, PipeTransport } from "@earendil-works/pi-mcp";
+import { createRuntime, resolveClassifiers, resolveModels, resolveRole } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runFast } from "./fast.ts";
 
-export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
+export async function withWorker(input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {
   // Worker tools run synchronously and are bounded by the run deadline, not by a per-request timer.
-  const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28", requestTimeoutMs });
-  const transport = new pi.mcp.PipeTransport({
+  const client = new McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28", requestTimeoutMs });
+  const transport = new PipeTransport({
     closeTimeoutMs: 0,
     async open({ onStdout }) {
       const { promise: exited, resolve } = Promise.withResolvers<void>();
@@ -39,8 +40,8 @@ export async function withWorker(pi: Pi, input: Readable, output: Writable, work
 }
 
 // Release preflight: resolves every configured purpose with credentials exactly as runs do, without a worker or model call.
-async function check(pi: Pi, profile: Profile) {
-  const runtime = await createRuntime(pi);
+async function check(profile: Profile) {
+  const runtime = await createRuntime();
   try {
     const models = await resolveModels(runtime, profile, { checkAuth: true });
     const classifiers = await resolveClassifiers(runtime, profile, { checkAuth: true });
@@ -50,13 +51,13 @@ async function check(pi: Pi, profile: Profile) {
     }));
     const classifierSummary = Object.fromEntries(Object.entries(classifiers).map(([purpose, { config }]) => [purpose, config]));
     process.stdout.write(JSON.stringify({
-      pi_version: pi.version, profile_sha256: profile.sha256, roles, classifiers: classifierSummary,
+      pi_version: VERSION, profile_sha256: profile.sha256, roles, classifiers: classifierSummary,
     }) + "\n");
   } finally {
     try {
       await runtime.dispose();
     } finally {
-      pi.ai.cleanupSessionResources();
+      cleanupSessionResources();
     }
   }
 }
@@ -74,26 +75,25 @@ async function main() {
         ? !positiveId(values[name]) : values[name] !== undefined))) {
     throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, fast --task-id N or check, with --profile PATH");
   }
-  const pi = await loadPi();
-  const profile = await readProfile(values.profile, pi.schema);
-  if (mode === "check") return check(pi, profile);
+  const profile = await readProfile(values.profile);
+  if (mode === "check") return check(profile);
   const shutdown = new AbortController();
   const onSigterm = () => shutdown.abort();
   process.once("SIGTERM", onSigterm);
   try {
-    await withWorker(pi, process.stdin, process.stdout, async client => {
-      const runtime = await createRuntime(pi);
+    await withWorker(process.stdin, process.stdout, async client => {
+      const runtime = await createRuntime();
       try {
         const stream = runtime.streamSimple.bind(runtime);
         try {
           if (mode === "fast") {
-            return await runFast(client, pi, (role, purpose) => resolveRole(runtime, profile, role, { purpose, checkAuth: true }),
+            return await runFast(client, (role, purpose) => resolveRole(runtime, profile, role, { purpose, checkAuth: true }),
               profile, stream, Number(values["task-id"]), shutdown.signal);
           }
           const roles = [...new Set((["author", "review"] as const).map(stage => profile.role_for[stage]))];
           const models = await resolveModels(runtime, profile, { roles, checkAuth: true });
           const classifiers = await resolveClassifiers(runtime, profile, { checkAuth: true });
-          await runResearch(client, pi, models, profile, stream, runtime, Number(values["run-id"]), values["session-dir"]!,
+          await runResearch(client, models, profile, stream, runtime, Number(values["run-id"]), values["session-dir"]!,
             classifiers, shutdown.signal);
         } catch (error) {
           if (shutdown.signal.aborted) throw new RunnerError(143, "SIGTERM");
@@ -106,7 +106,7 @@ async function main() {
           await runtime.dispose();
         } finally {
           // Pooled Codex WebSockets stay open for minutes after the last request and would keep the runner alive.
-          pi.ai.cleanupSessionResources();
+          cleanupSessionResources();
         }
       }
     }, profile.limits.run_seconds * 1000);
@@ -119,7 +119,7 @@ if (import.meta.main) {
   try {
     await main();
   } catch (error) {
-    const safe = error instanceof RunnerError ? error : new RunnerError(2, "Check runner arguments, pi installation and configuration files");
+    const safe = error instanceof RunnerError ? error : new RunnerError(2, "Check runner arguments and configuration files");
     process.exitCode = safe.code;
     if (safe.code !== 143) console.error(safe.message);
   }

@@ -37,7 +37,7 @@ class CapturedSources:
         self.calendar_windows = []
         self.labelled = []
 
-    def label_titles(self, scan_id, titles, record_call, *, active_profile, pi_runtime):
+    def label_titles(self, scan_id, titles, record_call, *, active_profile):
         self.labelled.append(titles)
         return [self.labels[t] for t in titles]
 

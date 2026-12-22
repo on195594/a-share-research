@@ -22,10 +22,10 @@
 | 如何完成任务 | 客户端 Skill 由宿主发现；服务端处理器显式提供[任务指令](#指令事实与程序契约)，不加载个人技能目录。 |
 | 如何分析生意 | [方法卡](method-cards/)按问题检索，不绑定模型。[研究开始时](a_share_research/research.py)固定可检索目录。 |
 | 可以调用什么 | 宿主按任务和阶段授权。文案、方法卡、模型输出不能扩权。 |
-| 由谁推理 | [模型档](a_share_research/model_profile.json)按用途选择生成模型与分类器。[覆写与回切](docs/operations.md#模型配置)不改变权限，也不回退宿主 Pi。 |
+| 由谁推理 | [模型档](a_share_research/model_profile.json)按用途选择生成模型与分类器。[覆写与回切](docs/operations.md#模型配置)不改变权限。 |
 | 什么可以生效 | [判断契约](a_share_research/contract.py)标识研究语义版本。买入资格与风控由程序裁决；线上风险参数调整与[激活](docs/operations.md#账户与政策)仅限所有者本人。 |
 
-指令、方法卡、工具和政策实现随镜像发布。模型档在任务间切换：[写锁](a_share_research/model_profile.py)保护执行中的研究、扫描、快槽和待恢复研究，[扫描](a_share_research/scans.py)认领时选档，分批不重选。Python 选定 Pi 主包，[Node](agent-runner/runtime.ts)核对实际加载的包、版本与能力。
+指令、方法卡、工具、政策实现和 [Pi](agent-runner/package.json) 随镜像发布。模型档在任务间切换：[写锁](a_share_research/model_profile.py)保护执行中的研究、扫描、快槽和待恢复研究，[扫描](a_share_research/scans.py)认领时选档，分批不重选。每次调用由 Node 记录实际加载的 Pi 版本。
 
 ### 指令、事实与程序契约
 

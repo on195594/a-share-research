@@ -37,6 +37,7 @@ test:
 	export REQUIRE_POLICY_SAMPLES="$(filter policy,$(goals))"
 	$(if $(filter test,$(goals)),$(pytest) $(TESTS))
 	$(if $(focused),$(pytest) $(focused))
+	$(if $(filter research,$(goals)),nice -n 15 agent-runner/node_modules/.bin/tsc -p agent-runner)
 	$(if $(filter research,$(goals)),nice -n 15 node --test 'agent-runner/tests/*.test.ts')
 
 release-check:

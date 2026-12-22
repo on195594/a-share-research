@@ -1,20 +1,24 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { PassThrough } from "node:stream";
 import { after, test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import {
+  createAssistantMessageEventStream, createInitialSystemMessage, fauxAssistantMessage, fauxToolCall, getCurrentTools,
+} from "@earendil-works/pi-ai";
 import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-ai";
-import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
-import type { McpClient } from "@earendil-works/pi-mcp";
-import type * as McpTesting from "@earendil-works/pi-mcp/testing";
+import { convertResponsesTools } from "@earendil-works/pi-ai/api/openai-responses-shared";
+import { SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
+import { McpClient } from "@earendil-works/pi-mcp";
+import * as mcpTesting from "@earendil-works/pi-mcp/testing";
 import { ERROR_KINDS } from "../calls.ts";
 import { runFast } from "../fast.ts";
 import { withWorker } from "../main.ts";
@@ -25,18 +29,9 @@ import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { RESEARCH_SAMPLING, runResearch } from "../research.ts";
 import type { Classifier } from "../research.ts";
-import { createRuntime, loadPi, resolveClassifiers, resolveModels, resolveRole } from "../runtime.ts";
+import { createRuntime, resolveClassifiers, resolveModels, resolveRole } from "../runtime.ts";
 import { Confinement } from "../workspace.ts";
 
-const selected = JSON.parse(execFileSync(
-  ".venv/bin/python",
-  ["-c", "import json; from a_share_research.runner_process import resolve_pi_runtime; print(json.dumps(resolve_pi_runtime()._asdict()))"],
-  { encoding: "utf8" },
-));
-process.env.PI_RUNTIME = selected.path;
-process.env.PI_EXPECTED_VERSION = selected.version;
-const pi = await loadPi();
-const mcpTesting: typeof McpTesting = await import(pathToFileURL(join(dirname(pi.base), "pi-mcp/dist/testing/index.js")).href);
 const dir = await mkdtemp(join(tmpdir(), "agent-runner-"));
 after(() => rm(dir, { recursive: true, force: true }));
 const profilePath = join(dir, "profile.json");
@@ -54,8 +49,8 @@ await writeFile(profilePath, JSON.stringify({
   classifiers: Object.fromEntries(["support", "issues"].map(key => [key, { provider: "openai", model: "gpt-6-luna" }])),
   limits, rationale: Object.fromEntries(Object.keys(limits).map(key => [key, "test limit"])),
 }));
-const profile = await readProfile(profilePath, pi.schema);
-const runtime = await createRuntime({ ...pi, agentDir: dir });
+const profile = await readProfile(profilePath);
+const runtime = await createRuntime(dir);
 const models = await resolveModels(runtime, profile);
 const defaultClassifiers = await resolveClassifiers(runtime, profile, { checkAuth: false });
 after(() => runtime.dispose());
@@ -107,18 +102,18 @@ function fakeStream(turns: Turn[], requests: Request[]): StreamFn {
   return (model, context, options) => {
     const turn = turns[requests.length];
     requests.push({ model: model.id, messages: structuredClone(context.messages),
-      tools: pi.ai.getCurrentTools(context.messages).map(t => t.name).sort() });
+      tools: getCurrentTools(context.messages).map(t => t.name).sort() });
     if (!turn) throw Error("Unexpected extra model request");
     const error = "error" in turn ? turn.error : undefined;
     const stopReason = "truncated" in turn ? "length" : Array.isArray(turn) ? "toolUse" : error === undefined ? "stop" : "error";
     const content = "truncated" in turn ? turn.truncated : Array.isArray(turn) ? turn : "text" in turn ? turn.text : [];
-    const message: AssistantMessage = { ...pi.ai.fauxAssistantMessage(Array.isArray(content)
+    const message: AssistantMessage = { ...fauxAssistantMessage(Array.isArray(content)
       ? content.map((call, i) => typeof call === "string"
-        ? pi.ai.fauxToolCall(call, {}, { id: `c${requests.length}-${i}` })
-        : pi.ai.fauxToolCall(call.name, call.args, { id: `c${requests.length}-${i}` }))
+        ? fauxToolCall(call, {}, { id: `c${requests.length}-${i}` })
+        : fauxToolCall(call.name, call.args, { id: `c${requests.length}-${i}` }))
       : content, { stopReason, errorMessage: error }),
       api: model.api, provider: model.provider, model: ("truncated" in turn && turn.model) || model.id, usage };
-    const events = pi.ai.createAssistantMessageEventStream();
+    const events = createAssistantMessageEventStream();
     if ("waitForAbort" in turn) {
       options!.signal!.addEventListener("abort", () => events.push({ type: "error", reason: "aborted",
         error: { ...message, stopReason: "aborted" } }), { once: true });
@@ -151,7 +146,7 @@ async function overPipe<T>(respond: (request: RpcRequest) => Promise<object | un
   })();
   let value!: T;
   try {
-    await withWorker(pi, input, output, async client => { value = await work(client); }, 60_000);
+    await withWorker(input, output, async client => { value = await work(client); }, 60_000);
   } finally {
     await server;
   }
@@ -231,7 +226,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
   const research = async (client: McpClient) => {
     const frozen = options.profile ?? profile;
     const classifiers = await resolveClassifiers(runtime, frozen, { checkAuth: false });
-    return runResearch(client, pi, models, frozen, fakeStream(turns, requests), options.classifier ?? unusedClassifier,
+    return runResearch(client, models, frozen, fakeStream(turns, requests), options.classifier ?? unusedClassifier,
       1, sessionDir, classifiers);
   };
   async function inMemory() {
@@ -246,7 +241,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
     });
     pair.server.onClose(() => { closed = true; events.push("closed"); });
     await pair.server.start();
-    const client = new pi.mcp.McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28",
+    const client = new McpClient({ name: "a-share-agent-runner", version: "0.1.0", protocol: "2026-07-28",
       requestTimeoutMs: 60_000 });
     await client.connect(pair.client);
     try {
@@ -260,7 +255,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
 }
 
 test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
-  const shipped = await readProfile("a_share_research/model_profile.json", pi.schema);
+  const shipped = await readProfile("a_share_research/model_profile.json");
   assert.ok(shipped.rationale.model_calls);
   assert.deepEqual(Object.keys(shipped.limits).sort(),
     ["capital_decision_attempts", "model_call_seconds", "model_calls",
@@ -273,7 +268,7 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
     edit(copy);
     await writeFile(variant, JSON.stringify(copy));
     try {
-      return await readProfile(variant, pi.schema);
+      return await readProfile(variant);
     } finally {
       await rm(variant);
     }
@@ -526,7 +521,7 @@ test("classify receipts route by purpose, audit actual identity, and reject unre
   assert.deepEqual([ok.answers, ok.stop_reason, ok.usage], [
     { c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 },
   ]);
-  const runtimeIdentity = { pi_version: pi.version, node_version: process.version };
+  const runtimeIdentity = { pi_version: VERSION, node_version: process.version };
   for (const [receipt, model, context, actual] of [
     [ok, support, supportContext, support], [failed, issues, issuesContext, null],
   ] as const) {
@@ -620,14 +615,14 @@ test("timeout abort stops immediately and does not enter the next turn", async (
 
 test("runner notices accept only their declared slots and substitute literal values once", () => {
   const slots = { hint: ["submit", "calls?", "seconds?"] };
-  const notice = bindNotices(pi.schema, { hint: "{submit} / {calls}" }, slots);
+  const notice = bindNotices({ hint: "{submit} / {calls}" }, slots);
   assert.equal(notice("hint", { submit: "$&{calls}", calls: 2 }), "$&{calls} / 2");
   assert.throws(() => notice("hint", { submit: "submit" }), { code: 2 });
-  const minimal = bindNotices(pi.schema, { hint: "立即用 {submit} 提交" }, slots);
+  const minimal = bindNotices({ hint: "立即用 {submit} 提交" }, slots);
   assert.equal(minimal("hint", { submit: "send_draft" }), "立即用 send_draft 提交");
   for (const bad of [{}, { hint: " " }, { hint: "{calls}" }, { hint: "{calls}{submit}{other}" },
     { hint: "{submit?}" }, { hint: "{calls}{submit}", extra: "unused" }]) {
-    assert.throws(() => bindNotices(pi.schema, bad, slots), { code: 2 });
+    assert.throws(() => bindNotices(bad, slots), { code: 2 });
   }
 });
 
@@ -692,7 +687,7 @@ test("worker-advertised tool names drive author and review tools and malformed c
   const author = ["compute_fact", "fetch_fact", "send_draft", ...fileTools].sort();
   assert.deepEqual(w.requests.map(r => r.tools), [author, author, ["compute_fact", "decide", "grep", "read"]]);
   for (const request of w.requests) {
-    for (const tool of pi.ai.getCurrentTools(request.messages)) {
+    for (const tool of getCurrentTools(request.messages)) {
       if (toolNames.includes(tool.name)) assert.deepEqual(tool.constrainedSampling, RESEARCH_SAMPLING);
     }
   }
@@ -839,7 +834,7 @@ test("research session identity follows the initial system instructions and tool
 });
 
 const capitalContext = "fast://task/context";
-const task = { task_id: 1, step: "capital_decide", role: profile.role_for.capital_decide, budget: "capital_decision_attempts",
+const task = { task_id: 1, step: "capital_decide", role: profile.role_for.capital_decide as string, budget: "capital_decision_attempts",
   tools: ["evaluate_legs", "submit_proposal"], submit: "submit_proposal" as string | null,
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
   max_attempts: 4, remaining_ms: 60_000 };
@@ -878,7 +873,7 @@ function capitalWorker(turns: Turn[], {
       return ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
     },
   });
-  const work = (client: McpClient) => runFast(client, pi, async role => models[role]!, profile, fakeStream(turns, requests), 1);
+  const work = (client: McpClient) => runFast(client, async role => models[role]!, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
@@ -890,8 +885,8 @@ test("capital corrections keep the frozen materials and expose evaluate_legs and
     constrainedSampling: { type: "json_schema" as const, strict: "prefer" as const },
   }));
   assert.deepEqual(w.requests[0].messages.map(m => m.role), ["system", "user"]);
-  assert.deepEqual(w.requests[0].messages[0], pi.ai.createInitialSystemMessage(task.system_prompt, declarations));
-  assert.deepEqual(pi.ai.getCurrentTools(w.requests[0].messages), declarations);
+  assert.deepEqual(w.requests[0].messages[0], createInitialSystemMessage(task.system_prompt, declarations));
+  assert.deepEqual(getCurrentTools(w.requests[0].messages), declarations);
   assert.deepEqual(w.requests.map(r => r.tools), [["evaluate_legs", "submit_proposal"], ["evaluate_legs", "submit_proposal"]]);
   assert.deepEqual(w.requests.map(r => r.model), [capitalConfig.model, capitalConfig.model]);
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
@@ -1071,7 +1066,7 @@ test("model resolution uses the pinned catalog and ignores the host's extensions
   await writeFile(join(hostDir, "models-store.json"), JSON.stringify({ openai: { models: [cached], lastModified: Date.now(), checkedAt: Date.now() } }));
 
   const before = (await readdir(hostDir)).sort();
-  const hostRuntime = await createRuntime({ ...pi, agentDir: hostDir });
+  const hostRuntime = await createRuntime(hostDir);
   t.after(() => hostRuntime.dispose());
   const using = (reviewer: object) => ({ ...profile, roles: { ...profile.roles, reviewer: { ...profile.roles.reviewer, ...reviewer } } });
   await assert.rejects(resolveModels(hostRuntime, using({ provider: "fixture", model: "host-only" }), { roles: ["reviewer"] }),
@@ -1087,7 +1082,7 @@ async function runCliWithMcp(args: string[], env: Record<string, string | undefi
                              respond: (request: RpcRequest) => object | undefined | Promise<object | undefined>) {
   const child = spawn(process.execPath, ["agent-runner/main.ts", ...args], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, PI_EXPECTED_VERSION: pi.version, ...env },
+    env: { PATH: process.env.PATH, ...env },
   });
   let stderr = "";
   child.stderr.on("data", chunk => { stderr += chunk.toString("utf8"); });
@@ -1157,7 +1152,7 @@ test("capital fast mode resolves only capital and ignores a broken reviewer; bad
 async function runCheck(profileArg: string, env: Record<string, string | undefined>) {
   const child = spawn(process.execPath, ["agent-runner/main.ts", "check", "--profile", profileArg], {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, PI_RUNTIME: pi.base, PI_EXPECTED_VERSION: pi.version, ...env },
+    env: { PATH: process.env.PATH, ...env },
   });
   let stdout = "", stderr = "";
   child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
@@ -1172,7 +1167,7 @@ test("check resolves all roles with credentials and reports pi version and profi
   const ok = await runCheck(profilePath, { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" });
   assert.equal(ok.code, 0, ok.stderr);
   assert.deepEqual(JSON.parse(ok.stdout), {
-    pi_version: pi.version, profile_sha256: profile.sha256,
+    pi_version: VERSION, profile_sha256: profile.sha256,
     classifiers: Object.fromEntries(Object.entries(profile.classifiers).map(([k, v]) => [k, { ...v }])),
     roles: {
       author: { provider: "openai", model: "gpt-4o", reasoning: "medium" },
@@ -1282,42 +1277,18 @@ test("check resolves all roles with credentials and reports pi version and profi
   }
 });
 
-test("check needs only pi's public entry point and names a missing capability", async (t) => {
-  const release = await mkdtemp(join(tmpdir(), "pi-public-"));
-  t.after(() => rm(release, { recursive: true, force: true }));
-  const scope = join(release, "node_modules/@earendil-works");
-  const codingDir = join(scope, "pi-coding-agent");
-  await mkdir(join(codingDir, "dist"), { recursive: true });
-  for (const name of ["pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"]) {
-    await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
-  }
-  await copyFile(join(pi.base, "package.json"), join(codingDir, "package.json"));
-  const publicEntry = `export * from ${JSON.stringify(pathToFileURL(join(pi.base, "dist/index.js")).href)};
-    export const getPackageDir = () => ${JSON.stringify(codingDir)};`;
-  const env = { PI_RUNTIME: codingDir, PI_AGENT_DIR: release, OPENAI_API_KEY: "offline-test" };
-
-  await writeFile(join(codingDir, "dist/index.js"), publicEntry);
-  const ok = await runCheck(profilePath, env);
-  assert.equal(ok.code, 0, ok.stderr);
-
-  await writeFile(join(codingDir, "dist/index.js"), `${publicEntry} export const SessionManager = undefined;`);
-  const missing = await runCheck(profilePath, env);
-  assert.equal(missing.code, 2);
-  assert.match(missing.stderr, new RegExp(`Incompatible pi ${pi.version.replaceAll(".", "\\.")}: missing SessionManager\\.open`));
-});
-
 for (const kind of ["research", "capital", "portfolio", "label"] as const) {
   test(`stateless MCP 2026-07-28 with the Python ${kind} session over stdio`, async () => {
     const workerDir = await mkdtemp(join(dir, kind));
     const child = spawn(".venv/bin/python", ["agent-runner/tests/stdio_worker.py", kind], {
-      env: { PATH: process.env.PATH, DATA_DIR: workerDir, PYTHONPATH: process.cwd(), PI_RUNTIME: pi.base },
+      env: { PATH: process.env.PATH, DATA_DIR: workerDir, PYTHONPATH: process.cwd() },
       timeout: 20_000,
     });
     const exited = once(child, "close");
     let stderr = "";
     child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
     try {
-      await withWorker(pi, child.stdout, child.stdin, async client => {
+      await withWorker(child.stdout, child.stdin, async client => {
         assert.equal(client.protocolVersion, "2026-07-28");
         const serverName = kind === "research" ? "a-share-research" : "a-share-fast";
         assert.equal(client.serverInfo?.name, serverName);
@@ -1338,8 +1309,6 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
         }
         const errorKinds = (declared.find(tool => tool.name === "record_call")!.inputSchema as any).properties.error_kind.enum;
         assert.deepEqual(new Set(errorKinds), new Set([null, ...ERROR_KINDS]));
-        const { convertResponsesTools }: typeof Responses = await import(
-          pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/openai-responses-shared.js")).href);
         const strictOf = (tools: Parameters<typeof convertResponsesTools>[0]) => Object.fromEntries(
           convertResponsesTools(tools, { supportsStrictMode: true }).map(tool => {
             assert.ok(tool.type === "function");
@@ -1361,7 +1330,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           }));
           assert.deepEqual(strictOf(modelTools), Object.fromEntries(modelTools.map(tool => [tool.name, true])));
           const wire = convertResponsesTools(modelTools, { supportsStrictMode: true });
-          const price = wire.find(tool => tool.name === "valuation");
+          const price = wire.find(tool => tool.type === "function" && tool.name === "valuation");
           assert.ok(price?.type === "function");
           type ObjectField = { properties: Record<string, ObjectField>; required: string[]; additionalProperties: boolean };
           const valuation = (price.parameters as ObjectField).properties.valuation;
@@ -1391,7 +1360,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const recorded = await client.callTool("record_call", {
             step: "author", usage, seconds: 0.42, error_kind: null,
-            identity: { requested: { provider: "openai", model: "gpt-4o" }, pi_version: pi.version }, stop_reason: "toolUse",
+            identity: { requested: { provider: "openai", model: "gpt-4o" }, pi_version: VERSION }, stop_reason: "toolUse",
           });
           assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
@@ -1401,43 +1370,43 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
-          const active = await readProfile("a_share_research/model_profile.json", pi.schema);
+          const active = await readProfile("a_share_research/model_profile.json");
           const requests: Request[] = [];
-          await runFast(client, pi, role => resolveRole(runtime, active, role), active,
+          await runFast(client, role => resolveRole(runtime, active, role), active,
             fakeStream([{ text: "完整正文" }], requests), context.task_id);
           assert.deepEqual(requests[0].tools, ["disclosure_page", "public_data"]);
-          assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)),
+          assert.deepEqual(strictOf(getCurrentTools(requests[0].messages)),
             { public_data: true, disclosure_page: true });
         } else if (kind === "label") {
           assert.deepEqual(names.sort(), ["record_call", "submit_labels"]);
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
-          const active = await readProfile("a_share_research/model_profile.json", pi.schema);
+          const active = await readProfile("a_share_research/model_profile.json");
           const requests: Request[] = [];
-          await runFast(client, pi, role => resolveRole(runtime, active, role), active,
+          await runFast(client, role => resolveRole(runtime, active, role), active,
             fakeStream([[{ name: "submit_labels", args: { labels: [{ id: 1, label: "impairment" }] } }]], requests),
             context.task_id);
           assert.deepEqual(requests[0].tools, ["submit_labels"]);
-          assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)), { submit_labels: true });
+          assert.deepEqual(strictOf(getCurrentTools(requests[0].messages)), { submit_labels: true });
         } else {
           assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "messages", "response", "seconds", "step", "stop_reason", "tools", "usage"]);
-          const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
+          const capitalProfile = await readProfile("a_share_research/model_profile.json");
           assert.equal(context.role, "capital");
           const requests: Request[] = [];
-          await assert.rejects(runFast(client, pi, role => resolveRole(runtime, capitalProfile, role), capitalProfile,
+          await assert.rejects(runFast(client, role => resolveRole(runtime, capitalProfile, role), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
-          const tools = pi.ai.getCurrentTools(requests[0].messages);
+          const tools = getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
           const wireTools = convertResponsesTools(tools, { supportsStrictMode: true });
           for (const tool of wireTools) {
             assert.ok(tool.type === "function");
             assert.doesNotMatch(JSON.stringify(tool.parameters), /"framework"/);
           }
-          const submitWire = wireTools.find(tool => tool.name === "submit_proposal");
+          const submitWire = wireTools.find(tool => tool.type === "function" && tool.name === "submit_proposal");
           assert.ok(submitWire?.type === "function");
           // Pi makes optional fields nullable on the strict wire. Check the actual non-null limits.
           type Field = { type: string; maxItems?: number; description?: string };
@@ -1480,7 +1449,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains dispose and clea
       .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { call_id: 1 }, isError: false } };
     return { jsonrpc: "2.0", id, result: {} };
-  }, client => runResearch(client, pi, models, profile, fakeStream([{ waitForAbort: true }], rRequests),
+  }, client => runResearch(client, models, profile, fakeStream([{ waitForAbort: true }], rRequests),
     unusedClassifier, 1, join(dir, "sessions-sigterm-mem"), defaultClassifiers, researchAbort.signal), rEvents);
   while (rRequests.length === 0) await setImmediate();
   researchAbort.abort();
@@ -1500,7 +1469,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains dispose and clea
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
       .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { attempt: 1 }, isError: false } };
-  }, client => runFast(client, pi, async role => models[role]!, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
+  }, client => runFast(client, async role => models[role]!, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
   while (cRequests.length === 0) await setImmediate();
   capitalAbort.abort();
   await assert.rejects(capitalRun, { code: 143, message: "SIGTERM" });
@@ -1510,13 +1479,14 @@ test("SIGTERM aborts in-flight streaming immediately and drains dispose and clea
   const traceFile = join(sigDir, "drain-trace.log");
   const startedFile = join(sigDir, "stream-started.flag");
   const preloadPath = join(sigDir, "preload.mjs");
-  const realPkg = (pkg: string, file: string) => JSON.stringify(pathToFileURL(join(dirname(pi.base), pkg, "dist", file)).href);
+  // The preload lives outside the project, so it names the runner's own pi modules by URL.
+  const piModule = (name: string) => JSON.stringify(import.meta.resolve(`@earendil-works/${name}`));
 
   await writeFile(preloadPath, `
 import { appendFileSync, writeFileSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
-import { ModelRuntime } from ${realPkg("pi-coding-agent", "index.js")};
-import { createAssistantMessageEventStream, fauxAssistantMessage, registerSessionResourceCleanup } from ${realPkg("pi-ai", "index.js")};
+import { ModelRuntime } from ${piModule("pi-coding-agent")};
+import { createAssistantMessageEventStream, fauxAssistantMessage, registerSessionResourceCleanup } from ${piModule("pi-ai")};
 
 registerSessionResourceCleanup(() => {
   appendFileSync(${JSON.stringify(traceFile)}, "cleanupSessionResources\\n");
@@ -1555,8 +1525,6 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
     stdio: ["pipe", "pipe", "pipe"],
     env: {
       PATH: process.env.PATH,
-      PI_RUNTIME: pi.base,
-      PI_EXPECTED_VERSION: pi.version,
       PI_AGENT_DIR: sigDir,
       OPENAI_API_KEY: "offline-test",
     },
@@ -1625,7 +1593,7 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
     assert.equal((await stat(path)).mode & 0o777, 0o600);
   }
 
-  const authorSm = pi.codingAgent.SessionManager.open(authorPath, w.sessionDir);
+  const authorSm = SessionManager.open(authorPath, w.sessionDir);
   const authorHeader = authorSm.getHeader();
   assert.equal(authorHeader?.version, 3);
   const authorCacheId = auditedSessionId(w.audits[0]);
@@ -1633,8 +1601,8 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   const authorMeta = authorSm.getEntries().find(e => e.type === "custom" && e.customType === "run_meta");
   assert.ok(authorMeta?.type === "custom");
   assert.equal((authorMeta.data as { cache_session_id: string }).cache_session_id, authorCacheId);
-  assert.equal((authorMeta.data as JsonObject).pi_version, pi.version);
-  assert.ok(w.audits.every(a => (a.identity as JsonObject).pi_version === pi.version));
+  assert.equal((authorMeta.data as JsonObject).pi_version, VERSION);
+  assert.ok(w.audits.every(a => (a.identity as JsonObject).pi_version === VERSION));
   const authorAttempts = authorSm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
   assert.deepEqual(authorAttempts.map(e => e.type === "custom" ? (e.data as { error_kind: string | null }).error_kind : null),
     ["provider_error", null, null, null]);
@@ -1645,7 +1613,7 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   assert.ok(authorMessages.some(m => m.role === "toolResult"));
 
   // Both rounds run in one reviewer session: the second prompt follows the first round's decision.
-  const reviewSm = pi.codingAgent.SessionManager.open(reviewPath, w.sessionDir);
+  const reviewSm = SessionManager.open(reviewPath, w.sessionDir);
   assert.equal(reviewSm.getHeader()?.version, 3);
   const reviewMeta = reviewSm.getEntries().filter(e => e.type === "custom" && e.customType === "run_meta");
   assert.equal(reviewMeta.length, 1);
@@ -1665,7 +1633,7 @@ test("failed provider calls never leak raw errorMessage into SessionManager JSON
   assert.equal((await stat(authorPath)).mode & 0o777, 0o600);
   const raw = await readFile(authorPath, "utf8");
   assert.doesNotMatch(raw, /sk-secret-provider-token-999|Bearer/);
-  const sm = pi.codingAgent.SessionManager.open(authorPath, w.sessionDir);
+  const sm = SessionManager.open(authorPath, w.sessionDir);
   const attempts = sm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
   assert.equal(attempts.length, 1);
   assert.ok(attempts[0].type === "custom");
@@ -1673,26 +1641,4 @@ test("failed provider calls never leak raw errorMessage into SessionManager JSON
   const assistants = sm.buildSessionContext().messages.filter(m => m.role === "assistant");
   assert.equal(assistants.length, 1);
   assert.equal(assistants[0].errorMessage, "provider_error");
-});
-
-test("check refuses an unpinned, replaced or mixed installation before model resolution", async (t) => {
-  const scope = await mkdtemp(join(tmpdir(), "mixed-"));
-  t.after(() => rm(scope, { recursive: true, force: true }));
-  const env = { PI_AGENT_DIR: scope, OPENAI_API_KEY: "offline-test" };
-  for (const PI_EXPECTED_VERSION of [undefined, "wrong"]) {
-    const result = await runCheck(profilePath, { ...env, PI_EXPECTED_VERSION });
-    assert.equal(result.code, 2);
-    assert.equal(result.stdout, "");
-    assert.match(result.stderr, /PI_EXPECTED_VERSION|expected version/);
-  }
-  for (const name of ["pi-coding-agent", "pi-agent-core", "pi-ai", "pi-mcp"]) {
-    await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
-  }
-  const schema = join(scope, "pi-schema");
-  await mkdir(join(schema, "dist"), { recursive: true });
-  await writeFile(join(schema, "package.json"), JSON.stringify({ name: "@earendil-works/pi-schema", version: "wrong" }));
-  await writeFile(join(schema, "dist/index.js"), 'throw Error("must not import");');
-  const mixed = await runCheck(profilePath, { ...env, PI_RUNTIME: join(scope, "pi-coding-agent") });
-  assert.equal(mixed.code, 2);
-  assert.match(mixed.stderr, /pi-schema: expected version/);
 });

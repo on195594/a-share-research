@@ -191,8 +191,7 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
         )
 
 
-# Runs in the target image. pi takes file locks beside auth.json and the catalog cache, so the runner reads private
-# copies; `install` stays a link into the read-only host mount, where current-version picks the release as in a run.
+# Runs in the target image. pi takes file locks beside auth.json and the catalog cache, so the runner reads private copies.
 MODEL_PREFLIGHT = '''
 import json
 from a_share_research import model_profile, runner_process
@@ -206,7 +205,7 @@ print(json.dumps(value, ensure_ascii=False))
 
 
 def model_preflight_command(worker: dict, data: Path, image: str) -> tuple[list[str], dict[str, str]]:
-    """`docker run` of the runner check with the target worker's pi environment and its pi binds, read-only.
+    """`docker run` of the runner check with the target worker's pi environment and its host pi directory, read-only.
 
     `worker` is the service from `docker compose config --format json`. Values travel in the returned
     environment for `-e NAME`, never on the command line.
@@ -214,21 +213,18 @@ def model_preflight_command(worker: dict, data: Path, image: str) -> tuple[list[
     env = {name: value for name, value in (worker.get('environment') or {}).items()
            if value is not None and (name.startswith('PI_') or name.endswith('_API_KEY'))}
     if not env.get('PI_AGENT_DIR'):
-        raise RuntimeError('worker 未配置 PI_AGENT_DIR，无法预检宿主 pi')
+        raise RuntimeError('worker 未配置 PI_AGENT_DIR，无法预检模型凭据')
     binds = [volume for volume in worker.get('volumes') or [] if volume.get('type') == 'bind']
     # The release migrates and backs up the running web's data directory; a worker reading another one is a config error.
     if [Path(v['source']) for v in binds if v['target'] == '/data'] != [data]:
         raise RuntimeError(f'目标 worker 的 /data 挂载与现有数据目录 {data} 不一致')
-    mounts = {}
-    for path in filter(None, (env['PI_AGENT_DIR'], env.get('PI_RUNTIME'))):
-        covering = [volume for volume in binds if PurePosixPath(path).is_relative_to(volume['target'])]
-        if not covering:
-            raise RuntimeError(f'worker 挂载未覆盖 {path}，无法预检宿主 pi')
-        volume = max(covering, key=lambda volume: len(volume['target']))
-        mounts[volume['target']] = volume['source']
-    mounts.pop('/data', None)
+    agent_dir = env['PI_AGENT_DIR']
+    covering = [volume for volume in binds if PurePosixPath(agent_dir).is_relative_to(volume['target'])]
+    if not covering:
+        raise RuntimeError(f'worker 挂载未覆盖 {agent_dir}，无法预检模型凭据')
+    mount = max(covering, key=lambda volume: len(volume['target']))
     return ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{data}:/data:ro',
-            *(arg for target, source in sorted(mounts.items()) for arg in ('-v', f'{source}:{target}:ro')),
+            '-v', f"{mount['source']}:{mount['target']}:ro",
             *(arg for name in sorted(env) for arg in ('-e', name)),
             image, 'python', '-c', MODEL_PREFLIGHT], env
 
@@ -238,7 +234,7 @@ def preflight_process(args: list[str], env: dict[str, str]) -> subprocess.Comple
 
 
 def model_preflight(image: str, data: Path) -> dict:
-    """Resolve all roles with credentials in the target image against the host pi, as the next run would."""
+    """Resolve all roles with credentials in the target image against the host's pi login, as the next run would."""
     worker = json.loads(compose('config', '--format', 'json'))['services']['worker']
     args, env = model_preflight_command(worker, data, image)
     try:

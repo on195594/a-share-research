@@ -23,7 +23,7 @@ from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
 from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LEVEL, EvidenceSession, OperandArgs
 from a_share_research.reviewing import ReviewFormatError
-from a_share_research import runner_mcp, runner_process
+from a_share_research import runner_mcp
 from a_share_research.valuation import Priced
 from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, disclosure_dir, disclosure_page, evidence_sha256, load_document
 
@@ -328,10 +328,9 @@ class ResearchSession:
     def __init__(self, conn: sqlite3.Connection, run_id: int, material: Material, *,
                  effective_model_call_limit: int | None = None,
                  deadline: float | None = None, active_profile: ActiveProfile | None = None,
-                 resume: dict | None = None, pi_runtime: runner_process.PiRuntime | None = None):
+                 resume: dict | None = None):
         self.conn, self.run_id, self.material = conn, run_id, material
         self.active_profile = load_active() if active_profile is None else active_profile
-        self.pi_runtime = pi_runtime
         self.effective_model_call_limit = effective_model_call_limit
         self.deadline = deadline
         self.profile_sha256 = self.active_profile.sha256
@@ -557,9 +556,6 @@ class ResearchSession:
                 db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
                             error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
                             identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": kind})
-        if self.pi_runtime is not None:
-            for result in args["results"]:
-                self.pi_runtime.verify(result["identity"])
         answers = _answers(args["results"])
         if kind == "support":
             return self._support_result(*payload, answers)
@@ -583,8 +579,6 @@ class ResearchSession:
             call_id = db.log_call(self.conn, self.run_id, step,
                                   usage=args["usage"], seconds=args["seconds"],
                                   error=f"模型阶段未完成（{kind}）" if kind else None, identity=identity)
-        if self.pi_runtime is not None:
-            self.pi_runtime.verify(identity)
         if step == "review":
             self._review_calls += 1
         self.last_error_kind = kind

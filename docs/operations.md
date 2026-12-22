@@ -42,11 +42,15 @@ python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /
 
 ## 模型配置
 
-在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录，仅软链 `install`。
+在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录。
 
-**生产默认跟随宿主 Pi。** 任务启动或预检时选定宿主 `install/current-version`，由 Node 核对实际加载版本；在途进程继续用原版本，[中断的研究不跨版本恢复](research.md#什么能发布)。显式 `PI_RUNTIME` 会覆盖这一选择，目录不完整或版本不符直接失败，排查版本不一致时先核对它。回退业务镜像或模型覆写不会回退宿主 Pi；升级前后各核对一次运行时版本。
+**Pi 随镜像发布。** 版本锁定在 [agent-runner/package.json](../agent-runner/package.json) 和 lock 文件，宿主升级 Pi 不影响生产，回退镜像时 Pi 一起退回。凭据和模型目录缓存仍与宿主共用，宿主跨大版本升级后要尽快跟上。升级步骤：
 
-每次运行均设 `PI_OFFLINE=1`。发布和 CLI 热覆写先用 [check_profile](../a_share_research/runner_process.py) 在隔离私有副本中核对模型目录与凭据，不发起推理，也不证明模型效果。Web 未挂载 Pi，不做这项预检。
+1. 读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把五个 `@earendil-works/pi-*` 包一起改到同一版本。
+2. `make check test research`，其中类型检查会报出接口不兼容。
+3. 没有运行中或待恢复的研究时按[发布](#生产发布)走，[中断的研究不跨版本恢复](research.md#什么能发布)。
+
+每次运行均设 `PI_OFFLINE=1`。发布和 CLI 热覆写先用 [check_profile](../a_share_research/runner_process.py) 在隔离私有副本中核对模型目录与凭据，不发起推理，也不证明模型效果。Web 未挂载宿主 Pi 目录，不做这项预检。
 
 「设置 → 模型设置」和 CLI 按[用途](../a_share_research/model_profile.json)覆写，撤销即恢复默认：
 

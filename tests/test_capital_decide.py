@@ -138,7 +138,7 @@ def scripted(monkeypatch, proposals, *, attempts=4):
                 tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
                 for n, proposal in enumerate(proposals, 1):
                     call = dict(step='capital_decide', messages=messages, tools=tools, response=proposal,
-                                error_kind=None, identity={'pi_version': session.pi_runtime.version}, usage=None, seconds=0, stop_reason='toolUse')
+                                error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse')
                     audit = await client.call_tool('record_call', call)
                     assert audit.structured_content == {'attempt': n}
                     reply = await client.call_tool('submit_proposal', proposal)
@@ -297,7 +297,7 @@ def test_split_opening_uses_material_framework_even_after_rejection(ready_accoun
     def exercise(session):
         for attempt in range(session.limit):
             session._record(dict(step='capital_decide', messages=[], tools=[], response=proposal,
-                                 error_kind=None, identity={'pi_version': session.pi_runtime.version}, usage=None, seconds=0, stop_reason='toolUse'))
+                                 error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse'))
             if not attempt:
                 trial.update(session._evaluate_legs({'legs': legs}).structured_content)
             reply = session._submit(proposal)
@@ -935,7 +935,7 @@ def test_stale_submission_cannot_publish(account, monkeypatch, change, reason):
 
     def submit(session):
         session._record(dict(step='capital_decide', messages=[], tools=[], response=KEEP,
-                             error_kind=None, identity={'pi_version': session.pi_runtime.version}, usage=None, seconds=0, stop_reason='toolUse'))
+                             error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse'))
         if change == 'post':
             post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=CLOSE.replace(hour=14))], [], 15123)
         elif change == 'rebind':
@@ -1323,7 +1323,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                 task = json.loads((await client.read_resource('fast://task/context')).contents[0].text)
                 assert task['max_attempts'] == 4
                 call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
-                                    error_kind=None, identity={'pi_version': session.pi_runtime.version}, usage=None, seconds=0, stop_reason='toolUse')
+                                    error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse')
 
                 assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 1}
                 partial = await client.call_tool('evaluate_legs', {'legs': [
@@ -1525,7 +1525,7 @@ def test_evaluate_legs_includes_vs_previous_zero_on_identical_prior_plan_and_pro
                 assert session.material['previous_change']['today_reevaluation']['feasible'] is True
 
                 call_payload = dict(step='capital_decide', messages=[], tools=[], response={},
-                                    error_kind=None, identity={'pi_version': session.pi_runtime.version}, usage=None, seconds=0, stop_reason='toolUse')
+                                    error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse')
                 await client.call_tool('record_call', call_payload)
 
                 # All legs rejected on evaluate_legs -> comparable=False and adjudication_status='rejected' (never fake keep diff!).

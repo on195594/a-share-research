@@ -1,3 +1,8 @@
+FROM node:24-bookworm-slim AS runner
+WORKDIR /runner
+COPY agent-runner/package.json agent-runner/package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
 FROM python:3.13-slim
 COPY --from=ghcr.io/astral-sh/uv:0.6.14 /uv /bin/
 COPY --from=node:24-bookworm-slim /usr/local/bin/node /usr/local/bin/node
@@ -6,6 +11,8 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PATH="/app/.venv/bin:$PATH" DAT
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md ./
 RUN uv sync --frozen --no-dev --no-install-project
+# Node resolves agent-runner's imports from the parent directory; a layer of its own is reused until the lockfile changes.
+COPY --from=runner /runner/node_modules ./node_modules
 COPY a_share_research ./a_share_research
 COPY skill ./skill
 COPY method-cards /method-cards

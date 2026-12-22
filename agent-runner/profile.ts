@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import type * as Schema from "@earendil-works/pi-schema";
+import * as s from "@earendil-works/pi-schema";
 
 export const roles = ["author", "reviewer", "capital", "portfolio"] as const;
 export const generativePurposes = [...roles, "announcement_label"] as const;
@@ -16,38 +16,31 @@ const allLimits = [
   "portfolio_analysis_calls", "portfolio_run_seconds",
 ] as const;
 
-export const safeInt = (s: typeof Schema, minimum = Number.MIN_SAFE_INTEGER) =>
+export const safeInt = (minimum = Number.MIN_SAFE_INTEGER) =>
   s.int({ minimum, maximum: Number.MAX_SAFE_INTEGER });
-const fields = <const K extends string, T>(keys: readonly K[], value: Schema.Schema<T>) =>
-  Object.fromEntries(keys.map(key => [key, value])) as Record<K, Schema.Schema<T>>;
+const fields = <const K extends string, T>(keys: readonly K[], value: s.Schema<T>) =>
+  Object.fromEntries(keys.map(key => [key, value])) as Record<K, s.Schema<T>>;
 
-function classifierSchema(s: typeof Schema) {
-  return s.obj({ provider: s.str({ pattern: "\\S" }), model: s.str({ pattern: "\\S" }) });
-}
+const classifier = s.obj({ provider: s.str({ pattern: "\\S" }), model: s.str({ pattern: "\\S" }) });
+const role = s.obj({
+  provider: s.str({ pattern: "\\S" }), model: s.str({ pattern: "\\S" }),
+  reasoning: s.oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]), max_tokens: safeInt(1),
+});
 
-function roleSchema(s: typeof Schema) {
-  return s.obj({
-    provider: s.str({ pattern: "\\S" }), model: s.str({ pattern: "\\S" }),
-    reasoning: s.oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]), max_tokens: safeInt(s, 1),
-  });
-}
-
-function profileSchema(s: typeof Schema, hasLabelRole: boolean) {
-  const role = roleSchema(s);
-  const classifier = classifierSchema(s);
+function profileSchema(hasLabelRole: boolean) {
   return s.obj({
     roles: hasLabelRole ? s.obj(fields(generativePurposes, role)) : s.obj(fields(roles, role)),
     role_for: hasLabelRole
       ? s.obj({ ...fields(baseSteps, s.oneOf(roles)), announcement_label: s.lit("announcement_label") })
       : s.obj({ ...fields(baseSteps, s.oneOf(roles)), announcement_label: s.lit("author") }),
     classifiers: s.obj(fields(classifierPurposes, classifier)),
-    limits: s.obj(fields(allLimits, safeInt(s, 1))),
+    limits: s.obj(fields(allLimits, safeInt(1))),
     rationale: s.obj(fields(allLimits, s.str({ minLength: 1 }))),
   });
 }
 
-export type ModelConfig = Schema.Static<ReturnType<typeof roleSchema>>;
-export type ClassifierConfig = Schema.Static<ReturnType<typeof classifierSchema>>;
+export type ModelConfig = s.Static<typeof role>;
+export type ClassifierConfig = s.Static<typeof classifier>;
 export interface ProfileData {
   roles: Record<Role, ModelConfig> & { announcement_label?: ModelConfig };
   role_for: Record<(typeof baseSteps)[number], Role> & { announcement_label: GenerativePurpose };
@@ -69,7 +62,7 @@ export function sha256(bytes: string | Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-export async function readProfile(path: string, s: typeof Schema): Promise<Profile> {
+export async function readProfile(path: string): Promise<Profile> {
   const bytes = await readFile(path);
   let raw: unknown;
   try {
@@ -79,7 +72,7 @@ export async function readProfile(path: string, s: typeof Schema): Promise<Profi
   }
   const record = typeof raw === "object" && raw !== null ? raw as Record<string, unknown> : null;
   const label = (record?.roles as Record<string, unknown> | undefined)?.announcement_label;
-  const result = s.compile(profileSchema(s, label !== undefined)).validate(raw);
+  const result = s.compile(profileSchema(label !== undefined)).validate(raw);
   if (!result.ok) {
     const { path: at, message } = result.errors[0];
     throw new RunnerError(2, `Invalid profile ${at || "/"}: ${message}`);

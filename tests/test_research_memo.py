@@ -423,11 +423,9 @@ def test_resume_only_restores_the_frozen_same_run_with_remaining_budget(conn, tm
 
 
 @pytest.mark.parametrize("case", [
-    "same_version", "code_commit", "post_submit_commit", "pi_version", "post_submit_pi_version",
-    "unknown_pi", "call_pi_mismatch", "missing_identity", "missing_call", "classifier_drift",
-    "calls", "time", "torn_submission", "unrecovered", "unknown_code",
+    "same_version", "code_commit", "post_submit_commit", "missing_identity", "calls", "time", "torn_submission", "unrecovered", "unknown_code",
 ])
-def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_deadline(conn, pi_pointer, monkeypatch, case):
+def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_deadline(conn, monkeypatch, case):
     from a_share_research import worker
 
     if case == "unknown_code":
@@ -440,33 +438,21 @@ def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_dead
     db.log_call(conn, run, "author", identity={"pi_version": "1.9.1"})
     db.log_call(conn, run, "author", identity={"pi_version": "1.9.1"})
     db.log_call(conn, run, "classify", identity={"pi_version": "1.9.1"})
-    if case in ("post_submit_commit", "post_submit_pi_version"):
+    if case == "post_submit_commit":
         memos.write(session)
         first = session._submit({})
         session._classify_result(memos.classified(first))
         verdict = session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})
         assert session._classify_result(memos.classified(verdict, "basis"))["status"] == "rejected"
-    if case == "unknown_pi":
-        conn.execute("UPDATE runs SET identity=json_remove(identity,'$.pi_version') WHERE id=?", (run,))
     original_row = conn.execute("SELECT started_at, identity FROM runs WHERE id=?", (run,)).fetchone()
     original_started_at = original_row["started_at"]
     original_identity = json.loads(original_row["identity"])
     assert original_identity["code_commit"] == (None if case == "unknown_code" else "commit-a")
-    assert original_identity.get("pi_version") == (None if case == "unknown_pi" else "1.9.1")
 
     if case != "unrecovered":
         worker.recover(conn)
     if case in ("code_commit", "post_submit_commit"):
         monkeypatch.setenv("GIT_COMMIT", "commit-b")
-    elif case in ("pi_version", "post_submit_pi_version"):
-        pi_pointer.write_text("1.10.0\n")
-    elif case == "missing_call":
-        conn.execute("UPDATE calls SET identity=NULL WHERE run_id=? AND step='author'", (run,))
-    elif case == "classifier_drift":
-        conn.execute("UPDATE calls SET identity=json_set(identity,'$.pi_version','1.10.0') WHERE run_id=? AND step='classify'", (run,))
-    elif case == "call_pi_mismatch":
-        conn.execute("UPDATE calls SET identity=? WHERE id=(SELECT min(id) FROM calls WHERE run_id=? AND step='author')",
-                     (json.dumps({"pi_version": "1.8.0"}), run))
     elif case == "missing_identity":
         db.update_run(conn, run, identity=None)
     elif case == "calls":
@@ -508,13 +494,11 @@ def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_dead
         assert len(gathered) == 1
         assert (after["status"], after["error"]) == ("done", None)
         assert report is not None
-        assert json.loads(after["identity"])["pi_version"] == "1.9.1"
     else:
         assert after["status"] == "failed" and report is None
         saved_identity = json.loads(after["identity"])
         if case != "missing_identity":
             assert saved_identity["code_commit"] == original_identity["code_commit"]
-            assert saved_identity.get("pi_version") == original_identity.get("pi_version")
             for key in ("profile_sha256", "contract", "author", "reviewer", "effective_model_call_limit"):
                 assert saved_identity[key] == original_identity[key]
         assert ("已用尽" if case in ("calls", "time") else "不一致") in after["error"]
@@ -535,7 +519,7 @@ def test_regather_after_a_call_never_substitutes_new_evidence_for_the_original(c
     first = _restored(conn, monkeypatch, BlindSecondCheckRun())
     run = first.run_id
     original = first.material.extra[workspace.INITIAL_EVIDENCE]
-    db.log_call(conn, run, "author", identity={"pi_version": first.pi_runtime.version})
+    db.log_call(conn, run, "author", identity={"pi_version": "1.9.1"})
     if change == "missing":
         del first.material.extra[workspace.INITIAL_EVIDENCE]
         db.save_material(conn, run, first.material.snapshot())
@@ -629,35 +613,6 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
     assert body["question"] == question and body["answer"]
     assert "本期合并经营现金流波动" in body["memo"]
     assert len(body["review_audit"]["rounds"]) == 3
-
-
-@pytest.mark.parametrize("kind", ["author", "classify", "after_review"])
-def test_research_keeps_wrong_pi_usage_but_never_publishes(conn, monkeypatch, kind):
-    run = db.create_run(conn, "600519.SH", **BlindSecondCheckRun().db_fields())
-    monkeypatch.setattr(research, "gather", lambda code: _moutai())
-
-    def drift(session):
-        call = {"step": "author", "usage": {"input": 5}, "seconds": 0.1, "error_kind": None,
-                "stop_reason": "toolUse", "identity": {"pi_version": "1.10.0" if kind == "author" else "1.9.1"}}
-        session._record_call(call)
-        memos.write(session)
-        result = memos.classified(session._submit({}))
-        if kind == "classify":
-            result["results"][0]["identity"].clear()
-        session._classify_result(result)
-        assert session._review(memos.APPROVE)["status"] == "complete"
-        assert kind == "after_review"
-        conn.execute("UPDATE calls SET identity=NULL WHERE run_id=? AND step='classify'", (run,))
-
-    monkeypatch.setattr(research.runner_process, "run_research", drift)
-    research.execute(conn, run)
-    status, error = conn.execute("SELECT status,error FROM runs WHERE id=?", (run,)).fetchone()
-    assert status == "failed" and ("Pi 版本" in error or "不一致" in error)
-    assert not conn.execute("SELECT 1 FROM reports WHERE run_id=?", (run,)).fetchone()
-    assert conn.execute("SELECT json_extract(usage,'$.input') FROM calls WHERE run_id=?", (run,)).fetchone()[0] == 5
-    if kind == "classify":
-        audit = conn.execute("SELECT identity FROM calls WHERE run_id=? AND step='classify'", (run,)).fetchone()
-        assert "pi_version" not in json.loads(audit[0])
 
 
 def test_partial_classifier_reply_keeps_uncited_and_cited_doubts(session):

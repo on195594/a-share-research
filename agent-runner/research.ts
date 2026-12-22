@@ -1,22 +1,26 @@
+import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentTool, AgentToolResult, StreamFn } from "@earendil-works/pi-agent-core";
+import { toToolDeclaration } from "@earendil-works/pi-ai";
 import type { JsonObject, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import { toLlmContent } from "@earendil-works/pi-mcp";
 import type { McpClient } from "@earendil-works/pi-mcp";
-import type * as Schema from "@earendil-works/pi-schema";
+import * as s from "@earendil-works/pi-schema";
 import { attachSessionRecorder, auditedStream, sessionId } from "./calls.ts";
 import type { SessionRecorder } from "./calls.ts";
 import { bindNotices } from "./notices.ts";
 import wording from "./prompts/research.json" with { type: "json" };
 import { RunnerError, safeInt, sha256 } from "./profile.ts";
 import type { Profile } from "./profile.ts";
-import type { Classifiers, Models, Pi, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
+import type { Classifiers, Models, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
 import { Confinement, FILE_TOOLS, workspaceTools } from "./workspace.ts";
-import type * as CodingAgent from "@earendil-works/pi-coding-agent";
+import { VERSION } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 
 const WRAP_UP_CALLS = 4;
 const WRAP_UP_MS = 180_000;
 
 // Task prompts and stage tools come from the worker. Turn notices use live runner state.
-function runContextSchema(s: typeof Schema, runId: number, profileSha256: string) {
+function runContextSchema(runId: number, profileSha256: string) {
   const name = s.str({ minLength: 1 });
   return s.obj({
     stage_tools: s.obj({
@@ -24,7 +28,7 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
       review: s.obj({ evidence: s.arr(name), submit: name }),
     }),
     workspace: s.obj({ author: name, review: name, author_writable: s.arr(name) }),
-    run_id: s.lit(runId), effective_model_call_limit: safeInt(s),
+    run_id: s.lit(runId), effective_model_call_limit: safeInt(),
     remaining_ms: s.num(), profile_sha256: s.lit(profileSha256),
     system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }),
   }, { open: true });
@@ -33,7 +37,7 @@ function runContextSchema(s: typeof Schema, runId: number, profileSha256: string
 type RunOutcome = { status: "complete" | "failed" | "budget_exhausted" };
 
 /** The model runtime's classifier entry points; classifier calls route checks and do not spend the model budget. */
-export type Classifier = Pick<CodingAgent.ModelRuntime, "classify">;
+export type Classifier = Pick<ModelRuntime, "classify">;
 type ClassifyRequest = { context: { state: JsonObject; questions: JsonObject } };
 
 export const RESEARCH_SAMPLING = { type: "json_schema", strict: "prefer" } as const;
@@ -45,22 +49,25 @@ function terminalResult(payload: JsonObject): AgentToolResult {
   };
 }
 
-export async function runResearch(client: McpClient, pi: Pi, models: Models, profile: Profile, stream: StreamFn,
+export async function runResearch(client: McpClient, models: Models, profile: Profile, stream: StreamFn,
                                   classifier: Classifier, runId: number, sessionDir: string,
                                   classifiers: Classifiers, shutdownSignal?: AbortSignal): Promise<RunOutcome> {
   const resource = await client.readResource("research://run/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing research context");
-  const checked = pi.schema.compile(runContextSchema(pi.schema, runId, profile.sha256)).validate(JSON.parse(contents.text));
+  const checked = s.compile(runContextSchema(runId, profile.sha256)).validate(JSON.parse(contents.text));
   if (!checked.ok) throw new RunnerError(2, "Research context or frozen profile mismatch");
   const start = checked.value;
-  const notice = bindNotices(pi.schema, wording, {
+  const notice = bindNotices(wording, {
     wrapUp: ["calls?", "seconds?", "submit"], submit: ["submit"], closed: [],
   });
-  const authorRole = models[profile.role_for.author];
-  if (!authorRole) throw new RunnerError(2, `Role ${profile.role_for.author} was not resolved for stage author`);
-  const reviewRole = models[profile.role_for.review];
-  if (!reviewRole) throw new RunnerError(2, `Role ${profile.role_for.review} was not resolved for stage review`);
+  const stageRole = (stage: "author" | "review"): ResolvedRole => {
+    const role = models[profile.role_for[stage]];
+    if (!role) throw new RunnerError(2, `Role ${profile.role_for[stage]} was not resolved for stage ${stage}`);
+    return role;
+  };
+  const authorRole = stageRole("author");
+  const reviewRole = stageRole("review");
   const limits = profile.limits;
   const remainingMs = Math.max(0, Math.min(start.remaining_ms, limits.run_seconds * 1000));
   const deadline = performance.now() + remainingMs;
@@ -76,7 +83,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
   const runAbort = AbortSignal.any([
     deadlineCtrl.signal, budgetCtrl.signal, ...(shutdownSignal ? [shutdownSignal] : []),
   ]);
-  let activeAgent: InstanceType<Pi["core"]["Agent"]> | null = null;
+  let activeAgent: Agent | null = null;
   const forwardAbort = () => activeAgent?.abort();
   runAbort.addEventListener("abort", forwardAbort);
 
@@ -116,7 +123,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       const reply = await client.callTool(name, args, { signal });
       const data = reply.structuredContent as JsonObject | undefined;
       const result: AgentToolResult = {
-        content: pi.mcp.toLlmContent(reply), structuredContent: data, isError: reply.isError, details: null,
+        content: toLlmContent(reply), structuredContent: data, isError: reply.isError, details: null,
       };
       return { reply, data, result };
     }
@@ -130,7 +137,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         provider: requested.provider,
         model: requested.model,
         requested,
-        pi_version: pi.version,
+        pi_version: VERSION,
         node_version: process.version,
       };
       try {
@@ -182,7 +189,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     }
 
     function streamCall(step: "author" | "review", role: ResolvedRole,
-                        agent: InstanceType<Pi["core"]["Agent"]>,
+                        agent: Agent,
                         recorder: SessionRecorder,
                         context: TranscriptContext, options: SimpleStreamOptions = {},
                         fail: (error: unknown) => void) {
@@ -201,7 +208,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       const timeoutMs = Math.max(1, Math.min(limits.model_call_seconds * 1000, leftMs));
       const signal = options.signal ? AbortSignal.any([options.signal, runAbort]) : runAbort;
       return auditedStream({
-        pi, stream, role, context, options: { ...options, signal }, timeoutMs, abort: () => agent.abort(),
+        stream, role, context, options: { ...options, signal }, timeoutMs, abort: () => agent.abort(),
       }, async meta => {
         recorder.recordAttempt(meta);
         const receipt = await client.callTool("record_call", {
@@ -231,7 +238,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         fatal = error instanceof RunnerError ? error : new RunnerError(1, "Research MCP or agent failed");
         agent.abort();
       };
-      const tools = [...workspaceTools(pi, files, {
+      const tools = [...workspaceTools(files, {
         write: writing,
         recordRead: writing ? async path => {
           const { reply } = await callWorker("record_read", { path });
@@ -256,9 +263,10 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
             throw new RunnerError(1, "Invalid worker control receipt");
           }
           canReturnDraft = true;
-          if (writing && decision.structuredContent?.status === "rejected") {
+          const verdict = decision.structuredContent as JsonObject | undefined;
+          if (writing && verdict?.status === "rejected") {
             if (!budgetOut()) return decision;
-            decision = terminalResult({ status: "budget_exhausted", problems: decision.structuredContent.problems ?? [] });
+            decision = terminalResult({ status: "budget_exhausted", problems: verdict.problems ?? [] });
           }
           sealed = { ...decision, terminate: true };
           return sealed;
@@ -270,9 +278,9 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         }
       }))];
 
-      const agent = new pi.core.Agent({
+      const agent = new Agent({
         initialState: { systemPrompt, model: role.model, thinkingLevel: role.config.reasoning, tools },
-        sessionId: sessionId(systemPrompt, tools.map(pi.ai.toToolDeclaration)),
+        sessionId: sessionId(systemPrompt, tools.map(toToolDeclaration)),
         toolExecution: "sequential",
         async beforeToolCall({ toolCall }) {
           if (sealed || fatal || tried) {
@@ -314,7 +322,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
           return streamCall(step, role, agent, recorder, context, options, fail);
         },
       });
-      const recorder = attachSessionRecorder(pi, agent, {
+      const recorder = attachSessionRecorder(agent, {
         sessionDir, filename: `run-${runId}-${step}.jsonl`, step, role, runId, profileSha256: profile.sha256,
       });
       async function prompt(text: string): Promise<AgentToolResult> {
@@ -342,7 +350,7 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
     const writer = session("author", authorRole, start.system_prompt);
     try {
       const result = await writer.prompt(start.prompt);
-      return { status: result.structuredContent!.status as RunOutcome["status"] };
+      return { status: (result.structuredContent as JsonObject).status as RunOutcome["status"] };
     } finally {
       writer.recorder.unsubscribe();
       reviewer?.recorder.unsubscribe();

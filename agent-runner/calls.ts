@@ -1,11 +1,11 @@
 import { chmodSync, closeSync, constants, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import type { Agent, AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
-import type {
-  AssistantMessage, SimpleStreamOptions, TranscriptContext,
-} from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, retryAssistantCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, SimpleStreamOptions, TranscriptContext } from "@earendil-works/pi-ai";
+import { SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { RunnerError, sha256 } from "./profile.ts";
-import type { Pi, ResolvedRole } from "./runtime.ts";
+import type { ResolvedRole } from "./runtime.ts";
 
 type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
@@ -29,7 +29,6 @@ function failure(message: AssistantMessage, role: ResolvedRole): ErrorKind | nul
 }
 
 interface Invocation {
-  pi: Pi;
   stream: StreamFn;
   role: ResolvedRole;
   context: TranscriptContext;
@@ -45,7 +44,7 @@ interface RetryBudget {
 }
 
 // Only the reviewed fields cross the audit boundary. Provider error text may contain credentials.
-async function attempt({ pi, stream, role, context, options }: Invocation, number: number, timeout: number) {
+async function attempt({ stream, role, context, options }: Invocation, number: number, timeout: number) {
   const { provider, model, reasoning, max_tokens } = role.config;
   const sessionId = options.sessionId!;
   const parameters = { maxTokens: max_tokens, reasoning, transport: "auto" as const, maxRetries: 0, sessionId };
@@ -73,7 +72,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
     identity: {
       request_started_at, requested: { provider, model },
       actual: response?.provider === provider && response.model === model ? { provider, model } : null,
-      pi_version: pi.version, node_version: process.version,
+      pi_version: VERSION, node_version: process.version,
       request_parameters: { max_tokens, reasoning, session_id: sessionId, timeout },
       parameters: { ...parameters, timeout, attempt: number }, stop_reason,
     },
@@ -89,7 +88,7 @@ const ended = new Error("attempt ended without a message");
 // budget pays for it; aborts and other errors never retry. Every attempt reaches `record` before the next starts.
 async function complete(request: Invocation, record: (meta: CallMeta, response: AssistantMessage | null) => Promise<void>,
                         budget?: RetryBudget) {
-  const { pi, options, timeoutMs, abort } = request;
+  const { options, timeoutMs, abort } = request;
   const maxRetries = Math.min(2, budget?.available() ?? 0);
   const policy = { enabled: maxRetries > 0, maxRetries, baseDelayMs: 1000, maxAgentDelayMs: 15_000 };
   let attempts = 0;
@@ -97,7 +96,7 @@ async function complete(request: Invocation, record: (meta: CallMeta, response: 
   const timer = setTimeout(abort, timeoutMs);
   timer.unref();
   try {
-    await pi.ai.retryAssistantCall(async () => {
+    await retryAssistantCall(async () => {
       const outcome = await attempt(request, ++attempts, timeoutMs / 1000);
       last = outcome;
       await record(outcome.meta, outcome.accepted);
@@ -117,8 +116,8 @@ export function auditedStream(request: Invocation,
                               record: (meta: CallMeta, response: AssistantMessage | null) => Promise<void>,
                               fail: (error: unknown) => void, budget?: RetryBudget,
                               onTerminalError?: (kind: ErrorKind) => Promise<void>) {
-  const { pi, role, options } = request;
-  const output = pi.ai.createAssistantMessageEventStream();
+  const { role, options } = request;
+  const output = createAssistantMessageEventStream();
   async function deliver() {
     const { meta, accepted } = await complete(request, record, budget);
     const kind: ErrorKind | null = options.signal?.aborted ? "timeout" : meta.error_kind;
@@ -161,7 +160,7 @@ export interface SessionRecorder {
 
 // Persist one Agent's full transcript via pi's SessionManager without AgentSession/compaction,
 // enforcing 0700/0600 permissions and redacting raw provider errorMessage to our ErrorKind enum.
-export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionRecorderOptions): SessionRecorder {
+export function attachSessionRecorder(agent: Agent, options: SessionRecorderOptions): SessionRecorder {
   const { sessionDir, filename, step, role, runId, profileSha256 } = options;
   mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
   chmodSync(sessionDir, 0o700);
@@ -172,18 +171,20 @@ export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionReco
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   chmodSync(filePath, 0o600);
-  const sm = pi.codingAgent.SessionManager.open(filePath, sessionDir);
+  const sm = SessionManager.open(filePath, sessionDir);
   if (sm.getEntryCount() > 0) sm.resetLeaf();
   sm.appendModelChange(role.config.provider, role.config.model);
   sm.appendThinkingLevelChange(role.config.reasoning);
   sm.appendCustomEntry("run_meta", {
-    run_id: runId, step, pi_version: pi.version,
+    run_id: runId, step, pi_version: VERSION,
     profile_sha256: profileSha256, cache_session_id: agent.sessionId ?? null,
   });
 
   let lastErrorKind: ErrorKind | null = null;
-  const sanitize = (message: AgentMessage): AgentMessage => {
-    if (message.role !== "assistant" || message.errorMessage === undefined) return message;
+  // Summaries belong to compaction and branching, which this runner never uses.
+  type Recorded = Parameters<SessionManager["appendMessage"]>[0];
+  const sanitize = (message: AgentMessage): Recorded => {
+    if (message.role !== "assistant" || message.errorMessage === undefined) return message as Recorded;
     const kind = ERROR_KINDS.has(message.errorMessage)
       ? message.errorMessage
       : (lastErrorKind ?? failure(message, role) ?? "provider_error");

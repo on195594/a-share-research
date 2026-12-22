@@ -240,7 +240,7 @@ def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
     pytest.param({"classifiers": {"support": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="support-classifier-only"),
     pytest.param({"classifiers": {"issues": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="issues-classifier-only"),
 ])
-def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides, local_pi):
+def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides, runner_installed):
     root = Path(__file__).resolve().parents[1]
     _, client, url = server
     origin = {"Origin": url}
@@ -277,17 +277,13 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
     target.write_bytes(cand.read_bytes())
 
     script = (
-        "import { loadPi } from './agent-runner/runtime.ts';"
         "import { readProfile } from './agent-runner/profile.ts';"
-        "const pi = await loadPi();"
-        "const p = await readProfile(process.argv[1], pi.schema);"
+        "const p = await readProfile(process.argv[1]);"
         "const stages = Object.fromEntries(Object.entries(p.role_for).map(([stage, role]) => [stage, p.roles[role]]));"
         "console.log(JSON.stringify({ sha256: p.sha256, stages, classifiers: p.classifiers }));"
     )
 
     def assert_profile(path, expected_roles, expected_by_stage, expected_clf, label_overridden):
-        import os
-
         form = _models_form(client)
         model_profile.main(["--file", str(path)])
         cli = json.loads(capsys.readouterr().out)
@@ -308,13 +304,12 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
             } == clf
             assert f"classifier_{purpose}_reasoning" not in form
             assert f"classifier_{purpose}_max_tokens" not in form
-        if local_pi is None:
+        if not runner_installed:
             return
         active = model_profile.load_active()
         with runner_process._profile_file(active.raw) as profile_path:
             proc = subprocess.run(["node", "--input-type=module", "-e", script, str(profile_path)],
-                                  cwd=root, env=os.environ | {"PI_RUNTIME": local_pi.path, "PI_EXPECTED_VERSION": local_pi.version},
-                                  capture_output=True, text=True, timeout=30)
+                                  cwd=root, capture_output=True, text=True, timeout=30)
         assert proc.returncode == 0, proc.stderr
         assert json.loads(proc.stdout) == {
             "sha256": cli["profile_sha256"], "stages": expected_by_stage, "classifiers": expected_clf,
@@ -342,11 +337,11 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
         assert model_profile.load_active().sha256 == _DEFAULT_SHA256
         cand.write_text(json.dumps({"classifiers": {purpose: default_classifiers[purpose]}}), encoding="utf-8")
         assert_profile(cand, roles, expected_stages, default_classifiers, False)
-    if local_pi is None:
-        pytest.skip("local pi runtime unavailable in this environment")
+    if not runner_installed:
+        pytest.skip("agent-runner dependencies are not installed")
 
 
-def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch, local_pi):
+def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch, runner_installed):
     # Deterministic exit-code mapping carries the runner's stderr detail and marks model_config instead of pi_runtime.
     for detail, expected_text in (
         ("Cannot resolve author model openai/missing in pi catalog", "openai/missing"),
@@ -359,12 +354,11 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
         assert exc.value.category == "model_error" and exc.value.kind == "model_config"
         assert expected_text in str(exc.value) and "pi_runtime" not in str(exc.value)
 
-    # End-to-end against the real agent-runner (skips only if local pi runtime is absent).
-    if local_pi is None:
-        pytest.skip("local pi runtime unavailable in this environment")
+    # End-to-end against the real agent-runner (skips only if its dependencies are absent).
+    if not runner_installed:
+        pytest.skip("agent-runner dependencies are not installed")
     agent_dir = tmp_path / "empty-pi-agent"
     agent_dir.mkdir()
-    monkeypatch.setenv("PI_RUNTIME", local_pi.path)
     monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
@@ -416,7 +410,6 @@ def test_runner_stderr_is_logged_on_success_and_failure(tmp_path, monkeypatch, c
 
     # Captured agent-runner stderr is logged at INFO on exit 0 and WARNING on non-zero exit.
     class FakeSession:
-        pi_runtime = runner_process.resolve_pi_runtime()
         failure = None
         last_error_kind = None
 
@@ -526,7 +519,7 @@ def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
     assert any(name.startswith(".models-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
 
 
-def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatch, pi_releases):
+def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatch):
     active = model_profile.load_active()
     monkeypatch.setenv("PI_AGENT_DIR", "")
     with pytest.raises(ValueError, match="不能为空"):
@@ -539,12 +532,6 @@ def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatc
 
     pi_dir = tmp_path / ".pi" / "agent"
     pi_dir.mkdir(parents=True)
-    monkeypatch.delenv("PI_RUNTIME", raising=False)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("must not spawn runner without a valid Pi runtime"))
-    missing_install = runner_process.check_profile(active)
-    assert missing_install["ok"] is False and "current-version" in missing_install["error"]
-
-    monkeypatch.setenv("PI_RUNTIME", str(pi_releases / "1.9.1"))
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("node", 90)))
     checked = runner_process.check_profile(active)
     assert checked["ok"] is False and "超时" in checked["error"]
@@ -643,62 +630,6 @@ def test_publish_refuses_running_or_recovering_task_but_allows_queued(scan_db, t
     assert target.read_bytes() == raw1
     assert not list(tmp_path.glob("models-backup-*"))
     assert not list(tmp_path.glob(".models-*"))
-
-
-def test_selection_pins_check_and_launch_until_next_task(pi_pointer, monkeypatch):
-    active = model_profile.load_active()
-    monkeypatch.setenv("PI_RUNTIME", "")
-    old = runner_process.resolve_pi_runtime()
-    assert old.version == "1.9.1"
-    pi_pointer.write_text("1.10.0")
-    current = runner_process.resolve_pi_runtime()
-    assert old.path != current.path and current.version == "1.10.0"
-    env = runner_process._env(PROFILE, old)
-    assert (env["PI_RUNTIME"], env["PI_EXPECTED_VERSION"]) == (old.path, old.version)
-
-    def check(cmd, *, env, **kwargs):
-        assert env["PI_RUNTIME"] == current.path
-        pi_pointer.write_text("1.9.1")
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
-            {"pi_version": env["PI_EXPECTED_VERSION"], "profile_sha256": active.sha256}))
-
-    monkeypatch.setattr(subprocess, "run", check)
-    assert runner_process.check_profile(active)["pi_version"] == "1.10.0"
-    assert runner_process.resolve_pi_runtime() == old
-    for path in (current.path, pi_pointer.parent / "releases/1.10.0"):
-        monkeypatch.setenv("PI_RUNTIME", str(path))
-        assert runner_process.resolve_pi_runtime() == current
-
-
-@pytest.mark.parametrize("reported", [None, "1.10.0"])
-def test_preflight_requires_actual_pi_version(pi_pointer, monkeypatch, reported):
-    def check(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(
-            {"pi_version": reported, "profile_sha256": _DEFAULT_SHA256}))
-
-    monkeypatch.setattr(subprocess, "run", check)
-    result = runner_process.check_profile(model_profile.load_active())
-    assert not result["ok"] and "Pi 版本" in result["error"]
-
-
-@pytest.mark.parametrize("broken", ["pointer", "traversal", "missing", "mislabeled", "blank", "explicit"])
-def test_unverifiable_pi_refuses_before_research_or_fallback(conn, pi_pointer, monkeypatch, broken):
-    package = Path(runner_process.resolve_pi_runtime().path) / "package.json"
-    if broken == "pointer":
-        pi_pointer.unlink()
-    elif broken == "traversal":
-        pi_pointer.write_text("../releases/1.9.1")
-    elif broken == "missing":
-        package.unlink()
-    elif broken == "mislabeled":
-        package.write_text(package.read_text().replace("1.9.1", "1.10.0"))
-    else:
-        monkeypatch.setenv("PI_RUNTIME", " " if broken == "blank" else str(pi_pointer.parent / "missing"))
-    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must not gather"))
-    run = db.create_run(conn, MATERIAL.code)
-    research.execute(conn, run)
-    status, raw = conn.execute("SELECT status,identity FROM runs WHERE id=?", (run,)).fetchone()
-    assert status == "failed" and json.loads(raw)["failure"]["kind"] == "pi_runtime"
 
 
 def test_typed_overrides_reject_invalid_values():
@@ -869,7 +800,6 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
         },
     }), encoding="utf-8")
     active = model_profile.load_active()
-    runtime = runner_process.resolve_pi_runtime()
 
     all_keys = (
         "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "CAPITAL_PROV_API_KEY",
@@ -879,7 +809,7 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
         monkeypatch.setenv(key, f"synthetic-{key.lower()}")
 
     # Full check_profile env includes all configured generative + classifier provider keys, never service secrets.
-    full_env = runner_process._env(active.profile, runtime)
+    full_env = runner_process._env(active.profile)
     assert {k for k in full_env if k.endswith("_API_KEY")} == set(all_keys)
     assert "TUSHARE_TOKEN" not in full_env and "SESSION_SECRET" not in full_env
 
@@ -887,24 +817,24 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
 
     def fake_serve(args, session, deadline, *, profile, profile_bytes):
         providers = runner_process._task_providers(args[0], session, profile)
-        env = runner_process._env(profile, session.pi_runtime, providers=providers)
+        env = runner_process._env(profile, providers=providers)
         assert "TUSHARE_TOKEN" not in env and "SESSION_SECRET" not in env
         captured_envs.append({k for k in env if k.endswith("_API_KEY")})
 
     monkeypatch.setattr(runner_process, "_serve_process", fake_serve)
 
-    runner_process.run_research(SimpleNamespace(run_id=1, session_dir="sessions", deadline=10.0, active_profile=active, pi_runtime=runtime))
+    runner_process.run_research(SimpleNamespace(run_id=1, session_dir="sessions", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {
         "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
     }
 
-    runner_process.run_fast(SimpleNamespace(task_id=1, role="capital", deadline=10.0, active_profile=active, pi_runtime=runtime))
+    runner_process.run_fast(SimpleNamespace(task_id=1, role="capital", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {"CAPITAL_PROV_API_KEY"}
 
-    runner_process.run_fast(SimpleNamespace(task_id=2, role="portfolio", deadline=10.0, active_profile=active, pi_runtime=runtime))
+    runner_process.run_fast(SimpleNamespace(task_id=2, role="portfolio", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {"PORTFOLIO_PROV_API_KEY"}
 
-    label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append, pi_runtime=runtime)
+    label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append)
     runner_process.run_fast(label_session)
     assert captured_envs.pop() == {"LABEL_PROV_API_KEY"}
 
@@ -938,7 +868,7 @@ def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_pu
             role = active1.profile.stage_model(step)
             ref = {"provider": role.provider, "model": role.model}
             db.log_call(conn, session.run_id, step, usage={"input": 10}, seconds=0.2, identity={
-                "requested": ref, "actual": ref, "pi_version": session.pi_runtime.version, "stop_reason": "toolUse",
+                "requested": ref, "actual": ref, "pi_version": "1.11.0", "stop_reason": "toolUse",
             })
 
         def classify(receipt, purpose):
@@ -946,7 +876,7 @@ def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_pu
             reply = memos.classified(receipt, "gap")
             ref = active1.profile.classifiers[purpose].model_dump()
             for item in reply["results"]:
-                item["identity"] = ref | {"requested": ref, "actual": ref, "pi_version": session.pi_runtime.version}
+                item["identity"] = ref | {"requested": ref, "actual": ref, "pi_version": "1.11.0"}
             return session._classify_result(reply)["status"]
 
         logged("author")
@@ -990,7 +920,7 @@ def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_pu
     # 2) Same cohort key does NOT allow resuming across a classifier change.
     interrupted = db.create_run(conn, MATERIAL.code, status="running")
     prior_id = model_profile.run_identity(
-        active1.profile.limits.model_calls, profile=active1.profile, profile_sha256=active1.sha256, pi_version="1.9.1",
+        active1.profile.limits.model_calls, profile=active1.profile, profile_sha256=active1.sha256,
     ) | {"replay_of": None}
     db.update_run(conn, interrupted, started_at=db.now(), identity=json.dumps(prior_id))
     db.log_call(conn, interrupted, "author", identity={"pi_version": "1.9.1"})

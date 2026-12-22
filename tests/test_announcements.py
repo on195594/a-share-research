@@ -135,8 +135,7 @@ def _expected_call(meta=META, *, active=None, code_commit=None, created_at=None)
 def label(scan_id, titles, calls, *, run):
     from a_share_research import model_profile
 
-    return labels.label(scan_id, titles, calls.append, active_profile=model_profile.load_active(),
-                        pi_runtime=runner_process.resolve_pi_runtime(), run=run)
+    return labels.label(scan_id, titles, calls.append, active_profile=model_profile.load_active(), run=run)
 
 
 def runner(*submissions, record=True):
@@ -150,28 +149,6 @@ def runner(*submissions, record=True):
         for submission in submissions:
             session._submit(submission(session.titles) if callable(submission) else submission)
     return run, seen
-
-
-def test_label_batches_pin_runtime_and_preserve_usage_on_mismatch(pi_pointer, monkeypatch):
-    calls = []
-    monkeypatch.setattr(labels, "BATCH_SIZE", 1)
-
-    def upgrade(session):
-        assert session.pi_runtime.version == "1.9.1"
-        pi_pointer.write_text("1.10.0")
-        session._record(META)
-        session._submit({"labels": [{"id": 1, "label": "none"}]})
-
-    assert label(7, TITLES, calls, run=upgrade) == ["none"] * 3
-
-    def upgrade_with_stale_receipt(session):
-        assert session.pi_runtime.version == "1.10.0"
-        session._record(META | {"usage": {"input": 17}})
-
-    with pytest.raises(runner_process.RunnerError, match="Pi 版本"):
-        label(8, TITLES, calls, run=upgrade_with_stale_receipt)
-
-    assert calls[-1]["usage"] == {"input": 17}
 
 
 def test_labels_return_in_title_order_and_keep_the_audit(monkeypatch):
@@ -253,7 +230,7 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
 
     async def roundtrip():
         calls = []
-        session = labels.LabelSession(7, TITLES[:2], active, calls.append, pi_runtime=runner_process.resolve_pi_runtime())
+        session = labels.LabelSession(7, TITLES[:2], active, calls.append)
         async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
             group.start_soon(session.serve, *server_io)
             async with ClientSession(*client_io) as client:
@@ -288,7 +265,7 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
     ):
         async def reject():
             calls = []
-            session = labels.LabelSession(7, TITLES[:1], active, calls.append, pi_runtime=runner_process.resolve_pi_runtime())
+            session = labels.LabelSession(7, TITLES[:1], active, calls.append)
             with pytest.RaisesGroup(expected_exc):
                 async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
                     group.start_soon(session.serve, *server_io)
@@ -307,8 +284,7 @@ def test_label_prompt_covers_exact_enum_without_leaking_host_severity():
     import re
     from a_share_research import model_profile
 
-    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [].append,
-                              pi_runtime=runner_process.resolve_pi_runtime())._context()
+    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [].append)._context()
     documented = re.findall(r'^- ([a-z_]+)：', ctx['system_prompt'], flags=re.M)
     assert len(documented) == len(set(documented))
     assert set(documented) == set(labels.SEVERITY)

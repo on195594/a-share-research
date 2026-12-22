@@ -436,7 +436,7 @@ def test_discovery_instructions_can_be_removed_without_changing_evidence_or_acce
 
 def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db, monkeypatch):
     from jinja2 import ChoiceLoader, DictLoader
-    from a_share_research import announcement_labels, capital_decide, material as mat_mod, runner_process
+    from a_share_research import announcement_labels, capital_decide, material as mat_mod
     from support import memos
 
     active = model_profile.load_active()
@@ -454,7 +454,7 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
         )
         assert err is None and estimates
         labels = announcement_labels.LabelSession(
-            1, ["关于计提资产减值准备的公告"], active, [].append, pi_runtime=runner_process.resolve_pi_runtime(),
+            1, ["关于计提资产减值准备的公告"], active, [].append,
         )._context()
         return (estimates, evidence_files(cable), author_prompt(cable)["prompt"], author_prompt(moutai)["prompt"],
                 review_prompt(cable, BODY[39]),

@@ -115,7 +115,7 @@ def test_disclosure_forms_route_after_severe_labels():
 
 def test_label_failure_leaves_codes_for_the_next_lookback(conn):
     class FailedLabels(CapturedSources):
-        def label_titles(self, scan_id, titles, record_call, *, active_profile, pi_runtime):
+        def label_titles(self, scan_id, titles, record_call, *, active_profile):
             record_call({'step': 'announcement_label', 'error_kind': 'provider_error'})
             raise announcement_labels.LabelError('缺少标题编号 [2] 的标注')
 
@@ -1294,12 +1294,12 @@ class LabelReplay(CapturedSources):
     label_titles = staticmethod(announcement_labels.label)
 
 
-def _label_batch(session, *, tokens=8, started='2026-11-01T00:00:02+08:00', version=None):
+def _label_batch(session, *, tokens=8, started='2026-11-01T00:00:02+08:00'):
     model = session.active_profile.profile.stage_model('announcement_label')
     ref = {'model': model.model, 'provider': model.provider}
     session._record({
         'step': 'announcement_label', 'seconds': 2.5, 'stop_reason': 'toolUse' if tokens else 'error',
-        'identity': {'requested': ref, 'actual': ref, 'pi_version': version or session.pi_runtime.version,
+        'identity': {'requested': ref, 'actual': ref, 'pi_version': '1.11.0',
                      'request_started_at': started},
         'usage': {'input': tokens, 'output': 4, 'cacheRead': 3, 'cost': {'total': 0.01}} if tokens else None,
         'error_kind': None if tokens else 'timeout',
@@ -1311,7 +1311,7 @@ def _label_batch(session, *, tokens=8, started='2026-11-01T00:00:02+08:00', vers
 
 
 def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
-    scan_db, tmp_path, monkeypatch, pi_pointer,
+    scan_db, tmp_path, monkeypatch,
 ):
     from a_share_research import model_profile, runner_process, worker
     from a_share_research.tools import scheduling
@@ -1368,11 +1368,10 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
                     model_profile.publish_override_locked(other, raw_v1, target=override)
             # An out-of-band edit after claim must not affect either batch.
             override.write_bytes(raw_v1)
-            pi_pointer.write_text('1.10.0')
             return super().announcements(code, days)
 
     def run(session):
-        observed.append((session.active_profile.sha256, session.pi_runtime.version))
+        observed.append(session.active_profile.sha256)
         _label_batch(session)
 
     monkeypatch.setattr(scans, 'MarketSources', lambda: SwitchDuringCollection(items))
@@ -1380,7 +1379,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     assert worker.run_once(scan_db, 'slow')
     view = scans.view(scan_db, scan_id)
     assert view['status'] == 'done' and not view['summary']['failures']
-    assert observed == [(claimed_active.sha256, '1.9.1')] * 2
+    assert observed == [claimed_active.sha256] * 2
     assert view['summary']['model_profile']['announcement_label'] == label_v2
     assert all(c['identity']['profile_sha256'] == claimed_active.sha256 for c in view['summary']['label_calls'])
     assert any(n['reason'] == 'major_risk' for n in view['notify'])
@@ -1419,7 +1418,7 @@ def test_manual_scans_never_inherit_previous_binding_or_reread_an_invalid_claim(
     assert 'synthetic-private-field' not in str(summary) + caplog.text
 
 
-@pytest.mark.parametrize('failure', ['interrupted', 'timeout', 'mixed', 'late', 'preflight'])
+@pytest.mark.parametrize('failure', ['interrupted', 'timeout', 'late', 'preflight'])
 def test_scan_keeps_only_actual_attempts_across_months_and_failures(conn, tmp_path, monkeypatch, failure):
     from contextlib import closing
     from a_share_research import reading, runner_process
@@ -1444,8 +1443,7 @@ def test_scan_keeps_only_actual_attempts_across_months_and_failures(conn, tmp_pa
             raise runner_process.WorkerShutdown()
         if failure == 'timeout':
             return _label_batch(session, tokens=None)
-        _label_batch(session, tokens=11, started='2026-10-31T16:00:01+00:00',
-                     version='wrong-version' if failure == 'mixed' else None)
+        _label_batch(session, tokens=11, started='2026-10-31T16:00:01+00:00')
 
     def late_failure(*args):
         raise RuntimeError('通知阶段故障')

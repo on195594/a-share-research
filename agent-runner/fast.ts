@@ -1,22 +1,25 @@
+import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentTool, StreamFn } from "@earendil-works/pi-agent-core";
+import { getCurrentTools, toToolDeclaration } from "@earendil-works/pi-ai";
+import { toLlmContent } from "@earendil-works/pi-mcp";
 import type { McpClient } from "@earendil-works/pi-mcp";
+import * as s from "@earendil-works/pi-schema";
 import { auditedStream, sessionId } from "./calls.ts";
 import { bindNotices } from "./notices.ts";
 import wording from "./prompts/fast.json" with { type: "json" };
 import { generativePurposes, RunnerError, safeInt } from "./profile.ts";
 import type { GenerativePurpose, Profile } from "./profile.ts";
-import type { Pi, ResolvedRole } from "./runtime.ts";
+import type { ResolvedRole } from "./runtime.ts";
 
-export async function runFast(client: McpClient, pi: Pi, resolve: (role: GenerativePurpose, purpose: string) => Promise<ResolvedRole>,
+export async function runFast(client: McpClient, resolve: (role: GenerativePurpose, purpose: string) => Promise<ResolvedRole>,
                               profile: Profile, stream: StreamFn, taskId: number, shutdownSignal?: AbortSignal) {
   const limits = profile.limits;
   const resource = await client.readResource("fast://task/context");
   const contents = resource.contents[0];
   if (!contents || !("text" in contents)) throw new RunnerError(1, "Missing fast task context");
-  const s = pi.schema;
   const name = s.str({ minLength: 1 });
   const context = s.obj({
-    task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(s, 1),
+    task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(1),
     step: name, role: s.oneOf(generativePurposes),
     budget: s.oneOf(["capital_decision_attempts", "portfolio_analysis_calls", "model_calls"]),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
@@ -24,7 +27,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Generat
   const validated = s.compile(context).validate(JSON.parse(contents.text));
   if (!validated.ok) throw new RunnerError(1, "Invalid fast task or frozen profile mismatch");
   const task = validated.value;
-  const notice = bindNotices(s, wording, {
+  const notice = bindNotices(wording, {
     last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], closed: [],
   });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
@@ -59,7 +62,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Generat
       async execute(_id, args, signal) {
         try {
           const result = await client.callTool(declared.name, args as Record<string, unknown>, { signal });
-          const content = pi.mcp.toLlmContent(result);
+          const content = toLlmContent(result);
           // A rejected submission or invalid evaluation names its problems; the model may correct them in later calls.
           if (result.isError) return { content, details: null, isError: true };
           if (!isSubmit) return { content, details: null };
@@ -79,9 +82,9 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Generat
     return makeTool(declared, name === submit);
   });
 
-  const agent = new pi.core.Agent({
+  const agent = new Agent({
     initialState: { systemPrompt: task.system_prompt, model: role.model, thinkingLevel: role.config.reasoning, tools },
-    sessionId: sessionId(task.system_prompt, tools.map(pi.ai.toToolDeclaration)),
+    sessionId: sessionId(task.system_prompt, tools.map(toToolDeclaration)),
     ...(submit ? { toolExecution: "sequential" as const } : {}),
     async beforeToolCall() {
       if (sealed) return { block: true, reason: notice("closed"), terminate: true };
@@ -110,10 +113,10 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Generat
       callsLeft--;
       const messages = keepsTranscript ? structuredClone(context.messages) : undefined;
       return auditedStream({
-        pi, stream, role, context, options, timeoutMs, abort: () => agent.abort(),
+        stream, role, context, options, timeoutMs, abort: () => agent.abort(),
       }, async (meta, response) => {
         const receipt = await client.callTool("record_call", {
-          step: task.step, ...(messages ? { messages, tools: pi.ai.getCurrentTools(messages), response } : {}), ...meta,
+          step: task.step, ...(messages ? { messages, tools: getCurrentTools(messages), response } : {}), ...meta,
         });
         if (receipt.isError) throw new RunnerError(1, "record_call failed");
       }, fail, submit ? undefined : {

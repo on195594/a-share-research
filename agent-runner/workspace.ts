@@ -2,7 +2,7 @@ import { constants, realpathSync } from "node:fs";
 import { access, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import type { Pi } from "./runtime.ts";
+import { createEditTool, createGrepTool, createReadTool, createWriteTool } from "@earendil-works/pi-coding-agent";
 
 export const FILE_TOOLS = new Set(["read", "grep", "edit", "write"]);
 
@@ -81,13 +81,12 @@ export class Confinement {
 }
 
 /** pi's native file tools bound to one role's workspace; reviewers get read and grep only. */
-export function workspaceTools(pi: Pi, confinement: Confinement, { write, recordRead }: {
+export function workspaceTools(confinement: Confinement, { write, recordRead }: {
   write: boolean; recordRead?: (path: string) => Promise<void>;
 }): AgentTool[] {
   const { root } = confinement;
-  const ca = pi.codingAgent;
-  const tools = [
-    ca.createReadTool(root, { operations: {
+  const tools: unknown[] = [
+    createReadTool(root, { operations: {
       readFile: async path => {
         const resolved = confinement.readable(path);
         const bytes = await readFile(resolved);
@@ -97,22 +96,22 @@ export function workspaceTools(pi: Pi, confinement: Confinement, { write, record
       },
       access: path => access(confinement.readable(path), constants.R_OK),
     } }),
-    ca.createGrepTool(root, { operations: {
+    createGrepTool(root, { operations: {
       isDirectory: async path => (await stat(confinement.readable(path))).isDirectory(),
     } }),
   ];
   if (write) {
     tools.push(
-      ca.createEditTool(root, { operations: {
+      createEditTool(root, { operations: {
         readFile: path => readFile(confinement.writableFile(path)),
         writeFile: (path, content) => writeFile(confinement.writableFile(path), content, { encoding: "utf-8", mode: 0o600 }),
         access: path => access(confinement.writableFile(path), constants.R_OK | constants.W_OK),
       } }),
-      ca.createWriteTool(root, { operations: {
+      createWriteTool(root, { operations: {
         writeFile: (path, content) => writeFile(confinement.writableFile(path), content, { encoding: "utf-8", mode: 0o600 }),
         mkdir: dir => mkdir(confinement.writableDir(dir), { recursive: true, mode: 0o700 }).then(() => {}),
       } }),
     );
   }
-  return tools as unknown as AgentTool[];
+  return tools as AgentTool[];
 }

@@ -186,32 +186,27 @@ def test_release_backup_is_one_verified_evidence_bundle(backup_source,tmp_path):
 
 
 def _worker(data=Path('/srv/data'), **environment):
-    return {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'TUSHARE_TOKEN': 'secret',
+    return {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'TUSHARE_TOKEN': 'secret',
                             'OPENAI_API_KEY': 'key', **environment},
             'volumes': [{'type': 'bind', 'source': str(data), 'target': '/data'},
-                        {'type': 'bind', 'source': '/srv/pi', 'target': '/home/owner/.pi'},
-                        {'type': 'bind', 'source': '/srv/runtimes', 'target': '/opt/pi'}]}
+                        {'type': 'bind', 'source': '/srv/pi', 'target': '/home/owner/.pi'}]}
 
 
 def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_values_by_name(tmp_path):
-    args, env = deploy.model_preflight_command(
-        _worker(tmp_path, PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
+    args, env = deploy.model_preflight_command(_worker(tmp_path), tmp_path, 'new-web')
     assert args == ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{tmp_path}:/data:ro',
-                    '-v', '/srv/pi:/home/owner/.pi:ro', '-v', '/srv/runtimes:/opt/pi:ro',
-                    '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR', '-e', 'PI_RUNTIME',
+                    '-v', '/srv/pi:/home/owner/.pi:ro',
+                    '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR',
                     'new-web', 'python', '-c', deploy.MODEL_PREFLIGHT]
-    assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '/opt/pi/1.8.0', 'OPENAI_API_KEY': 'key'}
+    assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'OPENAI_API_KEY': 'key'}
     assert not any('key' == arg or 'secret' in arg for arg in args)
-    # An empty PI_RUNTIME follows current-version inside the agent directory's mount.
-    args, _ = deploy.model_preflight_command(_worker(tmp_path), tmp_path, 'new-web')
-    assert [a for a in args if a.endswith(':ro')] == [f'{tmp_path}:/data:ro', '/srv/pi:/home/owner/.pi:ro']
 
 
 @pytest.mark.parametrize('environment, error', [
     (dict(PI_AGENT_DIR=''), 'PI_AGENT_DIR'),
     (dict(PI_AGENT_DIR='/root/.pi/agent'), '/root/.pi/agent'),
     # A sibling path sharing the mount's prefix is not inside it.
-    (dict(PI_RUNTIME='/home/owner/.pi-old/1.7.0'), '/home/owner/.pi-old'),
+    (dict(PI_AGENT_DIR='/home/owner/.pi-old/agent'), '/home/owner/.pi-old'),
     # The worker would read models.json from another data directory than the one this release migrates.
     (dict(data=Path('/srv/other-data')), '/data 挂载')])
 def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, environment, error):
@@ -219,13 +214,12 @@ def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, en
         deploy.model_preflight_command(_worker(**{'data': tmp_path} | environment), tmp_path, 'new-web')
 
 
-def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path, local_pi):
+def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path, runner_installed):
     import subprocess
     import sys
     from a_share_research import model_profile
-    if local_pi is None:
-        pytest.skip('local pi runtime unavailable in this environment')
-    base = local_pi.path
+    if not runner_installed:
+        pytest.skip('agent-runner dependencies are not installed')
     data, source = tmp_path / 'data', tmp_path / 'pi-agent'
     data.mkdir()
     source.mkdir()
@@ -237,7 +231,7 @@ def test_model_preflight_script_checks_the_effective_profile_without_writing_the
         def preflight(**environment):
             result = subprocess.run([sys.executable, '-c', deploy.MODEL_PREFLIGHT], cwd=deploy.ROOT, capture_output=True,
                                     text=True, timeout=60, env={'PATH': os.environ['PATH'], 'HOME': str(tmp_path),
-                                    'DATA_DIR': str(data), 'PI_AGENT_DIR': str(source), 'PI_RUNTIME': base, **environment})
+                                    'DATA_DIR': str(data), 'PI_AGENT_DIR': str(source), **environment})
             assert result.returncode == 0, result.stderr
             return json.loads(result.stdout)
 
@@ -423,7 +417,7 @@ def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tm
 
 
 UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
-WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': ''},
+WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent'},
           'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
                       {'type': 'bind', 'source': '/home/owner/.pi', 'target': '/home/owner/.pi'}]}
 

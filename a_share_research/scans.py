@@ -12,7 +12,7 @@ import re
 from a_share_research import report as report_body
 from a_share_research import (
     announcement_labels, companies, db, disclosure_checks, market, model_profile, research_queries,
-    runner_process, stance, valuation,
+    stance, valuation,
 )
 from a_share_research.core import stock_codes
 from a_share_research.report import RESOLVED, event_context
@@ -476,8 +476,7 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
     source = source or MarketSources()
     label_calls: list[dict] = []
     audit = {'model_profile': None, 'label_calls': label_calls}
-    active = runtime = None
-    problem = '模型配置无效，请核对公告标注模型设置'
+    active = None
     with db.transaction(conn):
         if not conn.execute(
             "UPDATE scans SET status='running',started_at=? WHERE id=? AND status='queued'",
@@ -495,10 +494,6 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
                 'announcement_label': active.profile.stage_model('announcement_label').model_dump(),
                 'announcement_label_overridden': active.profile.announcement_label_overridden,
             }
-            try:
-                runtime = runner_process.resolve_pi_runtime()
-            except runner_process.RunnerError as exc:
-                problem = market.redact_error(exc)
         conn.execute('UPDATE scans SET summary=? WHERE id=?', (json.dumps(audit), scan_id))
 
     def record_call(call: dict) -> None:
@@ -569,9 +564,9 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         labels = {}
         if titles:
             try:
-                if active is None or runtime is None:
-                    raise announcement_labels.LabelError(problem)
-                tagged = source.label_titles(scan_id, titles, record_call, active_profile=active, pi_runtime=runtime)
+                if active is None:
+                    raise announcement_labels.LabelError('模型配置无效，请核对公告标注模型设置')
+                tagged = source.label_titles(scan_id, titles, record_call, active_profile=active)
                 labels = dict(zip(titles, tagged, strict=True))
             except Exception as exc:
                 # The codes stay unsucceeded, so the next scan's lookback covers these days again.

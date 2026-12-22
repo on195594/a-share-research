@@ -19,3 +19,4 @@ tests
 docs
 ops
 scripts
+agent-runner/node_modules

@@ -412,7 +412,7 @@ def _recorded_trial(
     active = load_active()
     sha = profile_sha256 or active.sha256
     _trial(conn, run_id, sample, app=None, prior=prior, market_date=market_date)
-    identity = run_identity(call_limit, profile=active.profile, profile_sha256=sha, pi_version=pi_version) | {'code_commit': code_commit}
+    identity = run_identity(call_limit, profile=active.profile, profile_sha256=sha) | {'code_commit': code_commit}
     conn.execute('UPDATE runs SET identity=? WHERE id=?', (json.dumps(identity, ensure_ascii=False), run_id))
     conn.execute(
         "UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE run_id=?",

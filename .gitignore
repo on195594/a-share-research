@@ -16,3 +16,4 @@ __pycache__/
 *.db-*
 .playwright-mcp/
 *.log
+agent-runner/node_modules/

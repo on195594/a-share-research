@@ -1,8 +1,8 @@
-import type * as Schema from "@earendil-works/pi-schema";
+import * as s from "@earendil-works/pi-schema";
 import { RunnerError } from "./profile.ts";
 
 /** Bind the shipped wording once, before entering Pi's turn hooks. Trailing `?` marks an optional slot. */
-export function bindNotices<const K extends string>(s: typeof Schema, source: unknown, slots: Record<K, string[]>) {
+export function bindNotices<const K extends string>(source: unknown, slots: Record<K, string[]>) {
   const keys = Object.keys(slots) as K[];
   const fields = Object.fromEntries(keys.map(key => [key, s.str({ pattern: "\\S" })]));
   const checked = s.compile(s.obj(fields)).validate(source);

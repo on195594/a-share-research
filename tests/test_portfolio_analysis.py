@@ -242,7 +242,7 @@ ANSWER = '## 仓位复核\n\n**独立观点** <script>alert(1)</script> ![x](htt
 def complete(session):
     assert not session.conn.in_transaction
     model = session.active_profile.profile.roles[session._context()['role']]
-    session._record(dict(step='portfolio', identity={'pi_version': session.pi_runtime.version,
+    session._record(dict(step='portfolio', identity={'pi_version': '1.11.0',
                                                'actual': {'model': model.model, 'provider': model.provider}},
                          usage={'input': 27}, seconds=2, error_kind=None, stop_reason='stop'))
     session._finish({'text': ANSWER})
@@ -481,7 +481,7 @@ def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quo
                 assert task['tools'] == ['public_data', 'disclosure_page']
                 assert task['submit'] is None and task['role'] == task['step'] == 'portfolio'
                 assert all(w not in task['prompt'] for w in ('仅供旧判断', 'account_id', 'cycle_id', 'shares', 'legacy'))
-                call = dict(step='portfolio', seconds=1, identity={'pi_version': session.pi_runtime.version},
+                call = dict(step='portfolio', seconds=1, identity={'pi_version': '1.11.0'},
                             usage=None, error_kind=None, stop_reason='toolUse')
                 assert not (await client.call_tool('record_call', call)).is_error
                 for args in (dict(code='600002', topic='announcements'), dict(code='600001', topic='research'),
@@ -703,7 +703,7 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
         observed.append((system.encode(), stable, fields))
         path.write_bytes(b'changed during call')
         assert session._context()['system_prompt'] == system
-        meta = {'pi_version': session.pi_runtime.version, 'future_key': 1, 'instruction': {'source': 'forged'},
+        meta = {'pi_version': '1.11.0', 'future_key': 1, 'instruction': {'source': 'forged'},
                 'profile_sha256': 'forged', 'code_commit': 'forged'}
         session._record(dict(step='portfolio', identity=meta, usage=None, seconds=1,
                              error_kind=None, stop_reason='toolUse'))
@@ -755,7 +755,7 @@ def test_failed_call_keeps_usage_and_instruction_without_publishing(bound_book, 
     active = []
     def respond(session):
         active.append(session)
-        call = dict(step='portfolio', seconds=1, identity={'pi_version': session.pi_runtime.version},
+        call = dict(step='portfolio', seconds=1, identity={'pi_version': '1.11.0'},
                     usage={'input': 13}, error_kind=None, stop_reason='stop')
         if failure == 'revoked':
             api_keys.revoke(conn, actor.key_id)

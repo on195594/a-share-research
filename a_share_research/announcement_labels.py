@@ -58,11 +58,10 @@ def parse(arguments: dict, count: int) -> list[str]:
 
 class LabelSession:
     def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile,
-                 record_call: Callable[[dict], None], *, pi_runtime: runner_process.PiRuntime):
+                 record_call: Callable[[dict], None]):
         self.task_id, self.titles, self.active_profile = scan_id, titles, active_profile
         self.role = active_profile.profile.role_for[STAGE]
         self.record_call = record_call
-        self.pi_runtime = pi_runtime
         self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
         self.audit = active_profile.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
@@ -90,7 +89,6 @@ class LabelSession:
             'identity': call['identity'] | self.audit,
         }
         self.record_call(recorded)
-        self.pi_runtime.verify(call['identity'])
         self.called = True
         self.last_error_kind = call['error_kind']
         return receipt({'attempt': 1})
@@ -113,13 +111,13 @@ class LabelSession:
 
 
 def label(scan_id: int, titles: list[str], record_call: Callable[[dict], None], *,
-          active_profile: ActiveProfile, pi_runtime: runner_process.PiRuntime,
+          active_profile: ActiveProfile,
           run: Callable[[LabelSession], None] | None = None) -> list[str]:
     """Label the complete set under the scan's binding; preserve each attempt even if a later batch fails."""
     run = run or runner_process.run_fast
     result: list[str] = []
     for start in range(0, len(titles), BATCH_SIZE):
-        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active_profile, record_call, pi_runtime=pi_runtime)
+        session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active_profile, record_call)
         run(session)
         if session.labels is None:
             raise LabelError(session.problem)
