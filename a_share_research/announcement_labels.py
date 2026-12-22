@@ -3,13 +3,10 @@ import json
 import time
 from collections.abc import Callable
 
-import anyio
 from jsonschema import Draft202012Validator
 from mcp import types
-from mcp.server import Server
-from mcp.shared.exceptions import MCPError
 
-from a_share_research import db, runner_process
+from a_share_research import db, fast_mcp, runner_process
 from a_share_research.model_profile import ActiveProfile
 from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
@@ -18,7 +15,6 @@ STAGE = 'announcement_label'
 INSTRUCTION_TEMPLATE = f'{STAGE}_system.j2'
 INSTRUCTION_SOURCE = f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}'
 INSTRUCTION_VERSION = 'announcement-label-v1'
-CONTEXT_URI = 'announcements://batch/context'
 # Bounds one provider request; a first pass over a new scope (30 days) spans several batches.
 BATCH_SIZE = 200
 # The model reads what a title says happened; code owns what each label means for the scan.
@@ -63,7 +59,8 @@ def parse(arguments: dict, count: int) -> list[str]:
 class LabelSession:
     def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile,
                  record_call: Callable[[dict], None], *, pi_runtime: runner_process.PiRuntime):
-        self.scan_id, self.titles, self.active_profile = scan_id, titles, active_profile
+        self.task_id, self.titles, self.active_profile = scan_id, titles, active_profile
+        self.role = active_profile.profile.role_for[STAGE]
         self.record_call = record_call
         self.pi_runtime = pi_runtime
         self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
@@ -78,7 +75,8 @@ class LabelSession:
 
     def _context(self) -> dict:
         titles = json.dumps([{'id': i, 'title': t} for i, t in enumerate(self.titles, 1)], ensure_ascii=False)
-        return dict(scan_id=self.scan_id, profile_sha256=self.active_profile.sha256,
+        return dict(task_id=self.task_id, step=STAGE, role=self.role, budget='model_calls', submit='submit_labels',
+                    max_attempts=1, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=self.system_prompt,
                     prompt=render_prompt(f'{STAGE}.j2', titles=titles))
@@ -108,47 +106,17 @@ class LabelSession:
         return receipt({'status': 'accepted'})
 
     async def serve(self, read_stream, write_stream):
-        resource = types.Resource(uri=CONTEXT_URI, name='batch_context', mime_type='application/json')
-        tools = [types.Tool(name='submit_labels', description=_DESCRIPTIONS['submit_labels'],
-                            input_schema=submit_schema(len(self.titles))), AUDIT]
-        handlers = {'record_call': self._record, 'submit_labels': self._submit}
-
-        async def list_resources(ctx, params):
-            return types.ListResourcesResult(resources=[resource])
-
-        async def read_resource(ctx, params):
-            if str(params.uri) != CONTEXT_URI:
-                raise MCPError(types.INVALID_PARAMS, '当前批次的上下文位于 ' + CONTEXT_URI)
-            return types.ReadResourceResult(contents=[types.TextResourceContents(
-                uri=resource.uri, mime_type=resource.mime_type, text=json.dumps(self._context(), ensure_ascii=False))])
-
-        async def list_tools(ctx, params):
-            return types.ListToolsResult(tools=tools)
-
-        async def call_tool(ctx, params):
-            try:
-                handler = handlers.get(params.name)
-                if handler is None:
-                    raise MCPError(types.INVALID_PARAMS, '未知公告标注工具')
-                return handler(params.arguments)
-            except Exception as exc:
-                self.failure = exc
-                scope.cancel()
-                await anyio.sleep_forever()
-
-        server = Server('a-share-announcement-labels', on_list_tools=list_tools, on_call_tool=call_tool,
-                        on_list_resources=list_resources, on_read_resource=read_resource)
-        with anyio.CancelScope() as scope:
-            await server.run(read_stream, write_stream, server.create_initialization_options())
-        if self.failure is not None:
-            raise self.failure
+        submit = types.Tool(name='submit_labels', description=_DESCRIPTIONS['submit_labels'],
+                            input_schema=submit_schema(len(self.titles)))
+        await fast_mcp.serve(self, read_stream, write_stream, visible=[(submit, self._submit)],
+                             internal=[(AUDIT, self._record)])
 
 
 def label(scan_id: int, titles: list[str], record_call: Callable[[dict], None], *,
           active_profile: ActiveProfile, pi_runtime: runner_process.PiRuntime,
           run: Callable[[LabelSession], None] | None = None) -> list[str]:
     """Label the complete set under the scan's binding; preserve each attempt even if a later batch fails."""
-    run = run or runner_process.run_labels
+    run = run or runner_process.run_fast
     result: list[str] = []
     for start in range(0, len(titles), BATCH_SIZE):
         session = LabelSession(scan_id, titles[start:start + BATCH_SIZE], active_profile, record_call, pi_runtime=pi_runtime)

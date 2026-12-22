@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from a_share_research import announcement_labels as labels, db, runner_process, sources
+from a_share_research import announcement_labels as labels, db, fast_mcp, runner_process, sources
 from a_share_research.sources import announcement_document
 from support.backup import PDF, SHA
 
@@ -259,11 +259,13 @@ def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
             async with ClientSession(*client_io) as client:
                 await client.initialize()
                 resources = (await client.list_resources()).resources
-                assert [str(r.uri) for r in resources] == [labels.CONTEXT_URI]
+                assert [str(r.uri) for r in resources] == [fast_mcp.CONTEXT_URI]
                 with pytest.raises(MCPError):
-                    await client.read_resource('fast://task/context')
-                ctx = json.loads((await client.read_resource(labels.CONTEXT_URI)).contents[0].text)
-                assert set(ctx) == {'scan_id', 'profile_sha256', 'remaining_ms', 'system_prompt', 'prompt'}
+                    await client.read_resource('research://run/context')
+                ctx = json.loads((await client.read_resource(fast_mcp.CONTEXT_URI)).contents[0].text)
+                assert set(ctx) == {'task_id', 'step', 'role', 'budget', 'submit', 'max_attempts', 'tools',
+                                    'profile_sha256', 'remaining_ms', 'system_prompt', 'prompt'}
+                assert (ctx['task_id'], ctx['max_attempts'], ctx['submit'], ctx['tools']) == (7, 1, 'submit_labels', ['submit_labels'])
                 assert {t.name for t in (await client.list_tools()).tools} == {'submit_labels', 'record_call'}
                 assert (await client.call_tool('record_call', META)).structured_content == {'attempt': 1}
                 bad = await client.call_tool('submit_labels', {'labels': [{'id': 1, 'label': 'none'}]})

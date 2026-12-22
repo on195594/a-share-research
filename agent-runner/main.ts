@@ -2,13 +2,12 @@ console.log = console.error;
 import { parseArgs } from "node:util";
 import type { Readable, Writable } from "node:stream";
 import type { McpClient } from "@earendil-works/pi-mcp";
-import { createRuntime, loadPi, resolveClassifiers, resolveModels } from "./runtime.ts";
+import { createRuntime, loadPi, resolveClassifiers, resolveModels, resolveRole } from "./runtime.ts";
 import type { Pi } from "./runtime.ts";
 import { readProfile, RunnerError } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runFast } from "./fast.ts";
-import { runLabel } from "./label.ts";
 
 export async function withWorker(pi: Pi, input: Readable, output: Writable, work: (client: McpClient) => Promise<void>,
                                  requestTimeoutMs: number) {
@@ -65,17 +64,15 @@ async function check(pi: Pi, profile: Profile) {
 async function main() {
   const [mode, ...argv] = process.argv.slice(2);
   const { values } = parseArgs({ args: argv, options: {
-    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, "scan-id": { type: "string" },
-    "session-dir": { type: "string" },
+    profile: { type: "string" }, "run-id": { type: "string" }, "task-id": { type: "string" }, "session-dir": { type: "string" },
   } });
   const positiveId = (value?: string) => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value)) && Number(value) > 0;
-  const ids = { run: "run-id", fast: "task-id", label: "scan-id", check: undefined } as const;
+  const ids = { run: "run-id", fast: "task-id", check: undefined } as const;
   if (!values.profile || !Object.hasOwn(ids, mode)
       || (mode === "run" ? !values["session-dir"] : values["session-dir"] !== undefined)
       || Object.values(ids).some(name => name && (name === ids[mode as keyof typeof ids]
         ? !positiveId(values[name]) : values[name] !== undefined))) {
-    throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, fast --task-id N, label --scan-id N or check, "
-      + "with --profile PATH");
+    throw new RunnerError(2, "Expected run --run-id N --session-dir PATH, fast --task-id N or check, with --profile PATH");
   }
   const pi = await loadPi();
   const profile = await readProfile(values.profile, pi.schema);
@@ -90,15 +87,8 @@ async function main() {
         const stream = runtime.streamSimple.bind(runtime);
         try {
           if (mode === "fast") {
-            return await runFast(client, pi, role => resolveModels(runtime, profile, { roles: [role], checkAuth: true }),
+            return await runFast(client, pi, (role, purpose) => resolveRole(runtime, profile, role, { purpose, checkAuth: true }),
               profile, stream, Number(values["task-id"]), shutdown.signal);
-          }
-          if (mode === "label") {
-            const role = profile.role_for.announcement_label;
-            const models = await resolveModels(runtime, profile, {
-              roles: [role], checkAuth: true, purposeNames: { [role]: "announcement_label" },
-            });
-            return await runLabel(client, pi, models, profile, stream, Number(values["scan-id"]), shutdown.signal);
           }
           const roles = [...new Set((["author", "review"] as const).map(stage => profile.role_for[stage]))];
           const models = await resolveModels(runtime, profile, { roles, checkAuth: true });
@@ -109,7 +99,7 @@ async function main() {
           if (shutdown.signal.aborted) throw new RunnerError(143, "SIGTERM");
           if (error instanceof RunnerError) throw error;
           console.error(error);
-          throw new RunnerError(1, `${({ run: "Research", fast: "Fast" } as Record<string, string>)[mode] ?? "Announcement label"} MCP protocol failed`);
+          throw new RunnerError(1, `${mode === "run" ? "Research" : "Fast"} MCP protocol failed`);
         }
       } finally {
         try {

@@ -127,7 +127,7 @@ def test_task_mcp_and_runner_boundaries(graph):
         if "research_mcp.py" in targets:
             assert path == "research.py", path
         if "fast_mcp.py" in targets:
-            assert path in {"capital_decide.py", "portfolio_analysis.py"}, path
+            assert path in {"capital_decide.py", "portfolio_analysis.py", "announcement_labels.py"}, path
     research_private = {"research.py", "research_mcp.py", "research_tools.py", "checking.py", "memo.py"}
     other_tasks = PORTFOLIO | {"capital_decide.py", "announcement_labels.py"}
     task_material = {"workspace.py", "material.py", "sources.py", "market.py"}
@@ -138,7 +138,7 @@ def test_task_mcp_and_runner_boundaries(graph):
     for path in other_tasks:
         reached = _reachable(graph, path) & research_private
         assert not reached, f"{path} transitively imports {sorted(reached)}"
-    assert not (_reachable(graph, "announcement_labels.py") & (PORTFOLIO | {"fast_mcp.py", "capital_decide.py"}))
+    assert not (_reachable(graph, "announcement_labels.py") & (PORTFOLIO | {"capital_decide.py"}))
     assert not (_reachable(graph, "formats.py") & (RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED))
     capital_domain = {"capital_recommendations.py", "capital_snapshot.py", "capital_material.py", "capital_scoring.py"}
     assert "prompts.py" not in graph["research.py"]  # Orchestration delegates wording to the task MCP.

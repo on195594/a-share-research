@@ -118,23 +118,24 @@ async function resolvePurpose<T extends "chat" | "classifier">(
   return model;
 }
 
+/** `purpose` names the task in errors when it runs on another role's model. */
+export async function resolveRole(
+  runtime: CodingAgent.ModelRuntime, profile: Profile, role: GenerativePurpose,
+  { purpose = role, checkAuth = false }: { purpose?: string; checkAuth?: boolean } = {},
+): Promise<ResolvedRole> {
+  const config = profile.roles[role];
+  if (!config) throw new RunnerError(2, `Unconfigured model role: ${purpose}`);
+  return { config, model: await resolvePurpose(runtime, profile, purpose, "chat", config, checkAuth) };
+}
+
 export async function resolveModels(
-  runtime: CodingAgent.ModelRuntime,
-  profile: Profile,
-  { roles, checkAuth = false, purposeNames = {} }: {
-    roles?: readonly GenerativePurpose[];
-    checkAuth?: boolean;
-    purposeNames?: Partial<Record<GenerativePurpose, string>>;
+  runtime: CodingAgent.ModelRuntime, profile: Profile,
+  { roles = Object.keys(profile.roles) as GenerativePurpose[], checkAuth = false }: {
+    roles?: readonly GenerativePurpose[]; checkAuth?: boolean;
   } = {},
 ): Promise<Models> {
-  const selected = roles ?? (Object.keys(profile.roles) as GenerativePurpose[]);
   const models: Models = {};
-  for (const role of new Set(selected)) {
-    const purpose = purposeNames[role] ?? role;
-    const config = profile.roles[role];
-    if (!config) throw new RunnerError(2, `Unconfigured model role: ${purpose}`);
-    models[role] = { config, model: await resolvePurpose(runtime, profile, purpose, "chat", config, checkAuth) };
-  }
+  for (const role of new Set(roles)) models[role] = await resolveRole(runtime, profile, role, { checkAuth });
   return models;
 }
 

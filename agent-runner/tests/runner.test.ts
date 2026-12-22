@@ -17,7 +17,6 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
 import { ERROR_KINDS } from "../calls.ts";
 import { runFast } from "../fast.ts";
-import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
 import { bindNotices } from "../notices.ts";
 import fastText from "../prompts/fast.json" with { type: "json" };
@@ -26,7 +25,7 @@ import { readProfile, sha256 } from "../profile.ts";
 import type { Profile } from "../profile.ts";
 import { RESEARCH_SAMPLING, runResearch } from "../research.ts";
 import type { Classifier } from "../research.ts";
-import { createRuntime, loadPi, resolveModels, resolveClassifiers } from "../runtime.ts";
+import { createRuntime, loadPi, resolveClassifiers, resolveModels, resolveRole } from "../runtime.ts";
 import { Confinement } from "../workspace.ts";
 
 const selected = JSON.parse(execFileSync(
@@ -164,6 +163,7 @@ let sessionSeq = 0;
 interface MockMcpOptions {
   context: object;
   toolNames: string[];
+  auditFields?: string[];
   contextUri?: string;
   recordContextRead?: boolean;
   events?: string[];
@@ -172,7 +172,7 @@ interface MockMcpOptions {
 }
 
 function mockMcpResponder({
-  context, toolNames, contextUri, recordContextRead = false, events, onModelError, onToolCall,
+  context, toolNames, auditFields = [], contextUri, recordContextRead = false, events, onModelError, onToolCall,
 }: MockMcpOptions) {
   return async ({ id, method, params }: RpcRequest) => {
     if (id === undefined) return;
@@ -185,7 +185,8 @@ function mockMcpResponder({
       result = { contents: [{ uri: params.uri, text: JSON.stringify(context) }] };
     } else if (method === "tools/list") {
       result = { tools: toolNames.map(name => ({
-        name, description: name, inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        name, description: name, inputSchema: { type: "object", additionalProperties: false,
+          properties: name === "record_call" ? Object.fromEntries(auditFields.map(field => [field, {}])) : {} },
       })) };
     } else if (method === "research/model_error" && onModelError) {
       onModelError(params);
@@ -850,6 +851,7 @@ function capitalWorker(turns: Turn[], {
   auditError = false,
 } = {}) {
   const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
+  const auditFields = context.step === "capital_decide" ? ["messages", "tools", "response"] : [];
   const tools = ["record_call", "finish_text", "evaluate_legs", "submit_proposal"];
   let attempt = 0, submissions = 0, evaluations = 0;
   const respond = mockMcpResponder({
@@ -858,6 +860,7 @@ function capitalWorker(turns: Turn[], {
     events,
     context,
     toolNames: tools,
+    auditFields,
     onToolCall: async (name, args) => {
       events.push(name);
       if (name === "record_call") {
@@ -875,7 +878,7 @@ function capitalWorker(turns: Turn[], {
       return ++submissions === 1 && rejectFirstSubmit ? rejected : { status: "accepted" };
     },
   });
-  const work = (client: McpClient) => runFast(client, pi, async () => models, profile, fakeStream(turns, requests), 1);
+  const work = (client: McpClient) => runFast(client, pi, async role => models[role]!, profile, fakeStream(turns, requests), 1);
   return { events, requests, audits, run: () => overPipe(respond, work, events) };
 }
 
@@ -1003,44 +1006,27 @@ test("fast text tasks deliver only the last complete answer and keep internal to
   }
 });
 
-const labelContext = "announcements://batch/context";
-const batch = { scan_id: 1, system_prompt: "label instructions", prompt: "titles", profile_sha256: profile.sha256,
-  remaining_ms: 60_000 };
-
-function labelWorker(turns: Turn[], { context = batch as JsonObject, reject = false } = {}) {
-  const events: string[] = [], requests: Request[] = [], audits: JsonObject[] = [];
-  const respond = mockMcpResponder({
-    context,
-    recordContextRead: true,
-    events,
-    toolNames: ["record_call", "submit_labels"],
-    onToolCall: (name, args) => {
-      events.push(name);
-      if (name === "record_call") audits.push(args);
-      return name === "submit_labels" && reject ? rejected : { status: "accepted" };
-    },
-  });
-  const work = (client: McpClient) => runLabel(client, pi, models, profile, fakeStream(turns, requests), 1);
-  return { events, requests, audits, run: () => overPipe(respond, work, events) };
-}
-
-test("label mode makes exactly one audited call and leaves validation and rejection to the worker", async () => {
-  const w = labelWorker([["submit_labels"]]);
-  await w.run();
-  assert.deepEqual(w.events, [labelContext, "record_call", "submit_labels", "closed"]);
-  assert.deepEqual(w.requests.map(r => r.tools), [["submit_labels"]]);
-  assert.deepEqual(w.audits.map(a => a.step), ["announcement_label"]);
-  for (const ending of [labelWorker([["submit_labels"]], { reject: true }), labelWorker([{ text: "no tool call" }])]) {
+test("a single-attempt submission ends after one audited call, whatever the worker or model answers", async () => {
+  const label = { ...task, step: "announcement_label", role: profile.role_for.announcement_label, budget: "model_calls",
+    tools: ["submit_proposal"], max_attempts: 1 };
+  const accepted = capitalWorker([["submit_proposal"]], { context: label });
+  await accepted.run();
+  assert.deepEqual(accepted.events, [capitalContext, "record_call", "audit settled", "submit_proposal", "closed"]);
+  assert.deepEqual(accepted.requests.map(r => [r.model, r.tools]), [[config.model, ["submit_proposal"]]]);
+  assert.deepEqual(accepted.audits.map(a => a.step), ["announcement_label"]);
+  // The worker declared no transcript fields, so the titles never enter the usage record.
+  assert.ok(!["messages", "tools", "response"].some(field => field in accepted.audits[0]));
+  for (const ending of [
+    capitalWorker([["submit_proposal"]], { context: label, rejectFirstSubmit: true }),
+    capitalWorker([{ text: "no tool call" }], { context: label }),
+  ]) {
     await ending.run();
     assert.equal(ending.requests.length, 1);
   }
-  const provider = labelWorker([{ error: "private vendor detail" }]);
+  // A transient provider error is not retried: the only attempt is spent.
+  const provider = capitalWorker([{ error: "Connection closed." }], { context: label });
   await assert.rejects(provider.run, { code: 3, message: "provider_error" });
-  for (const invalid of [{ scan_id: 2 }, { profile_sha256: "unexpected" }, { extra: true }]) {
-    const bad = labelWorker([], { context: { ...batch, ...invalid } });
-    await assert.rejects(bad.run, { code: 1, message: "Invalid announcement batch or frozen profile mismatch" });
-    assert.deepEqual(bad.events, [labelContext, "closed"]);
-  }
+  assert.equal(provider.requests.length, 1);
 });
 
 test("capital uses pi native truncation recovery within attempts and rejects text-only cuts", async () => {
@@ -1239,7 +1225,7 @@ test("check resolves all roles with credentials and reports pi version and profi
   assert.match(badClassifierType.stderr, /support classifier/);
   assert.match(badClassifierType.stderr, /openai\/gpt-4o/);
 
-  // Putting a classifier model into announcement_label fails check and label mode naming announcement_label,
+  // Putting a classifier model into announcement_label fails check and the labeling task naming announcement_label,
   // while research run mode ignores the broken announcement_label override.
   const badLabelPath = join(checkDir, "bad-label.json");
   const badLabel = structuredClone(fullConfig);
@@ -1252,11 +1238,12 @@ test("check resolves all roles with credentials and reports pi version and profi
   assert.match(badLabelCheck.stderr, /openrouter\/~liquid\/d1-latest/);
 
   const labelCliBad = await runCliWithMcp(
-    ["label", "--scan-id", "1", "--profile", badLabelPath],
+    ["fast", "--task-id", "1", "--profile", badLabelPath],
     { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" },
     mockMcpResponder({
-      contextUri: labelContext,
-      context: { ...batch, profile_sha256: sha256(JSON.stringify(badLabel)) },
+      contextUri: capitalContext,
+      context: { ...task, step: "announcement_label", role: "announcement_label", tools: ["submit_labels"], submit: "submit_labels",
+        profile_sha256: sha256(JSON.stringify(badLabel)) },
       toolNames: ["record_call", "submit_labels"],
       onToolCall: method => assert.fail(`Unexpected label request ${method}`),
     }),
@@ -1332,16 +1319,14 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
     try {
       await withWorker(pi, child.stdout, child.stdin, async client => {
         assert.equal(client.protocolVersion, "2026-07-28");
-        const serverName = kind === "research" ? "a-share-research"
-          : kind === "label" ? "a-share-announcement-labels" : "a-share-fast";
+        const serverName = kind === "research" ? "a-share-research" : "a-share-fast";
         assert.equal(client.serverInfo?.name, serverName);
-        const uri = kind === "research" ? "research://run/context"
-          : kind === "label" ? "announcements://batch/context" : "fast://task/context";
+        const uri = kind === "research" ? "research://run/context" : "fast://task/context";
         assert.deepEqual((await client.listResources()).map(r => r.uri), [uri]);
         const [resource] = (await client.readResource(uri)).contents;
         assert.ok("text" in resource);
         const context = JSON.parse(resource.text);
-        const idField = kind === "research" ? "run_id" : kind === "label" ? "scan_id" : "task_id";
+        const idField = kind === "research" ? "run_id" : "task_id";
         assert.equal(context[idField], 1);
         assert.ok(context.system_prompt && context.prompt);
         const declared = await client.listTools();
@@ -1418,7 +1403,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
           const requests: Request[] = [];
-          await runFast(client, pi, role => resolveModels(runtime, active, { roles: [role] }), active,
+          await runFast(client, pi, role => resolveRole(runtime, active, role), active,
             fakeStream([{ text: "完整正文" }], requests), context.task_id);
           assert.deepEqual(requests[0].tools, ["disclosure_page", "public_data"]);
           assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)),
@@ -1429,11 +1414,10 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
-          const labelModels = await resolveModels(runtime, active, { roles: [active.role_for.announcement_label] });
           const requests: Request[] = [];
-          await runLabel(client, pi, labelModels, active,
+          await runFast(client, pi, role => resolveRole(runtime, active, role), active,
             fakeStream([[{ name: "submit_labels", args: { labels: [{ id: 1, label: "impairment" }] } }]], requests),
-            context.scan_id);
+            context.task_id);
           assert.deepEqual(requests[0].tools, ["submit_labels"]);
           assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)), { submit_labels: true });
         } else {
@@ -1444,7 +1428,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
           assert.equal(context.role, "capital");
           const requests: Request[] = [];
-          await assert.rejects(runFast(client, pi, role => resolveModels(runtime, capitalProfile, { roles: [role] }), capitalProfile,
+          await assert.rejects(runFast(client, pi, role => resolveRole(runtime, capitalProfile, role), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = pi.ai.getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
@@ -1516,7 +1500,7 @@ test("SIGTERM aborts in-flight streaming immediately and drains dispose and clea
     if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: ["evaluate_legs", "submit_proposal", "record_call"]
       .map(name => ({ name, description: name, inputSchema: { type: "object", properties: {} } })) } };
     if (method === "tools/call") return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: "{}" }], structuredContent: { attempt: 1 }, isError: false } };
-  }, client => runFast(client, pi, async () => models, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
+  }, client => runFast(client, pi, async role => models[role]!, profile, fakeStream([{ waitForAbort: true }], cRequests), 1, capitalAbort.signal), cEvents);
   while (cRequests.length === 0) await setImmediate();
   capitalAbort.abort();
   await assert.rejects(capitalRun, { code: 143, message: "SIGTERM" });

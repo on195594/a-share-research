@@ -3,12 +3,12 @@ import type { McpClient } from "@earendil-works/pi-mcp";
 import { auditedStream, sessionId } from "./calls.ts";
 import { bindNotices } from "./notices.ts";
 import wording from "./prompts/fast.json" with { type: "json" };
-import { roles, RunnerError, safeInt } from "./profile.ts";
-import type { Profile, Role } from "./profile.ts";
-import type { Models, Pi } from "./runtime.ts";
+import { generativePurposes, RunnerError, safeInt } from "./profile.ts";
+import type { GenerativePurpose, Profile } from "./profile.ts";
+import type { Pi, ResolvedRole } from "./runtime.ts";
 
-export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) => Promise<Models>, profile: Profile,
-                              stream: StreamFn, taskId: number, shutdownSignal?: AbortSignal) {
+export async function runFast(client: McpClient, pi: Pi, resolve: (role: GenerativePurpose, purpose: string) => Promise<ResolvedRole>,
+                              profile: Profile, stream: StreamFn, taskId: number, shutdownSignal?: AbortSignal) {
   const limits = profile.limits;
   const resource = await client.readResource("fast://task/context");
   const contents = resource.contents[0];
@@ -17,7 +17,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
   const name = s.str({ minLength: 1 });
   const context = s.obj({
     task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(s, 1),
-    step: name, role: s.oneOf(roles),
+    step: name, role: s.oneOf(generativePurposes),
     budget: s.oneOf(["capital_decision_attempts", "portfolio_analysis_calls", "model_calls"]),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
   });
@@ -28,16 +28,17 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
     last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], closed: [],
   });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
-  const resolved = (await resolve(task.role))[task.role];
-  if (!resolved) throw new RunnerError(2, `Unresolved model role: ${task.role}`);
-  const role = resolved;
+  const role = await resolve(task.role, task.step);
   if (task.max_attempts > limits[task.budget]) throw new RunnerError(4, "Fast task attempt limit reached");
   const catalog = await client.listTools();
   const submit = task.submit;
+  const record = catalog.find(t => t.name === "record_call");
   if (new Set(task.tools).size !== task.tools.length || (submit && !task.tools.includes(submit)) ||
-      !catalog.some(t => t.name === "record_call") || (!submit && !catalog.some(t => t.name === "finish_text"))) {
+      !record || (!submit && !catalog.some(t => t.name === "finish_text"))) {
     throw new RunnerError(1, "Invalid fast task tools");
   }
+  // The worker's audit schema decides whether a task keeps its transcript.
+  const keepsTranscript = Object.hasOwn(record.inputSchema.properties ?? {}, "messages");
   // Each attempt is exactly one provider request, so the worker's attempt limit counts requests.
   let callsLeft = task.max_attempts;
   let reminded = false;
@@ -107,7 +108,7 @@ export async function runFast(client: McpClient, pi: Pi, resolve: (role: Role) =
         throw fatal;
       }
       callsLeft--;
-      const messages = submit ? structuredClone(context.messages) : undefined;
+      const messages = keepsTranscript ? structuredClone(context.messages) : undefined;
       return auditedStream({
         pi, stream, role, context, options, timeoutMs, abort: () => agent.abort(),
       }, async (meta, response) => {

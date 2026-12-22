@@ -246,8 +246,6 @@ def _task_providers(mode: str, session, profile: ModelProfile) -> tuple[str, ...
                 *(model.provider for model in profile.classifiers.values()))
     if mode == "fast":
         return (profile.roles[session.role].provider,)
-    if mode == "label":
-        return (profile.stage_model("announcement_label").provider,)
     raise ValueError(f"未知 runner 用途：{mode}")
 
 
@@ -333,12 +331,6 @@ def run_research(session) -> None:
 def run_fast(session) -> None:
     active = session.active_profile
     _serve_process(["fast", "--task-id", str(session.task_id)], session, session.deadline,
-                   profile=active.profile, profile_bytes=active.raw)
-
-
-def run_labels(session) -> None:
-    active = session.active_profile
-    _serve_process(["label", "--scan-id", str(session.scan_id)], session, session.deadline,
                    profile=active.profile, profile_bytes=active.raw)
 
 

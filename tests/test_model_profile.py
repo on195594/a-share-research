@@ -905,7 +905,7 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
     assert captured_envs.pop() == {"PORTFOLIO_PROV_API_KEY"}
 
     label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append, pi_runtime=runtime)
-    runner_process.run_labels(label_session)
+    runner_process.run_fast(label_session)
     assert captured_envs.pop() == {"LABEL_PROV_API_KEY"}
 
 

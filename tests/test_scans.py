@@ -1376,7 +1376,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
         _label_batch(session)
 
     monkeypatch.setattr(scans, 'MarketSources', lambda: SwitchDuringCollection(items))
-    monkeypatch.setattr(runner_process, 'run_labels', run)
+    monkeypatch.setattr(runner_process, 'run_fast', run)
     assert worker.run_once(scan_db, 'slow')
     view = scans.view(scan_db, scan_id)
     assert view['status'] == 'done' and not view['summary']['failures']
@@ -1392,7 +1392,7 @@ def test_manual_scans_never_inherit_previous_binding_or_reread_an_invalid_claim(
     from a_share_research import model_profile, runner_process
 
     source = LabelReplay()
-    monkeypatch.setattr(runner_process, 'run_labels', _label_batch)
+    monkeypatch.setattr(runner_process, 'run_fast', _label_batch)
     for name in ('pinned-a', 'pinned-b'):
         raw = {'announcement_label': model_profile.PROFILE.roles['author'].model_dump() | {'model': name}}
         active = model_profile.publish_override_locked(conn, json.dumps(raw).encode())
@@ -1450,7 +1450,7 @@ def test_scan_keeps_only_actual_attempts_across_months_and_failures(conn, tmp_pa
     def late_failure(*args):
         raise RuntimeError('通知阶段故障')
 
-    monkeypatch.setattr(runner_process, 'run_labels', run)
+    monkeypatch.setattr(runner_process, 'run_fast', run)
     rows = [i for i in ANNOUNCEMENTS if i['code'] == '603606'][:3]
     source = LabelReplay(rows)
     if failure == 'late':
