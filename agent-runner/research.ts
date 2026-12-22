@@ -10,7 +10,7 @@ import type { SessionRecorder } from "./calls.ts";
 import { bindNotices } from "./notices.ts";
 import wording from "./prompts/research.json" with { type: "json" };
 import { RunnerError, safeInt, sha256 } from "./profile.ts";
-import type { Profile } from "./profile.ts";
+import type { Profile, Stage } from "./profile.ts";
 import type { Classifiers, Models, ResolvedClassifier, ResolvedRole } from "./runtime.ts";
 import { Confinement, FILE_TOOLS, workspaceTools } from "./workspace.ts";
 import { VERSION } from "@earendil-works/pi-coding-agent";
@@ -175,7 +175,7 @@ export async function runResearch(client: McpClient, models: Models, profile: Pr
       let current = await callWorker(name, args, signal);
       while (!current.reply.isError && current.data?.status === "classify") {
         const purpose = current.data.purpose;
-        if (purpose !== "support" && purpose !== "issues") throw new RunnerError(1, "Invalid worker control receipt");
+        if (typeof purpose !== "string" || !Object.hasOwn(classifiers, purpose)) throw new RunnerError(1, "Invalid worker control receipt");
         const resolved = classifiers[purpose];
         const requests = current.data.requests as unknown as ClassifyRequest[];
         if (!Array.isArray(requests) || !requests.length || requests.some(r => typeof r?.context !== "object" || r.context === null)) {
@@ -221,7 +221,6 @@ export async function runResearch(client: McpClient, models: Models, profile: Pr
       }, async kind => { await client.request("research/model_error", { kind }); });
     }
 
-    type Stage = "author" | "review";
     type Session = { prompt: (text: string) => Promise<AgentToolResult>; recorder: SessionRecorder };
     let reviewer: Session | undefined;
 

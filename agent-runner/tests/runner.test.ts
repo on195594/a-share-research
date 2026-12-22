@@ -254,7 +254,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
   return { events, requests, audits, modelErrors, sessionDir, workspace, run: options.memory ? inMemory : () => overPipe(respond, research, events) };
 }
 
-test("the profile schema accepts the shipped profile and rejects unsafe or undeclared values", async () => {
+test("the profile schema accepts host-defined capabilities and rejects values the runner cannot use", async () => {
   const shipped = await readProfile("a_share_research/model_profile.json");
   assert.ok(shipped.rationale.model_calls);
   assert.deepEqual(Object.keys(shipped.limits).sort(),
@@ -283,24 +283,29 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
   });
   assert.equal(withOverrides.role_for.announcement_label, "announcement_label");
   assert.equal(withOverrides.roles.announcement_label?.model, "gpt-4.1-mini");
+  // The host may add a capability with its own role, stage, classifier and limit without a runner change.
+  const extended = await read((p: any) => {
+    p.roles.sector = config;
+    p.role_for.sector_review = "sector";
+    p.classifiers.sector = { provider: "openai", model: "gpt-6-luna" };
+    p.limits.sector_calls = 3;
+  });
+  assert.equal(extended.roles[extended.role_for.sector_review].model, config.model);
+  assert.equal(extended.limits.sector_calls, 3);
   for (const edit of [
     (p: any) => { p.limits.model_calls = Number.MAX_SAFE_INTEGER + 1; },
     (p: any) => { p.limits.model_calls = 0; },
-    (p: any) => { p.limits.fetch_calls = 10; },
     (p: any) => { p.roles.author.max_tokens = 1.5; },
     (p: any) => { p.roles.reviewer.reasoning = "extreme"; },
     (p: any) => { delete p.roles.portfolio; },
-    (p: any) => { p.roles.announcement_label = { ...config }; },
     (p: any) => { p.role_for.announcement_label = "announcement_label"; },
-    (p: any) => { p.roles.announcement_label = { ...config }; p.role_for.announcement_label = "announcement_label"; p.role_for.author = "announcement_label"; },
     (p: any) => { p.role_for.review = "owner"; },
-    (p: any) => { p.role_for.announcement_label = "capital"; },
     (p: any) => { p.roles.author.model = " "; },
-    (p: any) => { p.role_for.explore = "author"; },
+    (p: any) => { delete p.role_for.review; },
+    (p: any) => { delete p.limits.run_seconds; },
+    (p: any) => { p.role_for.review = "constructor"; },
     (p: any) => { p.classifiers = null; },
     (p: any) => { delete p.classifiers; },
-    (p: any) => { p.classifiers = {}; },
-    (p: any) => { p.classifiers = { support: { provider: "openai", model: "gpt-6-luna" } }; },
     (p: any) => {
       p.classifiers = {
         support: { provider: "openai", model: "gpt-6-luna", reasoning: "low" },
@@ -321,8 +326,6 @@ test("the profile schema accepts the shipped profile and rejects unsafe or undec
     },
     (p: any) => { p.rationale = { ...p.rationale, model_calls: "" }; },
     (p: any) => { delete p.rationale; },
-    (p: any) => { delete p.rationale.model_calls; },
-    (p: any) => { p.rationale.unknown_limit = "undeclared"; },
     (p: any) => { p.extra = true; },
   ]) await assert.rejects(read(edit), { code: 2, message: /^Invalid profile \// });
 });
@@ -950,7 +953,8 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
   await assert.rejects(rejectedAudit.run, { code: 1, message: "record_call failed" });
   assert.deepEqual(rejectedAudit.events, [capitalContext, "record_call", "audit settled", "closed"]);
 
-  for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" }]) {
+  for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" },
+    { role: "constructor" }, { budget: "constructor" }]) {
     const w = capitalWorker([], { context: { ...task, ...invalid } });
     await assert.rejects(w.run, { code: 1, message: "Invalid fast task or frozen profile mismatch" });
     assert.deepEqual(w.events, [capitalContext, "closed"]);

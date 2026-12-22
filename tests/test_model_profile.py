@@ -81,6 +81,24 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
             model_profile.load_active()
 
 
+@pytest.mark.parametrize("edit", [
+    lambda p: p["limits"].update(fetch_calls=10),
+    lambda p: p["roles"].update(announcement_label=p["roles"]["author"]),
+    lambda p: p["roles"].update(announcement_label=p["roles"]["author"])
+    or p["role_for"].update(announcement_label="announcement_label", author="announcement_label"),
+    lambda p: p["role_for"].update(announcement_label="capital"),
+    lambda p: p["role_for"].update(explore="author"),
+    lambda p: p["classifiers"].pop("issues"),
+    lambda p: p["rationale"].pop("model_calls"),
+    lambda p: p["rationale"].update(unknown_limit="undeclared"),
+])
+def test_host_alone_decides_which_capabilities_a_profile_declares(edit):
+    profile = PROFILE.model_dump()
+    edit(profile)
+    with pytest.raises(ValidationError):
+        model_profile.ModelProfile.model_validate(profile)
+
+
 def test_profile_file_reuses_default_and_cleans_up_temp_on_error():
     default = model_profile.load_active()
     with runner_process._profile_file(default.raw) as path:

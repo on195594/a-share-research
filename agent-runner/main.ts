@@ -5,7 +5,7 @@ import { cleanupSessionResources } from "@earendil-works/pi-ai";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { McpClient, PipeTransport } from "@earendil-works/pi-mcp";
 import { createRuntime, resolveClassifiers, resolveModels, resolveRole } from "./runtime.ts";
-import { readProfile, RunnerError } from "./profile.ts";
+import { readProfile, researchStages, RunnerError } from "./profile.ts";
 import type { Profile } from "./profile.ts";
 import { runResearch } from "./research.ts";
 import { runFast } from "./fast.ts";
@@ -90,7 +90,7 @@ async function main() {
             return await runFast(client, (role, purpose) => resolveRole(runtime, profile, role, { purpose, checkAuth: true }),
               profile, stream, Number(values["task-id"]), shutdown.signal);
           }
-          const roles = [...new Set((["author", "review"] as const).map(stage => profile.role_for[stage]))];
+          const roles = [...new Set(researchStages.map(stage => profile.role_for[stage]))];
           const models = await resolveModels(runtime, profile, { roles, checkAuth: true });
           const classifiers = await resolveClassifiers(runtime, profile, { checkAuth: true });
           await runResearch(client, models, profile, stream, runtime, Number(values["run-id"]), values["session-dir"]!,

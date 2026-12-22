@@ -7,11 +7,11 @@ import * as s from "@earendil-works/pi-schema";
 import { auditedStream, sessionId } from "./calls.ts";
 import { bindNotices } from "./notices.ts";
 import wording from "./prompts/fast.json" with { type: "json" };
-import { generativePurposes, RunnerError, safeInt } from "./profile.ts";
-import type { GenerativePurpose, Profile } from "./profile.ts";
+import { RunnerError, safeInt } from "./profile.ts";
+import type { Profile } from "./profile.ts";
 import type { ResolvedRole } from "./runtime.ts";
 
-export async function runFast(client: McpClient, resolve: (role: GenerativePurpose, purpose: string) => Promise<ResolvedRole>,
+export async function runFast(client: McpClient, resolve: (role: string, purpose: string) => Promise<ResolvedRole>,
                               profile: Profile, stream: StreamFn, taskId: number, shutdownSignal?: AbortSignal) {
   const limits = profile.limits;
   const resource = await client.readResource("fast://task/context");
@@ -20,8 +20,7 @@ export async function runFast(client: McpClient, resolve: (role: GenerativePurpo
   const name = s.str({ minLength: 1 });
   const context = s.obj({
     task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(1),
-    step: name, role: s.oneOf(generativePurposes),
-    budget: s.oneOf(["capital_decision_attempts", "portfolio_analysis_calls", "model_calls"]),
+    step: name, role: s.oneOf(Object.keys(profile.roles)), budget: s.oneOf(Object.keys(limits)),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
   });
   const validated = s.compile(context).validate(JSON.parse(contents.text));

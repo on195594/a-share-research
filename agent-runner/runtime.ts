@@ -2,10 +2,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type * as Ai from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { classifierPurposes, RunnerError } from "./profile.ts";
-import type {
-  ClassifierConfig, ClassifierPurpose, GenerativePurpose, ModelConfig, Profile,
-} from "./profile.ts";
+import { RunnerError } from "./profile.ts";
+import type { ClassifierConfig, ModelConfig, Profile } from "./profile.ts";
 
 function hostAgentDir(): string {
   const configured = process.env.PI_AGENT_DIR;
@@ -27,13 +25,13 @@ export interface ResolvedRole {
   config: ModelConfig;
   model: Ai.Model<Ai.Api>;
 }
-export type Models = Partial<Record<GenerativePurpose, ResolvedRole>>;
+export type Models = Record<string, ResolvedRole>;
 
 export interface ResolvedClassifier {
   config: ClassifierConfig;
   model: Ai.ClassifierModel<Ai.ClassifierApi>;
 }
-export type Classifiers = Record<ClassifierPurpose, ResolvedClassifier>;
+export type Classifiers = Record<string, ResolvedClassifier>;
 
 async function resolvePurpose<T extends "chat" | "classifier">(
   runtime: ModelRuntime, profile: Profile, purpose: string, type: T,
@@ -55,18 +53,18 @@ async function resolvePurpose<T extends "chat" | "classifier">(
 
 /** `purpose` names the task in errors when it runs on another role's model. */
 export async function resolveRole(
-  runtime: ModelRuntime, profile: Profile, role: GenerativePurpose,
+  runtime: ModelRuntime, profile: Profile, role: string,
   { purpose = role, checkAuth = false }: { purpose?: string; checkAuth?: boolean } = {},
 ): Promise<ResolvedRole> {
-  const config = profile.roles[role];
+  const config = Object.hasOwn(profile.roles, role) ? profile.roles[role] : undefined;
   if (!config) throw new RunnerError(2, `Unconfigured model role: ${purpose}`);
   return { config, model: await resolvePurpose(runtime, profile, purpose, "chat", config, checkAuth) };
 }
 
 export async function resolveModels(
   runtime: ModelRuntime, profile: Profile,
-  { roles = Object.keys(profile.roles) as GenerativePurpose[], checkAuth = false }: {
-    roles?: readonly GenerativePurpose[]; checkAuth?: boolean;
+  { roles = Object.keys(profile.roles), checkAuth = false }: {
+    roles?: readonly string[]; checkAuth?: boolean;
   } = {},
 ): Promise<Models> {
   const models: Models = {};
@@ -77,9 +75,8 @@ export async function resolveModels(
 export async function resolveClassifiers(
   runtime: ModelRuntime, profile: Profile, { checkAuth = true } = {},
 ): Promise<Classifiers> {
-  const classifiers = {} as Classifiers;
-  for (const purpose of classifierPurposes) {
-    const config = profile.classifiers[purpose];
+  const classifiers: Classifiers = {};
+  for (const [purpose, config] of Object.entries(profile.classifiers)) {
     classifiers[purpose] = {
       config, model: await resolvePurpose(runtime, profile, `${purpose} classifier`, "classifier", config, checkAuth),
     };
