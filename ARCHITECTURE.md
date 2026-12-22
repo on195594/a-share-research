@@ -25,6 +25,20 @@
 | 由谁推理 | [模型档](a_share_research/model_profile.json)按用途选择生成模型与分类器。[覆写与回切](docs/operations.md#模型配置)不改变权限。 |
 | 什么可以生效 | [判断契约](a_share_research/contract.py)标识研究语义版本。买入资格与风控由程序裁决；线上风险参数调整与[激活](docs/operations.md#账户与政策)仅限所有者本人。 |
 
+**Pi 与模型是可换的执行层；账本、事实、估值计算、政策裁决和发布是稳定核心。** 两者之间是能力包：[每项能力一个目录](a_share_research/prompts/)，放它的指令、判据、工具说明和字段说明。能力包只能经处理器向核心提交，不能改核心。
+
+| 能力包 | 处理器 | 交付 |
+|---|---|---|
+| `research` | [研究 MCP](a_share_research/research_mcp.py) | 公司研究与独立复核 |
+| `capital` | [资金决定](a_share_research/capital_decide.py) | 待裁决的调仓提案 |
+| `portfolio` | [持仓分析](a_share_research/portfolio_analysis.py) | 去标识的当日解读 |
+| `announcement` | [公告标注](a_share_research/announcement_labels.py) | 标题类别 |
+| `external` | [外部 MCP](a_share_research/tools/registry.py) | 给外部助手的工具说明 |
+
+- **版本由内容算出。** [`wording_version`](a_share_research/prompts.py) 对整个目录取摘要，随任务记录；不手写版本号。runner 自带文案由代码版本覆盖。
+- **单独改、单独试、单独退。** 改动后用[试跑命令](README.md#能力试跑)在隔离副本跑一次，单独提交并发布，退回时只撤该提交。不做运行时热加载。
+- **新增能力**：加目录和处理器，在 [Python 模型档](a_share_research/model_profile.py)登记角色、用途和限额。[Node 端](agent-runner/profile.ts)只认自己要用的研究阶段与限额，其余按模型档执行，不另列名单。
+
 指令、方法卡、工具、政策实现和 [Pi](agent-runner/package.json) 随镜像发布。模型档在任务间切换：[写锁](a_share_research/model_profile.py)保护执行中的研究、扫描、快槽和待恢复研究，[扫描](a_share_research/scans.py)认领时选档，分批不重选。每次调用由 Node 记录实际加载的 Pi 版本。
 
 ### 指令、事实与程序契约
@@ -32,8 +46,8 @@
 **解耦验收看替换结果，不看文件后缀。** 固定请求、证据、模型输出和时点，只改措辞再回切；允许指令、工具说明、审计摘要和忠实保存的展示文本变化。若工具参数结构、报告必填章节、数字是否需要举证、疑点分类或裁决随之变化，就是反向依赖。改字段、权限或判断含义不是改措辞，须沿业务契约验证。模型实际会怎样回答另做[能力对照](docs/judgment-validation.md#能力对照)。
 
 - **指令与事实。** [任务指令](a_share_research/prompts/)说明任务、反证与交付；研究系统指令不拼入可变材料和预算。[事实格式](a_share_research/formats/)和工具回执给值、口径、约束与缺口，例如实际冲突的行标识和单位；怎样换算归工具说明。[研究入口](a_share_research/research.py)启动和恢复都使用冻结请求，不把指令写进证据。只有用户原问要求单独回答；续研、公告与初筛使用旧议程、公告处置和结构化触发条件，不生成代用户提问的文案。[数字核验](a_share_research/checking.py)不从问句或任务说明提取豁免。
-- **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。复核疑点存原因代码，对应说明和程序估值只在[复核指令](a_share_research/prompts/review.j2)中组装。
-- **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。[工具说明](a_share_research/prompts/tools/)含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py)在导出 Schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)按本次工具的角色绑定字段，只写入 `description`。同一参数类型可在不同工具中有不同说明。仅显式指定的字段按模板渲染，数量、费率等从程序传入。[估值试算与提交](a_share_research/valuation.py)共用定价输入契约，报告的论据另从正文取得；研究工具不再根据 Schema 形状切换采样方式。外部另有[发现指引](a_share_research/prompts/remote_mcp.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
+- **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。复核疑点存原因代码，对应说明和程序估值只在[复核指令](a_share_research/prompts/research/review.j2)中组装。
+- **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。各能力包的 `tools/descriptions.json` 含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py)在导出 Schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)按本次工具的角色绑定字段，只写入 `description`。同一参数类型可在不同工具中有不同说明。仅显式指定的字段按模板渲染，数量、费率等从程序传入。[估值试算与提交](a_share_research/valuation.py)共用定价输入契约，报告的论据另从正文取得；研究工具不再根据 Schema 形状切换采样方式。外部另有[发现指引](a_share_research/prompts/external/instructions.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
 - 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
 - [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。工作区文件布局只由 [Python](a_share_research/workspace.py) 定义，runner 原样上报作者打开的路径，由宿主判定是否已读原文。
 
@@ -41,7 +55,7 @@
 
 | 问题 | 依据 |
 |---|---|
-| 当时用了什么 | 任务与调用记录关联整档摘要、代码、用途和实际回执。持仓、资金和公告记系统指令来源、版本与摘要；研究按代码和判断契约追溯，分开记录作者与复核系统指令摘要、分类问题摘要。缺失的实际模型或 Pi 版本不能拿预期值补齐。失败与重试照计[用量](a_share_research/reading.py)，不为留痕复制私有输入。 |
+| 当时用了什么 | 任务与调用记录关联整档摘要、代码、用途和实际回执。持仓、资金和公告记系统指令来源、能力包版本与实际发送的摘要；研究任务分开记指令包与模型可见工具的摘要，另记作者与复核系统指令摘要、分类问题摘要。缺失的实际模型或 Pi 版本不能拿预期值补齐。失败与重试照计[用量](a_share_research/reading.py)，不为留痕复制私有输入。 |
 | 能否接续 | [研究恢复](docs/research.md#什么能发布)须核对原身份、期限、剩余预算及冻结内容，无法核实就停止。扫描和[快槽](#快槽执行器)中断标失败，不自动重复付费。 |
 | 哪些结果可比 | [历史观察](scripts/research_cohorts.py)按冻结研究角色及相应契约和输入口径比较，无关换档不拆组、不重选首份。[主动实验](scripts/stability.py)另核单变量和固定条件；缺实测证据或同时变化多项，不作单变量归因。分组相同不授权恢复。 |
 
@@ -82,7 +96,7 @@
 
 - **指令由处理器指定。** [AnalysisSession](a_share_research/portfolio_analysis.py)在任务开始时读取一次，缺失、越界、空白或损坏即失败，不回退到内嵌副本。替换时用[相同事实和公开证据](tests/test_portfolio_analysis.py)核对请求、拒绝行为和结果去向。
 - **事实由程序算。** [portfolio_facts](a_share_research/portfolio_facts.py) 核绑定账本与版本，未核实即停止；经[行情网关](#行情网关与-tushare-provider)按行情源标注时间取价；过期、超前或跨公司行动的价格拒用，不把新账本与旧价拼接，缺价不报依赖它的合计。逐股当日贡献含清仓与分红，合计须与扣除净入金的账户盈亏核对。空仓或全部缺价不调模型。采价和推理在锁外，提交前复核权限、绑定与版本。
-- **模型只见去标识事实。** [字段说明](a_share_research/prompts/portfolio.fields.json)由持仓分析会话在发送前加入，不进入事实模型或落库快照。模型可见标的、每股数据、占比、时点和缺口；不见账户标识、绝对金额、凭证、交易理由与聊天，不读研报、持仓论点、监控、资金建议和上次分析。[按需取证](a_share_research/portfolio_evidence.py)只开公开数据源，限本轮持仓及对照。
+- **模型只见去标识事实。** [字段说明](a_share_research/prompts/portfolio/facts.fields.json)由持仓分析会话在发送前加入，不进入事实模型或落库快照。模型可见标的、每股数据、占比、时点和缺口；不见账户标识、绝对金额、凭证、交易理由与聊天，不读研报、持仓论点、监控、资金建议和上次分析。[按需取证](a_share_research/portfolio_evidence.py)只开公开数据源，限本轮持仓及对照。
 - **结果不回流。** 不写账本、研究、监控或资金决定，不影响开仓资格与记分。之后入账即标过期；查回须核当前账户访问权。
 
 ## 资金决定回路
@@ -92,7 +106,7 @@
 3. **裁决**：试算、主案、备选共用 `adjudicate_plan`。按冻结持仓逐笔绑定框架，未确认行业框架不开仓，不假定前一笔已获准。方向取净量，[费用](a_share_research/core/trading_costs.py)按原腿先卖后买，用 `Decimal` 结算。只重验紧邻前案的可执行腿和原有效期，维持或全拒绝不向前找。宿主以扣费后预期差和 ±3pp 漂移划分取舍类别，代价超过误差的主案须引用[冻结依据](a_share_research/capital_material.py)（原样延续已核验的前案除外）；账本未变而改变前案（含维持）的可执行净股数，须引用宿主标定的新依据。两条要求由[同一函数](a_share_research/capital_recommendations.py)算出，试算返回可满足的编号，提交时据此核对。结论和预期未实质变化的重跑报告、重复的复查项（第二档止损除外）不算，避免同样的事实反复推翻决定。维持始终可选。
 4. [提交](a_share_research/capital_decide.py)：事务内复核任务仍在执行、账户水位与有效政策激活未变，将[建议](a_share_research/capital_recommendations.py)与任务完成一起提交。相同 `request_id` 须匹配事实快照、提案、裁决三份规范原文及收盘日、账本版本。
 
-[资金材料](a_share_research/capital_material.py)按同期限、同名情景展示相对维持的扣费后差额。试算按裁决后的逐股净变动衡量仓位，费税和含滑点成本率按原腿总成交额计算。小额偏好和证据方向交给[决策者](a_share_research/prompts/capital_decide_system.j2)权衡，不作为下单下限或估值资格。
+[资金材料](a_share_research/capital_material.py)按同期限、同名情景展示相对维持的扣费后差额。试算按裁决后的逐股净变动衡量仓位，费税和含滑点成本率按原腿总成交额计算。小额偏好和证据方向交给[决策者](a_share_research/prompts/capital/system.j2)权衡，不作为下单下限或估值资格。
 
 **监控回执怎么取**（[跨入口回归](tests/test_capital_snapshot.py)）：仅推进分红核查不改变水位，同一政策重新激活则使旧回执失效。
 

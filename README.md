@@ -38,6 +38,17 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - 先查[资源](AGENTS.md#验证与交付)和 [pi 凭据隔离](docs/operations.md#模型配置)。行情令牌按需单独注入。实时行情或复制行情缓存避开盘中与 [Hermes 时段](docs/operations.md#hermes-定时任务)。非专测关闭卖方预测预算；`TUSHARE_CACHE=0` 不关闭预算或冷却。
 - 运行中生产库只用[在线备份](docs/operations.md#巡检与备份)，禁止直接复制。非归档报告留在会话目录。停机后只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
 
+## 能力试跑
+
+改了某项能力的指令、工具说明或模型，先在隔离副本里真实跑一次：
+
+```bash
+nice -n 15 uv run python scripts/trial.py research 600519
+nice -n 15 uv run python scripts/trial.py capital --models /absolute/private/models.json
+```
+
+另有 `portfolio` 与 `announcement`。[脚本](scripts/trial.py)自行在线备份来源库、建全新目录并沿用线上模型档，只读来源；资金任务会先移除副本里当日已有的决定。`research`、`capital`、`portfolio` 需单独注入 `TUSHARE_TOKEN`。结果、用量和能力包版本写入 `trial.json`。先按上节查资源。这是冒烟，不是[能力对照](docs/judgment-validation.md#能力对照)。
+
 ## 本地复盘
 
 沿用上述私有目录和同版本隔离库。下列命令不取行情；其他[记分模式](docs/judgment-validation.md#判断记分与稳定性)可能联网。
