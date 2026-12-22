@@ -235,8 +235,8 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
       };
       const tools = [...workspaceTools(pi, files, {
         write: writing,
-        recordRead: writing ? async (source, page) => {
-          const { reply } = await callWorker("record_read", { source, page });
+        recordRead: writing ? async path => {
+          const { reply } = await callWorker("record_read", { path });
           if (reply.isError) fail(new RunnerError(1, "record_read failed"));
         } : undefined,
       }), ...[...evidence, submit].map(name => makeTool(name, step, async (args, signal) => {

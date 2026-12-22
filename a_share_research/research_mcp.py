@@ -3,6 +3,7 @@ import json
 import logging
 import sqlite3
 import time
+from pathlib import Path
 from typing import Annotated, Any, Literal, NoReturn, get_args
 
 import anyio
@@ -24,7 +25,7 @@ from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LE
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp, runner_process
 from a_share_research.valuation import Priced
-from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, evidence_sha256, load_document
+from a_share_research.workspace import AUTHOR_WRITABLE, INITIAL_EVIDENCE, Submission, Workspace, disclosure_dir, disclosure_page, evidence_sha256, load_document
 
 log = logging.getLogger(__name__)
 CONTEXT_URI = "research://run/context"
@@ -181,8 +182,8 @@ CONTROL_TOOLS = [
     types.Tool(name="review_submit", input_schema=REVIEW_SCHEMA, description=_DESCRIPTIONS["review_submit"]),
     types.Tool(name="classify_result", input_schema=CLASSIFY_RESULT_SCHEMA,
                description="runner-only：交回决策模型结果；仅供 runner 使用。"),
-    runner_mcp.tool("record_read", "runner-only：记录作者已打开的披露页。", {
-        "source": {"type": "string", "pattern": "^D[0-9]+$"}, "page": {"type": "integer", "minimum": 1}}),
+    runner_mcp.tool("record_read", "runner-only：上报作者打开的工作区文件。", {
+        "path": {"type": "string", "minLength": 1}}),
     runner_mcp.record_call_tool(("author", "review")),
 ]
 STAGE_TOOLS = {
@@ -354,6 +355,7 @@ class ResearchSession:
         self.review_rejections = 0
         self.classify_paths: list[str] = []
         self._pending: tuple[str, Any] | None = None
+        self.session_dir: Path | None = None  # where the runner keeps both roles' transcripts
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
         self._review_calls = 0
@@ -610,15 +612,18 @@ class ResearchSession:
             # A document read on demand joins the workspace whole, like the preloaded ones.
             load_document(self.material, args["source"], self.evidence.toolkit.documents[args["source"]])
             value["result"] = {k: v for k, v in value["result"].items() if k not in ("pages", "unit_hints")} | {
-                "workspace": f"disclosures/{args['source']}/"}
+                "workspace": disclosure_dir(args["source"])}
             self.evidence._dirty = True
         self.workspace.sync(self.material)
         return runner_mcp.receipt(value, error=failed)
 
     def _call(self, name, args):
         if name == "record_read":
-            key, page = args["source"], args["page"]
-            if self.stage != "author" or page not in self.material.source_registry()[key]["read_pages"]:
+            opened = disclosure_page(args["path"])
+            if opened is None:
+                return runner_mcp.receipt({"ok": True})
+            key, page = opened
+            if self.stage != "author" or page not in self.material.source_registry().get(key, {}).get("read_pages", ()):
                 raise ValueError("披露页不在作者工作区")
             pages = self.material.extra.setdefault("read_pages", {}).setdefault(key, [])
             if page not in pages:

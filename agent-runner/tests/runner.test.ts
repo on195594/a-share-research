@@ -15,6 +15,7 @@ import type { AssistantMessage, JsonObject, Message } from "@earendil-works/pi-a
 import type * as Responses from "@earendil-works/pi-ai/api/openai-responses-shared";
 import type { McpClient } from "@earendil-works/pi-mcp";
 import type * as McpTesting from "@earendil-works/pi-mcp/testing";
+import { ERROR_KINDS } from "../calls.ts";
 import { runFast } from "../fast.ts";
 import { runLabel } from "../label.ts";
 import { withWorker } from "../main.ts";
@@ -430,7 +431,7 @@ test("file tools stay inside each role's workspace and a batch closes after subm
     ["submit", "submit", "review_submit", "review_submit", "closed"]);
 });
 
-test("only opening a disclosure as author records a page, and final rejection ends the run", async () => {
+test("only files opened by the author are reported, and final rejection ends the run", async () => {
   const read = { name: "read", args: { path: "disclosures/D2/p003.txt" } };
   const reads: JsonObject[] = [];
   const w = worker([[read, "submit"], [read, "review_submit", "review_submit"]], (name, args) => {
@@ -445,7 +446,7 @@ test("only opening a disclosure as author records a page, and final rejection en
     await writeFile(join(base, read.args.path), "L1: fact");
   }
   assert.deepEqual(await w.run(), { status: "failed" });
-  assert.deepEqual(reads, [{ source: "D2", page: 3 }]);
+  assert.deepEqual(reads, [{ path: "disclosures/D2/p003.txt" }]);
   assert.equal(w.events.filter(e => e === "review_submit").length, 1);
 });
 
@@ -1395,6 +1396,8 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
             assert.ok(tool.description?.trim(), tool.name);
           }
         }
+        const errorKinds = (declared.find(tool => tool.name === "record_call")!.inputSchema as any).properties.error_kind.enum;
+        assert.deepEqual(new Set(errorKinds), new Set([null, ...ERROR_KINDS]));
         const { convertResponsesTools }: typeof Responses = await import(
           pathToFileURL(join(dirname(pi.base), "pi-ai/dist/api/openai-responses-shared.js")).href);
         const strictOf = (tools: Parameters<typeof convertResponsesTools>[0]) => Object.fromEntries(

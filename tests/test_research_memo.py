@@ -685,7 +685,7 @@ def test_memo_publication_and_links_through_tools_and_web(server, monkeypatch, t
     run = service.submit(conn, "601728", "memo-web", question="扣非利润的口径？")
 
     def reviewed(session):
-        session._call("record_read", {"source": "D1", "page": 1})
+        session._call("record_read", {"path": "disclosures/D1/p001.txt"})
         text = memo_text() + "\n## 回答\n扣非后的利润已剔除非经常性损益。[D1 p1 L15-17]\n"
         receipt = submit(session, text)
         assert session._classify_result(memos.classified(receipt))["status"] == "review"

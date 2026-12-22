@@ -29,6 +29,20 @@ def root(run_id: int) -> Path:
     return db.DATA / "workspaces" / f"run-{run_id}"
 
 
+def disclosure_dir(source: str) -> str:
+    return f"disclosures/{source}/"
+
+
+def disclosure_file(source: str, page: int) -> str:
+    return f"{disclosure_dir(source)}p{page:03d}.txt"
+
+
+def disclosure_page(path: str) -> tuple[str, int] | None:
+    """The (source, page) that disclosure_file wrote at this workspace path; None for any other file."""
+    match = re.fullmatch(r"disclosures/(D\d+)/p(\d+)\.txt", path)
+    return (match[1], int(match[2])) if match else None
+
+
 def numbered(text: str) -> str:
     return "\n".join(f"L{n}: {line.rstrip()}" for n, line in enumerate(text.split("\n"), 1)) + "\n"
 
@@ -198,10 +212,10 @@ def evidence_files(material: Material) -> dict[str, str]:
         entry = registry[key]
         doc = entry["document"]
         pages = sorted(set(entry["pages"]) | set(entry["raw_pages"]))
-        state = f"{len(pages)} 页，disclosures/{key}/" if pages else "仅目录，未取得原文"
+        state = f"{len(pages)} 页，{disclosure_dir(key)}" if pages else "仅目录，未取得原文"
         index.append(f"- {key}｜{doc['code']} {doc['name']}｜{doc['title']}｜期间 {doc['period'] or '无'}"
                      f"｜公告 {doc['announced']}｜{state}")
         for n in pages:
-            files[f"disclosures/{key}/p{n:03d}.txt"] = numbered(entry["pages"].get(n) or entry["raw_pages"][n])
+            files[disclosure_file(key, n)] = numbered(entry["pages"].get(n) or entry["raw_pages"][n])
     files["disclosures/index.md"] = "\n".join(index) + "\n"
     return files

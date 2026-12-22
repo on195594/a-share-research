@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.workspace import evidence_files
+from a_share_research.workspace import disclosure_page, evidence_files
 from a_share_research.material import Material, ResearchError
 from a_share_research.checking import check
 from a_share_research.report import ContinuationRun, UserQuestionRun
@@ -111,6 +111,10 @@ def test_material_prompt_keeps_unknown_url_and_actual_read_pages():
     assert identity["read_pages"] == sorted(MATERIAL.pages)
     for page, text in MATERIAL.pages.items():
         assert prompt[f"disclosures/D0/p{page:03}.txt"].splitlines() == [f"L{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
+    # The runner reports opened paths verbatim, so every page file must map back to its source and page.
+    held = {(key, page) for key, src in MATERIAL.source_registry().items() for page in src['read_pages']}
+    assert {found for path in prompt if (found := disclosure_page(path))} == held
+    assert disclosure_page('disclosures/index.md') is None and disclosure_page('notes/disclosures/D0/p001.txt') is None
     assert check(report(), MATERIAL) == []
 
 

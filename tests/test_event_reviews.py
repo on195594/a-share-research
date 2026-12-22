@@ -13,6 +13,7 @@ import pytest
 from a_share_research import db, memo, report, research, research_mcp, workspace, research_queries, scans, service, sources
 from a_share_research.report import EventReviewRun
 from a_share_research.material import Material
+from a_share_research.workspace import disclosure_file
 from support import memos
 from support.valuation import BODY, RECORD
 from support.continuation import insert_captured_report, load
@@ -330,7 +331,7 @@ def test_replay_can_read_only_the_bound_notice_or_leave_it_unread(scan_db, monke
             result = session._call('read_disclosure', {'source': 'D1', 'count': 1})
             if result.is_error:
                 pytest.fail(str(result.structured_content))
-            session._call('record_read', {'source': 'D1', 'page': 1})
+            session._call('record_read', {'path': disclosure_file('D1', 1)})
             if disposition == 'included':
                 text += "## 公告\n公司已披露相关公告。[D1 p1 L1]\n"
         memos.reviewed(session, text, sources=[{'id': 'D1', 'disposition': disposition}])
@@ -465,7 +466,7 @@ def test_scan_request_reaches_research_and_records_per_event_outcome(tmp_path, m
             if primary:
                 text += "## 营销费用\n销售费用受广告影响。[D0 p9 L2]\n"
             else:
-                session._call('record_read', {'source': listed['source'], 'page': 1})
+                session._call('record_read', {'path': disclosure_file(listed['source'], 1)})
         memos.reviewed(session, text, sources=[entry])
 
     from support.reports import load_material

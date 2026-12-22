@@ -10,7 +10,7 @@ import type { Pi, ResolvedRole } from "./runtime.ts";
 type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
   | "empty_output" | "invalid_output";
 
-const ERROR_KINDS = new Set<string>([
+export const ERROR_KINDS: ReadonlySet<string> = new Set<ErrorKind>([
   "timeout", "provider_error", "pi_runtime", "incomplete:length", "incomplete", "empty_output", "invalid_output",
 ]);
 
