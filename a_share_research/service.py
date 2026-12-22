@@ -11,11 +11,14 @@ from typing import Any, get_args
 from pydantic import BaseModel, ConfigDict, Field
 
 from a_share_research import report as report_body
-from a_share_research import api_keys, batches, companies, db, facts, gate, model_profile, reading, research_queries
+from a_share_research import (
+    api_keys, batches, companies, db, facts, fast_admission, gate, model_profile, reading, research_queries,
+)
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.evidence import report_source_view, projection
-from a_share_research.research_queries import VERSION, RequestError, ready, request_key
+from a_share_research.errors import RequestError
+from a_share_research.research_queries import VERSION, ready, request_key
 from a_share_research.reviewing import audit_view, issue_view, binding_view
 
 class ResearchRequest(BaseModel):
@@ -75,12 +78,6 @@ def run_link(run_id: int) -> dict:
     return {"run_id": run_id, "path": f"/runs/{run_id}"}
 
 
-def require_fast_admission(conn: sqlite3.Connection, kind: str) -> None:
-    """Call inside the same write transaction as an insert or explicit requeue."""
-    if not conn.execute("SELECT 1 FROM fast_admission WHERE kind=? AND enabled=1", (kind,)).fetchone():
-        raise RequestError("该类任务已暂停受理，仍可查看已有结果", 503)
-
-
 def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Principal) -> dict:
     """Queue the bound pool once per exchange close, or append a rerun after newer ledger postings."""
     from a_share_research import capital_recommendations, capital_snapshot, market
@@ -100,7 +97,7 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         task_version: int | None = None
         enqueue = latest is None
         if latest and latest['status'] == 'failed':
-            require_fast_admission(conn, 'capital')
+            fast_admission.require(conn, 'capital')
             conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
         elif latest and latest['status'] not in ('queued', 'running'):
             saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
@@ -114,7 +111,7 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
                     task_version = version
                     enqueue = True
         if enqueue:
-            require_fast_admission(conn, 'capital')
+            fast_admission.require(conn, 'capital')
             conn.execute(
                 """INSERT INTO capital_decision_tasks
                    (request_id,scope,close_day,ledger_version,created_by,created_at,status,calls)
@@ -223,8 +220,8 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
     with db.transaction(conn) if capture and not conn.in_transaction else nullcontext():
         created_at = db.now()
         if capture and not conn.execute("SELECT 1 FROM runs WHERE request_id=?", (key,)).fetchone():
-            from a_share_research import overview  # account reads stay out of service import time
-            snapshot = overview.holdings_snapshot(conn, code, frozen_at=created_at)
+            from a_share_research import holdings_context  # account reads stay out of service import time
+            snapshot = holdings_context.freeze(conn, code, frozen_at=created_at)
             run_request = run_request.model_copy(update={"holdings_snapshot": snapshot})
         return research_queries.insert_research_run(conn, code, key, name, created_at, run_request)
 
@@ -697,7 +694,7 @@ def prepare_scheduled_evaluation(conn, principal, row):
     from a_share_research.policy import registry
 
     with db.transaction(conn):
-        activation = research_queries.read_policy_activation(conn)
+        activation = registry.read_activation(conn)
         if activation is None:
             raise registry.PolicyError('生效政策尚未启用，请先读取当前指针')
         activation_id = activation['id']

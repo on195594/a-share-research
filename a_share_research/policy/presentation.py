@@ -39,7 +39,7 @@ def owner_view(conn, *, now=None):
     result=dict(status='inactive',activation=None,manifest=None,installed=False)
     with db.transaction(conn,immediate=False):
         try:
-            state=registry._read_state(conn)
+            state=registry.read_state(conn)
             result.update(state)
             if state['manifest'] is not None:
                 registry._current_summary(result)

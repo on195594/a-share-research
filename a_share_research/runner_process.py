@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import anyio
 
-from a_share_research import db, model_profile, workspace
+from a_share_research import model_profile
 from a_share_research.model_profile import ActiveProfile, ModelProfile, PROFILE_PATH
 from a_share_research.runner_mcp import serve_stdio
 
@@ -324,31 +324,9 @@ def _serve_process(args: list[str], session, deadline: float, *, profile: ModelP
         raise WorkerShutdown("worker 收到 SIGTERM，子进程已排空退出")
 
 
-SESSION_RETENTION_SECONDS = 30 * 86400
-
-
-def _sessions_dir() -> Path:
-    """Prune transcripts and expired workspaces at the same research start."""
-    sessions = (db.DATA / "sessions").resolve()
-    sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
-    sessions.chmod(0o700)
-    cutoff = time.time() - SESSION_RETENTION_SECONDS
-    for transcript in sessions.glob("run-*.jsonl"):
-        if transcript.stat().st_mtime < cutoff:
-            transcript.unlink(missing_ok=True)
-    for path in (db.DATA / "workspaces").glob("run-*"):
-        suffix = path.name.removeprefix("run-")
-        if not suffix.isdecimal() or path.is_symlink() or not path.is_dir():
-            continue
-        saved = workspace.Workspace(int(suffix))
-        if saved.root == path and path.stat().st_mtime < cutoff:
-            saved.remove()
-    return sessions
-
-
 def run_research(session) -> None:
     active = session.active_profile
-    _serve_process(["run", "--run-id", str(session.run_id), "--session-dir", str(_sessions_dir())],
+    _serve_process(["run", "--run-id", str(session.run_id), "--session-dir", str(session.session_dir)],
                    session, session.deadline, profile=active.profile, profile_bytes=active.raw)
 
 

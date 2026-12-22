@@ -3,7 +3,7 @@
 import json
 from types import SimpleNamespace
 
-from a_share_research import api_keys, db, integrity, model_profile, runner_process
+from a_share_research import api_keys, db, integrity, model_profile, research, runner_process
 from support.policy import bind_empty_ledger
 
 
@@ -53,7 +53,7 @@ def test_integrity_checks_metadata_calls_and_catches_broken_run_fk(tmp_path):
     assert problems == [f"calls 第 {second} 行：引用的 runs 记录不存在"]
 
 
-def test_runner_process_prepares_0700_sessions_dir_and_passes_flag(tmp_path, monkeypatch):
+def test_research_prepares_0700_sessions_dir_for_the_runner(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DATA", tmp_path)
     sessions = tmp_path / "sessions"
     sessions.mkdir(mode=0o755)
@@ -65,7 +65,7 @@ def test_runner_process_prepares_0700_sessions_dir_and_passes_flag(tmp_path, mon
 
     monkeypatch.setattr(runner_process, "_serve_process", fake_serve)
     active = model_profile.load_active()
-    session = SimpleNamespace(run_id=42, active_profile=active, deadline=100.0)
+    session = SimpleNamespace(run_id=42, active_profile=active, deadline=100.0, session_dir=research._sessions_dir())
     runner_process.run_research(session)
 
     assert sessions.is_dir()
@@ -83,7 +83,7 @@ def test_sessions_dir_prunes_transcripts_older_than_retention(tmp_path, monkeypa
     old, fresh, other = sessions / "run-1-author.jsonl", sessions / "run-2-review-1.jsonl", sessions / "notes.txt"
     for path in (old, fresh, other):
         path.write_text("{}\n")
-    stale = time.time() - runner_process.SESSION_RETENTION_SECONDS - 60
+    stale = time.time() - research.SESSION_RETENTION_SECONDS - 60
     os.utime(old, (stale, stale))
     os.utime(other, (stale, stale))
 
@@ -96,7 +96,7 @@ def test_sessions_dir_prunes_transcripts_older_than_retention(tmp_path, monkeypa
     unrelated.symlink_to(tmp_path, target_is_directory=True)
     os.utime(tmp_path, (stale, stale))
     os.utime(expired.root, (stale, stale))
-    assert runner_process._sessions_dir() == sessions.resolve()
+    assert research._sessions_dir() == sessions.resolve()
     assert unrelated.is_symlink()
     assert not expired.root.exists() and (active.author / "report.md").read_text() == "memo"
     assert not old.exists() and fresh.exists() and other.exists()

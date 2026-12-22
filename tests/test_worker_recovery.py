@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, model_profile, research, scans, screening, service, worker
+from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, fast_admission, model_profile, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA
@@ -295,9 +295,9 @@ def test_paused_lane_recovers_and_resumes_without_replaying(conn):
     worker.recover(conn, "fast")
     assert conn.execute("SELECT status FROM capital_decision_tasks").fetchone()[0] == "failed"
     with pytest.raises(service.RequestError, match="暂停"):
-        service.require_fast_admission(conn, "capital")
+        fast_admission.require(conn, "capital")
     worker.main(["--resume", "capital"])
-    service.require_fast_admission(conn, "capital")
+    fast_admission.require(conn, "capital")
     assert not conn.execute("SELECT 1 FROM fast_task_activity").fetchone()
 
 

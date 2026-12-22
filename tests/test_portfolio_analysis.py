@@ -349,7 +349,7 @@ def test_bad_report_keeps_authorized_recovery_form(web, owner_request, bound_boo
 
 def test_pause_drain_recover_and_rebind(bound_book, quotes, monkeypatch, tmp_path):
     from a_share_research import deploy, model_profile, portfolio_analysis as analysis, runner_process, worker
-    from a_share_research.research_queries import RequestError
+    from a_share_research.errors import RequestError
     from support.policy import bind_empty_ledger
 
     path, conn, principal, directory, _ = bound_book

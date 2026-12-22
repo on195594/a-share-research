@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from bs4 import BeautifulSoup
 import pytest
 
-from a_share_research import capital_recommendations as cap_rec, gate, overview, reading, research_queries, scans, service, template_filters
+from a_share_research import capital_recommendations as cap_rec, gate, holdings_context, overview, reading, research_queries, scans, service, template_filters
 from a_share_research.account import cycle_store, ledger as acct_ledger
 from a_share_research.account.reconciliation import Opening, Snapshot, project
 from a_share_research.policy import domain, identity as policy_identity, models, registry, service as policy_service
@@ -1209,7 +1209,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert portfolio_empty['policy'] is None and portfolio_empty['attention'] is None
     assert '暂无绑定账户的已保存监控评估' in portfolio_empty['gaps']
     assert overview.company_overview(conn, '600001')['policy'] is None
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert holdings_context.freeze(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert web.home(owner_request('/portfolio/overview')).status_code == 200
 
     manifest = registry.register(conn, scoped_parameters())
@@ -1229,7 +1229,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     assert '政策启用编号' in portfolio_stale['policy']['stale_reason']
     company_stale = overview.company_overview(conn, '600001')
     assert company_stale['policy']['current'] is False and company_stale['policy']['stop_risk_pct'] is None
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert holdings_context.freeze(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert overview.monitor_detail(conn, receipt['id'])['id'] == receipt['id']
     assert '政策启用编号' in html(web.home(owner_request('/portfolio/overview')))
     assert '政策启用编号' in html(web.stock_page(owner_request('/stock/600001'), '600001'))
@@ -1239,7 +1239,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     no_policy = overview.portfolio_overview(conn)
     assert no_policy['policy']['current'] is False and '尚未启用有效政策' in no_policy['policy']['stale_reason']
     assert no_policy['attention'] is None
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
+    assert holdings_context.freeze(conn, '600001', frozen_at=overview.db.now())['monitor'] is None
     assert web.home(owner_request('/portfolio/overview')).status_code == 200
 
     # Tampered policy_versions manifest raises 409 RequestError in _policy_notice instead of returning None.

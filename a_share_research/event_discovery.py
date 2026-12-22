@@ -22,6 +22,7 @@ from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers import cninfo_disclosures
+from a_share_research.policy import state
 from a_share_research.report import (
     BlindSecondCheckRun, DiscoveryScreenRun, DiscoveryTrigger, PublicDisclosureEvent, period_of,
 )
@@ -135,7 +136,7 @@ def load_eligible_pool(conn) -> tuple[str | None, dict[str, dict]]:
     ).fetchone()
     if row is None or not row["universe"]:
         return None, {}
-    untradable = research_queries.active_untradable_boards(conn)
+    untradable = state.untradable_boards(conn)
     rule = json.loads(row["rule"])
     universe = json.loads(row["universe"])
     raw_rows = list(universe.get("rows") or [])
@@ -723,7 +724,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro, *, now_iso: str | None 
     if not closes:
         return False
     def exclusions():
-        untradable = research_queries.active_untradable_boards(conn)
+        untradable = state.untradable_boards(conn)
         account = ledger.verified_bound_account(conn)
         held = set(ledger.holding_codes(conn, account))
         return held | research_queries.active_research_codes(conn), untradable

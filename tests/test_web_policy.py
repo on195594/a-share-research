@@ -1,7 +1,7 @@
 """Authenticated read-only policy page, using isolated HTTP and captured research fixtures."""
 from bs4 import BeautifulSoup
 
-from a_share_research import api_keys,db,research_queries
+from a_share_research import api_keys,db
 from a_share_research.policy import registry
 from support.policy import bind_empty_ledger, scoped_parameters
 
@@ -111,7 +111,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
                                    slippage_bps='10',off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
     response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url},follow_redirects=False)
     assert response.status_code==303
-    current=research_queries.read_policy_state(conn)
+    current=registry.read_state(conn)
     parameters=current['manifest']['parameters']
     assert current['activation']['activated_by']=='web:owner' and current['installed']
     assert (parameters['max_position_risk_pct'],parameters['drawdown_halt_amount'],parameters['untradable_boards'])==(3,20000,['STAR','BSE'])
@@ -119,7 +119,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
     assert '组合参考风险预算' not in current['activation']['reason']
     # A resubmitted form is a no-op; a stale pointer is refused without adding a policy_versions row.
     assert client.post(url+'/policy/parameters',data=form,headers={'Origin':url},follow_redirects=False).status_code==303
-    assert research_queries.read_policy_activation(conn)['id']==current['activation']['id']
+    assert registry.read_activation(conn)['id']==current['activation']['id']
     versions_before=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
     stale=form|dict(max_position_risk_pct='4',request_id='another')
     response=client.post(url+'/policy/parameters',data=stale,headers={'Origin':url})
@@ -132,7 +132,7 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
                   dict(drawdown_halt_amount=''), dict(slippage_bps='')):
         response=client.post(url+'/policy/parameters',data=base_form|blank,headers={'Origin':url})
         assert response.status_code==422 and '须填写' in response.text
-    assert research_queries.read_policy_activation(conn)['id']==current['activation']['id']
+    assert registry.read_activation(conn)['id']==current['activation']['id']
 
 
 def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_board_order(server):
@@ -141,7 +141,7 @@ def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_bo
              field_sources={'max_position_risk_pct':'policy_file','max_portfolio_risk_pct':'policy_file',
                             'drawdown_halt_amount':'policy_file','slippage_bps':'policy_file','untradable_boards':'policy_file'})
     client.post(url+'/auth/dev',headers={'Origin':url})
-    before_id=research_queries.read_policy_activation(conn)['id']
+    before_id=registry.read_activation(conn)['id']
     before_versions=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
     page=client.get(url+'/policy')
     # Re-saving the same boards in DOM order (STAR, BSE) when stored as (BSE, STAR) must be a no-op.
@@ -149,7 +149,7 @@ def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_bo
                                        drawdown_halt_amount='15000',slippage_bps='10',
                                        off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
     assert client.post(url+'/policy/parameters',data=same_order,headers={'Origin':url},follow_redirects=False).status_code==303
-    assert research_queries.read_policy_activation(conn)['id']==before_id
+    assert registry.read_activation(conn)['id']==before_id
     assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==before_versions
 
     # Unknown board value must be rejected with 422 rather than silently clearing restrictions.
@@ -158,7 +158,7 @@ def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_bo
                                                            off_account_strategy_cash='',untradable_boards=['STARR'])
     response=client.post(url+'/policy/parameters',data=bad_board,headers={'Origin':url})
     assert response.status_code==422 and '不可交易板块' in response.text
-    assert research_queries.read_policy_state(conn)['manifest']['parameters']['untradable_boards']==['BSE','STAR']
+    assert registry.read_state(conn)['manifest']['parameters']['untradable_boards']==['BSE','STAR']
 
     # Plain non-negative decimals only: a comma (2,5 once became 25), an exponent or a sign is 422 with the field label.
     for field,bad,label in [
@@ -173,4 +173,4 @@ def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_bo
               | {field:bad})
         response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url})
         assert response.status_code==422 and label in response.text
-    assert research_queries.read_policy_activation(conn)['id']==before_id
+    assert registry.read_activation(conn)['id']==before_id

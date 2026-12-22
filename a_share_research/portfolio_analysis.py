@@ -9,7 +9,9 @@ from pathlib import Path
 from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
-from a_share_research import api_keys, db, fast_mcp, gate, market, model_profile, portfolio_evidence, portfolio_facts, runner_process, service
+from a_share_research import (
+    api_keys, db, fast_admission, fast_mcp, gate, market, model_profile, portfolio_evidence, portfolio_facts, runner_process,
+)
 from a_share_research.account import ledger
 from a_share_research.prompts import load_texts
 from a_share_research.runner_mcp import receipt, record_call_tool, tool
@@ -84,7 +86,7 @@ def request(conn, principal, *, request_id=None, task_id=None):
             row = conn.execute('SELECT * FROM portfolio_analysis_tasks WHERE created_by=? AND request_id=?',
                                (principal.key_id, request_id)).fetchone()
             if row is None:
-                service.require_fast_admission(conn, 'portfolio')
+                fast_admission.require(conn, 'portfolio')
                 row = conn.execute("""INSERT INTO portfolio_analysis_tasks
                     (account_id,ledger_version,created_by,request_id,created_at,status)
                     VALUES(?,?,?,?,?,'queued') RETURNING *""",

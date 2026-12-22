@@ -16,6 +16,7 @@ from a_share_research.market import ScreenError
 from a_share_research.core import boards, stock_codes
 from a_share_research.core.market_data import compact_date, months_after as _months_after, positive_finite as _positive
 from a_share_research.batches import ANNUAL_VERSION, NEW_RULE, POLL_COLUMNS, TrackedGroup, entry_codes, horizons_complete, load, returns, small_rule
+from a_share_research.policy import state
 from a_share_research.screening_factors import (
     indicator_check, factors, market_filters, cycle_peak, rank_candidates,
 )
@@ -370,7 +371,7 @@ def _marks_through(pro, batch: dict, day: str, stamp: str) -> dict:
 
 def _submit_candidate_research(conn, batch: dict) -> list[str]:
     try:
-        blocked = research_queries.active_untradable_boards(conn)
+        blocked = state.untradable_boards(conn)
         history = research_queries.ScanHistory(conn)
     except Exception as exc:
         log.exception("batch %s: cannot prepare candidate research", batch["id"])

@@ -11,6 +11,11 @@ PACKAGE = Path(__file__).resolve().parents[1] / "a_share_research"
 
 RESEARCH_MODELS = {"report.py", "forecasts.py", "valuation.py", "stance.py", "agenda.py", "batches.py", "charts.py"}
 RUNNER_SHARED = {"model_profile.py", "runner_mcp.py", "runner_process.py", "fast_mcp.py"}
+PORTFOLIO = {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}
+JUDGMENTS = {
+    "overview.py", "holdings_context.py", "service.py", "scans.py", "reading.py", "research_queries.py", "research.py",
+    "research_mcp.py", "research_tools.py", "announcement_labels.py",
+}
 RESEARCH_CORE = {
     "formats.py", "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py",
     "eval_report.py", "research_tools.py", "research_mcp.py", "research.py",
@@ -82,12 +87,18 @@ def _reachable(graph, start):
 
 
 def test_core_domain_isolation(graph):
-    forbidden_policy_targets = {"policy/monitor_engine.py", "policy/service.py"}
     for path, targets in graph.items():
         source_domain = path.split("/")[0]
+        # Direct edges alone let a shared query module carry policy or capital into an isolated domain.
+        reached = _reachable(graph, path)
+        policy = {p for p in reached if p.startswith("policy/")}
+        capital = {p for p in reached if p.startswith("capital_")}
         if source_domain == "account":
-            reached = _reachable(graph, path) & forbidden_policy_targets
-            assert not reached, f"{path} transitively imports {sorted(reached)}"
+            assert not (found := policy | capital | reached & JUDGMENTS), f"{path} transitively imports {sorted(found)}"
+        if path in RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED | {"research_queries.py"}:
+            assert not (found := policy | capital), f"{path} transitively imports {sorted(found)}"
+        if path in PORTFOLIO:
+            assert not (found := policy | capital | reached & JUDGMENTS), f"{path} transitively imports {sorted(found)}"
         for target in targets:
             domain = target.split("/")[0].removesuffix(".py")
             edge = f"{path} -> {target}"
@@ -96,18 +107,18 @@ def test_core_domain_isolation(graph):
                 assert target not in RESEARCH_MODELS, edge
             if path in (RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED):
                 assert domain not in {"account", "policy"}, edge
-            if path in {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}:
-                # Shared plumbing may depend on data/table types; do not consume other judgments or task MCPs.
-                assert domain not in {
-                    "policy", "overview", "research", "research_mcp", "research_tools",
-                    "report", "research_queries", "reading", "announcement_labels",
-                }, edge
-                assert not domain.startswith("capital_"), edge
-            if path in {"ready_set.py", "candidates.py", "event_discovery.py"}:
-                assert domain != "policy", edge
+            if path in PORTFOLIO:
+                assert domain != "report", edge  # Shared plumbing may still reach report's table types.
+            if path in {"ready_set.py", "candidates.py", "event_discovery.py", "screening.py"}:
+                # Discovery reads which boards the account may trade, never a policy judgment.
+                assert domain != "policy" or target == "policy/state.py", edge
             if source_domain == "policy":
                 assert not domain.startswith(("screening", "scans", "capital")) and domain not in {"overview", "tools", "web", "worker"}, edge
     assert "overview.py" not in graph["capital_snapshot.py"]
+    state = {p for p in _reachable(graph, "policy/state.py") if p.startswith(("policy/", "account/"))}
+    assert state == {"policy/identity.py", "policy/risk.py", "account/reconciliation.py"}
+    for path in ("candidates.py", "holdings_context.py"):
+        assert "overview.py" not in _reachable(graph, path), path
 
 
 def test_task_mcp_and_runner_boundaries(graph):
@@ -118,15 +129,16 @@ def test_task_mcp_and_runner_boundaries(graph):
         if "fast_mcp.py" in targets:
             assert path in {"capital_decide.py", "portfolio_analysis.py"}, path
     research_private = {"research.py", "research_mcp.py", "research_tools.py", "checking.py", "memo.py"}
-    portfolio = {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}
-    other_tasks = portfolio | {"capital_decide.py", "announcement_labels.py"}
+    other_tasks = PORTFOLIO | {"capital_decide.py", "announcement_labels.py"}
+    task_material = {"workspace.py", "material.py", "sources.py", "market.py"}
     for infra in RUNNER_SHARED:
-        reached = _reachable(graph, infra) & (research_private | other_tasks | {"fast_mcp.py", "scans.py", "web.py", "worker.py"})
+        reached = _reachable(graph, infra) & (
+            research_private | other_tasks | task_material | {"fast_mcp.py", "scans.py", "web.py", "worker.py"})
         assert not reached, f"{infra} transitively imports {sorted(reached)}"
     for path in other_tasks:
         reached = _reachable(graph, path) & research_private
         assert not reached, f"{path} transitively imports {sorted(reached)}"
-    assert not (_reachable(graph, "announcement_labels.py") & (portfolio | {"fast_mcp.py", "capital_decide.py"}))
+    assert not (_reachable(graph, "announcement_labels.py") & (PORTFOLIO | {"fast_mcp.py", "capital_decide.py"}))
     assert not (_reachable(graph, "formats.py") & (RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED))
     capital_domain = {"capital_recommendations.py", "capital_snapshot.py", "capital_material.py", "capital_scoring.py"}
     assert "prompts.py" not in graph["research.py"]  # Orchestration delegates wording to the task MCP.

@@ -2,14 +2,16 @@
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import date, datetime
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from datetime import date
+from decimal import Decimal, ROUND_HALF_UP
 import json
 import sqlite3
 
-from a_share_research import capital_execution, capital_recommendations, db, reading, report, research_queries, stance
+from a_share_research import (
+    capital_execution, capital_recommendations, db, holdings_context, reading, report, research_queries, stance,
+)
 from a_share_research.core import stock_codes
-from a_share_research.account import cycle_store
+from a_share_research.account import ledger
 from a_share_research.account.reconciliation import money
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, models, registry as policies, research_cards, risk
@@ -20,16 +22,8 @@ def bound_scope(conn: sqlite3.Connection) -> str | None:
     return row[0] if row else None
 
 
-def holding_names(conn: sqlite3.Connection, account_id: str) -> dict:
-    return dict(conn.execute("""
-        SELECT c.value ->> '$.code', c.value ->> '$.name'
-        FROM account_books p, json_each(p.cost_projection, '$.cycles') c
-        WHERE p.account_id=? AND c.value ->> '$.name' != ''
-    """, (account_id,)))
-
-
 def _capital_names(conn, account_id, refs):
-    names = holding_names(conn, account_id)
+    names = ledger.holding_names(conn, account_id)
     refs_json = json.dumps(refs)
     candidates = conn.execute("""
         SELECT c.value ->> '$.code', c.value ->> '$.name'
@@ -50,11 +44,11 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
     if not identity or raw_drawdown is None:
         return None
     try:
-        parameters = research_queries.read_policy_version(conn, identity)['parameters']
-    except research_queries.RequestError as exc:
+        parameters = policies.read_version(conn, identity)['parameters']
+    except policies.PolicyError as exc:
         if exc.status == 404:
             return None
-        raise
+        raise research_queries.RequestError(str(exc), exc.status) from exc
     if 'drawdown_halt_amount' not in parameters:
         return None
     drawdown = money(raw_drawdown)
@@ -413,27 +407,6 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
                 companies=_capital_research(conn, recommendation, decision_at))
 
 
-def _positions(conn, source, code: str | None = None):
-    account_id = source['account_id']
-    row = conn.execute('SELECT cost_projection AS projection FROM account_books WHERE account_id=?',
-                       (account_id,)).fetchone()
-    revisions = cycle_store.current_all(conn, account_id)
-    positions = {}
-    for cycle in json.loads(row['projection'])['cycles']:
-        if cycle['exit_date'] is not None or (code is not None and cycle['code'] != code):
-            continue
-        revision = revisions.get(cycle['cycle_id'])
-        theses = revision['snapshot']['theses'] if revision else []
-        positions[cycle['code']] = {
-            **{k: cycle[k] for k in ('cycle_id', 'name', 'shares', 'cost_price', 'buy_date')},
-            'revision_version': revision['version'] if revision else None,
-            'revision_at': revision['recorded_at'] if revision else None,
-            'theses': [{k: item[k] for k in ('version', 'l1', 'l2', 'created_at')}
-                       for item in theses if item['status'] == 'active'],
-        }
-    return positions
-
-
 def _saved_monitor(conn, evaluation_id=None):
     if evaluation_id is None:
         return account_view.latest_saved_monitor(conn)
@@ -465,7 +438,7 @@ def receipt_detail(conn, receipt_id):
 def code_names(conn, account_id, codes):
     """Names for account codes: ledger records first, then saved research."""
     codes = set(codes)
-    names = {k: v for k, v in holding_names(conn, account_id).items() if k in codes}
+    names = {k: v for k, v in ledger.holding_names(conn, account_id).items() if k in codes}
     if missing := sorted(codes - names.keys()):
         names.update(conn.execute(f"""SELECT company_key, max(name) FROM reports
             WHERE company_key IN ({','.join('?' * len(missing))}) AND name != '' GROUP BY company_key""", missing))
@@ -661,8 +634,8 @@ def _account_state(conn, code=None):
     account_id = source['account_id']
     opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
-                   **_account_context(conn, source), **_receipt_refs(conn, account_id))
-    positions = _positions(conn, source, code)
+                   **holdings_context.account_context(conn, source), **_receipt_refs(conn, account_id))
+    positions = holdings_context.positions(conn, source, code)
     saved, monitor_current, stale_reason = None, False, None
     try:
         saved = _saved_monitor(conn)
@@ -791,106 +764,27 @@ def home_overview(conn: sqlite3.Connection) -> dict:
         return view | {'attention': alerts}
 
 
-def _account_context(conn, source):
-    account_id = source['account_id']
-    stamp = conn.execute("""
-        SELECT max(stamp) FROM (
-            SELECT created_at AS stamp FROM account_books WHERE account_id=?1
-            UNION ALL SELECT created_at FROM account_batches WHERE account_id=?1 AND status='posted'
-            UNION ALL SELECT created_at FROM account_observations WHERE account_id=?1)
-    """, (account_id,)).fetchone()[0]
-    return dict(account_id=account_id, version=source['account_version'], source_updated_at=stamp)
-
-
-def _latest_asset(conn, account_id):
-    rows = conn.execute("""
-        SELECT 'account_batch' AS source,id AS record_id,created_at AS recorded_at,
-               request ->> '$.snapshot.total_assets' AS portfolio_value,
-               request ->> '$.snapshot.portfolio_value_as_of' AS portfolio_value_as_of
-        FROM account_batches WHERE account_id=?1 AND status='posted'
-        UNION ALL
-        SELECT 'account_observation',id,created_at,observation ->> '$.total_assets',
-               observation ->> '$.portfolio_value_as_of' FROM account_observations WHERE account_id=?1
+def research_available_at_trade(conn: sqlite3.Connection, account_id: str) -> list[dict]:
+    """Return the latest available formal report separately from the trade's explicit basis."""
+    rows = conn.execute(f"""
+        WITH trades AS (
+            SELECT j.id AS event_id, j.company_key, j.occurred_at,
+                   json_extract(j.event, '$.kind') AS event_type,
+                   json_extract(j.event, '$.report_id') AS stated_report_id
+              FROM account_journal j
+             WHERE j.account_id = ?
+               AND json_extract(j.event, '$.kind') IN ('buy', 'sell')
+               AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id = j.id)
+        )
+        SELECT t.*, substr(t.occurred_at, 1, 10) AS event_date,
+               available.id AS available_report_id, substr(available.created_at, 1, 10) AS available_report_date,
+               substr(available.created_at, 1, 10) = substr(t.occurred_at, 1, 10) AS same_day
+          FROM trades t LEFT JOIN reports available ON available.id = (
+               SELECT r.id FROM reports r JOIN runs u ON u.id = r.run_id
+                WHERE r.company_key = t.company_key AND {research_queries.BLIND_FORMAL_REPORT}
+                  AND r.created_at <= t.occurred_at AND (u.finished_at IS NULL OR u.finished_at <= t.occurred_at)
+                ORDER BY r.created_at DESC, r.id DESC LIMIT 1
+          )
+         ORDER BY t.occurred_at, t.event_id
     """, (account_id,))
-    latest = {}
-    for row in rows:
-        if row['portfolio_value'] is not None:
-            key = datetime.fromisoformat(row['recorded_at']), row['record_id']
-            if row['source'] not in latest or key > latest[row['source']][0]:
-                latest[row['source']] = (key, row)
-    if latest:
-        stamp = max(key[0] for key, _ in latest.values())
-        tied = [row for key, row in latest.values() if key[0] == stamp]
-        if len({Decimal(str(r['portfolio_value'])) for r in tied}) > 1:
-            raise policies.PolicyError('同一记录时点的资产观察与入账快照金额冲突')
-        return min(tied, key=lambda r: r['source'])
-    return None
-
-
-def _weight(position, close, asset) -> dict:
-    """Freeze a weight only from a stored close and a verified total-asset record; never estimate one."""
-    frozen = {'close': close['last_close'], 'close_date': close['last_close_date'],
-              'total_assets': asset['portfolio_value'] if asset else None,
-              'total_assets_as_of': asset['portfolio_value_as_of'] if asset else None,
-              'total_assets_source': {k: asset[k] for k in ('source', 'record_id', 'recorded_at')} if asset else None,
-              'weight_pct': None}
-    if close['last_close'] is None:
-        return frozen | {'reason': '没有已保存的收盘价'}
-    if asset is None:
-        return frozen | {'reason': '没有已核实的账户总资产记录'}
-    if asset['portfolio_value_as_of'] is None:
-        # Record time is when the figure was saved, not when it was true.
-        return frozen | {'reason': '账户总资产记录缺少估值时点，无法核对分母时间'}
-    try:
-        total = Decimal(str(asset['portfolio_value']))
-        value = Decimal(str(position['shares'])) * Decimal(str(close['last_close']))
-    except (InvalidOperation, TypeError, ValueError):
-        return frozen | {'reason': '股数、收盘价或总资产不是有效数值'}
-    if total <= 0:
-        return frozen | {'reason': '已核实总资产不为正'}
-    return frozen | {'weight_pct': float(round(value / total * 100, 2))}
-
-
-def holdings_snapshot(conn: sqlite3.Connection, code: str, *, frozen_at: str) -> dict:
-    """Project the accepted position from stored records. Both held and unheld require a verified ledger binding."""
-    code = stock_codes.normalize_key(code)
-    snapshot = {'code': code, 'frozen_at': frozen_at}
-    try:
-        current = account_view.verified_current(conn, gap_code=code)
-    except policies.PolicyError as exc:
-        return snapshot | {'status': 'unverified', 'reason': str(exc)}
-    source = current['source']
-    account = _account_context(conn, source)
-    snapshot |= {'account': account, 'policy_gaps': current['policy_gaps']}
-    if code not in current['codes']:
-        return snapshot | {'status': 'unheld'}
-    position = _positions(conn, source, code).get(code)
-    if position is None:
-        return snapshot | {'status': 'unverified', 'reason': '账本显示在仓，但持仓周期投影缺少该公司'}
-    try:
-        held_days = (datetime.fromisoformat(frozen_at).date() - date.fromisoformat(str(position['buy_date'])[:10])).days
-    except (TypeError, ValueError):
-        held_days = None
-    gaps = [] if position['theses'] else ['本次持仓周期缺少在仓论点']
-    try:
-        current_saved = account_view.current_monitor(conn, watermarks=source)
-        monitor = _policy(current_saved, position, current=True)
-    except policies.PolicyError as exc:
-        monitor, gaps = None, gaps + [str(exc)]
-    if monitor is None:
-        gaps.append('本次持仓周期暂无可引用的监控评估')
-    close = research_queries.closing_prices(conn, codes=[code]).get(code) or {'last_close': None, 'last_close_date': None}
-    try:
-        asset = _latest_asset(conn, account['account_id'])
-    except policies.PolicyError as exc:
-        return snapshot | {'status': 'unverified', 'reason': str(exc)}
-    weight = _weight(position, close, asset)
-    if weight['weight_pct'] is None:
-        gaps.append(f"仓位权重缺失：{weight['reason']}")
-    return snapshot | {
-        'status': 'held',
-        'position': {k: position[k] for k in ('cycle_id', 'name', 'shares', 'cost_price', 'buy_date')}
-                    | {'holding_days': held_days, 'revision_version': position['revision_version'], 'theses': position['theses']},
-        'monitor': {'evaluation_id': monitor['id'], 'as_of': monitor['as_of'],
-                    'stop_risk_pct': monitor['stop_risk_pct']} if monitor else None,
-        'weight': weight, 'gaps': gaps}
+    return [dict(row) for row in rows]

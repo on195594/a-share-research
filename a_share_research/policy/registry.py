@@ -9,8 +9,9 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from a_share_research import api_keys, db, gate, research_queries
+from a_share_research import api_keys, db, gate
 from a_share_research.policy import identity, models, risk
+from a_share_research.policy.state import PolicyError, active_policy, read_activation, read_state, read_version
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -29,13 +30,6 @@ def read_private_config(path: Path, *, label: str = "runtime config") -> str:
         return stream.read()
 
 
-class PolicyError(ValueError):
-    def __init__(self, message, status=409, *, code=None):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-
-
 def authorize(conn, principal):
     if not api_keys.is_active(conn, principal.key_id):
         raise PolicyError('此凭据不能读取政策与账户评估', 403)
@@ -45,10 +39,6 @@ def _text(value, name, limit=128):
     if not isinstance(value,str) or not value.strip() or len(value)>limit or not value.isprintable():
         raise PolicyError(f'{name} 须为非空文本且不超过 {limit} 字符',422)
     return value
-
-
-def read_version(conn, selected):
-    return research_queries.read_policy_version(conn, selected, error_cls=PolicyError)
 
 
 def _register_in_tx(conn, parameters: dict):
@@ -68,22 +58,11 @@ def register(conn, parameters: dict):
         return _register_in_tx(conn, parameters)
 
 
-def _read_state(conn):
-    return research_queries.read_policy_state(conn, error_cls=PolicyError)
-
-
-def active_policy(conn):
-    state = _read_state(conn)
-    if state['activation'] is None or not state['installed']:
-        raise PolicyError('须先登记并启用当前版本的政策')
-    return state['activation'], state['manifest']
-
-
 def _state(conn, principal):
     """No implicit v0 fallback: a missing or legacy pointer stays visible as a gap."""
     with db.transaction(conn,immediate=False):
         authorize(conn,principal)
-        return _read_state(conn)
+        return read_state(conn)
 
 
 def _current_summary(state):
@@ -114,13 +93,13 @@ def _activate_in_tx(conn, selected, *, expected_id, request_id, reason, activate
     stamp = db.now() if stamp is None else stamp
     if risk.policy_window_status(parameters, datetime.fromisoformat(stamp)) is not None:
         raise PolicyError('政策参数在切换时尚未生效、未确认或已经到期')
-    old = research_queries.read_policy_activation(conn)
+    old = read_activation(conn)
     if (old['id'] if old else 0) != expected_id:
         raise PolicyError('生效指针已变化，请重新读取后决定')
     conn.execute('INSERT INTO policy_activations (policy,activated_at,activated_by,identity,request_id,expected_id,reason)'
                  ' VALUES (?,?,?,?,?,?,?)',
                  (manifest['policy'], stamp, activated_by, selected, request_id, expected_id, reason))
-    return research_queries.read_policy_activation(conn)
+    return read_activation(conn)
 
 
 def _check_expected_id(expected_id):
@@ -360,7 +339,7 @@ def evaluation(conn, principal, evaluation_id):
 
 def inspect(conn):
     problems = []
-    activation = research_queries.read_policy_activation(conn)
+    activation = read_activation(conn)
     if activation:
         try:
             manifest = read_version(conn, activation['identity'])
@@ -410,7 +389,7 @@ def main():
                 result = activate(conn, args.identity, expected_id=args.expected_id, request_id=args.request_id, reason=args.reason)
             else:
                 with db.transaction(conn, immediate=False):
-                    result = _current_summary(_read_state(conn))
+                    result = _current_summary(read_state(conn))
         sys.stdout.write(gate.canonical(result) + '\n')
     except (ValueError,sqlite3.Error,OSError,RuntimeError) as exc:
         parser.exit(1,f'{type(exc).__name__}: {exc}\n')

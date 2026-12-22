@@ -890,7 +890,7 @@ def _research_coverage(ctx: Context, args: Arguments) -> TradeRows:
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         ledger.authorize(conn, ctx.principal)
         account_id = account_view.bound_account_id(conn)
-        return TradeRows(rows=ledger.research_available_at_trade(conn, account_id))
+        return TradeRows(rows=overview.research_available_at_trade(conn, account_id))
 
 
 def _ledger_view(read, ctx: Context, args: Arguments) -> Payload:

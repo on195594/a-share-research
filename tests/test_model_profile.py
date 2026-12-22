@@ -894,7 +894,7 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
 
     monkeypatch.setattr(runner_process, "_serve_process", fake_serve)
 
-    runner_process.run_research(SimpleNamespace(run_id=1, deadline=10.0, active_profile=active, pi_runtime=runtime))
+    runner_process.run_research(SimpleNamespace(run_id=1, session_dir="sessions", deadline=10.0, active_profile=active, pi_runtime=runtime))
     assert captured_envs.pop() == {
         "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
     }

@@ -12,7 +12,7 @@ import pytest
 
 from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
-from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, contract, db, gate, market, overview, research_queries
+from a_share_research import api_keys, capital_material, capital_recommendations, capital_snapshot, contract, db, gate, holdings_context, market, overview
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot
 from a_share_research.core.market_data import MarketDataError, MarketDataResult
@@ -349,7 +349,7 @@ def test_policy_switch_during_quotes(account, tmp_path, monkeypatch, switches):
     calls = 0
     with closing(db.migrate_database(tmp_path / 'app.db')) as writer:
         new_policy = registry.register(writer, parameters)
-        old_policy = research_queries.read_policy_activation(writer)
+        old_policy = registry.read_activation(writer)
 
         def fetch_and_switch(codes, industry_cache, quote_day=None):
             nonlocal calls
@@ -1052,7 +1052,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     assert current['policy']['current'] is True
 
     # 1. Re-activating the SAME policy (same identity, new activation_id) invalidates monitor everywhere without fallback.
-    active = research_queries.read_policy_activation(conn)
+    active = registry.read_activation(conn)
     act2 = registry.activate(conn, active['identity'], expected_id=active['id'],
                              request_id='reactivate-same', reason='same-policy-reactivation')
     frozen1 = capital_snapshot.freeze(conn)
@@ -1063,7 +1063,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     assert '600991' in material1['position_references']['reference_reductions']
     assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.portfolio_overview(conn)['policy']['current'] is False
-    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+    assert holdings_context.freeze(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
     assert overview.monitor_detail(conn, 1)['id'] == 1
 
     # Save fresh monitor #2 under activation 2 via real cycle_facts capture.
@@ -1074,7 +1074,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
 
     mon2 = save_fresh_monitor('mon-2', act2['id'])
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == [mon2['id']]
-    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor']['evaluation_id'] == mon2['id']
+    assert holdings_context.freeze(conn, '600991', frozen_at=AS_OF.isoformat())['monitor']['evaluation_id'] == mon2['id']
 
     # 2. Holding thesis revision invalidates monitor #2 (and never falls back to #1).
     current_rev = cycle_store.current(conn, 'fixture', cycle_id)
@@ -1083,7 +1083,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
                        actor_key_id=owner.key_id)
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
     assert overview.portfolio_overview(conn)['attention'] is None
-    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+    assert holdings_context.freeze(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
 
     # Save fresh monitor #3, then 3. Observation watermark change invalidates it.
     mon3 = save_fresh_monitor('mon-3', act2['id'])
@@ -1094,7 +1094,7 @@ def test_current_monitor_applicability_across_freeze_overview_and_holdings(accou
     assert capital_snapshot.freeze(conn).evidence_refs['monitor_evaluation_ids'] == []
     assert overview.portfolio_overview(conn)['attention'] is None
     assert overview.company_overview(conn, '600991')['policy']['current'] is False
-    assert overview.holdings_snapshot(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
+    assert holdings_context.freeze(conn, '600991', frozen_at=AS_OF.isoformat())['monitor'] is None
 
     # 4. Corrupt latest monitor receipt must raise PolicyError in freeze rather than silently passing or falling back.
     mon4 = save_fresh_monitor('mon-4', act2['id'])

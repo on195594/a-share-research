@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from a_share_research.workspace import evidence_files
-from a_share_research import api_keys, db, overview, reading, research, research_queries, service
+from a_share_research import api_keys, db, holdings_context, overview, reading, research, research_queries, service
 from a_share_research.account import ledger
 from a_share_research.research_tools import research_methods
 from a_share_research.tools import Context
@@ -132,7 +132,7 @@ def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_req
 
 def test_progress_shows_public_held_snapshot(web, owner_request, bound_book):
     _, conn, *_ = bound_book
-    snapshot = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    snapshot = holdings_context.freeze(conn, '600001', frozen_at=db.now())
     snapshot['account']['account_id'] = 'private-account-marker'
     snapshot['weight']['total_assets'] = '981234567.89'  # Privacy marker.
     run = service.submit(conn, '600001', 'held-progress', holdings_context=True, holdings_snapshot=snapshot)
@@ -169,7 +169,7 @@ def test_concurrent_requests_recheck_intent_under_write_lock(tmp_path, monkeypat
     db.migrate_database(path).close()
     directory = Barrier(2, timeout=5)
     snapshots = []
-    freeze = overview.holdings_snapshot
+    freeze = holdings_context.freeze
 
     def company(code):
         directory.wait()  # Both receipt lookups missed; neither writer holds a lock yet.
@@ -189,7 +189,7 @@ def test_concurrent_requests_recheck_intent_under_write_lock(tmp_path, monkeypat
                 return None
 
     monkeypatch.setattr(service.companies, 'company', company)
-    monkeypatch.setattr(overview, 'holdings_snapshot', capture)
+    monkeypatch.setattr(holdings_context, 'freeze', capture)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(submit, ['现金流', second]))
     with closing(db.open(path)) as connection:
@@ -228,8 +228,8 @@ def test_snapshot_is_frozen_once_per_request_and_inherited_by_retries(conn):
 def test_held_unheld_and_unverified_come_from_stored_ledger_records(bound_book):
     _, conn, _, _, _ = bound_book
     frozen_at = db.now()
-    held = overview.holdings_snapshot(conn, '600001', frozen_at=frozen_at)
-    unheld = overview.holdings_snapshot(conn, '603606', frozen_at=frozen_at)
+    held = holdings_context.freeze(conn, '600001', frozen_at=frozen_at)
+    unheld = holdings_context.freeze(conn, '603606', frozen_at=frozen_at)
     assert held['status'] == 'held' and unheld['status'] == 'unheld'
     assert held['account'] == unheld['account'] and held['account']['account_id'] == 'a'
     position = held['position']
@@ -239,7 +239,7 @@ def test_held_unheld_and_unverified_come_from_stored_ledger_records(bound_book):
     assert held['weight']['weight_pct'] is None and held['weight']['reason']
     assert any(gap.startswith('仓位权重缺失') for gap in held['gaps'])
     conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
-    assert overview.holdings_snapshot(conn, '600001', frozen_at=frozen_at)['status'] == 'unverified'
+    assert holdings_context.freeze(conn, '600001', frozen_at=frozen_at)['status'] == 'unverified'
 
 
 def test_weight_needs_a_stored_close_and_a_verified_total():
@@ -247,14 +247,14 @@ def test_weight_needs_a_stored_close_and_a_verified_total():
     close = {'last_close': 41.0, 'last_close_date': '2026-11-25'}
     asset = {'portfolio_value': '10250', 'portfolio_value_as_of': '2026-11-25', 'source': 'observation',
              'record_id': 7, 'recorded_at': '2026-11-25T15:00:00+08:00'}
-    weight = overview._weight(position, close, asset)
+    weight = holdings_context._weight(position, close, asset)
     assert (weight['weight_pct'], weight['close_date'], weight['total_assets_as_of']) == (40.0, '2026-11-25', '2026-11-25')
-    undated = overview._weight(position, close, asset | {'portfolio_value_as_of': None})
+    undated = holdings_context._weight(position, close, asset | {'portfolio_value_as_of': None})
     assert undated['weight_pct'] is None and '缺少估值时点' in undated['reason']
-    assert overview._weight(position, close, None)['reason'] == '没有已核实的账户总资产记录'
-    missing = overview._weight(position, {'last_close': None, 'last_close_date': None}, asset)
+    assert holdings_context._weight(position, close, None)['reason'] == '没有已核实的账户总资产记录'
+    missing = holdings_context._weight(position, {'last_close': None, 'last_close_date': None}, asset)
     assert missing['weight_pct'] is None and missing['reason'] == '没有已保存的收盘价'
-    assert overview._weight(position, close, asset | {'portfolio_value': '0'})['reason'] == '已核实总资产不为正'
+    assert holdings_context._weight(position, close, asset | {'portfolio_value': '0'})['reason'] == '已核实总资产不为正'
 
 
 def test_snapshot_renders_for_research_without_account_identity_and_saves_snapshot(conn):
@@ -484,7 +484,7 @@ def test_submitted_holdings_memo_uses_only_accepted_snapshot_and_stays_out_of_bl
     run = service.submit(conn, "600519", "memo-held", holdings_context=True, question="持仓假设还成立吗？")
     frozen = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (run,)).fetchone()[0])["holdings_snapshot"]
     monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
-    monkeypatch.setattr(overview, "holdings_snapshot", lambda *args, **kwargs: pytest.fail("no account reread"))
+    monkeypatch.setattr(holdings_context, "freeze", lambda *args, **kwargs: pytest.fail("no account reread"))
     marker = "仅知仓可见的假设复查"
 
     def reviewed(session):

@@ -5,9 +5,10 @@ from datetime import date
 from decimal import Decimal
 import sqlite3
 
-from a_share_research import db, overview, reading, ready_set, research_queries, stance
+from a_share_research import db, reading, ready_set, research_queries, stance
 from a_share_research.account import ledger
 from a_share_research.core import boards, stock_codes
+from a_share_research.policy import state
 
 
 def _blocker(card, evidence, *, near: bool) -> str | None:
@@ -61,10 +62,10 @@ def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:
             gaps.append(f'持仓范围未核实：{exc}')
             held, names = set(), {}
         else:
-            names = overview.holding_names(conn, account)
+            names = ledger.holding_names(conn, account)
         try:
-            blocked = research_queries.active_untradable_boards(conn)
-        except research_queries.RequestError as exc:
+            blocked = state.untradable_boards(conn)
+        except state.PolicyError as exc:
             gaps.append(f'板块权限未核实：{exc}')
             blocked = None
 

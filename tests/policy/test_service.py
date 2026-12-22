@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, candidates, capital_snapshot, db, event_discovery, gate, market, overview, research_queries
+from a_share_research import api_keys, candidates, capital_snapshot, db, event_discovery, gate, holdings_context, market, overview, research_queries
 from a_share_research.account import cycle_store, ledger
 from a_share_research.core.market_data import EMPTY_RESPONSE, MarketDataResult
 from a_share_research.core.providers.sina_quotes import PriceQuote as SinaPriceQuote
@@ -97,7 +97,7 @@ def test_no_activation_never_collects(policy_setup):
     _, conn, _, _, _, _, captured = policy_setup
     conn.execute('DROP TRIGGER policy_activations_no_delete')
     conn.execute('DELETE FROM policy_activations')
-    with pytest.raises(registry.PolicyError, match='登记并启用') as error:
+    with pytest.raises(registry.PolicyError, match='生效政策尚未启用') as error:
         run(policy_setup)
     assert error.value.code is None
     assert captured == []
@@ -497,7 +497,7 @@ def stub_close(monkeypatch, clock):
 
 
 def assert_holdings_monitor(conn, receipt):
-    snapshot = overview.holdings_snapshot(conn, '600001', frozen_at=db.now())
+    snapshot = holdings_context.freeze(conn, '600001', frozen_at=db.now())
     if receipt is None:
         assert snapshot['monitor'] is None
         assert '本次持仓周期暂无可引用的监控评估' in snapshot['gaps']
@@ -738,7 +738,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     clock = [now.isoformat()]
     monkeypatch.setattr(db, 'now', lambda: clock[0])
 
-    # Minimal frozen batch so load_eligible_pool exercises the unified active_untradable_boards check.
+    # Minimal frozen batch so load_eligible_pool exercises the unified untradable_boards check.
     conn.execute(
         "INSERT INTO batches(status, created_at, as_of, rule, universe, groups) VALUES ('done', ?, '2026-11-11', '{}', ?, ?)",
         (now.isoformat(), json.dumps({'rows': []}), json.dumps({'Q20': []})),
@@ -775,7 +775,7 @@ def test_expired_policy_invalidates_monitor_across_reads_derived_library_pool_an
     lib = candidates.library(conn)
     assert any('板块权限未核实' in gap and '不在生效期' in gap for gap in lib['gaps'])
     assert all(row['ready'] is False for row in lib['rows'])
-    with pytest.raises(research_queries.RequestError, match='不在生效期'):
+    with pytest.raises(registry.PolicyError, match='不在生效期'):
         event_discovery.load_eligible_pool(conn)
 
     with pytest.raises(registry.PolicyError, match='不在生效期'):

@@ -7,6 +7,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
+from pathlib import Path
 
 from a_share_research import eval_report
 from a_share_research import report as report_body
@@ -492,6 +493,28 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
             judgment=model_profile.judgment_identity(identity))
 
 
+SESSION_RETENTION_SECONDS = 30 * 86400
+
+
+def _sessions_dir() -> Path:
+    """Prune transcripts and expired workspaces at the same research start."""
+    sessions = (db.DATA / "sessions").resolve()
+    sessions.mkdir(mode=0o700, parents=True, exist_ok=True)
+    sessions.chmod(0o700)
+    cutoff = time.time() - SESSION_RETENTION_SECONDS
+    for transcript in sessions.glob("run-*.jsonl"):
+        if transcript.stat().st_mtime < cutoff:
+            transcript.unlink(missing_ok=True)
+    for path in (db.DATA / "workspaces").glob("run-*"):
+        suffix = path.name.removeprefix("run-")
+        if not suffix.isdecimal() or path.is_symlink() or not path.is_dir():
+            continue
+        saved = workspace.Workspace(int(suffix))
+        if saved.root == path and path.stat().st_mtime < cutoff:
+            saved.remove()
+    return sessions
+
+
 def execute(conn, run_id: int) -> None:
     run = conn.execute(
         "SELECT code, company_key, intent, request, status, started_at, identity FROM runs WHERE id = ?",
@@ -507,6 +530,7 @@ def execute(conn, run_id: int) -> None:
         attempt.identity = identity
         session, parent_id = _restore(conn, run_id, run, attempt)
         attempt.session = session
+        session.session_dir = _sessions_dir()
         runner_process.run_research(session)
         _publish_session(session, parent_id, attempt.identity)
     except Exception as exc:

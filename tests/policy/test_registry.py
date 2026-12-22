@@ -10,7 +10,7 @@ from threading import Barrier
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, db, deploy, gate, research_queries
+from a_share_research import api_keys, db, deploy, gate
 from a_share_research.policy import identity, presentation, registry, risk
 from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -352,7 +352,7 @@ def test_adjust_idempotency_cas_decision_fields_and_boards(setup, monkeypatch):
     assert (a2['id'], a3['id'], versions) == (2, 3, 4)
 
     replayed, _ = registry.adjust(conn, {'max_position_risk_pct': 3}, expected_id=a1['id'], request_id='req-a')
-    assert replayed == a2 and research_queries.read_policy_activation(conn) == a3
+    assert replayed == a2 and registry.read_activation(conn) == a3
 
     with pytest.raises(registry.PolicyError, match='已变化') as exc:
         registry.adjust(conn, {'max_position_risk_pct': 5}, expected_id=a1['id'], request_id='req-stale')

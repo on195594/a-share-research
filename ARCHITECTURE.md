@@ -35,7 +35,7 @@
 - **交付与校验。** [解析器](a_share_research/memo.py)提供标题，[处理器](a_share_research/research_mcp.py)向模板传入可选值、时点与限额。模板可以解释选项，不定义或放宽它们。复核疑点存原因代码，对应说明和程序估值只在[复核指令](a_share_research/prompts/review.j2)中组装。
 - **工具契约与措辞。** Pi 需要字段旁的说明，不代表它应该写在校验类型中。[工具说明](a_share_research/prompts/tools/)含用途和副作用；同目录 `*.fields.json` 描述参数。研究、[资金](a_share_research/capital_decide.py)和[外部 MCP](a_share_research/tools/registry.py)在导出 Schema 时用 [Pydantic 的生成接口](a_share_research/prompts.py)按本次工具的角色绑定字段，只写入 `description`。同一参数类型可在不同工具中有不同说明。仅显式指定的字段按模板渲染，数量、费率等从程序传入。[估值试算与提交](a_share_research/valuation.py)共用定价输入契约，报告的论据另从正文取得；研究工具不再根据 Schema 形状切换采样方式。外部另有[发现指引](a_share_research/prompts/remote_mcp.j2)，回执里的网页 `path` 由 [MCP 边界](a_share_research/tools/remote_mcp.py)补成 `page_url`。
 - 方法卡讲分析方法，不是公司证据。分类题干旁的 `*.criteria.json` 只解释选项。[加载器](a_share_research/prompts.py)按程序声明的键检查、排序工具说明和判据，不能靠改文案增加工具或类别。[研究处理器](a_share_research/research_mcp.py)验收答案、判断是否阻断；[公告标注](a_share_research/announcement_labels.py)由模型判标题语义、程序核对完整性并决定严重度。
-- [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。
+- [研究](agent-runner/research.ts)和[快槽](agent-runner/fast.ts)用 Pi Schema 核对[运行时文案](agent-runner/prompts/)并限定可替换变量，通过 Pi 的 `prepareNextTurnWithContext` 和 `steer` 按需追加，不改系统指令。触发、计费、权限与结束条件仍由程序控制。[私有 MCP](a_share_research/runner_mcp.py)只负责协议和回执。工作区文件布局只由 [Python](a_share_research/workspace.py) 定义，runner 原样上报作者打开的路径，由宿主判定是否已读原文。
 
 ### 三种身份不能互换
 
@@ -61,7 +61,7 @@
 
 [同一镜像](compose.yaml)：Web、慢槽（研究、扫描、初筛）、[快槽](#快槽执行器)（资金决定、[独立持仓分析](#独立持仓分析)、空闲记分），共用 SQLite WAL。Web、MCP、定时任务和模型工具可裁剪展示，不得另算。
 
-- **单向依赖**：[分层测试](tests/test_layering.py)检查导入无环。账本、盲研核心和候选发现不直接导入政策，盲研核心不直接导入账户；政策不反调资金或入口，资金快照不依赖总览。
+- **单向依赖**：[分层测试](tests/test_layering.py)检查导入无环。账本、盲研核心、通用 runner 和持仓分析连间接也不得触及政策或资金决定。候选发现只经 [policy/state](a_share_research/policy/state.py) 读板块权限。盲研核心不直接导入账户；政策不反调资金或入口，资金快照不依赖总览。知仓研究的输入由 [holdings_context](a_share_research/holdings_context.py) 冻结，总览只展示同一账本投影。
 - **边界校验**：请求、模型输出、存储读回时校验，内部复用已验证对象。缺失、合法空值、损坏分开处理，意外错误不得伪装成无数据。
 - **事实只存一份**：财务表、历史序列和公告原文按内容编号存入 [`facts`](a_share_research/facts.py)，写入后不改；报告和已结束任务的材料只留引用，读取时还原，缺失或损坏即报错。运行中的材料整份留在任务行，结束时才分离。
 - **短事务**：行情和模型在写锁外；提交在锁内复核所依赖的权限和版本，变化时重取或拒绝。[账户凭证](a_share_research/account/evidence.py)按内容哈希存放，入账只查原件在场，备份和完整性检查重算哈希。

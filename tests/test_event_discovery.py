@@ -15,7 +15,7 @@ import pytest
 from support.continuation import insert_captured_report
 from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, consensus_backfill, db, event_discovery, market, research_queries, service, sources, worker
-from a_share_research.policy import registry
+from a_share_research.policy import registry, state
 from support import accounts
 from support.policy import bind_empty_ledger, scoped_parameters
 from support.valuation import BODY, RECORD
@@ -89,7 +89,7 @@ def test_eligible_pool_rejects_board_permissions_from_a_tampered_manifest(conn):
     # Corruption variant of the installed test policy: change its boards while retaining the signed-off identity.
     conn.execute("DROP TRIGGER policy_versions_no_update")
     conn.execute("UPDATE policy_versions SET manifest=json_set(manifest, '$.parameters.untradable_boards', json('[]'))")
-    with pytest.raises(service.RequestError, match="政策身份内容哈希不一致") as error:
+    with pytest.raises(state.PolicyError, match="政策身份内容哈希不一致") as error:
         event_discovery.load_eligible_pool(conn)
     assert error.value.status == 409
 
