@@ -716,7 +716,7 @@ def recent_trade_days(pro, at: datetime) -> list[str]:
     return days[-LOOKBACK_TRADE_DAYS:]
 
 
-def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
+def _queue_ready(conn, codes: list[str], day: date, pro, *, now_iso: str | None = None) -> bool:
     compact = day.strftime("%Y%m%d")
     bars = market.full_table(pro, "daily", trade_date=compact, fields="ts_code,trade_date,close")
     closes = bars.loc[bars["trade_date"].eq(compact), "close"].to_dict()
@@ -731,7 +731,7 @@ def _queue_ready(conn, codes: list[str], day: date, pro) -> bool:
     with db.transaction(conn, immediate=False):
         blocked, untradable = exclusions()
         history = research_queries.ScanHistory(conn)
-        now = db.now()
+        now = now_iso or db.now()
         due = []
         for code in codes:
             close = closes.get(stock_codes.to_tushare_stock_code(code))
@@ -790,7 +790,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
 
     at = now or datetime.now(db.SHANGHAI)
     _, pool = load_eligible_pool(conn)
-    card_codes = research_queries.blind_card_codes(conn) if at.hour >= 15 else []
+    card_codes = research_queries.blind_card_codes(conn)
     if not pool and not card_codes:
         return False
     pro = pro or market.client()
@@ -806,18 +806,25 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         (start_cal + timedelta(days=offset)).strftime("%Y%m%d")
         for offset in range((at.date() - start_cal).days + 1)
     ]
-    ranked, daily_used = discover(
-        conn, latest_day, lookback_days=lookback_days, today_iso=at.date().isoformat(), now=now, pro=pro,
-    )
+    today_iso = at.date().isoformat()
+    _, daily_used = submitted_state(conn, lookback_days, pool.keys(), today_iso=today_iso)
     if daily_used >= DAILY_CAP:
         return False
-    if not ranked:
-        if not card_codes or latest_day != at.strftime("%Y%m%d"):
-            return False
-        queued = _queue_ready(conn, card_codes, at.date(), pro)
-        if queued:
-            _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
-        return queued
+    close_day = (trade_days[-2] if len(trade_days) >= 2 else None) if (
+        latest_day == at.strftime("%Y%m%d") and at.hour < 15
+    ) else latest_day
+    if card_codes and close_day is not None and _queue_ready(
+        conn, card_codes, date.fromisoformat(disclosure_checks._day(close_day)), pro, now_iso=at.isoformat(),
+    ):
+        _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
+        return True
+    if not pool:
+        return False
+    ranked, daily_used = discover(
+        conn, latest_day, lookback_days=lookback_days, today_iso=today_iso, now=now, pro=pro,
+    )
+    if not ranked or daily_used >= DAILY_CAP:
+        return False
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
     trigger = DiscoveryTrigger.model_validate({k: best[k] for k in DiscoveryTrigger.model_fields if k in best})

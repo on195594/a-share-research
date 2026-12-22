@@ -1,5 +1,6 @@
 """The research library table: one row per researched or held company, its latest report and close against its card."""
 from collections import Counter
+from contextlib import nullcontext
 from datetime import date
 from decimal import Decimal
 import sqlite3
@@ -28,6 +29,26 @@ def _shared(values) -> str | None:
     """The value most rows have, stated once above the table; only the exceptions repeat it."""
     common = Counter(v for v in values if v).most_common(1)
     return common[0][0] if common else None
+
+
+def rerun_is_independent(conn: sqlite3.Connection, code: str) -> bool:
+    """Whether a blank-question Web rerun should run as an independent blind check."""
+    try:
+        code = stock_codes.normalize_key(code)
+    except ValueError:
+        return False
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        try:
+            account = ledger.verified_bound_account(conn)
+            if code in ledger.holding_codes(conn, account):
+                return False
+        except (research_queries.RequestError, ledger.LedgerError):
+            return False
+        card = research_queries.card_or_none(conn, code)
+        if card is None or card['status'] != '有效':
+            return False
+        day = date.fromisoformat(db.now()[:10])
+        return bool(ready_set.period_evidence(conn, card, day).cards)
 
 
 def library(conn: sqlite3.Connection, *, recent: bool = False) -> dict:

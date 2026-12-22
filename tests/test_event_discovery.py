@@ -425,8 +425,8 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     assert used == event_discovery.DAILY_CAP
 
 
-@pytest.mark.parametrize("excluded_by", ["held", "second_card"])
-def test_ready_rerun_skips_holdings_and_historical_pairs(conn, tmp_path, excluded_by):
+@pytest.mark.parametrize("excluded_by", ["held", "confirmed_pair"])
+def test_ready_rerun_skips_holdings_and_confirmed_pairs(conn, tmp_path, excluded_by):
     reports = json.loads((DATA / "valuation-warning-reports-20261105.json").read_text())["reports"]
     first = reports[0]
     code = first["code"][:6]
@@ -440,9 +440,10 @@ def test_ready_rerun_skips_holdings_and_historical_pairs(conn, tmp_path, exclude
         batch = accounts.batch(book, events=[accounts.buy(code=code, price=price)], positions={code: 100},
                                cash=str(10000 - 100 * price))
         assert accounts.submit(book, batch)["status"] == "posted"
-    for report in [first, reports[2]] if excluded_by == "second_card" else [first]:
-        run = db.create_run(conn, code, status="done", created_at=report["created_at"])
-        db.update_run(conn, run, finished_at=report["created_at"])
+    for i, report in enumerate([first, reports[2]] if excluded_by == "confirmed_pair" else [first]):
+        intent = "blind_second_check" if i == 1 else "continuation"
+        run = db.create_run(conn, code, status="done", intent=intent, created_at=report["created_at"])
+        db.update_run(conn, run, finished_at=report["created_at"], identity='{"contract":26}')
         insert_captured_report(conn, run, report["code"], report["name"], report["period"], True, report["verdict"], report["body"])
 
     class Replay:
@@ -455,19 +456,19 @@ def test_ready_rerun_skips_holdings_and_historical_pairs(conn, tmp_path, exclude
     assert not conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*'").fetchone()
 
 
-@pytest.mark.parametrize("prior", ["ordinary", "legacy", "independent", "same_second"])
-def test_near_ordinary_pair_can_use_one_independent_slot_only_on_new_coverage(conn, tmp_path, monkeypatch, prior):
-    # Replay the 12/09 BYD close and two waiting prices on a prospective coverage.
+@pytest.mark.parametrize("prior", ["ordinary", "legacy", "independent", "same_second", "single_independent"])
+def test_near_pair_can_use_one_independent_slot_without_date_cutoff(conn, tmp_path, monkeypatch, prior):
+    # Replay the 12/09 BYD close and waiting prices without the retired AUTO_PAIR_FROM gate.
     principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-multi"))
     bind_empty_ledger(conn, principal, tmp_path)
     at = datetime.fromisoformat("2026-12-15T18:00:00+08:00")
     monkeypatch.setattr(db, "now", at.isoformat)
-    prices = [70.33506513782018, 70.4085178139415]
+    prices = [70.33506513782018] if prior == "single_independent" else [70.33506513782018, 70.4085178139415]
     for i, price in enumerate(prices):
-        start = at.replace(day=14 if i == 0 and prior == "legacy" else 15, hour=12+i)
-        intent = "blind_second_check" if i == 0 and prior == "independent" else "continuation"
+        start = at.replace(day=14 if i == 0 and prior == "legacy" else 15, hour=12 + i)
+        intent = "blind_second_check" if i == 0 and prior in ("independent", "single_independent") else "continuation"
         run = db.create_run(conn, "002594", status="done", intent=intent, created_at=start.isoformat())
-        finished = at if i == 1 and prior == 'same_second' else start.replace(minute=1)
+        finished = at if i == 1 and prior == "same_second" else start.replace(minute=1)
         db.update_run(conn, run, finished_at=finished.isoformat())
         body = {"stance_calc": {"action": "等价格", "price": price, "valid_until": "2027-06-08"}}
         insert_captured_report(conn, run, "002594.SZ", "比亚迪", "2026-09-30", True, "需要谨慎", body)
@@ -479,12 +480,107 @@ def test_near_ordinary_pair_can_use_one_independent_slot_only_on_new_coverage(co
     def queue():
         return event_discovery._queue_ready(conn, ["002594"], at.date(), Replay())
 
-    assert queue() is (prior == "ordinary")
-    if prior == "ordinary":
+    expected = prior != "same_second"
+    assert queue() is expected
+    if expected:
         row, = conn.execute("SELECT * FROM runs WHERE request_id='ready:002594:2026-09-30'")
         assert row["intent"] == "blind_second_check" and json.loads(row["request"]) == {}
         db.update_run(conn, row["id"], status="failed")
         assert not queue()
+
+
+def test_tick_prioritizes_ready_check_over_discovery_and_respects_daily_cap(conn, tmp_path, monkeypatch):
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-beats-discovery"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    at = datetime.fromisoformat("2026-12-02T18:00:00+08:00")
+    monkeypatch.setattr(db, "now", at.isoformat)
+    _seed_batch(conn, [
+        {"code": "000001.SZ", "name": "事件一", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05,
+         "profit_dedt": [1e8, 1e8, 1e8, 1e8]},
+        {"code": "000002.SZ", "name": "事件二", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05,
+         "profit_dedt": [1e8, 1e8, 1e8, 1e8]},
+    ])
+    for code, name in (("600036", "招商银行"), ("002594", "比亚迪")):
+        run = db.create_run(conn, code, status="done", created_at="2026-12-01T12:00:00+08:00")
+        db.update_run(conn, run, finished_at="2026-12-01T12:01:00+08:00")
+        ticker = f"{code}.SH" if code.startswith("6") else f"{code}.SZ"
+        body = {"stance_calc": {"action": "等价格", "price": 50.0, "valid_until": "2027-06-08"}}
+        insert_captured_report(conn, run, ticker, name, "2026-09-30", True, "需要谨慎", body)
+
+    class StubPro:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": ["20261202"]})
+            if api == "daily":
+                return pd.DataFrame([
+                    {"ts_code": "600036.SH", "trade_date": "20261202", "close": 48.0},
+                    {"ts_code": "002594.SZ", "trade_date": "20261202", "close": 49.0},
+                ])
+            if api == "forecast":
+                return pd.DataFrame([
+                    {"ts_code": f"00000{i}.SZ", "ann_date": "20261202", "end_date": "20251231", "type": "预增",
+                     "net_profit_min": 20000 + i * 5000, "net_profit_max": 22000 + i * 5000,
+                     "last_parent_net": 10000.0, "update_flag": "0"}
+                    for i in (1, 2)
+                ])
+            return pd.DataFrame()
+
+    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
+    monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setattr(sources, "announcements", lambda code, days=14: ([], {}))
+    pro = StubPro()
+
+    # Tick 1 queues the closest ready check (600036) before any discovery candidate.
+    _clear_cooldown(monkeypatch)
+    assert event_discovery.tick(conn, now=at, pro=pro) is True
+    first = conn.execute("SELECT code, intent, request_id FROM runs WHERE status='queued' ORDER BY id").fetchall()
+    assert [(r["code"], r["intent"], r["request_id"]) for r in first] == [
+        ("600036", "blind_second_check", "ready:600036:2026-09-30")
+    ]
+    # Tick 2 queues the remaining ready check (002594), still ahead of discovery.
+    _clear_cooldown(monkeypatch)
+    assert event_discovery.tick(conn, now=at, pro=pro) is True
+    # Tick 3 fills the shared daily cap with discovery (000002).
+    _clear_cooldown(monkeypatch)
+    assert event_discovery.tick(conn, now=at, pro=pro) is True
+    queued = conn.execute("SELECT code, intent FROM runs WHERE status='queued' ORDER BY id").fetchall()
+    assert [(r["code"], r["intent"]) for r in queued] == [
+        ("600036", "blind_second_check"),
+        ("002594", "blind_second_check"),
+        ("000002", "discovery_screen"),
+    ]
+    # Add another near single-card candidate; daily cap of 3 must block it.
+    extra = db.create_run(conn, "600519", status="done", created_at="2026-12-01T12:00:00+08:00")
+    db.update_run(conn, extra, finished_at="2026-12-01T12:01:00+08:00")
+    insert_captured_report(conn, extra, "600519.SH", "贵州茅台", "2026-09-30", True, "需要谨慎",
+                           {"stance_calc": {"action": "等价格", "price": 50.0, "valid_until": "2027-06-08"}})
+    _clear_cooldown(monkeypatch)
+    assert event_discovery.tick(conn, now=at, pro=pro) is False
+
+
+def test_tick_uses_previous_close_before_afternoon_close(conn, tmp_path, monkeypatch):
+    principal = api_keys.authenticate(conn, api_keys.create(conn, "ready-morning"))
+    bind_empty_ledger(conn, principal, tmp_path)
+    at = datetime.fromisoformat("2026-11-04T10:00:00+08:00")
+    run = db.create_run(conn, "600036", status="done", created_at="2026-11-03T19:00:00+08:00")
+    db.update_run(conn, run, finished_at="2026-11-03T20:00:00+08:00")
+    insert_captured_report(conn, run, "600036.SH", "招商银行", "2026-09-30", True, "需要谨慎",
+                           {"stance_calc": {"action": "等价格", "price": 45.0, "valid_until": "2027-06-08"}})
+    queried_days = []
+
+    class MorningPro:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": ["20261103", "20261104"]})
+            assert api == "daily"
+            queried_days.append(params["trade_date"])
+            return pd.DataFrame([{"ts_code": "600036.SH", "trade_date": params["trade_date"], "close": 44.0}])
+
+    _clear_cooldown(monkeypatch)
+    assert event_discovery.tick(conn, now=at, pro=MorningPro()) is True
+    assert queried_days == ["20261103"]
+    row = conn.execute("SELECT intent, request_id FROM runs WHERE request_id='ready:600036:2026-09-30'").fetchone()
+    assert row["intent"] == "blind_second_check"
 
 
 def test_automatic_check_prioritizes_an_at_price_candidate_over_an_earlier_near_one(conn, tmp_path):

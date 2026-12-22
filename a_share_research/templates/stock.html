@@ -99,6 +99,7 @@
     {% if track %}{{ verdict_track(track) }}{% endif %}
     <ul class="list">{% for r in reports %}{{ record_row(r) }}{% endfor %}</ul>
   </details>
-  <div class="actions">{{ research_form(code[:6], csrf, request_id, "重新研究" if reports else "开始研究", cls="btn") }}</div>
+  {% set independent = independent_rerun | default(false) %}
+  <div class="actions">{{ research_form(code[:6], csrf, request_id, "独立重研" if independent else ("重新研究" if reports else "开始研究"), cls="btn", independent=independent) }}</div>
 </div>
 {% endblock %}

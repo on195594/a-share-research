@@ -380,7 +380,7 @@ def test_near_miss_is_not_an_opening_or_a_new_research_assignment(ready_account,
     near, = material['candidates']
     assert near['code'] == '601899' and not near['ready']
     assert near['confirmation'] == '缺独立二检' and len(near['thresholds']) == 2
-    assert near['check_path'] == '需逐股确认，请所有者授权'
+    assert near['check_path'] == '可自动二检，不保证当日入队'
     assert not {'opening', 'period_cards', 'card'} & near.keys()
     assert material['snapshot']['candidate_closes'].keys() == {'601899'}
     assert 'research_questions' not in material

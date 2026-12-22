@@ -509,6 +509,8 @@ def _research_page(request, session, request_id, *, q, page=1, recent=False, sta
     conn = _page_conn(request)
     if not q or submission:
         from a_share_research import candidates
+        if submission and submission.get("recent"):
+            submission = submission | {"independent_rerun": candidates.rerun_is_independent(conn, submission["recent"]["code"])}
         return render(request, "research_library.html", session, status, q=q, recent=recent,
                       request_id=request_id, submission=submission, **candidates.library(conn, recent=recent))
     results = reading.library_results(conn, q, page=page)
@@ -540,7 +542,8 @@ def new_research(request: Request):
 
 @pages.post("/research")
 def start_research(request: Request, q: str = Form(""), request_id: str = Form(""), csrf: str = Form(""),
-                   again: str = Form(""), question: str = Form(""), parent_report_id: int | None = Form(None)):
+                   again: str = Form(""), question: str = Form(""), parent_report_id: int | None = Form(None),
+                   independent: str = Form("")):
     conn = _page_conn(request)
     session = current_session(request)
     if error := owner_form_error(request, session, csrf, "请打开“研究”重新提交。"):
@@ -548,7 +551,8 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
     status = 200
     try:
         result = service.request_research(conn, "web-owner", request_id, q, question=question,
-                                          parent_report_id=parent_report_id, form=True, again=bool(again))
+                                          parent_report_id=parent_report_id, form=True, again=bool(again),
+                                          independent=bool(independent))
     except service.RequestError as exc:
         if exc.status != 503:
             return message(request, session, "无法提交研究", str(exc), exc.status)
@@ -662,6 +666,9 @@ def report_page(request: Request, report_id: int):
         judgment["decision_change"] = reading.decision_change(conn, head, judgment, comparison)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
+    from a_share_research import candidates
+    independent_rerun = (candidates.rerun_is_independent(conn, row["code"])
+                         if run["kind"] == "research" and not run["replay_of"] and row["passed"] else False)
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
                   judgment=judgment, newer_report=newer_report, last_passed=last_passed,
                   source_view=report_source_view(body, facts.load_material(conn, run["material"]).get("data")),
@@ -671,6 +678,7 @@ def report_page(request: Request, report_id: int):
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
                   mode=mode,
                   holdings_actions=_holdings_actions(request),
+                  independent_rerun=independent_rerun,
                   rows=rows, request_id=uuid.uuid4().hex,
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
                   fin=fin,
@@ -731,8 +739,10 @@ def stock_page(request: Request, code: str, report: int | None = None):
         comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
         if card and head is selected:
             card['decision_change'] = reading.decision_change(conn, head, card, comp)
+        from a_share_research import candidates
+        independent_rerun = candidates.rerun_is_independent(conn, code)
     return render(request, "stock.html", session, reports=reports, code=code, request_id=uuid.uuid4().hex, card=card,
-                  company_overview=overview,
+                  company_overview=overview, independent_rerun=independent_rerun,
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
                   comparison=comp,

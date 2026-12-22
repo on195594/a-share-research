@@ -6,9 +6,11 @@ import pytest
 from bs4 import BeautifulSoup
 from starlette.requests import Request
 
-from a_share_research import companies, db, reading, service
+from a_share_research import api_keys, companies, db, reading, ready_set, research_queries, service
 from a_share_research.core.market_data import ProviderTransportError
-from support.continuation import RECORDS
+from support import accounts
+from support.continuation import RECORDS, insert_captured_report
+from support.policy import bind_empty_ledger
 from support.templates import render
 from support.web import browser_request
 
@@ -241,3 +243,92 @@ def test_historical_report_links_newer_formal_even_when_it_failed(web):
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=(SELECT run_id FROM reports WHERE id=39)")
     web.conn.execute('UPDATE reports SET passed=0 WHERE id=39')
     assert '最新正式研究（复核未通过）' in web.report_page(request, 37).body.decode()
+
+
+def test_web_rerun_uses_independent_check_for_unheld_valid_card(server, tmp_path, monkeypatch):
+    conn, client, url = server
+    origin = {'Origin': url}
+    assert client.post('/auth/dev', headers=origin).status_code == 303
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'web-independent-rerun'))
+    bind_empty_ledger(conn, principal, tmp_path)
+    sha = conn.execute('SELECT opening_evidence FROM account_books').fetchone()[0]
+    book = conn, principal, tmp_path / 'account-evidence', sha
+    batch = accounts.batch(book, events=[accounts.buy(code='600001', price=10.0)],
+                           positions={'600001': 100}, cash='9000')
+    assert accounts.submit(book, batch)['status'] == 'posted'
+
+    today = datetime.now(db.SHANGHAI).date()
+    valid_until = (today + timedelta(days=180)).isoformat()
+    body = {'stance_calc': {'action': '等价格', 'price': 50.0, 'valid_until': valid_until}}
+
+    def add_report(code, name, *, intent, hour, identity='{"contract":26}'):
+        started = datetime.combine(today, datetime.min.time(), tzinfo=db.SHANGHAI).replace(hour=hour)
+        finished = started.replace(minute=15)
+        run = db.create_run(conn, code, status='done', intent=intent, created_at=started.isoformat())
+        db.update_run(conn, run, finished_at=finished.isoformat(), identity=identity)
+        ticker = f'{code}.SH' if code.startswith('6') else f'{code}.SZ'
+        insert_captured_report(conn, run, ticker, name, '2026-09-30', True, '需要谨慎', body)
+        return conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()[0]
+
+    # Non-held ready company (two independent blind cards on the same period).
+    add_report('600036', '示例制造', intent='batch_screen', hour=8)
+    ready_report_id = add_report('600036', '示例制造', intent='blind_second_check', hour=9)
+    # Held company.
+    add_report('600001', '示例持仓', intent='batch_screen', hour=8)
+    # Non-held company with an unresolved major announcement (card status = '待复核').
+    add_report('000002', '示例待复核', intent='batch_screen', hour=8)
+    scan_id = conn.execute(
+        "INSERT INTO scans(status, requested_at, started_at, finished_at, summary) VALUES ('done', ?, ?, ?, '{}')",
+        (db.now(), db.now(), db.now()),
+    ).lastrowid
+    conn.execute(
+        "INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action) "
+        "VALUES (?, '000002.SZ', 'doc-risk', '收到立案告知书', ?, 'https://static.cninfo.com.cn/risk.PDF', 'major_risk', 3, ?, 'queued_review')",
+        (scan_id, today.isoformat(), db.now()),
+    )
+
+    # 1. /stock/{code}, /reports/{id}, and same-day search notice all switch to independent rerun.
+    for path, expected_label in (('/stock/600036', '独立重研'), (f'/reports/{ready_report_id}', '独立重研')):
+        soup = BeautifulSoup(client.get(path).text, 'html.parser')
+        form = next(f for f in soup.select('form[action="/research"]') if f.select_one('input[name="again"]'))
+        assert form.select_one('input[name="independent"]')['value'] == '1'
+        assert form.select_one('button').text == expected_label
+
+    monkeypatch.setattr(companies, 'stock_list', lambda: {
+        '600036': {'code': '600036', 'zwjc': '示例制造'},
+        '600001': {'code': '600001', 'zwjc': '示例持仓'},
+        '000002': {'code': '000002', 'zwjc': '示例待复核'},
+    })
+    lib = BeautifulSoup(client.get('/research-library', params={'q': '600036'}).text, 'html.parser')
+    ask_args = {k: lib.select_one(f'form[action="/research"] input[name="{k}"]')['value'] for k in ('csrf', 'request_id')}
+    notice = BeautifulSoup(client.post('/research', headers=origin, data=ask_args | {'q': '600036'}).text, 'html.parser')
+    again_form = next(f for f in notice.select('form[action="/research"]') if f.select_one('input[name="again"]'))
+    assert again_form.select_one('input[name="independent"]')['value'] == '1'
+    assert again_form.select_one('button').text == '仍要独立重研'
+
+    # Submit & replay the same request_id; resulting report keeps '已独立二检'.
+    payload = {inp['name']: inp['value'] for inp in again_form.select('input[name]')}
+    first = client.post('/research', headers=origin, data=payload)
+    replay = client.post('/research', headers=origin, data=payload)
+    assert first.status_code == replay.status_code == 303
+    assert first.headers['location'] == replay.headers['location']
+    run_id = int(first.headers['location'].split('/')[-1])
+    row = conn.execute('SELECT intent, request FROM runs WHERE id=?', (run_id,)).fetchone()
+    assert row['intent'] == 'blind_second_check' and json.loads(row['request']) == {}
+    finished = datetime.now(db.SHANGHAI)
+    db.update_run(conn, run_id, status='done', finished_at=finished.isoformat(), identity='{"contract":26}')
+    insert_captured_report(conn, run_id, '600036.SH', '示例制造', '2026-09-30', True, '需要谨慎', body)
+    card = research_queries.card_or_none(conn, '600036')
+    assert ready_set.period_evidence(conn, card, today).status == '已独立二检'
+
+    # 2. Control: held company and pending-review card keep ordinary continuation.
+    for code in ('600001', '000002'):
+        soup = BeautifulSoup(client.get(f'/stock/{code}').text, 'html.parser')
+        form = next(f for f in soup.select('form[action="/research"]') if f.select_one('input[name="again"]'))
+        assert form.select_one('input[name="independent"]') is None
+        assert form.select_one('button').text == '重新研究'
+        data = {inp['name']: inp['value'] for inp in form.select('input[name]')}
+        resp = client.post('/research', headers=origin, data=data)
+        assert resp.status_code == 303
+        next_run = int(resp.headers['location'].split('/')[-1])
+        assert conn.execute('SELECT intent FROM runs WHERE id=?', (next_run,)).fetchone()[0] == 'continuation'

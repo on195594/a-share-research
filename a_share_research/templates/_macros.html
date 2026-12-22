@@ -5,12 +5,13 @@
 </a>
 {% endmacro %}
 
-{% macro research_form(code, csrf, request_id, label="重新研究", cls="link") %}
+{% macro research_form(code, csrf, request_id, label="重新研究", cls="link", independent=false) %}
 <form method="post" action="/research" class="inline">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="request_id" value="{{ request_id }}">
   <input type="hidden" name="q" value="{{ code }}">
   <input type="hidden" name="again" value="1">
+  {% if independent %}<input type="hidden" name="independent" value="1">{% endif %}
   <button class="{{ cls }}" type="submit">{{ label }}</button>
 </form>
 {% endmacro %}

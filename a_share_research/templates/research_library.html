@@ -95,7 +95,8 @@
     {% set report = submission.recent %}
     <div class="notice" role="status">
       今天已经研究过 {{ report.name }}。<a href="/reports/{{ report.id }}">阅读报告</a>
-      {{ research_form(report.code[:6], csrf, request_id, "仍要重新研究") }}
+      {% set independent = submission.independent_rerun | default(false) %}
+      {{ research_form(report.code[:6], csrf, request_id, "仍要独立重研" if independent else "仍要重新研究", independent=independent) }}
     </div>
   {% elif q %}
     {{ start_form(q, submission.question, submission.choices) }}

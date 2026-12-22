@@ -10,8 +10,6 @@ from a_share_research.core import stock_codes
 
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
-# Older multi-card coverages require the owner's per-company approval; never sweep the backlog.
-AUTO_PAIR_FROM = '2026-12-15'
 # Stances that let a company open a position once its price and second check agree.
 OPENING_STANCES = ('等价格', '现在分批')
 
@@ -113,11 +111,9 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                      and isolated)
         if not confirmed:
             # Only the next, independent card can confirm the latest ordinary continuation.
-            eligible = all(r['requested_at'][:10] >= AUTO_PAIR_FROM and r['intent'] != 'blind_second_check' for r in rows)
-            return PeriodEvidence(result, '缺独立二检', newest['finished_at'] if eligible else None)
+            return PeriodEvidence(result, '缺独立二检', newest['finished_at'])
         if _older_missed_material_event(conn, card['code'], row['id'], row['period']):
             # Another independent check pairs with the current newer card, which must itself have read the event.
             return PeriodEvidence(result, '首卡未覆盖重大披露')
         return PeriodEvidence(result, '已独立二检')
-    first = rows[0]
-    return PeriodEvidence(result, '单卡待二检', first['finished_at'] if first['intent'] != 'blind_second_check' else None)
+    return PeriodEvidence(result, '单卡待二检', rows[0]['finished_at'])
