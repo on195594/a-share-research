@@ -117,15 +117,15 @@ def _expected_call(meta=META, *, active=None, code_commit=None, created_at=None)
     from a_share_research import model_profile, prompts
 
     active = model_profile.load_active() if active is None else active
-    system = prompts.render_prompt(f'{labels.STAGE}_system.j2')
+    system = prompts.render_prompt(labels.INSTRUCTION_TEMPLATE)
     return meta | {
         'created_at': created_at,
         'identity': meta['identity'] | {
             'profile_sha256': active.sha256,
             'code_commit': code_commit,
             'instruction': {
-                'source': labels.INSTRUCTION_SOURCE,
-                'version': labels.INSTRUCTION_VERSION,
+                'source': 'a_share_research/prompts/announcement/system.j2',
+                'version': prompts.wording_version('announcement'),
                 'sha256': hashlib.sha256(system.encode('utf-8')).hexdigest(),
             },
         },

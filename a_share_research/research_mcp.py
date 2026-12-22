@@ -1,4 +1,5 @@
 """Run-local MCP tools over the worker's workspace, evidence session, frozen submission and review."""
+import hashlib
 import json
 import logging
 import sqlite3
@@ -18,9 +19,10 @@ from a_share_research import agenda, db, forecasts, memo, report, stance, valuat
 from a_share_research.checking import ANCHOR_HURDLE_DRIFT_PCT, ANCHOR_INPUT_DRIFT_PCT, check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.evidence import EvidenceError, citation_errors
+from a_share_research.gate import canonical
 from a_share_research.material import METRICS, Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
+from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording, wording_version
 from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LEVEL, EvidenceSession, OperandArgs
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp
@@ -123,18 +125,18 @@ class ReviewInput(Input):
 DOUBT_AT, ABSENT_AT = 0.4, 0.5
 UNCITED_AT = 0.5
 SUPPORT_VERDICTS = ("consistent", "contradicted", "absent")
-SUPPORT_CRITERIA = load_texts("classify_support_claim.criteria.json", *SUPPORT_VERDICTS)
-UNCITED_CRITERIA = load_texts("classify_support_uncited.criteria.json", "true", "false")
+SUPPORT_CRITERIA = load_texts("research/classify_support_claim.criteria.json", *SUPPORT_VERDICTS)
+UNCITED_CRITERIA = load_texts("research/classify_support_uncited.criteria.json", "true", "false")
 DOUBT_REASONS = ("unverified", "contradicted", "absent", "uncited")
-DOUBT_TEXTS = load_texts("review_doubts.reasons.json", *DOUBT_REASONS)
+DOUBT_TEXTS = load_texts("research/review_doubts.reasons.json", *DOUBT_REASONS)
 CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
 ISSUE_CATEGORIES = ("fact", "basis", "calculation", "omission", "judgment", "gap")
-ISSUE_CRITERIA = load_texts("classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
+ISSUE_CRITERIA = load_texts("research/classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
 BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
 
-_SUBMISSION_WORDING = tool_wording("tools/submission.fields.json", {
+_SUBMISSION_WORDING = tool_wording("research/tools/submission.fields.json", {
     "submit": (SubmitInput, ("responses",)),
     "response": (Response, ("issue", "reply")),
     "review": (ReviewInput, ("agree", "critique", "issues")),
@@ -154,8 +156,8 @@ CLASSIFY_RESULT_SCHEMA = {
                        "seconds": {"type": "number", "minimum": 0}, "identity": {"type": "object"}}}}},
 }
 
-_DESCRIPTIONS = load_texts("tools/research.json", *EVIDENCE_TOOLS, "submit", "review_submit")
-_FIELDS = tool_wording("tools/research.fields.json", {
+_DESCRIPTIONS = load_texts("research/tools/descriptions.json", *EVIDENCE_TOOLS, "submit", "review_submit")
+_FIELDS = tool_wording("research/tools/evidence.fields.json", {
     "industry_trend": (EVIDENCE_TOOLS["industry_trend"], ("level",)),
     "peers": (EVIDENCE_TOOLS["peers"], ("level",)),
     "valuation": (Priced, tuple(Priced.model_fields)),
@@ -191,6 +193,15 @@ STAGE_TOOLS = {
     "review": {"evidence": ["calculate"], "submit": "review_submit"},
 }
 VALIDATORS = {item.name: Draft202012Validator(item.input_schema) for item in CONTROL_TOOLS}
+
+
+def wording_identity() -> dict[str, str]:
+    """What the author and reviewer were told, split so a trial can vary instructions or tools alone."""
+    stages = {name for stage in STAGE_TOOLS.values() for name in (*stage["evidence"], stage["submit"])}
+    tools = {name: [_DESCRIPTIONS[name], schema] for name, schema in
+             (TOOL_SCHEMAS | {item.name: item.input_schema for item in CONTROL_TOOLS}).items() if name in stages}
+    return {"instruction_sha256": wording_version("research", tools=False),
+            "tools_sha256": hashlib.sha256(canonical(tools).encode()).hexdigest()}
 
 
 def _schema_error(validator: Draft202012Validator, args: dict) -> str | None:
@@ -232,8 +243,8 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
-    return {"system_prompt": render_prompt("author_system.j2", headings=memo.HEADINGS),
-            "prompt": render_prompt("author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
+    return {"system_prompt": render_prompt("research/author_system.j2", headings=memo.HEADINGS),
+            "prompt": render_prompt("research/author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
                                     headings=memo.HEADINGS, bases={key: labels[key] for key in valuation.PROFIT_BASES},
                                     scenarios=valuation.SCENARIOS, no_evidence=sorted(agenda.NO_EVIDENCE),
                                     dispositions=get_args(report.Disposition), operators=stance.OPERATORS,
@@ -247,9 +258,9 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
 def review_prompt(material: Material, submission: Submission, *, draft: dict, doubts: list[dict],
                   previous: list[dict] | None = None, responses: list[dict] | None = None) -> dict[str, str]:
     """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
-    template = "review.j2" if previous is None else "review_followup.j2"
+    template = "research/review.j2" if previous is None else "research/review_followup.j2"
     summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
-    return {"system_prompt": render_prompt("review_system.j2"),
+    return {"system_prompt": render_prompt("research/review_system.j2"),
             "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
                                     summary=summary, doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
                                     responses=responses or [], holdings=_holdings_status(material),
@@ -267,9 +278,9 @@ def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
 
 def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.Entry], material: Material) -> list[dict]:
     questions = {k: {"type": "choice", "criteria": SUPPORT_CRITERIA,
-                     "instructions": render_prompt("classify_support_claim.j2", key=k).rstrip("\n")} for k in entries}
+                     "instructions": render_prompt("research/classify_support_claim.j2", key=k).rstrip("\n")} for k in entries}
     questions |= {k: {"type": "bool",
-                      "instructions": render_prompt("classify_support_uncited.j2", key=k).rstrip("\n"),
+                      "instructions": render_prompt("research/classify_support_uncited.j2", key=k).rstrip("\n"),
                       "criteria": UNCITED_CRITERIA} for k in uncited}
     return _batches(questions, {
         "claims": {k: e.text for k, e in entries.items()},
@@ -289,7 +300,7 @@ def _support_answered(answers: dict, cited: dict, uncited: dict) -> bool:
 
 def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
     questions = {f"i{i}_category": {"type": "choice", "criteria": ISSUE_CRITERIA,
-                                    "instructions": render_prompt("classify_issue_category.j2", index=i).rstrip("\n")}
+                                    "instructions": render_prompt("research/classify_issue_category.j2", index=i).rstrip("\n")}
                  for i in range(len(issues))}
     # Each request carries the whole memo: the category depends on what the report actually says.
     return [{"context": {"state": {"report": memo_text, "issues": {

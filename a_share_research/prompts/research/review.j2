@@ -4,8 +4,8 @@
 # decision.json
 {{ decision }}
 
-{% if summary %}{% include "program_valuation.j2" %}{% endif %}
-{%- include "review_doubts.j2" %}
+{% if summary %}{% include "research/program_valuation.j2" %}{% endif %}
+{%- include "research/review_doubts.j2" %}
 {%- if searches %}
 
 # 本次公告目录检索记录（作者查过的范围，不是事实来源）
@@ -13,5 +13,5 @@
 {% endfor %}{%- endif %}
 {%- if holdings %}
 
-{% include "holdings_task.j2" %}
+{% include "research/holdings_task.j2" %}
 {%- endif %}

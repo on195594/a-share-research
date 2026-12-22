@@ -12,9 +12,7 @@ from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
 STAGE = 'announcement_label'
-INSTRUCTION_TEMPLATE = f'{STAGE}_system.j2'
-INSTRUCTION_SOURCE = f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}'
-INSTRUCTION_VERSION = 'announcement-label-v1'
+INSTRUCTION_TEMPLATE = 'announcement/system.j2'
 # Bounds one provider request; a first pass over a new scope (30 days) spans several batches.
 BATCH_SIZE = 200
 # The model reads what a title says happened; code owns what each label means for the scan.
@@ -22,7 +20,7 @@ SEVERITY = {
     'regulatory_action': 3, 'audit_opinion': 3, 'delisting': 3, 'litigation_default': 3, 'fund_occupation': 3,
     'forced_stake_loss': 3, 'inquiry_reply': 2, 'selldown_plan': 2, 'impairment': 2, 'external_shock': 2, 'none': None,
 }
-_DESCRIPTIONS = load_texts("tools/announcement.json", "submit_labels")
+_DESCRIPTIONS = load_texts("announcement/tools/descriptions.json", "submit_labels")
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
@@ -63,7 +61,7 @@ class LabelSession:
         self.role = active_profile.profile.role_for[STAGE]
         self.record_call = record_call
         self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
-        self.audit = active_profile.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
+        self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
         self.deadline = time.monotonic() + active_profile.profile.limits.model_call_seconds + 60
         self.labels: list[str] | None = None
@@ -78,7 +76,7 @@ class LabelSession:
                     max_attempts=1, profile_sha256=self.active_profile.sha256,
                     remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
                     system_prompt=self.system_prompt,
-                    prompt=render_prompt(f'{STAGE}.j2', titles=titles))
+                    prompt=render_prompt('announcement/task.j2', titles=titles))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)

@@ -163,6 +163,38 @@ def test_runner_gets_closed_objects_and_the_decision_pricing_contract(scan_db):
     assert tuple(price["properties"]["scenarios"]["properties"]) == valuation.SCENARIOS
 
 
+def test_wording_version_follows_every_shipped_file(tmp_path, monkeypatch):
+    import shutil
+
+    shutil.copytree(prompts._ROOT, tmp_path / "prompts")
+    monkeypatch.setattr(prompts, "_ROOT", tmp_path / "prompts")
+    shipped, instructions = prompts.wording_version("research"), prompts.wording_version("research", tools=False)
+    others = prompts.wording_version("capital")
+    descriptions = tmp_path / "prompts/research/tools/descriptions.json"
+    descriptions.write_text(descriptions.read_text() + "\n")
+    assert prompts.wording_version("research") != shipped
+    assert prompts.wording_version("research", tools=False) == instructions
+    criteria = tmp_path / "prompts/research/classify_issue_category.criteria.json"
+    criteria.rename(criteria.with_name("renamed.json"))
+    assert prompts.wording_version("research", tools=False) != instructions
+    assert prompts.wording_version("capital") == others
+    with pytest.raises(ValueError):
+        prompts.wording_version("missing")
+
+
+def test_research_identity_separates_instructions_from_tools(monkeypatch):
+    recorded = research_mcp.wording_identity()
+    with monkeypatch.context() as swap:
+        swap.setitem(research_mcp._DESCRIPTIONS, "peers", "改后的工具说明")
+        changed = research_mcp.wording_identity()
+    assert changed["tools_sha256"] != recorded["tools_sha256"]
+    assert changed["instruction_sha256"] == recorded["instruction_sha256"]
+    # The worker's audit tools are never shown to a model.
+    with monkeypatch.context() as swap:
+        swap.setitem(research_mcp._DESCRIPTIONS, "classify_result", "改后的宿主说明")
+        assert research_mcp.wording_identity() == recorded
+
+
 def test_tool_wording_is_not_part_of_validation_models(tmp_path):
     from a_share_research import capital_decide
     from a_share_research.core.json_schema import strict_tool_schema
@@ -419,7 +451,7 @@ def test_discovery_instructions_can_be_removed_without_changing_evidence_or_acce
     assert "？" not in task and "持续" in task
     assert not mat.question and files == evidence_files(MATERIAL)
     for text in ("是否高于600亿元？", ""):
-        loader = ChoiceLoader([DictLoader({"discovery_question.j2": text}), prompts._ENV.loader])
+        loader = ChoiceLoader([DictLoader({"research/discovery_question.j2": text}), prompts._ENV.loader])
         with monkeypatch.context() as swap:
             swap.setattr(prompts, "_ENV", prompts._ENV.overlay(loader=loader))
             changed = author_prompt(mat)["prompt"]
@@ -498,7 +530,7 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
     assert author_prompt(cable)["system_prompt"] == original
     frozen = consumers()
     # Exercise a removable author-only edit without making its wording a permanent test requirement.
-    loader = ChoiceLoader([DictLoader({"author_system.j2": "隔离演练：直接写判断。"}), prompts._ENV.loader])
+    loader = ChoiceLoader([DictLoader({"research/author_system.j2": "隔离演练：直接写判断。"}), prompts._ENV.loader])
     with monkeypatch.context() as isolated:
         isolated.setattr(prompts, "_ENV", prompts._ENV.overlay(loader=loader))
         changed, new_support, new_issue = run_submission_and_asymmetric_classifiers()

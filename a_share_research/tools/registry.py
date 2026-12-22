@@ -675,7 +675,7 @@ class TradeRows(BaseModel):
     rows: list[dict]
 
 
-_ARGUMENT_WORDING = tool_wording("tools/external.fields.json", {
+_ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_report": (Report, ("compact",)),
     "research_search": (ResearchSearch, ("section", "history", "whole_library")),
     "research_reports": (CompanyReports, ("include_holdings",)),
@@ -976,7 +976,7 @@ _TOOLS = (
 )
 TOOLS = {tool.name: tool for tool in _TOOLS}
 assert len(TOOLS) == len(_TOOLS), 'Duplicate tool names in registry'
-_DESCRIPTIONS = load_texts('tools/external.json', *TOOLS)
+_DESCRIPTIONS = load_texts('external/tools/descriptions.json', *TOOLS)
 for _name in TOOLS:
     assert re.fullmatch(r'[a-z][a-z0-9_]*', _name), f'Invalid tool name: {_name!r}'
 

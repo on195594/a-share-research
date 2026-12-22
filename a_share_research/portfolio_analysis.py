@@ -19,9 +19,9 @@ from a_share_research.runner_mcp import receipt, record_call_tool, tool
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = 'portfolio'
-INSTRUCTION_SOURCE = 'a_share_research/prompts/portfolio_system.md'
-FIELD_SOURCE = 'portfolio.fields.json'
-INSTRUCTION_VERSION = 'portfolio-v1'  # Task contract. The digest distinguishes text revisions.
+INSTRUCTION_TEMPLATE = 'portfolio/system.md'
+INSTRUCTION_SOURCE = f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}'
+FIELD_SOURCE = 'portfolio/facts.fields.json'
 MAX_EVIDENCE_READS = 12
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
@@ -122,7 +122,7 @@ class AnalysisSession:
         self.active_profile = active
         self.role = active.profile.role_for[STAGE]
         self.system_prompt = _load_instruction()
-        self.audit = active.instruction_audit(INSTRUCTION_SOURCE, INSTRUCTION_VERSION, self.system_prompt)
+        self.audit = active.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
         self.prompt = gate.canonical(facts.model_input() | {'fields': fields})
         self.evidence = portfolio_evidence.Evidence(facts)

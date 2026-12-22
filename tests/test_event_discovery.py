@@ -1040,5 +1040,5 @@ def test_one_off_forecast_ranks_after_clean_candidates_and_flags_question():
     periodic = {"code": "000003", "source": "periodic", "strength": 0.4, "rc_count": 0}
     assert [c["code"] for c in event_discovery.rank_candidates([one_off, clean, periodic])] == ["000001", "000003", "000002"]
     event = one_off | {"announced": "2026-01-23", "period": "2025-12-31", "yoy": 1.0, "acceleration": 1.0, "dynamic_pe": 20.0}
-    assert "一次性" in render_prompt("discovery_question.j2", event=event, trap=False, one_off=True)
-    assert "一次性" not in render_prompt("discovery_question.j2", event=event, trap=False, one_off=False)
+    assert "一次性" in render_prompt("research/discovery_question.j2", event=event, trap=False, one_off=True)
+    assert "一次性" not in render_prompt("research/discovery_question.j2", event=event, trap=False, one_off=False)

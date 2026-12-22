@@ -671,7 +671,7 @@ def test_unusable_instruction_fails_before_request(bound_book, quotes, monkeypat
 def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, quotes, monkeypatch, tmp_path):
     import hashlib
     import json
-    from a_share_research import model_profile, portfolio_analysis as analysis, runner_process, sources
+    from a_share_research import model_profile, portfolio_analysis as analysis, prompts, runner_process, sources
 
     _, conn, actor, _, _ = bound_book
     raw_a = (analysis.ROOT / analysis.INSTRUCTION_SOURCE).read_bytes()
@@ -734,7 +734,7 @@ def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, qu
             assert call['identity']['profile_sha256'] == model_profile.load_active().sha256
             assert call['identity']['code_commit'] == 'fixed-commit'
             assert call['identity']['instruction'] == {
-                'source': analysis.INSTRUCTION_SOURCE, 'version': analysis.INSTRUCTION_VERSION,
+                'source': analysis.INSTRUCTION_SOURCE, 'version': prompts.wording_version('portfolio'),
                 'sha256': hashlib.sha256(raw).hexdigest(),
             }
         assert not any(key in calls for key in ('forged', 'account_id', 'shares', 'positions', ANSWER, raw.decode()))

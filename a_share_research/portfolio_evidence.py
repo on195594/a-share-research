@@ -32,7 +32,7 @@ class DisclosurePageArgs(BaseModel):
     query: str | None = Field(default=None, max_length=120)
 
 
-_DESCRIPTIONS = load_texts("tools/portfolio.json", "public_data", "disclosure_page")
+_DESCRIPTIONS = load_texts("portfolio/tools/descriptions.json", "public_data", "disclosure_page")
 PUBLIC = types.Tool(
     name='public_data', description=_DESCRIPTIONS['public_data'],
     input_schema=strict_tool_schema(PublicDataArgs, omit_optional_nulls=True),

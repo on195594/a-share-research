@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
 from a_share_research import core, db
 from a_share_research.contract import JUDGMENT_CONTRACT
+from a_share_research.prompts import wording_version
 
 PROFILE_PATH = Path(__file__).with_name("model_profile.json")
 Role = Literal["author", "reviewer", "capital", "portfolio"]
@@ -119,12 +120,13 @@ class ActiveProfile(NamedTuple):
     raw: bytes
     override_used: bool
 
-    def instruction_audit(self, source: str, version: str, system_prompt: str) -> dict:
+    def instruction_audit(self, template: str, system_prompt: str) -> dict:
         """Host-owned fields for task receipts. Hash exactly what was sent, never the private material."""
         return {
             "profile_sha256": self.sha256,
             "code_commit": os.environ.get("GIT_COMMIT") or None,
-            "instruction": {"source": source, "version": version,
+            "instruction": {"source": f"a_share_research/prompts/{template}",
+                            "version": wording_version(template.partition("/")[0]),
                             "sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest()},
         }
 

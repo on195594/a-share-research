@@ -19,6 +19,7 @@ from a_share_research import announcement_labels, api_keys, db, model_profile, p
 from a_share_research.capital_decide import CapitalSession
 from a_share_research.capital_recommendations import PricedHolding, Snapshot
 from a_share_research.material import Material
+from a_share_research.prompts import wording_version
 from a_share_research.report import UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
 from a_share_research.sources import Document
@@ -100,7 +101,7 @@ async def main():
             assert call["identity"]["profile_sha256"] == session.active_profile.sha256
             assert call["identity"]["instruction"] == {
                 "source": portfolio_analysis.INSTRUCTION_SOURCE,
-                "version": portfolio_analysis.INSTRUCTION_VERSION,
+                "version": wording_version("portfolio"),
                 "sha256": hashlib.sha256(session.system_prompt.encode("utf-8")).hexdigest(),
             }
         elif isinstance(session, announcement_labels.LabelSession):
@@ -110,8 +111,8 @@ async def main():
             assert call["step"] == "announcement_label" and "messages" not in call and "response" not in call
             assert call["created_at"] and call["identity"]["profile_sha256"] == session.active_profile.sha256
             assert call["identity"]["instruction"] == {
-                "source": announcement_labels.INSTRUCTION_SOURCE,
-                "version": announcement_labels.INSTRUCTION_VERSION,
+                "source": "a_share_research/prompts/announcement/system.j2",
+                "version": wording_version("announcement"),
                 "sha256": hashlib.sha256(session.system_prompt.encode("utf-8")).hexdigest(),
             }
         else:

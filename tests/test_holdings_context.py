@@ -314,10 +314,10 @@ def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, 
     aware = deepcopy(MATERIAL)
     aware.extra |= {'holdings_context': True, 'holdings_snapshot': SNAPSHOT | {'status': status}}
     company = evidence_files(aware)['company.md']
-    rule = prompts.render_prompt('holdings_task.j2', holdings=status).strip()
+    rule = prompts.render_prompt('research/holdings_task.j2', holdings=status).strip()
     assert rule and fact in company and rule not in company
     original, unseen = stages(aware), stages(blind)
-    loader = ChoiceLoader([DictLoader({'holdings_task.j2': '替换：{{ holdings }}'}), prompts._ENV.loader])
+    loader = ChoiceLoader([DictLoader({'research/holdings_task.j2': '替换：{{ holdings }}'}), prompts._ENV.loader])
     monkeypatch.setattr(prompts, '_ENV', prompts._ENV.overlay(loader=loader))
     for before, after, blind_stage in zip(original, stages(aware), unseen, strict=True):
         assert before['system_prompt'] == after['system_prompt'] == blind_stage['system_prompt']

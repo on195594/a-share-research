@@ -18,7 +18,7 @@ from a_share_research import (
 from a_share_research.core import stock_codes
 from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research import workspace
-from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession
+from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession, wording_identity
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
 from a_share_research.drafts import open_questions, published
 from a_share_research.research_tools import method_cards_dir, run_method_catalog, workspace_digest
@@ -328,7 +328,7 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         raise runner_process.RunnerError("pipeline_error", "研究中断期间模型配置已变更，为避免混用模型请重新发起。")
     expected_identity = model_profile.run_identity(
         active.profile.limits.model_calls, profile=active.profile, profile_sha256=active.sha256,
-    )
+    ) | wording_identity()
     total_calls, recorded = conn.execute(
         "SELECT count(*), coalesce(sum(step != 'classify'), 0) FROM calls WHERE run_id=?", (run_id,),
     ).fetchone()

@@ -286,7 +286,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     root = Path(__file__).resolve().parents[2]
     with (root / 'pyproject.toml').open('rb') as project:
         version = tomllib.load(project)['project']['version']
-    instructions = render_prompt('remote_mcp.j2', version=skill_bundle.version()).rstrip('\n')
+    instructions = render_prompt('external/instructions.j2', version=skill_bundle.version()).rstrip('\n')
     server = Server('a-share', version=version, instructions=instructions,
         on_list_tools=list_tools, on_call_tool=call_tool,
         get_tool_input_schema=input_schema)
