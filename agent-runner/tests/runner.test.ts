@@ -57,9 +57,9 @@ await writeFile(profilePath, JSON.stringify({
 }));
 const profile = await readProfile(profilePath, pi.schema);
 const runtime = await createRuntime({ ...pi, agentDir: dir });
-const models = await resolveModels(pi, runtime, profile);
-const defaultClassifiers = await resolveClassifiers(pi, runtime, profile, { checkAuth: false });
-after(() => runtime.settleCredentialWrites());
+const models = await resolveModels(runtime, profile);
+const defaultClassifiers = await resolveClassifiers(runtime, profile, { checkAuth: false });
+after(() => runtime.dispose());
 const usage = { input: 7, output: 3, totalTokens: 10, cacheRead: 0, cacheWrite: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const controls = ["submit", "review_submit", "classify_result", "record_call", "record_read"];
@@ -229,7 +229,7 @@ function worker(turns: Turn[], reply: (name: string, args: JsonObject) => object
   });
   const research = async (client: McpClient) => {
     const frozen = options.profile ?? profile;
-    const classifiers = await resolveClassifiers(pi, runtime, frozen, { checkAuth: false });
+    const classifiers = await resolveClassifiers(runtime, frozen, { checkAuth: false });
     return runResearch(client, pi, models, frozen, fakeStream(turns, requests), options.classifier ?? unusedClassifier,
       1, sessionDir, classifiers);
   };
@@ -474,6 +474,8 @@ test("workspace confinement refuses escapes, links and writes outside the writab
     ["grep", { path: "notes/link" }, /不在工作区内/],
     ["write", { path: "company.md" }, /只能写/],
     ["write", { path: "notes" }, /只能写/],
+    // pi's file tools use the path as given, so a leading @ is part of the name.
+    ["write", { path: "@report.md" }, /只能写/],
     ["write", { path: "notes/../company.md" }, /只能写/],
     ["write", { path: "evidence/new/x.md" }, /只能写/],
     ["write", { path: "../outside/new/x.md" }, /不在工作区内/],
@@ -523,7 +525,7 @@ test("classify receipts route by purpose, audit actual identity, and reject unre
   assert.deepEqual([ok.answers, ok.stop_reason, ok.usage], [
     { c0: { type: "bool", probability: 0.9 } }, "stop", { input: 3 },
   ]);
-  const runtimeIdentity = { pi_version: pi.version, node_version: process.version, model_source: "catalog", extension: null };
+  const runtimeIdentity = { pi_version: pi.version, node_version: process.version };
   for (const [receipt, model, context, actual] of [
     [ok, support, supportContext, support], [failed, issues, issuesContext, null],
   ] as const) {
@@ -1064,77 +1066,35 @@ test("capital uses pi native truncation recovery within attempts and rejects tex
   assert.equal(exhausted.requests.length, 1);
 });
 
-test("model resolution ignores agentDir/extensions and audits the explicitly loaded reviewer extension", async (t) => {
-  const extDir = await mkdtemp(join(tmpdir(), "pi-ext-"));
-  t.after(() => rm(extDir, { recursive: true, force: true }));
-  const extension = join(extDir, "provider.mjs");
-  const extensions = join(extDir, "extensions");
-  const probe = join(extDir, "automatic-extension-ran");
-  await mkdir(extensions);
-  await writeFile(join(extensions, "probe.ts"), `import { writeFileSync } from "node:fs";
+test("model resolution uses the pinned catalog and ignores the host's extensions and models.json", async (t) => {
+  const hostDir = await mkdtemp(join(tmpdir(), "pi-host-"));
+  t.after(() => rm(hostDir, { recursive: true, force: true }));
+  const probe = join(hostDir, "automatic-extension-ran");
+  await mkdir(join(hostDir, "extensions"));
+  await writeFile(join(hostDir, "extensions/probe.ts"), `import { writeFileSync } from "node:fs";
     writeFileSync(${JSON.stringify(probe)}, "loaded");
     export default () => {};`);
-  await writeFile(extension, `export default pi => pi.registerProvider("fixture", {
-    api: "openai-completions", baseUrl: "https://fixture.invalid", apiKey: "OFFLINE_KEY",
-    models: [{ id: "offline-review", name: "Offline review", reasoning: false, input: ["text"],
-      contextWindow: 4096, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
-  });`);
-  const extProfilePath = join(extDir, "ext-profile.json");
-  const extConfig = JSON.parse(await readFile(profilePath, "utf8"));
-  extConfig.roles.reviewer = { ...config, provider: "fixture", model: "offline-review" };
-  await writeFile(extProfilePath, JSON.stringify(extConfig));
-  const extProfile = await readProfile(extProfilePath, pi.schema);
+  const hostModel = { id: "host-only", name: "Host only", reasoning: false, input: ["text"], contextWindow: 4096, maxTokens: 512,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  await writeFile(join(hostDir, "models.json"), JSON.stringify({ providers: {
+    fixture: { api: "openai-completions", baseUrl: "https://fixture.invalid", apiKey: "offline-test", models: [hostModel] },
+    openai: { baseUrl: "https://override.invalid" },
+  } }));
+  // The dynamically refreshed catalog cache is shared with the host and must still be read.
+  const cached = { ...hostModel, id: "gpt-cached", api: "openai-responses", provider: "openai", baseUrl: "https://api.openai.com/v1" };
+  await writeFile(join(hostDir, "models-store.json"), JSON.stringify({ openai: { models: [cached], lastModified: Date.now(), checkedAt: Date.now() } }));
 
-  const prevExt = process.env.PI_EXTENSION;
-  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
-  const prevOpenAi = process.env.OPENAI_API_KEY;
-  const prevOffline = process.env.OFFLINE_KEY;
-  delete process.env.PI_EXTENSION;
-  process.env.PI_CODING_AGENT_DIR = extDir;
-  process.env.OPENAI_API_KEY = "offline-test";
-  process.env.OFFLINE_KEY = "offline-test";
-  t.after(() => {
-    for (const [key, value] of [["PI_EXTENSION", prevExt], ["PI_CODING_AGENT_DIR", prevAgentDir],
-                                ["OPENAI_API_KEY", prevOpenAi], ["OFFLINE_KEY", prevOffline]] as const) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-
-  const isolatedPi = { ...pi, agentDir: extDir };
-  const extRuntime = await createRuntime(isolatedPi);
-  t.after(() => extRuntime.settleCredentialWrites());
-  await assert.rejects(resolveModels(isolatedPi, extRuntime, extProfile, { roles: ["reviewer"] }),
-    { code: 2, message: /Cannot resolve reviewer model/ });
-  process.env.PI_EXTENSION = extension;
-  const resolved = await resolveModels(isolatedPi, extRuntime, extProfile, { roles: ["author", "reviewer"], checkAuth: true });
+  const before = (await readdir(hostDir)).sort();
+  const hostRuntime = await createRuntime({ ...pi, agentDir: hostDir });
+  t.after(() => hostRuntime.dispose());
+  const using = (reviewer: object) => ({ ...profile, roles: { ...profile.roles, reviewer: { ...profile.roles.reviewer, ...reviewer } } });
+  await assert.rejects(resolveModels(hostRuntime, using({ provider: "fixture", model: "host-only" }), { roles: ["reviewer"] }),
+    { code: 2, message: "Cannot resolve reviewer model fixture/host-only in pi catalog" });
+  const resolved = await resolveModels(hostRuntime, using({ model: "gpt-cached" }), { roles: ["author", "reviewer"] });
+  assert.equal(resolved.author!.model.baseUrl, models.author!.model.baseUrl);
+  assert.equal(resolved.reviewer!.model.id, "gpt-cached");
   await assert.rejects(readFile(probe), { code: "ENOENT" });
-  assert.equal(resolved.author!.model.id, models.author!.model.id);
-  assert.equal(resolved.author!.model_source, "catalog");
-  assert.equal(resolved.author!.extension, null);
-  const extClassifiers = await resolveClassifiers(isolatedPi, extRuntime, extProfile);
-  assert.equal(resolved.reviewer!.model.id, "offline-review");
-  assert.equal(resolved.reviewer!.model_source, "extension");
-  assert.deepEqual(resolved.reviewer!.extension, { path: extension });
-
-  const audits: JsonObject[] = [];
-  const requests: Request[] = [];
-  const events: string[] = [];
-  const tools = [...controls, ...evidence];
-  const runContext = {
-    run_id: 1, effective_model_call_limit: 10, remaining_ms: 600_000,
-    profile_sha256: extProfile.sha256, system_prompt: "author", prompt: "research", ...researchTools,
-  };
-  await overPipe(mockMcpResponder({
-    context: runContext,
-    toolNames: tools,
-    onToolCall: (name, args) => name === "record_call" ? (audits.push(args), { call_id: audits.length })
-      : name === "submit" ? review : done,
-  }), client => runResearch(client, pi, resolved, extProfile, fakeStream([["submit"], ["review_submit"]], requests),
-    unusedClassifier, 1, join(extDir, "sessions"), extClassifiers), events);
-  const reviewAudit = audits.find(a => a.step === "review") as { identity: { model_source: string; extension: { path: string } } };
-  assert.equal(reviewAudit.identity.model_source, "extension");
-  assert.deepEqual(reviewAudit.identity.extension, { path: extension });
+  assert.deepEqual((await readdir(hostDir)).filter(name => name !== "auth.json").sort(), before);
 });
 
 async function runCliWithMcp(args: string[], env: Record<string, string | undefined>,
@@ -1227,12 +1187,12 @@ test("check resolves all roles with credentials and reports pi version and profi
   assert.equal(ok.code, 0, ok.stderr);
   assert.deepEqual(JSON.parse(ok.stdout), {
     pi_version: pi.version, profile_sha256: profile.sha256,
-    classifiers: Object.fromEntries(Object.entries(profile.classifiers).map(([k, v]) => [k, { ...v, model_source: "catalog", extension: null }])),
+    classifiers: Object.fromEntries(Object.entries(profile.classifiers).map(([k, v]) => [k, { ...v }])),
     roles: {
-      author: { provider: "openai", model: "gpt-4o", reasoning: "medium", model_source: "catalog", extension: null },
-      reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium", model_source: "catalog", extension: null },
-      capital: { provider: "openai", model: "gpt-4.1", reasoning: "low", model_source: "catalog", extension: null },
-      portfolio: { provider: "openai", model: "gpt-4.1-mini", reasoning: "low", model_source: "catalog", extension: null },
+      author: { provider: "openai", model: "gpt-4o", reasoning: "medium" },
+      reviewer: { provider: "openai", model: "gpt-4o-mini", reasoning: "medium" },
+      capital: { provider: "openai", model: "gpt-4.1", reasoning: "low" },
+      portfolio: { provider: "openai", model: "gpt-4.1-mini", reasoning: "low" },
     },
   });
 
@@ -1265,8 +1225,8 @@ test("check resolves all roles with credentials and reports pi version and profi
   const fullParsed = JSON.parse(fullOk.stdout);
   assert.equal(fullParsed.roles.announcement_label.model, "gpt-4o-mini");
   assert.deepEqual(fullParsed.classifiers, {
-    support: { provider: "openai", model: "gpt-6-luna", model_source: "catalog", extension: null },
-    issues: { provider: "openai", model: "gpt-6-luna", model_source: "catalog", extension: null },
+    support: { provider: "openai", model: "gpt-6-luna" },
+    issues: { provider: "openai", model: "gpt-6-luna" },
   });
 
   // Putting an LLM model into a classifier slot fails preflight naming the classifier purpose.
@@ -1335,33 +1295,28 @@ test("check resolves all roles with credentials and reports pi version and profi
   }
 });
 
-test("check names the pi version and missing symbol when an internal build module moves", async (t) => {
-  const release = await mkdtemp(join(tmpdir(), "pi-moved-"));
+test("check needs only pi's public entry point and names a missing capability", async (t) => {
+  const release = await mkdtemp(join(tmpdir(), "pi-public-"));
   t.after(() => rm(release, { recursive: true, force: true }));
   const scope = join(release, "node_modules/@earendil-works");
-  const dist = join(scope, "pi-coding-agent/dist");
-  await mkdir(join(dist, "core"), { recursive: true });
+  const codingDir = join(scope, "pi-coding-agent");
+  await mkdir(join(codingDir, "dist"), { recursive: true });
   for (const name of ["pi-agent-core", "pi-ai", "pi-mcp", "pi-schema"]) {
     await symlink(join(dirname(pi.base), name), join(scope, name), "dir");
   }
-  const codingDir = join(scope, "pi-coding-agent");
   await copyFile(join(pi.base, "package.json"), join(codingDir, "package.json"));
-  const real = (file: string) => JSON.stringify(pathToFileURL(join(pi.base, "dist", file)).href);
-  await writeFile(
-    join(dist, "index.js"),
-    `export * from ${real("index.js")}; export const getPackageDir = () => ${JSON.stringify(codingDir)};`,
-  );
+  const publicEntry = `export * from ${JSON.stringify(pathToFileURL(join(pi.base, "dist/index.js")).href)};
+    export const getPackageDir = () => ${JSON.stringify(codingDir)};`;
   const env = { PI_RUNTIME: codingDir, PI_AGENT_DIR: release, OPENAI_API_KEY: "offline-test" };
 
-  const store = await runCheck(profilePath, env);
-  assert.equal(store.code, 2);
-  assert.match(store.stderr, new RegExp(`Incompatible pi ${pi.version.replaceAll(".", "\\.")}: FileModelsStore .*dist/core/models-store\\.js \\(ERR_MODULE_NOT_FOUND\\)`));
+  await writeFile(join(codingDir, "dist/index.js"), publicEntry);
+  const ok = await runCheck(profilePath, env);
+  assert.equal(ok.code, 0, ok.stderr);
 
-  await writeFile(join(dist, "core/models-store.js"), `export * from ${real("core/models-store.js")};`);
-  assert.equal((await runCheck(profilePath, env)).code, 0);
-  const loader = await runCheck(profilePath, { ...env, PI_EXTENSION: join(release, "provider.mjs") });
-  assert.equal(loader.code, 2);
-  assert.match(loader.stderr, /Incompatible pi .*: loadExtensions .*dist\/core\/extensions\/loader\.js/);
+  await writeFile(join(codingDir, "dist/index.js"), `${publicEntry} export const SessionManager = undefined;`);
+  const missing = await runCheck(profilePath, env);
+  assert.equal(missing.code, 2);
+  assert.match(missing.stderr, new RegExp(`Incompatible pi ${pi.version.replaceAll(".", "\\.")}: missing SessionManager\\.open`));
 });
 
 for (const kind of ["research", "capital", "portfolio", "label"] as const) {
@@ -1463,7 +1418,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
           const requests: Request[] = [];
-          await runFast(client, pi, role => resolveModels(pi, runtime, active, { roles: [role] }), active,
+          await runFast(client, pi, role => resolveModels(runtime, active, { roles: [role] }), active,
             fakeStream([{ text: "完整正文" }], requests), context.task_id);
           assert.deepEqual(requests[0].tools, ["disclosure_page", "public_data"]);
           assert.deepEqual(strictOf(pi.ai.getCurrentTools(requests[0].messages)),
@@ -1474,7 +1429,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "seconds", "step", "stop_reason", "usage"]);
           const active = await readProfile("a_share_research/model_profile.json", pi.schema);
-          const labelModels = await resolveModels(pi, runtime, active, { roles: [active.role_for.announcement_label] });
+          const labelModels = await resolveModels(runtime, active, { roles: [active.role_for.announcement_label] });
           const requests: Request[] = [];
           await runLabel(client, pi, labelModels, active,
             fakeStream([[{ name: "submit_labels", args: { labels: [{ id: 1, label: "impairment" }] } }]], requests),
@@ -1489,7 +1444,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           const capitalProfile = await readProfile("a_share_research/model_profile.json", pi.schema);
           assert.equal(context.role, "capital");
           const requests: Request[] = [];
-          await assert.rejects(runFast(client, pi, role => resolveModels(pi, runtime, capitalProfile, { roles: [role] }), capitalProfile,
+          await assert.rejects(runFast(client, pi, role => resolveModels(runtime, capitalProfile, { roles: [role] }), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = pi.ai.getCurrentTools(requests[0].messages);
           assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
@@ -1525,7 +1480,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
   });
 }
 
-test("SIGTERM aborts in-flight streaming immediately and drains settleCredentialWrites and cleanupSessionResources", async (t) => {
+test("SIGTERM aborts in-flight streaming immediately and drains dispose and cleanupSessionResources", async (t) => {
   const researchAbort = new AbortController();
   const rRequests: Request[] = [];
   const rEvents: string[] = [];
@@ -1583,10 +1538,10 @@ registerSessionResourceCleanup(() => {
   appendFileSync(${JSON.stringify(traceFile)}, "cleanupSessionResources\\n");
 });
 
-const origSettle = ModelRuntime.prototype.settleCredentialWrites;
-ModelRuntime.prototype.settleCredentialWrites = async function() {
-  await origSettle.call(this);
-  await appendFile(${JSON.stringify(traceFile)}, "settleCredentialWrites\\n");
+const origDispose = ModelRuntime.prototype.dispose;
+ModelRuntime.prototype.dispose = async function() {
+  await origDispose.call(this);
+  await appendFile(${JSON.stringify(traceFile)}, "dispose\\n");
 };
 
 ModelRuntime.prototype.streamSimple = function(model, _context, options) {
@@ -1659,7 +1614,7 @@ ModelRuntime.prototype.streamSimple = function(model, _context, options) {
   assert.equal(stderr, "");
   assert.ok(elapsedMs < 5_000, `Expected fast SIGTERM drain, took ${elapsedMs}ms`);
   const trace = (await readFile(traceFile, "utf8")).trim().split("\n");
-  assert.deepEqual(trace, ["streamAborted", "settleCredentialWrites", "cleanupSessionResources"]);
+  assert.deepEqual(trace, ["streamAborted", "dispose", "cleanupSessionResources"]);
 });
 
 test("research run writes 0600 author and review SessionManager JSONL while keeping cache sessionId", async () => {
@@ -1686,7 +1641,7 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
     assert.equal((await stat(path)).mode & 0o777, 0o600);
   }
 
-  const authorSm = pi.SessionManager.open(authorPath, w.sessionDir);
+  const authorSm = pi.codingAgent.SessionManager.open(authorPath, w.sessionDir);
   const authorHeader = authorSm.getHeader();
   assert.equal(authorHeader?.version, 3);
   const authorCacheId = auditedSessionId(w.audits[0]);
@@ -1706,7 +1661,7 @@ test("research run writes 0600 author and review SessionManager JSONL while keep
   assert.ok(authorMessages.some(m => m.role === "toolResult"));
 
   // Both rounds run in one reviewer session: the second prompt follows the first round's decision.
-  const reviewSm = pi.SessionManager.open(reviewPath, w.sessionDir);
+  const reviewSm = pi.codingAgent.SessionManager.open(reviewPath, w.sessionDir);
   assert.equal(reviewSm.getHeader()?.version, 3);
   const reviewMeta = reviewSm.getEntries().filter(e => e.type === "custom" && e.customType === "run_meta");
   assert.equal(reviewMeta.length, 1);
@@ -1726,7 +1681,7 @@ test("failed provider calls never leak raw errorMessage into SessionManager JSON
   assert.equal((await stat(authorPath)).mode & 0o777, 0o600);
   const raw = await readFile(authorPath, "utf8");
   assert.doesNotMatch(raw, /sk-secret-provider-token-999|Bearer/);
-  const sm = pi.SessionManager.open(authorPath, w.sessionDir);
+  const sm = pi.codingAgent.SessionManager.open(authorPath, w.sessionDir);
   const attempts = sm.getEntries().filter(e => e.type === "custom" && e.customType === "model_attempt");
   assert.equal(attempts.length, 1);
   assert.ok(attempts[0].type === "custom");

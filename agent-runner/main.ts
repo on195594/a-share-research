@@ -43,22 +43,19 @@ export async function withWorker(pi: Pi, input: Readable, output: Writable, work
 async function check(pi: Pi, profile: Profile) {
   const runtime = await createRuntime(pi);
   try {
-    const models = await resolveModels(pi, runtime, profile, { checkAuth: true });
-    const classifiers = await resolveClassifiers(pi, runtime, profile, { checkAuth: true });
+    const models = await resolveModels(runtime, profile, { checkAuth: true });
+    const classifiers = await resolveClassifiers(runtime, profile, { checkAuth: true });
     const roles = Object.fromEntries(Object.entries(models).map(([role, resolved]) => {
-      const { config, model_source, extension } = resolved!;
-      return [role, { provider: config.provider, model: config.model, reasoning: config.reasoning, model_source, extension }];
+      const { provider, model, reasoning } = resolved!.config;
+      return [role, { provider, model, reasoning }];
     }));
-    const classifierSummary = Object.fromEntries(Object.entries(classifiers).map(([purpose, resolved]) => {
-      const { config, model_source, extension } = resolved;
-      return [purpose, { ...config, model_source, extension }];
-    }));
+    const classifierSummary = Object.fromEntries(Object.entries(classifiers).map(([purpose, { config }]) => [purpose, config]));
     process.stdout.write(JSON.stringify({
       pi_version: pi.version, profile_sha256: profile.sha256, roles, classifiers: classifierSummary,
     }) + "\n");
   } finally {
     try {
-      await runtime.settleCredentialWrites();
+      await runtime.dispose();
     } finally {
       pi.ai.cleanupSessionResources();
     }
@@ -93,19 +90,19 @@ async function main() {
         const stream = runtime.streamSimple.bind(runtime);
         try {
           if (mode === "fast") {
-            return await runFast(client, pi, role => resolveModels(pi, runtime, profile, { roles: [role], checkAuth: true }),
+            return await runFast(client, pi, role => resolveModels(runtime, profile, { roles: [role], checkAuth: true }),
               profile, stream, Number(values["task-id"]), shutdown.signal);
           }
           if (mode === "label") {
             const role = profile.role_for.announcement_label;
-            const models = await resolveModels(pi, runtime, profile, {
+            const models = await resolveModels(runtime, profile, {
               roles: [role], checkAuth: true, purposeNames: { [role]: "announcement_label" },
             });
             return await runLabel(client, pi, models, profile, stream, Number(values["scan-id"]), shutdown.signal);
           }
           const roles = [...new Set((["author", "review"] as const).map(stage => profile.role_for[stage]))];
-          const models = await resolveModels(pi, runtime, profile, { roles, checkAuth: true });
-          const classifiers = await resolveClassifiers(pi, runtime, profile, { checkAuth: true });
+          const models = await resolveModels(runtime, profile, { roles, checkAuth: true });
+          const classifiers = await resolveClassifiers(runtime, profile, { checkAuth: true });
           await runResearch(client, pi, models, profile, stream, runtime, Number(values["run-id"]), values["session-dir"]!,
             classifiers, shutdown.signal);
         } catch (error) {
@@ -116,7 +113,7 @@ async function main() {
         }
       } finally {
         try {
-          await runtime.settleCredentialWrites();
+          await runtime.dispose();
         } finally {
           // Pooled Codex WebSockets stay open for minutes after the last request and would keep the runner alive.
           pi.ai.cleanupSessionResources();

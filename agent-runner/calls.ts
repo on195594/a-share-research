@@ -73,7 +73,7 @@ async function attempt({ pi, stream, role, context, options }: Invocation, numbe
     identity: {
       request_started_at, requested: { provider, model },
       actual: response?.provider === provider && response.model === model ? { provider, model } : null,
-      pi_version: pi.version, node_version: process.version, model_source: role.model_source, extension: role.extension,
+      pi_version: pi.version, node_version: process.version,
       request_parameters: { max_tokens, reasoning, session_id: sessionId, timeout },
       parameters: { ...parameters, timeout, attempt: number }, stop_reason,
     },
@@ -172,7 +172,7 @@ export function attachSessionRecorder(pi: Pi, agent: Agent, options: SessionReco
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
   chmodSync(filePath, 0o600);
-  const sm = pi.SessionManager.open(filePath, sessionDir);
+  const sm = pi.codingAgent.SessionManager.open(filePath, sessionDir);
   if (sm.getEntryCount() > 0) sm.resetLeaf();
   sm.appendModelChange(role.config.provider, role.config.model);
   sm.appendThinkingLevelChange(role.config.reasoning);

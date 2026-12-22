@@ -195,13 +195,12 @@ def _worker(data=Path('/srv/data'), **environment):
 
 def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_values_by_name(tmp_path):
     args, env = deploy.model_preflight_command(
-        _worker(tmp_path, PI_EXTENSION='/home/owner/.pi/agent/npm/provider.ts', PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
+        _worker(tmp_path, PI_RUNTIME='/opt/pi/1.8.0'), tmp_path, 'new-web')
     assert args == ['docker', 'run', '--rm', '--network', 'none', '--user', '1000:1000', '-v', f'{tmp_path}:/data:ro',
                     '-v', '/srv/pi:/home/owner/.pi:ro', '-v', '/srv/runtimes:/opt/pi:ro',
-                    '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR', '-e', 'PI_EXTENSION', '-e', 'PI_RUNTIME',
+                    '-e', 'OPENAI_API_KEY', '-e', 'PI_AGENT_DIR', '-e', 'PI_RUNTIME',
                     'new-web', 'python', '-c', deploy.MODEL_PREFLIGHT]
-    assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '/opt/pi/1.8.0', 'OPENAI_API_KEY': 'key',
-                   'PI_EXTENSION': '/home/owner/.pi/agent/npm/provider.ts'}
+    assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '/opt/pi/1.8.0', 'OPENAI_API_KEY': 'key'}
     assert not any('key' == arg or 'secret' in arg for arg in args)
     # An empty PI_RUNTIME follows current-version inside the agent directory's mount.
     args, _ = deploy.model_preflight_command(_worker(tmp_path), tmp_path, 'new-web')
@@ -211,7 +210,6 @@ def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_value
 @pytest.mark.parametrize('environment, error', [
     (dict(PI_AGENT_DIR=''), 'PI_AGENT_DIR'),
     (dict(PI_AGENT_DIR='/root/.pi/agent'), '/root/.pi/agent'),
-    (dict(PI_EXTENSION='/elsewhere/provider.ts'), '/elsewhere/provider.ts'),
     # A sibling path sharing the mount's prefix is not inside it.
     (dict(PI_RUNTIME='/home/owner/.pi-old/1.7.0'), '/home/owner/.pi-old'),
     # The worker would read models.json from another data directory than the one this release migrates.
@@ -425,7 +423,7 @@ def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tm
 
 
 UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
-WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': '', 'PI_EXTENSION': ''},
+WORKER = {'environment': {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'PI_RUNTIME': ''},
           'volumes': [{'type': 'bind', 'source': '/srv/data', 'target': '/data'},
                       {'type': 'bind', 'source': '/home/owner/.pi', 'target': '/home/owner/.pi'}]}
 

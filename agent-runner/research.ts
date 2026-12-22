@@ -132,8 +132,6 @@ export async function runResearch(client: McpClient, pi: Pi, models: Models, pro
         requested,
         pi_version: pi.version,
         node_version: process.version,
-        model_source: resolved.model_source,
-        extension: resolved.extension,
       };
       try {
         const timeout = AbortSignal.timeout(limits.model_call_seconds * 1000);

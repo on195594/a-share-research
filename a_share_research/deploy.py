@@ -220,7 +220,7 @@ def model_preflight_command(worker: dict, data: Path, image: str) -> tuple[list[
     if [Path(v['source']) for v in binds if v['target'] == '/data'] != [data]:
         raise RuntimeError(f'目标 worker 的 /data 挂载与现有数据目录 {data} 不一致')
     mounts = {}
-    for path in filter(None, (env['PI_AGENT_DIR'], env.get('PI_RUNTIME'), env.get('PI_EXTENSION'))):
+    for path in filter(None, (env['PI_AGENT_DIR'], env.get('PI_RUNTIME'))):
         covering = [volume for volume in binds if PurePosixPath(path).is_relative_to(volume['target'])]
         if not covering:
             raise RuntimeError(f'worker 挂载未覆盖 {path}，无法预检宿主 pi')

@@ -65,11 +65,10 @@ export class Confinement {
 
   /** Early, model-facing refusal for a tool call's path argument; the operations check again before any I/O. */
   check(tool: string, args: Record<string, unknown>): string | undefined {
-    const raw = args.path;
-    if (raw === undefined && tool === "grep") return undefined;
-    if (typeof raw !== "string" || !raw) return "path 必填";
-    if (raw.startsWith("~")) return `路径 ${raw} 不在工作区内`;
-    const path = raw.replace(/^@/, "");
+    const path = args.path;
+    if (path === undefined && tool === "grep") return undefined;
+    if (typeof path !== "string" || !path) return "path 必填";
+    if (path.startsWith("~")) return `路径 ${path} 不在工作区内`;
     try {
       if (tool === "edit" || tool === "write") this.writableFile(path);
       else this.readable(path);

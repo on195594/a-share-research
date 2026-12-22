@@ -349,8 +349,8 @@ def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides,
 def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(tmp_path, monkeypatch, local_pi):
     # Deterministic exit-code mapping carries the runner's stderr detail and marks model_config instead of pi_runtime.
     for detail, expected_text in (
-        ("Cannot resolve author model openai/missing in pi catalog or PI_EXTENSION", "openai/missing"),
-        ("Cannot resolve support classifier model openai/gpt-4o in pi classifier catalog or PI_EXTENSION", "support classifier"),
+        ("Cannot resolve author model openai/missing in pi catalog", "openai/missing"),
+        ("Cannot resolve support classifier model openai/gpt-4o in pi catalog", "support classifier"),
         ("No configured credentials for issues classifier (openai/gpt-6-luna)", "issues classifier"),
         ("No configured credentials for announcement_label (openai/gpt-4o-mini)", "announcement_label"),
     ):
@@ -368,7 +368,6 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
     monkeypatch.setenv("PI_AGENT_DIR", str(agent_dir))
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_CODEX_API_KEY", raising=False)
-    monkeypatch.delenv("PI_EXTENSION", raising=False)
 
     conn = db.migrate_database(tmp_path / "runner-errors.db")
     try:

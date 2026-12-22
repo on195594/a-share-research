@@ -33,28 +33,6 @@ async function entryPoint(dir: string, name: string, version: string): Promise<s
   }
 }
 
-type ModelsStore = NonNullable<NonNullable<Parameters<typeof CodingAgent.ModelRuntime.create>[0]>["modelsStore"]>;
-type LoadExtensions = (paths: string[], cwd: string) => Promise<CodingAgent.LoadExtensionsResult>;
-
-// pi 1.8.0 exports neither the locked catalog file store nor the explicit extension loader, so these fall back
-// to its build layout. Checking them when pi loads turns a moved build file into a named failure on every run,
-// including the release preflight, instead of a module error when a run first needs the symbol.
-async function piSymbol<T>(codingAgent: typeof CodingAgent, base: string, file: string, name: string): Promise<T> {
-  const exported = (codingAgent as Record<string, unknown>)[name];
-  if (typeof exported === "function") return exported as T;
-  let value: unknown;
-  let reason = "not a function";
-  try {
-    value = (await load(join(base, "dist/core", file)))[name];
-  } catch (error) {
-    reason = (error as NodeJS.ErrnoException).code ?? "load failed";
-  }
-  if (typeof value !== "function") {
-    throw new RunnerError(2, `Incompatible pi ${codingAgent.VERSION}: ${name} is neither exported nor in dist/core/${file} (${reason})`);
-  }
-  return value as T;
-}
-
 export async function loadPi() {
   const configuredAgentDir = process.env.PI_AGENT_DIR;
   if (configuredAgentDir !== undefined && !configuredAgentDir.trim()) {
@@ -86,8 +64,9 @@ export async function loadPi() {
   }
   const required = {
     create: codingAgent.ModelRuntime?.create, Agent: core.Agent, compile: schema.compile,
-    getModelOfType: codingAgent.ModelRuntime?.prototype?.getModelOfType,
-    checkAuth: codingAgent.ModelRuntime?.prototype?.checkAuth,
+    getModelOfType: codingAgent.ModelRuntime?.prototype?.getModelOfType, classify: codingAgent.ModelRuntime?.prototype?.classify,
+    checkAuth: codingAgent.ModelRuntime?.prototype?.checkAuth, dispose: codingAgent.ModelRuntime?.prototype?.dispose,
+    "SessionManager.open": codingAgent.SessionManager?.open,
     McpClient: mcp.McpClient, PipeTransport: mcp.PipeTransport, toLlmContent: mcp.toLlmContent,
     retryAssistantCall: ai.retryAssistantCall, createAssistantMessageEventStream: ai.createAssistantMessageEventStream,
     toToolDeclaration: ai.toToolDeclaration, getCurrentTools: ai.getCurrentTools, cleanupSessionResources: ai.cleanupSessionResources,
@@ -95,103 +74,51 @@ export async function loadPi() {
   for (const [name, value] of Object.entries(required)) {
     if (typeof value !== "function") throw new RunnerError(2, `Incompatible pi ${actualVersion}: missing ${name}`);
   }
-  const loader = () => piSymbol<LoadExtensions>(codingAgent, base, "extensions/loader.js", "loadExtensions");
-  const FileModelsStore = await piSymbol<new (path: string) => ModelsStore>(codingAgent, base, "models-store.js", "FileModelsStore");
-  const SessionManager = await piSymbol<typeof CodingAgent.SessionManager>(codingAgent, base, "session-manager.js", "SessionManager");
-  if (process.env.PI_EXTENSION) await loader();
-  return {
-    codingAgent, core, ai, mcp, schema, version: actualVersion,
-    FileModelsStore, SessionManager, loadExtensions: loader, base, agentDir,
-  };
+  return { codingAgent, core, ai, mcp, schema, version: actualVersion, base, agentDir };
 }
 export type Pi = Awaited<ReturnType<typeof loadPi>>;
 
-// ModelRuntime ignores modelsStorePath when modelsPath is null, so runs pass the locked file store explicitly:
-// the host pi shares this agent dir and may rewrite the catalog cache while a run starts.
+// The host pi shares this agent dir and may rewrite the catalog cache while a run starts, so runs read it through
+// pi's locked file store. pi opens that store only with a modelsPath; the named file never exists, which keeps the
+// host's models.json overrides out of runs.
 export async function createRuntime(pi: Pi): Promise<CodingAgent.ModelRuntime> {
   return pi.codingAgent.ModelRuntime.create({
-    modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
-    authPath: join(pi.agentDir, "auth.json"), modelsStore: new pi.FileModelsStore(join(pi.agentDir, "models-store.json")),
+    modelsPath: join(pi.agentDir, "a-share-no-model-overrides.json"), modelsStorePath: join(pi.agentDir, "models-store.json"),
+    authPath: join(pi.agentDir, "auth.json"), refreshOnCreate: false, allowModelNetwork: false,
   });
 }
 
 export interface ResolvedRole {
   config: ModelConfig;
   model: Ai.Model<Ai.Api>;
-  model_source: "catalog" | "extension";
-  extension: { path: string } | null;
 }
 export type Models = Partial<Record<GenerativePurpose, ResolvedRole>>;
 
 export interface ResolvedClassifier {
   config: ClassifierConfig;
   model: Ai.ClassifierModel<Ai.ClassifierApi>;
-  model_source: "catalog" | "extension";
-  extension: { path: string } | null;
 }
 export type Classifiers = Record<ClassifierPurpose, ResolvedClassifier>;
 
-const runtimeExtensions = new WeakMap<CodingAgent.ModelRuntime, Map<string, { path: string }>>();
-
-function extensionsFor(runtime: CodingAgent.ModelRuntime): Map<string, { path: string }> {
-  let map = runtimeExtensions.get(runtime);
-  if (!map) {
-    map = new Map();
-    runtimeExtensions.set(runtime, map);
-  }
-  return map;
-}
-
-async function registerExtensionProvider(
-  pi: Pi,
-  runtime: CodingAgent.ModelRuntime,
-  provider: string,
-  purpose: string,
-  label: string,
-  extensions: Map<string, { path: string }>,
-) {
-  if (!process.env.PI_EXTENSION || extensions.has(provider)) return;
-  const loaded = await (await pi.loadExtensions())([process.env.PI_EXTENSION], pi.base);
-  if (loaded.errors.length || loaded.extensions.some((ext: { tools: Map<string, unknown> }) => ext.tools.size)) {
-    throw new RunnerError(2, `Cannot load PI_EXTENSION for ${purpose} (${label}) as a provider-only extension`);
-  }
-  for (const entry of loaded.runtime.pendingProviderRegistrations) {
-    if (entry.name !== provider) continue;
-    runtime.registerProvider(provider, entry.config);
-    const path = loaded.extensions[0].resolvedPath;
-    extensions.set(provider, { path });
-  }
-}
-
 async function resolvePurpose<T extends "chat" | "classifier">(
-  pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile, purpose: string, type: T,
+  runtime: CodingAgent.ModelRuntime, profile: Profile, purpose: string, type: T,
   { provider, model: id }: ClassifierConfig, checkAuth: boolean,
 ) {
   const label = `${provider}/${id}`;
   const signal = AbortSignal.timeout(profile.limits.model_call_seconds * 1000);
-  const extensions = extensionsFor(runtime);
-  async function lookup() {
-    const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
-    if (result.aborted || result.errors.has(provider)) {
-      throw new RunnerError(2, `Cannot refresh ${purpose} model catalog (${label})`);
-    }
-    return runtime.getModelOfType(type, provider, id);
+  const result = await runtime.refresh({ providers: [provider], allowNetwork: false, signal });
+  if (result.aborted || result.errors.has(provider)) {
+    throw new RunnerError(2, `Cannot refresh ${purpose} model catalog (${label})`);
   }
-  let model = await lookup();
-  if (!model && process.env.PI_EXTENSION) {
-    await registerExtensionProvider(pi, runtime, provider, purpose, label, extensions);
-    model = await lookup();
-  }
-  if (!model) throw new RunnerError(2, `Cannot resolve ${purpose} model ${label} in pi catalog or PI_EXTENSION`);
+  const model = runtime.getModelOfType(type, provider, id);
+  if (!model) throw new RunnerError(2, `Cannot resolve ${purpose} model ${label} in pi catalog`);
   if (checkAuth && !await runtime.checkAuth(provider, { signal })) {
     throw new RunnerError(2, `No configured credentials for ${purpose} (${label})`);
   }
-  const extension = extensions.get(provider) ?? null;
-  return { model, model_source: extension ? "extension" as const : "catalog" as const, extension };
+  return model;
 }
 
 export async function resolveModels(
-  pi: Pi,
   runtime: CodingAgent.ModelRuntime,
   profile: Profile,
   { roles, checkAuth = false, purposeNames = {} }: {
@@ -206,22 +133,20 @@ export async function resolveModels(
     const purpose = purposeNames[role] ?? role;
     const config = profile.roles[role];
     if (!config) throw new RunnerError(2, `Unconfigured model role: ${purpose}`);
-    models[role] = { config, ...await resolvePurpose(pi, runtime, profile, purpose, "chat", config, checkAuth) };
+    models[role] = { config, model: await resolvePurpose(runtime, profile, purpose, "chat", config, checkAuth) };
   }
   return models;
 }
 
 export async function resolveClassifiers(
-  pi: Pi, runtime: CodingAgent.ModelRuntime, profile: Profile, { checkAuth = true } = {},
+  runtime: CodingAgent.ModelRuntime, profile: Profile, { checkAuth = true } = {},
 ): Promise<Classifiers> {
-  if (typeof runtime.classify !== "function") {
-    throw new RunnerError(2, `Incompatible pi ${pi.version}: missing classifier runtime`);
-  }
   const classifiers = {} as Classifiers;
   for (const purpose of classifierPurposes) {
     const config = profile.classifiers[purpose];
-    const resolved = await resolvePurpose(pi, runtime, profile, `${purpose} classifier`, "classifier", config, checkAuth);
-    classifiers[purpose] = { config, ...resolved };
+    classifiers[purpose] = {
+      config, model: await resolvePurpose(runtime, profile, `${purpose} classifier`, "classifier", config, checkAuth),
+    };
   }
   return classifiers;
 }

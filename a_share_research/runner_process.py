@@ -127,7 +127,7 @@ def resolve_pi_runtime() -> PiRuntime:
 
 def _env(profile: ModelProfile, runtime: PiRuntime, *, providers: Iterable[str] | None = None) -> dict[str, str]:
     # The worker also has market and service credentials. Pass only pi's environment for the active purpose(s).
-    names = {"PATH", "HOME", "PI_AGENT_DIR", "PI_EXTENSION",
+    names = {"PATH", "HOME", "PI_AGENT_DIR",
              "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
     selected = ({m.provider for m in (*profile.roles.values(), *profile.classifiers.values())}
                 if providers is None else set(providers))
