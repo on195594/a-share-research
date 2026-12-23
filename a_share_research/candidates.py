@@ -12,7 +12,7 @@ from a_share_research.policy import state
 
 
 def _blocker(card, evidence, *, near: bool) -> str | None:
-    """What besides the price keeps a card from opening a position; second checks only matter near the threshold."""
+    """What besides the price keeps a card from being ready; second checks only matter near the threshold."""
     if card is not None and card['status'] != '有效':
         # A card paused by a failed announcement scan keeps its research but cannot be ready.
         return '公告待核实'

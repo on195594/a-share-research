@@ -1,7 +1,7 @@
 """Verified SQLite/PDF/account-evidence bundles; restore only into a new private directory.
 
 This stages recovery data, never replaces a live database or rewinds the account ledger.
-Original bytes are copied, not hard-linked; disposable PDF extraction caches are excluded.
+Originals are hard-linked within one filesystem and copied otherwise; disposable PDF extraction caches are excluded.
 """
 import argparse
 from collections.abc import Mapping

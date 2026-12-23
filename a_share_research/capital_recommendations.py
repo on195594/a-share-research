@@ -174,10 +174,7 @@ def latest_task(conn: sqlite3.Connection, scope: str | None,
     """, (scope, close_day)).fetchone()
 
 
-def _posted_watermark(snapshot: Snapshot | Mapping[str, Any]) -> tuple[int | None, datetime | None]:
-    if isinstance(snapshot, Snapshot):
-        batch = snapshot.posted_batch_id
-        return batch, research_queries.aware_shanghai(snapshot.as_of.isoformat()) if batch is None else None
+def _posted_watermark(snapshot: Mapping[str, Any]) -> tuple[int | None, datetime | None]:
     batch = snapshot.get('posted_batch_id')
     return batch, research_queries.aware_shanghai(snapshot['as_of']) if batch is None else None
 
@@ -185,9 +182,9 @@ def _posted_watermark(snapshot: Snapshot | Mapping[str, Any]) -> tuple[int | Non
 def postings_since(
     conn: sqlite3.Connection,
     account_id: str | None,
-    snapshot: Snapshot | Mapping[str, Any],
+    snapshot: Mapping[str, Any],
     *,
-    until_snapshot: Snapshot | Mapping[str, Any] | None = None,
+    until_snapshot: Mapping[str, Any] | None = None,
 ) -> tuple[bool, int]:
     """New economic postings and still-effective trades within the requested snapshot watermark interval."""
     if account_id is None:
@@ -234,11 +231,8 @@ def postings_since(
     return bool(matching_batches), effective_trades
 
 
-def book_key(snapshot: Snapshot | Mapping[str, Any]) -> tuple:
+def book_key(snapshot: Mapping[str, Any]) -> tuple:
     """The frozen book a recommendation was made for: book cash and the shares of every holding."""
-    if isinstance(snapshot, Snapshot):
-        return (snapshot.cash.normalize(),
-                tuple(sorted((code, holding.shares) for code, holding in snapshot.holdings.items())))
     return (Decimal(snapshot['cash']).normalize(),
             tuple(sorted((code, holding['shares']) for code, holding in snapshot['holdings'].items())))
 
@@ -371,16 +365,16 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
     return legs
 
 
-def previous_recommendation(
+def previous_change(
     conn: sqlite3.Connection,
     scope: str | None,
-    snapshot: Snapshot | Mapping[str, Any],
+    snapshot: Mapping[str, Any],
     *,
     before_close_day: str,
     before_id: int | None = None,
     account_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """The last recommendation of the preceding close, including keep and fully rejected plans."""
+    """Public summary of the immediately preceding executable change on the same frozen book."""
     if scope is None:
         return None
     row = conn.execute(
@@ -393,15 +387,9 @@ def previous_recommendation(
         return None
     prior_snapshot = json.loads(row['snapshot'])
     prior_proposal, prior_ruling = json.loads(row['proposal']), json.loads(row['ruling'])
-    prior_record = dict(
-        id=row['id'],
-        close_day=row['close_day'],
-        snapshot=prior_snapshot,
-        proposal=prior_proposal,
-        ruling=prior_ruling,
-    )
-    exec_legs = tuple(executable_legs(prior_record))
-    net_shares = net_trades(prior_ruling['legs'])
+    exec_legs = tuple(executable_legs(dict(snapshot=prior_snapshot, proposal=prior_proposal, ruling=prior_ruling)))
+    if not exec_legs or book_key(prior_snapshot) != book_key(snapshot):
+        return None
     resolved_account = account_id
     if resolved_account is None:
         bound = conn.execute('SELECT account_id FROM account_books WHERE is_bound=1 AND account_scope=?', (scope,)).fetchone()
@@ -411,7 +399,7 @@ def previous_recommendation(
         ledger_status = 'unknown'
     else:
         prior_batch = prior_snapshot.get('posted_batch_id')
-        current_batch = snapshot.posted_batch_id if isinstance(snapshot, Snapshot) else snapshot.get('posted_batch_id')
+        current_batch = snapshot.get('posted_batch_id')
         if prior_batch is not None and current_batch is not None and current_batch < prior_batch:
             ledger_status = 'unknown'
         else:
@@ -426,31 +414,11 @@ def previous_recommendation(
         recommendation_id=row['id'],
         close_day=row['close_day'],
         decision=prior_proposal['decision'],
-        same_book=book_key(prior_snapshot) == book_key(snapshot),
+        same_book=True,
         ledger_status=ledger_status,
-        net_shares=net_shares,
-        valid_until=max((leg.valid_until for leg in exec_legs), default=None),
-        legs=exec_legs,
-        record=prior_record,
+        net_shares=net_trades(prior_ruling['legs']),
+        valid_until=max(leg.valid_until for leg in exec_legs),
     )
-
-
-def previous_change(
-    conn: sqlite3.Connection,
-    scope: str | None,
-    snapshot: Snapshot | Mapping[str, Any],
-    *,
-    before_close_day: str,
-    before_id: int | None = None,
-    account_id: str | None = None,
-) -> dict[str, Any] | None:
-    """Public summary of the immediately preceding executable change on the same frozen book."""
-    found = previous_recommendation(
-        conn, scope, snapshot, before_close_day=before_close_day, before_id=before_id, account_id=account_id,
-    )
-    if found is None or not found['same_book'] or not found['legs']:
-        return None
-    return {k: v for k, v in found.items() if k not in ('record', 'legs')}
 
 
 # The newest recommendation of any decision wins its close day, so a later keep stops an earlier change.

@@ -1,4 +1,4 @@
-"""Frozen blind-card thresholds for candidate discovery and new positions."""
+"""Frozen blind-card thresholds for candidate discovery and second checks."""
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -10,7 +10,7 @@ from a_share_research.core import stock_codes
 
 # Reserve the second run for a candidate approaching its buy price.
 RERUN_DISTANCE = Decimal('0.10')
-# Stances that let a company open a position once its price and second check agree.
+# Stances under which a company counts as ready once its price and second check agree.
 OPENING_STANCES = ('等价格', '现在分批')
 
 

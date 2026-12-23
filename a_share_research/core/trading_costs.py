@@ -93,12 +93,3 @@ def covering_sale(code: str, need: Decimal, shares: int, price: Decimal) -> int 
     quantities = [*range(boards.LOT, shares, boards.LOT), shares]
     index = bisect_left(quantities, need, key=lambda n: cash_delta("sell", code, n, price))
     return quantities[index] if index < len(quantities) else None
-
-
-def funding_sale_shares(
-    buy_code: str, buy_shares: int, buy_price: Decimal, available_cash: Decimal,
-    funding_code: str, funding_shares: int, funding_price: Decimal,
-) -> int | None:
-    """Fewest funding-holding shares covering the cash shortfall of a buy leg; 0 if cash suffices, None if short."""
-    need = -cash_delta("buy", buy_code, buy_shares, buy_price) - available_cash
-    return covering_sale(funding_code, need, funding_shares, funding_price)

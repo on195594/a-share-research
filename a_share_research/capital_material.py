@@ -85,23 +85,6 @@ def _plan_kind(adjudication: portfolio_scenario.Adjudication) -> PlanKind:
     return 'keep'
 
 
-def _net_stock_mv(adjudication: portfolio_scenario.Adjudication) -> dict[str, Decimal]:
-    net: dict[str, Decimal] = {}
-    for leg in adjudication.legs:
-        if not leg.executed_shares or leg.settlement is None or leg.code == BENCHMARK:
-            continue
-        delta = leg.settlement.market_value if leg.side == 'buy' else -leg.settlement.market_value
-        net[leg.code] = net.get(leg.code, Decimal(0)) + delta
-    return {code: mv for code, mv in sorted(net.items()) if mv}
-
-
-def _known_cost(adjudication: portfolio_scenario.Adjudication) -> Decimal:
-    return sum(
-        (leg.settlement.known_cost for leg in adjudication.legs if leg.executed_shares and leg.settlement is not None),
-        Decimal(0),
-    )
-
-
 def _valid_valuation_cards(
     codes: Iterable[str],
     cards: Mapping[str, dict[str, Any] | None],
@@ -327,13 +310,9 @@ def _basis(parameters: Mapping[str, Any]) -> dict[str, Any]:
                 slippage_bps=float(parameters['slippage_bps']), drift_pp=float(valuation.RETURN_DRIFT * 100))
 
 
-def _rule_adjudication(
-    snapshot: Snapshot,
-    parameters: dict[str, Any],
-    adjudication: portfolio_scenario.Adjudication,
-    *,
-    cards: Mapping[str, dict[str, Any] | None] | None = None,
-) -> dict[str, Any]:
+def rule(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[portfolio_scenario.Leg], *,
+         cards: Mapping[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
+    adjudication = _adjudicate(snapshot, parameters, legs)
     result = adjudication.to_dict()
     if cards is not None and adjudication.legs:
         result['comparison'] = compare_plan(snapshot, parameters, adjudication, cards)
@@ -343,12 +322,6 @@ def _rule_adjudication(
                 if card and 'add_trigger_reference' in card:
                     leg['add_trigger_reference'] = card['add_trigger_reference']
     return valuation.json_numbers(result)
-
-
-def rule(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[portfolio_scenario.Leg], *,
-         cards: Mapping[str, dict[str, Any] | None] | None = None) -> dict[str, Any]:
-    adjudication = _adjudicate(snapshot, parameters, legs)
-    return _rule_adjudication(snapshot, parameters, adjudication, cards=cards)
 
 
 def _monitor(monitor: models.MonitorSnapshot | None) -> dict[str, Any]:
@@ -465,7 +438,7 @@ def prepare_session(
             snapshot, candidate_closes={code: close for code, close in snapshot.candidate_closes.items()
                                         if code in cards or code == BENCHMARK},
             evidence_refs=snapshot.evidence_refs | dict(report_ids=held_report_ids, candidate_report_ids=report_ids))
-        current = _rule_adjudication(snapshot, parameters, _adjudicate(snapshot, parameters, []))
+        current = rule(snapshot, parameters, [])
         account = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
             'as_of', 'cash', 'total_assets', 'holdings', 'pool_high_water', 'pool_drawdown', 'review_items'})
         material: dict[str, Any] = dict(
