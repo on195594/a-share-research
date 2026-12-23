@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
@@ -26,10 +26,13 @@ from a_share_research.policy import account_view, domain, models, monitor_engine
 from a_share_research.policy.account_view import account_watermarks as watermarks
 from a_share_research.policy.portfolio_scenario import compare
 from a_share_research.policy.position_size import size
+from a_share_research.policy.framework_catalog import VALUATION_PERCENTILES
 from a_share_research.policy.monitor_engine import Capture
 
 log = logging.getLogger(__name__)
 CAPTURE_TIMEOUT = 25
+# Well inside CAPTURE_TIMEOUT: a slow valuation history must not cost the stop-loss check.
+PERCENTILE_TIMEOUT = 8
 
 
 def _active(conn, expected_id=None):
@@ -132,6 +135,36 @@ def _history(code: str) -> engine.DividendHistory:
                                       error_type=type(exc).__name__)
 
 
+def _percentile(code: str, metric: models.ValuationMetric, years: int, day: date) -> models.ValuationPercentile:
+    from a_share_research import sources
+
+    try:
+        found = sources.valuation_percentile(code, metric, years, end=day)
+    except sources.SourceError as exc:
+        return models.ValuationPercentile(status='unavailable', metric=metric, window_years=years, reason=str(exc))
+    except Exception as exc:
+        log.warning('%s valuation percentile failed (%s)', code, type(exc).__name__)
+        return models.ValuationPercentile(status='unavailable', metric=metric, window_years=years, reason='估值历史读取失败')
+    return models.ValuationPercentile(status='ready', metric=metric, window_years=years, **found)
+
+
+def _percentiles(stocks, industries: dict, day: date) -> dict[str, models.ValuationPercentile]:
+    wanted = {}
+    for facts in stocks:
+        code = facts.cycle.code
+        if rule := VALUATION_PERCENTILES.get(engine.holding_valuation_framework(facts, industries.get(code))):
+            wanted[code] = rule
+    if not wanted:
+        return {}
+    pool = ThreadPoolExecutor(max_workers=min(8, len(wanted)))
+    jobs = {code: pool.submit(_percentile, code, *rule, day) for code, rule in wanted.items()}
+    done, _ = wait(jobs.values(), timeout=PERCENTILE_TIMEOUT)
+    pool.shutdown(wait=False, cancel_futures=True)
+    return {code: job.result() if job in done else models.ValuationPercentile(
+        status='unavailable', metric=wanted[code][0], window_years=wanted[code][1], reason='估值历史读取超时')
+        for code, job in jobs.items()}
+
+
 def _collect(capture: Capture, action: str, database: Path) -> Capture:
     from a_share_research import market
 
@@ -160,6 +193,9 @@ def _collect(capture: Capture, action: str, database: Path) -> Capture:
                 values = None if industries.value is None else {code: industries.value[code] for code in codes
                                                                 if code in industries.value}
                 capture.industry_result = replace(industries, value=values, error_message=None)
+            if action == 'monitor':
+                found = capture.industry_result.value if capture.industry_result else None
+                capture.valuation_percentiles = _percentiles(stocks, found or {}, capture.now.date())
         else:
             quotes = {}
         if action == 'daily_brief' and codes:
@@ -217,7 +253,8 @@ def _calculate(action, capture):
         return engine.evaluate_holdings_check(capture.cycles, capture.quotes, now=capture.now,
                                               market_snapshot=capture.market_snapshot)
     inputs = {name: getattr(capture, name) for name in (
-        'ledger_cash', 'risk_policy', 'account_scope', 'now', 'quote_day', 'industry_result', 'research_result', 'valuation_quotes')}
+        'ledger_cash', 'risk_policy', 'account_scope', 'now', 'quote_day', 'industry_result', 'research_result', 'valuation_quotes',
+        'valuation_percentiles')}
     snapshot = engine.evaluate_monitor(capture.cycles, capture.quotes, **inputs)
     if action == 'daily_brief':
         dividends = engine.check_unrecorded_dividends(capture.cycles, capture.histories, today=capture.now.date())

@@ -2,6 +2,8 @@
 
 框架判断读 `valuation_framework`，`framework` 只决定止损宽度。动作优先级以快照与[决策表](decision-table.json)为准。指标取当次最新研究与有效行情、财务表，缺失、过期或口径待核时写“暂无法判定”。
 
+个股历史分位读快照持仓行的 `valuation_percentile`：按估值框架给 A 近 5 年 PE_TTM、B 近 10 年 PB、F 近 5 年 PS_TTM 的 `percentile`。`status` 为 `unavailable` 时按 `reason` 写“暂无法判定”；`first_sample_date` 明显晚于窗口起点时注明实际起点。
+
 ## 一、研究提醒
 
 逐条转述 `review_prompts` 的 `detail`，保留报告编号、收盘日、边界提示和 `open_questions`。它们只提示复核，不改变快照动作。`research_opportunity` 要定仓时调 `policy_position_size`；`research_unavailable` 只表示论点卡暂缺，其余规则照常。
@@ -10,12 +12,12 @@
 
 | 框架 | 估值卖出信号 | 口径 |
 |---|---|---|
-| A 通用 | PE 超近 5 年 85% 分位 | `pe_percentile_5y`，不用 10 年窗口 |
-| B 银行 | PB 超近 10 年 70% 分位 | 10 年 PB 分位 |
+| A 通用 | PE 超近 5 年 85% 分位 | `valuation_percentile`，不用 10 年窗口 |
+| B 银行 | PB 超近 10 年 70% 分位 | `valuation_percentile` |
 | C 资源 | 前瞻股息率 <3% | 按最新分红预案或派息政策算 |
 | D 公用 | 股息率较十年期国债溢价 <100bps | 国债收益率须先核实 |
 | E 消费 | PEG >2 | 第四节 PEG 口径 |
-| F 科技 | PS 超近 5 年 80% 分位且收入增速 <15% | `ps_ttm`、`ps_percentile_5y` |
+| F 科技 | PS 超近 5 年 80% 分位且收入增速 <15% | `valuation_percentile`；增速读财务表 |
 
 - **F 额外复查**（任一）：收入增速连续 2 季 <15%；毛利率降 >5pts；核心研发离职；监管点名。
 - **技术复查**（≥2 项，只复查不交易）：

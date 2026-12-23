@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,9 @@ FRAMEWORK_ROUTING = {
          "机床制造", "汽车配件"),
     ),
 }
+
+# (daily_basic column, window in years) of the percentile read by each framework's valuation exit and Tier 2.
+VALUATION_PERCENTILES: dict[str, tuple[Literal["pe_ttm", "pb", "ps_ttm"], int]] = {"A通用": ("pe_ttm", 5), "B银行": ("pb", 10), "F科技": ("ps_ttm", 5)}
 
 _UNSUPPORTED_FINANCIAL_KEYWORDS = ("保险", "券商", "证券")
 DEFAULT_STOP_LOSS_PCT = (Decimal("0.85"), Decimal("0.8"))

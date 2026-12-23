@@ -355,27 +355,56 @@ def valuation_with_history(code: str, *, end: date | None = None) -> tuple[dict,
     return recent.sort_values("trade_date").iloc[-1].to_dict(), frame
 
 
-def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
-    """Five-year positive daily PE observations, with linear sample quantiles."""
-    required = {"ts_code", "trade_date", "pe_ttm"}
+VALUATION_LABELS = {"pe_ttm": "PE TTM", "pb": "PB", "ps_ttm": "PS TTM"}
+
+
+def _valuation_sample(frame: pd.DataFrame, code: str, market_date: str, column: str, years: int):
+    """Positive daily observations of one company's ratio in the window ending at market_date."""
+    name, label = column.split("_")[0].upper(), VALUATION_LABELS[column]
+    required = {"ts_code", "trade_date", column}
     if not isinstance(frame, pd.DataFrame) or not required <= set(frame.columns):
-        raise SourceError("TuShare daily_basic 估值历史缺少 ts_code、trade_date 或 pe_ttm")
+        raise SourceError(f"TuShare daily_basic 估值历史缺少 ts_code、trade_date 或 {column}")
     if not frame["ts_code"].eq(stock_codes.to_tushare_stock_code(code)).all():
-        raise SourceError("TuShare daily_basic 估值历史含其他公司，无法作为本公司 PE 参照")
+        raise SourceError(f"TuShare daily_basic 估值历史含其他公司，无法作为本公司 {name} 参照")
     end = date.fromisoformat(market_date)
-    start = end.replace(year=end.year - 5, day=min(end.day, 28)) if end.month == 2 and end.day == 29 else end.replace(year=end.year - 5)
+    start = (end.replace(year=end.year - years, day=28) if end.month == 2 and end.day == 29
+             else end.replace(year=end.year - years))
     dates = pd.to_datetime(frame["trade_date"], errors="raise").dt.date
     selected = frame.loc[(dates >= start) & (dates <= end)].copy()
     # One observation per trading day; duplicated rows must not inflate coverage.
     selected = selected.drop_duplicates("trade_date")
-    values = pd.to_numeric(selected["pe_ttm"], errors="raise")
+    values = pd.to_numeric(selected[column], errors="raise")
     values = values[values.notna() & (values > 0) & (values < float("inf"))]
     if len(values) < 250:
-        raise SourceError(f"近 5 年正值 PE TTM 仅 {len(values)} 个交易日，少于 250 个，未提供历史 PE 分位参照")
+        raise SourceError(f"近 {years} 年正值 {label} 仅 {len(values)} 个交易日，少于 250 个，未提供历史 {name} 分位参照")
+    return start, values, selected
+
+
+def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
+    """Five-year positive daily PE observations, with linear sample quantiles."""
+    start, values, _ = _valuation_sample(frame, code, market_date, "pe_ttm", 5)
     return {**{f"p{p}": float(values.quantile(p / 100, interpolation="linear")) for p in (30, 50, 70)},
             "n": len(values), "source": {"provider": "TuShare daily_basic.pe_ttm", "code": code,
             "start_date": str(start), "end_date": market_date, "samples": len(values),
             "method": "positive daily observations; linear quantile"}}
+
+
+def valuation_percentile(code: str, column: str, years: int, *, end: date | None = None) -> dict:
+    """Where the latest ratio sits among its own positive daily values, on the scale pe_quantiles uses."""
+    anchor = end or datetime.now(SHANGHAI).date()
+    frame = _valuation_history(code, anchor, years * 366 + 14).sort_values("trade_date")
+    latest = frame.iloc[-1]
+    market_date = pd.to_datetime(latest["trade_date"]).date()
+    if market_date < anchor - timedelta(days=14):
+        raise SourceError(f"最近估值行停在 {market_date}，已超过 14 天")
+    _, values, selected = _valuation_sample(frame, code, str(market_date), column, years)
+    current = float(pd.to_numeric(latest[column]))
+    # A loss or blank today has no rank; an earlier positive value must not stand in for it.
+    if not 0 < current < float("inf"):
+        raise SourceError(f"{market_date} {VALUATION_LABELS[column]} 为空或非正，分位不可比")
+    return {"current": round(current, 4), "percentile": round(float((values < current).sum()) / (len(values) - 1) * 100, 2),
+            "samples": len(values), "market_date": str(market_date),
+            "first_sample_date": str(pd.to_datetime(selected.loc[values.index, "trade_date"]).min().date())}
 
 
 class ReportRCUnavailable(SourceError):

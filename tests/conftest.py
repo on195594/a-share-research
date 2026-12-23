@@ -22,6 +22,8 @@ def isolate_tushare_cache(monkeypatch, tmp_path):
     from a_share_research import db
     monkeypatch.setattr(db, "DATA", tmp_path / "data")
     monkeypatch.setenv("TUSHARE_CACHE", "0")
+    # Providers build their own client from the token; a developer's must not send test captures upstream.
+    monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
 
 
 @pytest.fixture

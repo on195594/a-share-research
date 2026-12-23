@@ -267,6 +267,22 @@ class MonitorQuote(Value):
     relative_change_pct: Money | None = None
 
 
+ValuationMetric = Literal['pe_ttm', 'pb', 'ps_ttm']
+
+
+class ValuationPercentile(Value):
+    """Percentile of the latest ratio in its own history. An observation: it gates no action or data status."""
+    status: Literal['ready', 'unavailable']
+    metric: ValuationMetric
+    window_years: StrictInt
+    current: Money | None = None
+    percentile: Money | None = None
+    samples: StrictInt | None = None
+    first_sample_date: str | None = None
+    market_date: str | None = None
+    reason: str | None = None
+
+
 class MonitorHoldingRow(Value):
     cycle_id: str
     code: Code
@@ -289,6 +305,7 @@ class MonitorHoldingRow(Value):
     alerts: list[dict] = Field(default_factory=list)
     l3: dict
     tier: dict
+    valuation_percentile: ValuationPercentile | None = None
 
 
 class Concentration(Value):

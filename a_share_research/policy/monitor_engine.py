@@ -248,6 +248,11 @@ def _quote_view(quote, code, session, today, gaps, escalations):
                     for k in ('quote_date', 'quote_time', 'source', 'industry_source', 'industry_as_of')})
 
 
+def holding_valuation_framework(facts: CycleFacts, industry: str | None) -> str | None:
+    baseline = facts.analysis.policy_baseline
+    return valuation_framework(baseline.framework if baseline else None, industry)
+
+
 def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, gaps, escalations):
     cycle, state = facts.cycle, facts.analysis
     code, baseline = cycle.code, state.policy_baseline
@@ -281,7 +286,7 @@ def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, g
         escalations.append(models.RelativeUnderperformanceEscalation(code=code, change_pct=q['relative_change_pct']))
     tier = state.tier
     framework = baseline.framework if baseline else None
-    valuation_label = valuation_framework(framework, industry)
+    valuation_label = holding_valuation_framework(facts, industry)
     gap_action = None
     if tier.exit_path is not None or tier.exemption_framework is not None or tier.tier1_status == 'exempted':
         gap_action = 'reconcile_tier'
@@ -371,6 +376,7 @@ def evaluate_monitor(
     risk_policy: dict, account_scope: str | None, now: datetime, quote_day: date | None = None,
     industry_result: MarketDataResult[dict[str, str]] | None = None, research_result: dict | None = None,
     valuation_quotes: Mapping[str, PriceQuote | None] | None = None,
+    valuation_percentiles: Mapping[str, models.ValuationPercentile] | None = None,
 ) -> models.MonitorSnapshot:
     """Value every open cycle for the denominator. Only single stocks enter the review and risk budget."""
     now = _shanghai(now)
@@ -418,7 +424,7 @@ def evaluate_monitor(
         code = facts.cycle.code
         row, pending = _monitor_row(facts, quotes.get(code), session.isoformat(), now, denominator,
                                     code in duplicate_codes, industries.get(code), gaps, escalations)
-        rows.append(row)
+        rows.append(row | {'valuation_percentile': (valuation_percentiles or {}).get(code)})
         unresolved |= pending
     active = len(rows)
     priced = sum(r['quote']['price'] is not None for r in rows)
@@ -621,6 +627,7 @@ class Capture(Value):
     previous_state: models.StopState | None = None
     market_snapshot: dict | None = None
     histories: dict[str, DividendHistory] = Field(default_factory=dict)
+    valuation_percentiles: dict[str, models.ValuationPercentile] = Field(default_factory=dict)
 
 
 def _implemented(row):
