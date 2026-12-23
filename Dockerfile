@@ -14,10 +14,9 @@ RUN uv sync --frozen --no-dev --no-install-project
 # Node resolves agent-runner's imports from the parent directory; a layer of its own is reused until the lockfile changes.
 COPY --from=runner /runner/node_modules ./node_modules
 COPY a_share_research ./a_share_research
-COPY skill ./skill
 COPY method-cards /method-cards
 COPY agent-runner ./agent-runner
-RUN chmod -R a+rX a_share_research agent-runner /method-cards && chmod -R a=rX skill
+RUN chmod -R a+rX a_share_research agent-runner /method-cards
 ARG GIT_COMMIT
 ENV GIT_COMMIT=$GIT_COMMIT
 USER 1000:1000

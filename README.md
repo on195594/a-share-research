@@ -4,7 +4,7 @@
 
 - 开发：[铁律与授权](AGENTS.md) · [系统架构](ARCHITECTURE.md) · [产品与界面](DESIGN.md)
 - 业务：[研究与披露](docs/research.md) · [候选、开仓与记分](docs/judgment-validation.md) · [投资政策](a_share_research/policy/RULES.md)
-- 使用：[客户端 Skill](skill/a-share/SKILL.md) · [接入、发布与恢复](docs/operations.md)
+- 使用：[接入、发布与恢复](docs/operations.md)
 
 ## 本地检查
 

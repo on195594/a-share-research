@@ -66,7 +66,7 @@ class CompanyReports(Company):
 
 
 class BatchRequest(Arguments):
-    request_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128, description=service.REQUEST_ID)
 
 
 class BatchRead(Arguments):
@@ -89,7 +89,7 @@ class ResearchStatus(Arguments):
 
 
 class ScanRequest(Arguments):
-    request_id: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+    request_id: str = Field(pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$', description=service.REQUEST_ID)
 
 
 class ScanView(Arguments):
@@ -119,7 +119,7 @@ class PolicyEvaluation(Arguments):
 
 
 class PolicyMonitor(Arguments):
-    request_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128, description=service.REQUEST_ID)
     expected_activation_id: int = Field(gt=0)
 
 
@@ -138,7 +138,8 @@ class Account(Arguments):
 
 
 class PortfolioAnalysis(Arguments):
-    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = None
+    request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = Field(
+        default=None, description=service.REQUEST_ID)
     task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     latest: bool = False
 

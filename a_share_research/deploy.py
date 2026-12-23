@@ -318,7 +318,7 @@ def deploy(code: str, evidence: Path, allow_config: bool = False, allow_frozen_e
         if rollback != (revision != head):
             raise RuntimeError('仅历史提交回退须显式指定 --rollback')
         if run('git', 'status', '--porcelain', '--', 'a_share_research', 'agent-runner', 'Dockerfile', 'compose.yaml', 'method-cards',
-               'pyproject.toml', 'uv.lock', 'skill', '.dockerignore'):
+               'pyproject.toml', 'uv.lock', '.dockerignore'):
             raise RuntimeError('应用或部署文件有未提交修改')
         existing_services = tuple(s for s in COMPOSE_SERVICES if container_exists(s))
         if not {'web', 'worker'}.issubset(existing_services):

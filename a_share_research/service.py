@@ -21,10 +21,14 @@ from a_share_research.errors import RequestError
 from a_share_research.research_queries import VERSION, ready, request_key
 from a_share_research.reviewing import audit_view, issue_view, binding_view
 
+# Told to every client: a dropped connection is the one failure no error receipt can reach.
+REQUEST_ID = '新任务用新值；超时或断线后重试沿用原值'
+
+
 class ResearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     code: str = Field(pattern=stock_codes.KEY_PATTERN)
-    request_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128, description=REQUEST_ID)
     question: str = Field(default="", max_length=4000)
     parent_report_id: int | None = Field(default=None, gt=0)
     holdings_context: bool = False

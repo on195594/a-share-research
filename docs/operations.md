@@ -14,19 +14,13 @@ uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute
 
 ### 宿主客户端
 
-提交 `ops/clients`、`scripts/ashare.py` 和 `skill` 的改动后，生成到已有私有目录下的新路径：
-
-```bash
-python3 ops/clients/prepare.py --output /absolute/private/client-bundle --home /home/lin --mcp-url https://stock.keyi.win/mcp
-```
-
-按 `manifest.json` 比对哈希，避开[定时窗口](#hermes-定时任务)，先备份，再用同目录临时文件原子替换。装 `bin/ashare` 到 `~/.local/bin/ashare`（0700），合并 Skill 与配置，设 `ASHARE_{HOST}_ASSISTANT_TOKEN`；AGY 用插件变量；pi 可复用 `~/.agents/skills/a-share/`，启用后 `/reload`。
+宿主只接 MCP 地址 `https://stock.keyi.win/mcp`，不另装规则文件：使用规则随工具描述下发。HTTP 配置用 `Authorization: Bearer` 头引用环境变量 `ASHARE_{HOST}_ASSISTANT_TOKEN`，AGY 用插件变量。CLI 把 `scripts/ashare.py` 装到 `~/.local/bin/ashare`（0700），改动后避开[定时窗口](#hermes-定时任务)原子替换。
 
 [CLI](../scripts/ashare.py) 读 `~/.config/ashare/client.json`（0600，含 HTTPS `url` 和 `token`），Hermes 用 `hermes-assistant.json`，cron 可加 `connect` 指向 `http://127.0.0.1:8621`。验权：`ashare call research_card --json '{"code":"600519"}'`。结果未知（退出码 22）先查回执，只用原身份、原键和原内容重试。
 
 ## 账户与政策
 
-- **入账**遵循 [Skill](../skill/a-share/SKILL.md)，以 `posted` 为准，更正用作废后重提。
+- **入账**按写入工具的说明，以 `posted` 为准，更正用作废后重提。
 - **发布不切换政策。** 线上激活仅所有者本人用 `/policy` 或 `uv run python -m a_share_research.policy.registry`：`register --parameters` 取身份，`current` 核激活号（首次为空取 0），`activate` 指定身份、`--expected-id`、`--request-id` 和 `--reason`。参数文件归本人且仅本人可读。
 
 ## 模型配置

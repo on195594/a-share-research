@@ -26,8 +26,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from a_share_research import api_keys, gate, oauth_store, skill_bundle
-from a_share_research.prompts import render_prompt
+from a_share_research import api_keys, gate, oauth_store
 from a_share_research.tools import validation_message
 from a_share_research.tools.control import ControlError, Gate
 
@@ -286,8 +285,7 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
     root = Path(__file__).resolve().parents[2]
     with (root / 'pyproject.toml').open('rb') as project:
         version = tomllib.load(project)['project']['version']
-    instructions = render_prompt('external/instructions.j2', version=skill_bundle.version()).rstrip('\n')
-    server = Server('a-share', version=version, instructions=instructions,
+    server = Server('a-share', version=version,
         on_list_tools=list_tools, on_call_tool=call_tool,
         get_tool_input_schema=input_schema)
 
