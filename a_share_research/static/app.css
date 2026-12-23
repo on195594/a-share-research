@@ -616,14 +616,33 @@ form.inline { display: inline; margin: 0; }
 }
 .execution-filter { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-bottom: 12px; }
 .execution-filter > span { color: var(--muted); font-size: var(--text-sm); }
-.execution-filter + .table-wrap { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
-.score-table td { white-space: normal; }
-.score-table tr[hidden] { display: none; }
-.score-table .date[href] { display: inline-flex; min-height: 44px; align-items: center; }
+.plans { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; }
+.plans ul { margin: 0; padding: 0; list-style: none; }
+.plans li { margin: 0; }
+.plan-legs .nowrap { white-space: nowrap; }
+.book .plan-row[hidden] + details { border-top: 0; }
+.book + .book, .plan-head + ul { border-top: 1px solid var(--line); }
+.plan-row { display: grid; grid-template-columns: 7rem minmax(0, 1fr) 9rem 12rem; gap: 2px 16px; align-items: center; padding: 4px 14px; }
+.plan-row[hidden], .book[hidden] { display: none; }
+.plan-head { padding-block: 8px; background: var(--band); color: var(--muted); font-size: var(--text-sm); font-weight: 650; }
+.plan-date a { display: inline-flex; min-height: 44px; align-items: center; }
+.plan-amount { text-align: right; }
+.plan-note { display: block; }
+.plan-terms { grid-column: 2 / -1; text-align: right; }
+.book details { border-top: 1px dashed var(--line); }
+.book summary { min-height: 44px; padding: 10px 14px; color: var(--muted); font-size: var(--text-sm); }
+.book details .plan-row { color: var(--muted); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
-  .score-table tbody tr { padding: 4px 14px 14px; }
-  .score-table tbody tr:last-child { border: 0; }
+  .plan-head { display: none; }
+  .plan-head + ul { border-top: 0; }
+  .plan-row { grid-template-columns: auto 1fr auto; grid-template-areas: "date status amount" "legs legs legs" "terms terms terms"; padding-bottom: 10px; }
+  .plan-date { grid-area: date; }
+  .plan-status { grid-area: status; }
+  .plan-amount { grid-area: amount; }
+  .plan-legs { grid-area: legs; }
+  .plan-terms { grid-area: terms; }
+  .plan-amount .small { display: block; }
 }
 /* Account actions and research tasks keep separate counts. */
 .portfolio-todo .count { display: inline-block; min-width: 24px; text-align: center; margin-left: 4px; padding: 2px 6px; border-radius: 6px; font-size: var(--text-sm); background: var(--band); color: var(--muted); vertical-align: 2px; }

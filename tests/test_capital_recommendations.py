@@ -255,7 +255,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert '这份建议已不适用' in panel.get_text() and '卖出 甲公司' not in panel.get_text(' ', strip=True)
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
     nav = asyncio.run(web.account_nav(owner_request('/account/nav')))
-    scored = BeautifulSoup(nav.body, 'html.parser').select_one('td[data-label="改变"]').get_text(' ', strip=True)
+    scored = BeautifulSoup(nav.body, 'html.parser').select_one('#score-rows .plan-legs').get_text(' ', strip=True)
     assert '买入 000982 10000 股（已拒绝）' in scored and '卖出 600981 100 股' in scored and '101 股' not in scored
 
     client, _ = mcp_http

@@ -645,8 +645,13 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     assert '部分执行 100/300 股' in section_text and '未执行的建议' in section_text and '+100.00 元' in section_text
     filters = soup.find(attrs={'aria-label': '按实盘执行状态筛选明细'})
     assert filters.get_text(' ', strip=True) == '全部 4 已执行 2 部分执行 1 未执行 1'
-    assert [row['data-execution'] for row in soup.select('[aria-label="建议增值"] tbody tr')] == [
-        row['execution']['status'] for row in scores['rows']]
+    # The repeat folds under the change that is summed, and its real execution stays named on the fold.
+    assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
+    plans = soup.select('#score-rows > .book')
+    assert [[row.a.get_text() for row in plan.select('.plan-row')] for plan in plans] == [
+        [partial['close_day']], [first['close_day'], repeat['close_day']], [missed['close_day']]]
+    assert plans[1].summary.get_text(' ', strip=True) == '同账面另 1 条，不计入合计 · 已执行 1'
+    assert [bool(plan.details) for plan in plans] == [False, True, False]
     assert '账本未匹配建议成交 1 笔（合计 3,000.00 元）' in section_text
     assert '已过期未匹配执行腿 2 笔' in section_text
     assert '暂不归因为结构性口径差' in section_text and '已知结构性口径差异' not in section_text

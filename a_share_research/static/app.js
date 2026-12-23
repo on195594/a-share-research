@@ -68,6 +68,15 @@ if (executionFilter?.children.length > 1) {
     button.addEventListener("click", () => {
       for (const item of executionFilter.children) item.setAttribute("aria-pressed", String(item === button));
       for (const row of rows) row.hidden = Boolean(status && status !== row.dataset.execution);
+      // A filtered match must not stay folded inside its book.
+      for (const book of document.querySelectorAll("#score-rows .book")) {
+        const folded = book.querySelector("details");
+        if (folded) {
+          folded.hidden = !folded.querySelector("[data-execution]:not([hidden])");
+          folded.open = Boolean(status) && !folded.hidden;
+        }
+        book.hidden = !book.querySelector("[data-execution]:not([hidden])");
+      }
     });
     label.replaceWith(button);
   }

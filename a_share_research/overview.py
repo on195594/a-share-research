@@ -273,7 +273,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     windows) also requires identical executable quantities. Historical selection and book totals do not.
     """
     rows, records = [], []
-    seen_selection, books = set(), {}
+    seen_selection, books, anchors = set(), {}, {}
     totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
     bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
@@ -289,6 +289,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         simulation = json.loads(row['result']) if row['result'] is not None else None
         selection_repeat = selection_key in seen_selection
         repeat_of = same_book_as = None
+        group = row['id']
         # Only a valued executable change claims money. Selection and trade links span books.
         if selection_key and simulation is not None:
             seen_selection.add(selection_key)
@@ -298,6 +299,8 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             if plans and repeat_of is None:
                 same_book_as = next(iter(plans.values()))
             plans.setdefault(selection_key, row['close_day'])
+            # Later changes on one book belong under the one that is summed.
+            group = anchors.setdefault(book, row['id'])
         selection = []
         status = _simulation_status(simulation, bool(executable))
         if simulation is not None:
@@ -311,7 +314,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                                       group=leg['peers']['group'], horizon=horizon, mark_date=mark['date'],
                                       pct={k: Decimal(mark[k]) * 100 for k in ('stock', 'pool', 'top', 'excess')}))
         counted = bool(executable and simulation is not None and repeat_of is None and same_book_as is None)
-        rows.append(dict(id=row['id'], counted=counted, close_day=row['close_day'], legs=legs,
+        rows.append(dict(id=row['id'], group=group, counted=counted, close_day=row['close_day'], legs=legs,
                          status=status, simulation=simulation, error=row['error'],
                          origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
         records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation))
@@ -322,8 +325,8 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     for item, rec in zip(rows, records, strict=True):
         execution = matches.summary(rec)
         item['execution'] = execution | dict(repeat_of=rec['repeat_of'])
-        group = execution['status']
-        execution_counts[group] += 1
+        outcome = execution['status']
+        execution_counts[outcome] += 1
         simulation = item['simulation']
         base_assets = Decimal(rec['total_assets'] or 0)
         item['share'] = Decimal(simulation['mark']['difference']) / base_assets * 100 if simulation and base_assets > 0 else None
@@ -333,7 +336,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
             diff = Decimal(mark['difference'])
             totals[origin][horizon] += diff
-            execution_totals[group][horizon] += diff
+            execution_totals[outcome][horizon] += diff
             if base_assets > 0:
                 weighted_totals[origin][horizon] += diff
                 bases[origin][horizon] += base_assets
