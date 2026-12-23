@@ -7,7 +7,7 @@
 - **异动归因**：单日跌幅 ≥3% 或跑输行业 ≥2 个百分点时，查最新公告、减持进展和同日板块，归为**已公告利空**、**行业同步**或**暂无公开原因**（给出次日开盘前复核点，缺板块对比注明次日补查）。归因只用于解释，已触发的规则照常执行。
 - **论点卡待复核**（`research_thesis_review`）：从 `pending_events` 列出待核事件，按 `report_id` 用 `research_report` 核对原证据，核对前不引用该卡的估值区间。独立触发的止损照常。
 - **读报告**：先读摘要，核对原文页或财务表时用 `compact=false`。
-  - 分开看报告形成日的边界（`research.valuation_boundary`、`valuation_calc.boundary`）和最新收盘的边界（`current.valuation.boundary`）。
+  - 分开看报告形成日的边界（`valuation_calc.boundary`）和最新收盘的边界（`current.valuation.boundary`）。
   - 时效看 `evidence.market_date`、`coverage.announcement_searches` 和财报期；续研看 `continuation`；未通过的报告看 `diagnostics` 与 `next_step`。
   - 保留 `open_questions`、报告编号、页码和期间。
 - **发起研究**：有新披露、关键缺口或实质错误时调 `research_request`，只传公开问题与证据。接续或质疑原报告时传 `parent_report_id` 并写明疑点。新报告通过复核后才引用。
@@ -78,7 +78,7 @@ ROE、扣非或监管诚信触发红色时，同时启动框架复核。其中 C
 
 季报后或行业巨变时，按 `evidence_cadence` 核查活动论文的全部 L3：季报裁定 `quarterly` 与 `event`，`semiannual` 与 `annual` 只作检查点，`unspecified` 先确认分类。
 
-- 数据取已复核的财务表或程序计算。`T.roe` 是累计口径，按同期累计对比；资产负债表以 `yoy_same_period_end` 为主。
+- 数据取已复核的财务表或程序计算。`T.roe` 是累计口径，按同期累计对比；资产负债表以与上年同一期末比较为主。
 - 逐条标 `triggered`、`not_triggered`、`watch`（列 `next_review`）或 `pending`（列缺项与复查日）。
 - 历史版本文本缺失时，先从存档恢复，或标为“新设监控条件（附待补项与临时出场规则）”，再下结论。
 - 建议等财报时，同时给出至少 2 项关键 L3 的三态判断：达标、跌破、中间复查。
