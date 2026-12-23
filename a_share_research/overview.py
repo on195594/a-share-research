@@ -386,6 +386,68 @@ def _capital_research(conn, recommendation, decision_at):
     return list(companies.values())
 
 
+def _capital_trail(conn, recommendation: dict) -> dict | None:
+    """What the author opened and tried before submitting, replayed from the recorded conversation.
+
+    Only the newest call keeps the conversation, which contains every earlier tool call and its result.
+    """
+    row = conn.execute("""
+        SELECT json_array_length(calls) AS calls, calls ->> '$[#-1].identity.actual.model' AS model,
+               calls -> '$[#-1].messages' AS messages
+        FROM capital_decision_tasks WHERE recommendation_id=? ORDER BY id DESC LIMIT 1
+    """, (recommendation['id'],)).fetchone()
+    if row is None or row['messages'] is None:
+        return None
+    messages = json.loads(row['messages'])
+    results = {m['toolCallId']: m for m in messages if m['role'] == 'toolResult' and 'toolCallId' in m}
+    legs = [leg for change in recommendation['changes'] for leg in change['legs']]
+    names = {item['code']: item['name'] for item in (*recommendation['holdings'], *legs) if item.get('name')}
+    reports, documents, data, evaluations, failures = {}, {}, {}, [], []
+    for message in messages:
+        if message['role'] != 'assistant' or not isinstance(message['content'], list):
+            continue
+        for block in message['content']:
+            if block['type'] != 'toolCall' or (answer := results.get(block['id'])) is None:
+                continue
+            tool, args = block['name'], block['arguments']
+            text = ''.join(part['text'] for part in answer['content'] if part['type'] == 'text')
+            try:
+                result = json.loads(text)
+            except ValueError:  # Pi reports arguments it could not accept as plain text.
+                result = {'error': text}
+            if tool == 'evaluate_legs':
+                evaluations.append(
+                    dict(error=result['error'], legs=[]) if 'error' in result else
+                    dict(error=None, legs=result['legs'], plan=(result.get('comparison') or {}).get('proposed')))
+            elif tool not in ('research_report', 'public_data', 'disclosure_page'):
+                continue
+            elif 'error' in result:
+                failures.append(dict(tool=tool, topic=args.get('topic'), code=args.get('code'), reason=result['error']))
+            elif tool == 'research_report':
+                reports[result['report_id']] = dict(code=result['code'], id=result['report_id'],
+                                                    path=f"/reports/{result['report_id']}")
+            elif tool == 'public_data':
+                topic, code, query = args['topic'], args.get('code'), args.get('query')
+                code = None if topic == 'benchmark' else code
+                data[topic, code, query] = dict(topic=topic, code=code, query=query, gap=result.get('gap'))
+            elif document := result.get('document'):
+                names.setdefault(document['code'][:6], document['name'])
+                opened = documents.setdefault(document['url'], dict(
+                    code=document['code'][:6], title=document['title'], announced=document['announced'],
+                    source_url=safe_url(document['url']), pages=set()))
+                opened['pages'].update(int(page) for page in result.get('selected_pages', ()))
+            else:
+                failures.append(dict(tool=tool, topic=None, code=None, reason=result['gap']))
+    names |= conn.execute("SELECT company_key, name FROM reports WHERE id IN (SELECT value FROM json_each(?))",
+                          (json.dumps(list(reports)),)).fetchall()
+    disclosures = [document | dict(pages=sorted(document['pages'])) for document in documents.values()]
+    tried = [leg for evaluation in evaluations for leg in evaluation['legs']]
+    for item in (*reports.values(), *disclosures, *data.values(), *failures, *tried):
+        item['name'] = names.get(item['code'])
+    return dict(model=row['model'], calls=row['calls'], reports=list(reports.values()), disclosures=disclosures,
+                data=list(data.values()), evaluations=evaluations, failures=failures)
+
+
 def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
     scope = bound_scope(conn)
     recommendation = (capital_recommendation(conn, scope, recommendation_id)['recommendation']
@@ -407,7 +469,8 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
     return dict(recommendation=recommendation, remaining_review_items=list(_reviewed_items(recommendation).values()),
                 execution=execution,
                 latest_trade_date=scores['owner_activity']['latest_trade_date'], simulation_status=status,
-                companies=_capital_research(conn, recommendation, decision_at))
+                companies=_capital_research(conn, recommendation, decision_at),
+                trail=_capital_trail(conn, recommendation))
 
 
 def _saved_monitor(conn, evaluation_id=None):

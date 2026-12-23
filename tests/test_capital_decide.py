@@ -312,6 +312,58 @@ def test_author_reads_the_frozen_report_and_only_companies_in_the_material(ready
         assert reply.is_error
 
 
+def test_detail_page_replays_what_the_author_opened_and_tried(ready_account, web, owner_request, monkeypatch):
+    from bs4 import BeautifulSoup
+    from a_share_research import sources
+
+    ctx, _ = ready_account
+    conn = ctx.connection
+    filing = sources.Document('601899.SH', '紫金矿业', '2026年三季度报告', '2026-09-30', '2026-10-20',
+                              'https://example.org/q3.pdf', pages=['目录', '矿产金毛利率', '应收账款'])
+    monkeypatch.setattr(sources, 'reports', lambda code, **kw: [filing])
+    monkeypatch.setattr(sources, 'announcements', lambda code, **kw: ([], {}))
+    leg = dict(side='buy', code='601899', shares=100)
+    steps = [('research_report', {'code': '601899'}), ('research_report', {'code': '000001'}),
+             ('public_data', {'topic': 'announcements', 'code': '601899'}),
+             ('disclosure_page', {'document': 1, 'query': '毛利率'}), ('disclosure_page', {'document': 1, 'page': 3}),
+             ('evaluate_legs', {'legs': [leg]}), ('evaluate_legs', {'legs': [leg | dict(shares=70000)]}),
+             ('evaluate_legs', {'legs': []})]
+
+    def converse(session):
+        handlers = {'research_report': session._research_report, 'evaluate_legs': session._evaluate_legs}
+        messages = [dict(role='system', content='指令'), dict(role='user', content='材料')]
+        call = dict(step='capital_decide', tools=[], response=None, error_kind=None, usage=None, seconds=1,
+                    identity={'pi_version': '1.11.0', 'actual': {'model': 'sample-model'}}, stop_reason='toolUse')
+        session._record(call | dict(messages=list(messages)))
+        for n, (name, args) in enumerate(steps):
+            reply = handlers[name](args) if name in handlers else session.evidence.read(name, args)
+            messages += [dict(role='assistant', content=[dict(type='toolCall', id=str(n), name=name, arguments=args)]),
+                         dict(role='toolResult', toolCallId=str(n), toolName=name, isError=reply.is_error,
+                              content=[dict(type='text', text=reply.content[0].text)])]
+        session._record(call | dict(messages=messages))
+        assert not session._submit(KEEP).is_error
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', converse)
+    invoke(ctx, 'capital_decision_request', {})
+    assert worker.run_once(conn, 'fast')
+    trail = overview.capital_detail(conn, 1)['trail']
+    assert (trail['model'], trail['calls']) == ('sample-model', 2)
+    assert [(r['code'], r['name']) for r in trail['reports']] == [('601899', '紫金矿业')]
+    document, = trail['disclosures']
+    assert document['pages'] == [2, 3] and document['source_url'] == filing.url
+    assert [d['topic'] for d in trail['data']] == ['announcements']
+    tried, rejected, invalid = trail['evaluations']
+    assert tried['legs'][0]['executed_shares'] == 100 and rejected['legs'][0]['status'] == 'rejected' and invalid['error']
+    assert [f['code'] for f in trail['failures']] == ['000001']
+
+    fold = BeautifulSoup(web.capital_detail(owner_request('/capital/1'), 1).body, 'html.parser').select_one('#evidence-trail')
+    assert '研究 1 份 · 原文 1 份 · 试算 3 次' in fold.summary.text and '读了第 2、3 页' in fold.text
+    assert fold.select_one(f'a[href="{filing.url}"]') and fold.select_one(f'a[href="{trail["reports"][0]["path"]}"]')
+    # A decision without a recorded conversation says so instead of claiming nothing was read.
+    conn.execute("UPDATE capital_decision_tasks SET calls='[]'")
+    page = web.capital_detail(owner_request('/capital/1'), 1).body.decode()
+    assert '缺少过程记录' in page and '没有另行查阅' not in page
+
+
 @pytest.mark.parametrize('variant, confirmed', [
     ('ordinary', False), ('contract25', False), ('unknown_contract', False), ('boolean_contract', False),
     ('admitted_successor', True), ('overlap', False), ('tie', False),

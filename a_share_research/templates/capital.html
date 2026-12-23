@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_capital_ruling.html" import review_items, ruling %}
+{% from "_capital_ruling.html" import leg_title, review_items, ruling, scenario_amount %}
 {% from "_capital_score.html" import execution, latest, terms %}
 {% macro company_records(company) %}
 {% set named = company.reports + company.later_reports %}
@@ -15,6 +15,33 @@
 </ul>
 {% if not company.reports %}<p class="small muted">缺少当时采用的报告。</p>{% endif %}
 {% if not company.later_reports and not company.disclosures %}<p class="small muted">此后没有新报告或披露。</p>{% endif %}
+{% endmacro %}
+{% macro company(item) %}{% if item.name %}{{ item.name }} {% endif %}{% if item.code %}<a class="code" href="/stock/{{ item.code }}">{{ item.code }}</a>{% endif %}{% endmacro %}
+{% macro evidence_trail(trail) %}
+{% set topics = {'prices': '日线行情', 'benchmark': '中证800全收益', 'industry': '行业对照', 'financials': '财务报表与估值', 'announcements': '披露目录'} %}
+{% set tools = {'research_report': '研究报告', 'disclosure_page': '披露原文'} %}
+<details class="card-fold" id="evidence-trail">
+  <summary>AI 取证过程{% if trail %} · 研究 {{ trail.reports | length }} 份 · 原文 {{ trail.disclosures | length }} 份 · 试算 {{ trail.evaluations | length }} 次{% endif %}</summary>
+  {% if not trail %}<p class="small muted">这份建议缺少过程记录。</p>
+  {% else %}
+  <p class="small muted">{% if trail.model %}模型 <bdi>{{ trail.model }}</bdi> · {% endif %}调用 {{ trail.calls }} 次。只列 AI 主动查阅的内容，随任务附带的账本、研究摘要和待复查项不在此列。</p>
+  {% if not trail.reports and not trail.disclosures and not trail.data %}<p>没有另行查阅研究报告、披露原文或公开数据，只依据随任务附带的材料。</p>{% endif %}
+  {% if trail.reports %}<h3>读过的研究报告</h3>
+  <ul class="list">{% for item in trail.reports %}<li>{{ company(item) }} · <a href="{{ item.path }}">报告 #{{ item.id }}</a></li>{% endfor %}</ul>{% endif %}
+  {% if trail.disclosures %}<h3>打开的披露原文</h3>
+  <ul class="list">{% for item in trail.disclosures %}<li>{{ company(item) }} · {% if item.source_url %}<a href="{{ item.source_url }}" rel="noreferrer">{{ item.title }}</a>{% else %}{{ item.title }}{% endif %}
+    <span class="small muted">公告 {{ item.announced }} · {% if item.pages %}读了第 {{ item.pages | join('、') }} 页{% else %}检索关键词未命中，没有读到正文{% endif %}</span></li>{% endfor %}</ul>{% endif %}
+  {% if trail.data %}<h3>查过的公开数据</h3>
+  <ul class="list">{% for item in trail.data %}<li>{% if item.code %}{{ company(item) }} · {% endif %}{{ topics.get(item.topic, item.topic) }}{% if item.query %} · 关键词「{{ item.query }}」{% endif %}{% if item.gap %} <span class="small muted">{{ item.gap }}</span>{% endif %}</li>{% endfor %}</ul>{% endif %}
+  {% if trail.evaluations %}<h3>做过的试算</h3>
+  <ul class="list">{% for item in trail.evaluations %}<li>{% if item.error %}未受理 · {{ item.error }}{% else %}
+    {% for leg in item.legs %}{% if not loop.first %} → {% endif %}{{ leg_title(leg) }}{% endfor %}
+    <span class="small muted">{% if item.plan and item.plan.comparable %}相对维持，扣费后预期 {{ scenario_amount(item.plan.expected_net_diff_yuan) }}{% else %}扣费后预期差额未知{% endif %}</span>
+    {% for leg in item.legs if leg.status != 'executable' %}<p class="flag">{{ leg.detail }}</p>{% endfor %}{% endif %}</li>{% endfor %}</ul>{% endif %}
+  {% if trail.failures %}<h3>没有取到的资料</h3>
+  <ul class="list">{% for item in trail.failures %}<li>{% if item.code %}{{ company(item) }} · {% endif %}{{ topics.get(item.topic) or tools.get(item.tool, '公开数据') }} · {{ item.reason }}</li>{% endfor %}</ul>{% endif %}
+  {% endif %}
+</details>
 {% endmacro %}
 {% block title %}{{ view.recommendation.close_day }} 资金建议 · 复盘{% endblock %}
 {% block body_attrs %} class="page-medium"{% endblock %}
@@ -41,6 +68,7 @@
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {{ ruling(recommendation, recommendation.changes) }}
     {{ review_items(view.remaining_review_items) }}
+    {{ evidence_trail(view.trail) }}
   </section>
   <section class="policy-section">
     <h2>报告与披露</h2>
