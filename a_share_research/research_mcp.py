@@ -122,6 +122,7 @@ class ReviewInput(Input):
 
 # The classifier only points the reviewer at sentences to check. It has no authority to return a draft: on fresh reports
 # (2026-12-18) all six sentences it was most sure about were correct. Batches of 16 blur the per-sentence answer.
+# Matching numbers do not excuse a sentence: run 393 paired a correct revenue share with the change of another metric.
 DOUBT_AT, ABSENT_AT = 0.4, 0.5
 UNCITED_AT = 0.5
 SUPPORT_VERDICTS = ("consistent", "contradicted", "absent")
@@ -517,13 +518,19 @@ class ResearchSession:
                 isinstance(a := answers.get(f"i{i}_category"), dict) and isinstance(a.get("choice"), str)
                 and a["choice"] in ISSUE_CATEGORIES for i in range(len(issues))):
             answers = None
+        # A reviewer who rejects the report over an omission gets the author to answer it once. Omissions never use up
+        # the last rejection: one that survives the revision ships as an open question instead of failing the run.
+        returned = any(i["blocking"] and i.get("category") == "omission" for r in self.review_rounds[:-1] for i in r["issues"])
+        answer_omissions = (not self.review_rounds[-1]["agree"] and not returned
+                            and self.review_rejections < MAX_REVIEW_REJECTIONS)
         self.classify_paths.append("issues:error_all_blocking" if answers is None else "issues:classified")
         for i, issue in enumerate(issues):
             if answers is None:
                 issue["blocking"] = True
                 continue
             category = answers[f"i{i}_category"]["choice"]
-            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES}
+            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES
+                      or category == "omission" and answer_omissions}
         return self._settle_review(issues)
 
     def _settle_review(self, issues: list[dict]) -> dict:

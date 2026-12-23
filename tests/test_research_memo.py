@@ -222,6 +222,33 @@ def test_review_issue_classification_decides_blocking(session):
     assert session.review_audit()["classify_paths"] == ["support:classified", "issues:classified"]
 
 
+def _review_round(session, turn, agree, *categories):
+    receipt = submit(session, memo_text().replace("暂不建仓", "暂不建仓" + "，再等等" * turn))
+    session._classify_result(memos.classified(receipt))
+    receipt = session._review({"agree": agree, "critique": "暂不放行", "issues": [
+        {"text": f"漏掉回购占用的现金{i}", "evidence": ""} for i in range(len(categories))]})
+    return session._classify_result(memos.classified(receipt, *categories))
+
+
+def test_an_omission_the_reviewer_rejects_over_goes_back_once_then_ships_named(session):
+    # Run 412 shipped with the reviewer saying no, and the author never saw either omission.
+    first = _review_round(session, 0, False, "omission", "judgment")
+    assert first["status"] == "rejected" and [p["id"] for p in first["problems"]] == ["R1.1"]
+    assert _review_round(session, 1, False, "omission")["status"] == "complete"
+    _, problems, reviewed = session.finish()
+    assert reviewed and [(p["id"], p["type"], p["blocking"]) for p in problems] == [("R2.1", "omission", False)]
+
+
+def test_an_omission_ships_when_the_reviewer_agrees(session):
+    assert _review_round(session, 0, True, "omission")["status"] == "complete"
+
+
+def test_an_omission_never_fails_the_run(session):
+    for turn in range(2):
+        assert _review_round(session, turn, False, "fact")["status"] == "rejected"
+    assert _review_round(session, 2, False, "omission")["status"] == "complete"
+
+
 def test_partial_issue_classification_cannot_authorize_publication(session):
     receipt = submit(session, memo_text())
     session._classify_result(memos.classified(receipt))
