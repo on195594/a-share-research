@@ -642,7 +642,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
               for card in soup.find(attrs={'aria-label': '建议增值合计'}).find_all('div')}
     assert totals['AI 自主 · 至今'] == ['+600.00', '单条加权均值 +1.50%', '3 个月 +50.00（+0.50%）']
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '部分执行 100/300 股' in section_text and '未执行的建议' in section_text and '+100.00 元' in section_text
+    assert '部分执行 100/300 股' in section_text
     filters = soup.find(attrs={'aria-label': '按实盘执行状态筛选明细'})
     assert filters.get_text(' ', strip=True) == '全部 4 已执行 2 部分执行 1 未执行 1'
     # The repeat folds under the change that is summed, and its real execution stays named on the fold.

@@ -599,6 +599,7 @@ form.inline { display: inline; margin: 0; }
   margin-bottom: 12px;
 }
 .nav-performance p { margin: 4px 0 0; }
+.nav-performance .nav-recent { margin: -8px 0 14px; }
 .nav-performance .figure { padding-bottom: 0; }
 .nav-stats { display: grid; grid-template-columns: 1fr 1fr auto; gap: 6px; margin: 18px 0; }
 .nav-stats dt { display: flex; align-items: center; color: var(--muted); font-size: var(--text-sm); }

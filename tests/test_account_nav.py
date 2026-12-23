@@ -21,6 +21,7 @@ from a_share_research.core import account_nav
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
 from a_share_research.tools.registry import Context, ToolError, invoke
+from support.templates import render as render_template
 
 CAPTURE = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
 INDEX = {date.fromisoformat(k): Decimal(str(v)) for k, v in CAPTURE['index'].items()}
@@ -322,6 +323,8 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             assert tips[-1].startswith('2026-11-23') and '账户 -1.50' in tips[-1] and '基准 -3.45' in tips[-1]
             newest = html.select_one('[aria-label="逐日净值"] tbody tr')
             assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
+            # A young account's month window is the whole span, so it is not repeated.
+            assert not html.select('.nav-recent')
             custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
             selected = BeautifulSoup(custom, 'html.parser').select_one('form[action="/account/nav"]').find_parent('details')
             assert selected.has_attr('open')
@@ -348,3 +351,17 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             assert (await anonymous.get('/account/nav')).headers['location'] == '/login'
 
     asyncio.run(visit())
+
+
+def test_web_page_shows_the_recent_month_beside_the_headline_only():
+    def period(label, start, excess):
+        return dict(label=label, start=start, end='2026-12-22', account_return='0.01',
+                    benchmark_return='0.02', excess_percentage_points=excess)
+
+    view = dict(periods=[period('开户以来', '2026-11-12', '2.12'), period('近1月', '2026-11-23', '-1.00')],
+                days=[dict(date='2026-12-22', nav='1', total_assets='100', flow='0', benchmark='1')],
+                as_of='2026-12-22', gaps=[], closes_behind=0, basis='口径')
+    html = BeautifulSoup(render_template('nav.html', view=view, trend=None, error=None, start='', end='',
+                                         session=None, scores=dict(rows=[], selection=[])), 'html.parser')
+    assert '近1月 · 账户 +1.00% · 基准 +2.00% · 超额 -1.00' in html.select_one('.nav-performance .nav-recent').get_text()
+    assert not html.select('[aria-label="其他区间"]')

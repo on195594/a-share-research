@@ -30,6 +30,8 @@
 {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
 {% if view %}
 {% set head = view.periods[0] %}
+{% set recent = view.periods[1:]|selectattr('label', 'equalto', '近1月')|first %}
+{% set others = view.periods[1:]|rejectattr('label', 'equalto', '近1月')|list %}
 <section class="nav-performance" aria-labelledby="nav-title">
   <div>
     <h2 id="nav-title">实盘净值与基准</h2>
@@ -42,6 +44,9 @@
       <div><dt>超额<span>（百分点）</span></dt>
         <dd class="{{ excess_class(head) }}">{{ head.excess_percentage_points|decimal_format('+.2f') }}</dd></div>
     </dl>
+    {% if recent %}
+    <p class="small nav-recent">近1月 · 账户 <span class="num">{{ recent.account_return|decimal_format('+.2%') }}</span> · 基准 <span class="num">{{ recent.benchmark_return|decimal_format('+.2%') }}</span> · 超额 <span class="{{ excess_class(recent) }}">{{ recent.excess_percentage_points|decimal_format('+.2f') }}</span><br><span class="muted">{{ recent.start }} 至 {{ recent.end }}</span></p>
+    {% endif %}
     <p class="small">{{ view.as_of }} 收盘 · 单位净值 <span class="num">{{ view.days[-1].nav|decimal_format('.4f') }}</span><br>总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元</p>
     <p class="small muted">基准为中证 800 全收益</p>
     {# The latest close is routinely unpublished for a while; older missing closes mean stale figures. #}
@@ -69,12 +74,12 @@
   <div class="actions"><button class="btn secondary" type="submit">计算指定区间</button>
     {% if error or start or end %}<a class="link" href="/account/nav">查看默认区间</a>{% endif %}</div>
 </form>
-{% if view and view.periods|length > 1 %}
+{% if view and others %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="其他区间">
 <table>
   <thead><tr><th scope="col">区间</th><th scope="col" class="num">账户</th><th scope="col" class="num">基准</th><th scope="col" class="num">超额（百分点）</th></tr></thead>
   <tbody>
-  {% for p in view.periods[1:] %}
+  {% for p in others %}
     <tr><th scope="row">{{ p.label }}<br><span class="small muted">{{ p.start }} 至 {{ p.end }}</span></th>
       <td class="num">{{ p.account_return|decimal_format('+.2%') }}</td>
       <td class="num">{{ p.benchmark_return|decimal_format('+.2%') }}</td>
@@ -115,7 +120,6 @@
   {% if scores.rows %}
   {% set counts = scores.execution_counts %}
   {% set activity = scores.owner_activity %}
-  {% set missed = scores.execution_totals.get('unexecuted') %}
   {% if activity.missing_reason %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>{% endif %}
   <p class="small muted">模拟差额是采纳建议比维持原组合多出的扣费后资产（元），负数表示维持更好。同一账面只计首份。</p>
   {% set origins = [('host', '宿主减仓'), ('ai', 'AI 自主')] %}
@@ -128,9 +132,6 @@
       {%- for key, hlabel in horizons if key in total %}<dd class="small muted">{{ hlabel }} {{ total[key]|decimal_format('+,.2f') }}{% if key in means %}（{{ means[key]|decimal_format('+.2f') }}%）{% endif %}</dd>{% endfor %}</div>
   {% endfor %}
   </dl>
-  {% endif %}
-  {% if counts.unexecuted %}
-  <p class="small">未执行的建议{% if missed %}模拟至今合计 <strong class="num">{{ missed.latest|decimal_format('+,.2f') }} 元</strong>{% else %}暂无可计入合计的模拟差额{% endif %}。</p>
   {% endif %}
   {% if activity.latest_trade_date %}<p class="small muted">账本最近成交 {{ activity.latest_trade_date }}。未执行指有效期已过且未匹配到成交。</p>{% endif %}
   <div class="execution-filter" role="group" aria-label="按实盘执行状态筛选明细">
