@@ -61,16 +61,15 @@ def active_policy(conn: sqlite3.Connection) -> tuple[dict, dict]:
     return state['activation'], state['manifest']
 
 
-def validate_effective(manifest: dict, *, now: datetime | None = None) -> None:
+def validate_effective(manifest: dict) -> None:
     """Validate installed policy parameters and their confirmation/effective window."""
     parameters = manifest['parameters']
     try:
         risk.validate_parameters(parameters)
     except risk.RiskPolicyError as exc:
         raise PolicyError(f'政策参数无效：{exc}') from None
-    check_time = datetime.fromisoformat(db.now()) if now is None else now
     if (parameters['source'] == 'not_applied_account_scope_required'
-            or risk.policy_window_status(parameters, check_time) is not None):
+            or risk.policy_window_status(parameters, datetime.fromisoformat(db.now())) is not None):
         raise PolicyError('当前政策参数未确认或不在生效期内')
 
 

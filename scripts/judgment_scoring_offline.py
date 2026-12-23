@@ -360,7 +360,7 @@ def _pct(v: float | None) -> str:
 
 # ---------- V0: post-report excess returns ----------
 
-def _load_eligible_reports(database: str, contract: int | None = None) -> list[dict]:
+def load_reports(database: str, contract: int | None = None) -> list[dict]:
     """Passed, non-replay, non-feedback research reports from a read-only connection, before monthly dedup."""
     reports = []
     keys = ("judgment", "stance_calc", "stance", "valuation_calc")
@@ -381,11 +381,6 @@ def _load_eligible_reports(database: str, contract: int | None = None) -> list[d
             "boundary": stances.on_boundary(body["valuation_calc"]),
         })
     return filter_contract(reports, contract)
-
-
-def load_reports(database: str, contract: int | None = None) -> list[dict]:
-    """Passed, non-replay, non-feedback research reports from a read-only connection."""
-    return first_per_month(_load_eligible_reports(database, contract))
 
 
 def _first_stance_per_month(reports: list[dict]) -> list[dict]:
@@ -420,7 +415,7 @@ def score(pro, reports: list[dict], today: date) -> list[dict]:
 
 def excess_returns(pro, database: str, today: date, contract: int | None = None) -> dict:
     """V0: first report per company-month, plus the month's first stance report when it differs."""
-    eligible = _load_eligible_reports(database, contract)
+    eligible = load_reports(database, contract)
     stance_reports = _first_stance_per_month(eligible)
     rows = score(pro, first_per_month(eligible), today)
     by_id = {row["id"]: row for row in rows}
@@ -771,8 +766,8 @@ def _financial_table(tables, code):
     return tables[code]
 
 
-def score_forecasts(items: list[dict], today: date | None = None) -> list[dict]:
-    today = today or datetime.now(SHANGHAI).date()
+def score_forecasts(items: list[dict]) -> list[dict]:
+    today = datetime.now(SHANGHAI).date()
     tables = {}
     for item in items:
         if not period_ended(item["forecast"]["period"], today):
@@ -1275,12 +1270,12 @@ def load_agenda(database: str, contract: int | None = None) -> list[dict]:
     return filter_contract(reports, contract)
 
 
-def score_agenda(reports: list[dict], pro=None, today: date | None = None) -> dict:
+def score_agenda(reports: list[dict]) -> dict:
     """V5 summary; market data is only requested once a scored sample exists."""
     split = agenda_sample(reports)
     rows = split["picked"]
     if rows:
-        rows = score(pro or market.client(), rows, today or datetime.now(SHANGHAI).date())
+        rows = score(market.client(), rows, datetime.now(SHANGHAI).date())
 
     def block(mode_rows, unrecorded, reruns) -> dict:
         counts = {name: {"reports": 0, "scored": 0, "pending_entry": 0, "no_market_data": 0} for name in AGENDA_GROUPS}
@@ -1363,21 +1358,17 @@ def first_days(labels: dict[str, str | None]) -> list[str]:
     return out
 
 
-def pe_percentile_labels(pe: dict[str, float | None], trade_days: list[str], *,
-                         window: int = PE_WINDOW, minimum: int = PE_MINIMUM) -> dict[str, str | None]:
+def pe_percentile_labels(pe: dict[str, float | None], trade_days: list[str]) -> dict[str, str | None]:
     """Trailing exchange sessions, excluding today; ties use strict-less rank.
 
     Missing/nonpositive observations consume a session but not a valid sample.
-    Parameters allow checking the same ranking arithmetic on short real captures.
     """
-    if not 1 <= minimum <= window:
-        raise ValueError("PE 样本下限必须在 1 与窗口长度之间")
     values = [pe.get(day) for day in trade_days]
     out = {}
     for i, (day, value) in enumerate(zip(trade_days, values)):
-        history = [v for v in values[max(0, i - window):i] if v is not None and math.isfinite(v) and v > 0]
+        history = [v for v in values[max(0, i - PE_WINDOW):i] if v is not None and math.isfinite(v) and v > 0]
         label = None
-        if value is not None and math.isfinite(value) and value > 0 and len(history) >= minimum:
+        if value is not None and math.isfinite(value) and value > 0 and len(history) >= PE_MINIMUM:
             percentile = sum(v < value for v in history) / len(history)
             label = "分位低位" if percentile < 0.3 else "分位高位" if percentile > 0.7 else "分位中位"
         out[day] = label
@@ -1849,7 +1840,7 @@ def run(args) -> None:
             _write_scores(args.json, result)
         return
     if args.stances:
-        stance_reports = _first_stance_per_month(_load_eligible_reports(args.database, args.contract))
+        stance_reports = _first_stance_per_month(load_reports(args.database, args.contract))
         rows = score_stances(pro, score(pro, stance_reports, today), today)
         blind, aware = split_modes(rows)
         summary = summarize_stances(blind)

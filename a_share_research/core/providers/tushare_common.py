@@ -125,13 +125,12 @@ class TushareClient:
 
 def checked_client(
     token: str,
-    timeout: float = 30.0,
     *,
     limiter: TushareRateLimiter | None = _GLOBAL_RATE_LIMITER,
     http_client: httpx.Client | None = None,
 ) -> TushareClient:
     """A pooled, thread-safe TuShare client that raises on HTTP error statuses and enforces throttling."""
-    return TushareClient(token=token, timeout=timeout, limiter=limiter, http_client=http_client)
+    return TushareClient(token=token, limiter=limiter, http_client=http_client)
 
 
 NETWORK_ERRORS = (httpx.TransportError, TimeoutError, ConnectionError)

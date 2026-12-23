@@ -66,13 +66,13 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
 KEEP_BACKUPS = 3
 
 
-def prune_backups(data: Path, keep: int = KEEP_BACKUPS) -> list[str]:
+def prune_backups(data: Path) -> list[str]:
     """Keep the newest release backups (owner's standing rule, 10-31); never touches app.db."""
     backups = sorted((p for p in data.glob("backup-pre-*.bundle") if p.is_dir() and not p.is_symlink()),
                      key=lambda path: path.stat().st_mtime, reverse=True)
-    for old in backups[keep:]:
+    for old in backups[KEEP_BACKUPS:]:
         shutil.rmtree(old)
-    return [old.name for old in backups[keep:]]
+    return [old.name for old in backups[KEEP_BACKUPS:]]
 
 
 def create_release_backup(
@@ -114,7 +114,7 @@ def images_to_prune(images: dict[str, dict], current: str, keep: int = KEEP_ROLL
                   for tag in info["tags"] if tag != "<none>")
 
 
-def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> dict:
+def prune_images(current: dict[str, str]) -> dict:
     """Untag old release images after a verified release (owner's standing rule, 11-08).
 
     Docker deletes an image once its last tag is gone and no container uses it. A tag Docker
@@ -128,7 +128,7 @@ def prune_images(current: dict[str, str], keep: int = KEEP_ROLLBACK_IMAGES) -> d
             images.setdefault(image, {"tags": []})["tags"].append(tag)
         for image in images:
             images[image]["created"] = run("docker", "image", "inspect", "--format", "{{.Created}}", image)
-        tags = images_to_prune(images, current["web"], keep)
+        tags = images_to_prune(images, current["web"])
     except subprocess.CalledProcessError as exc:
         log.warning("镜像列表读取失败，本次不清理：%s", exc)
         return {"web": {"removed": [], "failed": {"list": str(exc)}}}
@@ -158,7 +158,7 @@ def save_evidence(directory, name, value):
     fs_atomic.write_bytes_atomic(directory / name, payload, mode=0o600)
 
 
-def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict | None:
+def verify_active_policy(database: Path) -> dict | None:
     """Verify the active policy and bound account scope directly from a read-only SQLite handle."""
     if not database.is_file():
         raise RuntimeError(f'数据库不存在：{database}')
@@ -168,7 +168,7 @@ def verify_active_policy(database: Path, *, now: datetime | None = None) -> dict
         from a_share_research.policy import presentation, registry
         from a_share_research.policy.identity import SCHEMA_VERSION as POLICY_VERSION
         from a_share_research.policy.risk import validate_parameters
-        view = presentation.owner_view(conn, now=now)
+        view = presentation.owner_view(conn)
         if view['status'] != 'active' or view['manifest'] is None or view['activation'] is None:
             raise RuntimeError(f"生效政策状态不可发布：{view['status']}（{view['title']}）")
         try:

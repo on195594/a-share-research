@@ -52,9 +52,9 @@ def freeze_opportunity(conn):
 def samples(conn, path):
     scoring = offline_scoring.load()
     agenda = scoring.agenda_sample(scoring.load_agenda(path))
-    return dict(v0=scoring.load_reports(path), v1=scoring.load_zone_reports(path),
+    return dict(v0=scoring.first_per_month(scoring.load_reports(path)), v1=scoring.load_zone_reports(path),
                 v2=scoring.load_forecasts(path), v3=scoring.load_h3_samples(conn),
-                v4=scoring._first_stance_per_month(scoring._load_eligible_reports(path)),
+                v4=scoring._first_stance_per_month(scoring.load_reports(path)),
                 v5=agenda, tally=scoring.agenda_tally(agenda["picked"]), stability=stability.observed(conn, "", None),
                 capital=capital_scoring.opportunity_samples(path))
 

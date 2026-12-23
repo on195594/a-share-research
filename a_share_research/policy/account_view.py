@@ -1,6 +1,5 @@
 """Verified economic holdings and the revisions used by policy evaluation."""
 from collections.abc import Mapping
-from datetime import datetime
 import json
 import sqlite3
 from typing import Any
@@ -91,7 +90,6 @@ def effective_policy(
     conn: sqlite3.Connection,
     *,
     expected_id: int | None = None,
-    now: datetime | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Resolve the active, installed policy activation whose confirmation and effective window hold."""
     activation, manifest = registry.active_policy(conn)
@@ -100,7 +98,7 @@ def effective_policy(
                                 (expected_id, activation['id'])).fetchone()
         raise registry.PolicyError('生效政策已变化，请读取当前指针',
                                    code='policy_activation_changed' if previous else None)
-    state.validate_effective(manifest, now=now)
+    state.validate_effective(manifest)
     return activation, manifest
 
 

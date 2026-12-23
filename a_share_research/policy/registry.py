@@ -160,7 +160,7 @@ def _apply_adjust(base: dict, changes: dict) -> tuple[dict, list[str]]:
     return parameters, diff
 
 
-def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:owner'):
+def adjust(conn, changes: dict, *, expected_id, request_id):
     """Register the active parameters with owner edits applied and activate them; None in changes drops an optional field."""
     request_id = _text(request_id, 'request_id')
     _check_expected_id(expected_id)
@@ -173,7 +173,7 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
             raise PolicyError(f'{ADJUSTABLE[field]}须填写', 422)
     with db.transaction(conn):
         # The form carries one request_id per render: a resubmission returns the activation it already made.
-        if (saved := _saved_activation(conn, activated_by, request_id)) is not None:
+        if (saved := _saved_activation(conn, 'web:owner', request_id)) is not None:
             return saved, []
         activation, manifest = active_policy(conn)
         if activation['id'] != expected_id:
@@ -182,14 +182,14 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
         if not diff:
             return activation, []
         stamp = db.now()
-        parameters |= dict(confirmed_at=stamp, confirmation_ref=f'{activated_by} {request_id}')
+        parameters |= dict(confirmed_at=stamp, confirmation_ref=f'web:owner {request_id}')
         try:
             target = _register_in_tx(conn, parameters)
         except ValueError as exc:
             raise PolicyError(f'参数无效：{exc}', 422) from None
         reason = '所有者在 Web 调整：' + '；'.join(diff)
         return _activate_in_tx(conn, target['identity'], expected_id=expected_id, request_id=request_id,
-                               reason=reason, activated_by=activated_by, stamp=stamp), diff
+                               reason=reason, activated_by='web:owner', stamp=stamp), diff
 
 
 def load_guides() -> dict[str, str]:

@@ -40,12 +40,10 @@ def _with_retry[T](
     open_response: Callable[[], AbstractContextManager[httpx.Response]],
     consume: Callable[[httpx.Response], T],
     attempts: int,
-    sleep: Callable[[float], None] | None,
 ) -> T:
     """Retry the whole read, closing each discarded response before backing off."""
     if attempts < 1:
         raise ValueError("max_attempts must be positive")
-    wait = time.sleep if sleep is None else sleep
     for attempt in range(attempts):
         last = attempt + 1 == attempts
         try:
@@ -56,7 +54,7 @@ def _with_retry[T](
         except httpx.TransportError:
             if last:
                 raise
-        wait(RETRY_BACKOFFS[min(attempt, len(RETRY_BACKOFFS) - 1)])
+        time.sleep(RETRY_BACKOFFS[min(attempt, len(RETRY_BACKOFFS) - 1)])
     raise AssertionError("unreachable")
 
 
@@ -67,13 +65,12 @@ def request_with_retry(
     *,
     retryable: bool = True,
     max_attempts: int = 3,
-    sleep: Callable[[float], None] | None = None,
     **kwargs: Any,
 ) -> httpx.Response:
     """Return the final buffered response to the caller, including non-success status codes."""
     sender = getattr(client, method.lower())
     return _with_retry(lambda: nullcontext(sender(url, **kwargs)), lambda response: response,
-                       max_attempts if retryable else 1, sleep)
+                       max_attempts if retryable else 1)
 
 
 def stream_with_retry[T](
@@ -82,14 +79,11 @@ def stream_with_retry[T](
     url: str,
     consumer: Callable[[httpx.Response], T],
     *,
-    retryable: bool = True,
     max_attempts: int = 3,
-    sleep: Callable[[float], None] | None = None,
     **kwargs: Any,
 ) -> T:
     """Consume a fresh stream from byte zero on each attempt."""
-    return _with_retry(lambda: client.stream(method, url, **kwargs), consumer,
-                       max_attempts if retryable else 1, sleep)
+    return _with_retry(lambda: client.stream(method, url, **kwargs), consumer, max_attempts)
 
 
 def redact_credentials(message: str, *secrets: str | None) -> str:
