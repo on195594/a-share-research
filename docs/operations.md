@@ -19,7 +19,9 @@ uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute
 ```json
 {"mcpServers": {"ashare": {"type": "http", "url": "https://stock.keyi.win/mcp",
   "headers": {"Authorization": "Bearer ${ASHARE_CLAUDE_ASSISTANT_TOKEN}"}}}}
-```CLI 把 `scripts/ashare.py` 装到 `~/.local/bin/ashare`（0700），改动后避开[定时窗口](#hermes-定时任务)原子替换。
+```
+
+CLI 把 `scripts/ashare.py` 装到 `~/.local/bin/ashare`（0700），改动后避开[定时窗口](#hermes-定时任务)原子替换。
 
 [CLI](../scripts/ashare.py) 读 `~/.config/ashare/client.json`（0600，含 HTTPS `url` 和 `token`），Hermes 用 `hermes-assistant.json`，cron 可加 `connect` 指向 `http://127.0.0.1:8621`。验权：`ashare call research_card --json '{"code":"600519"}'`。结果未知（退出码 22）先查回执，只用原身份、原键和原内容重试。
 
