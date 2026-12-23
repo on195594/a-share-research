@@ -136,6 +136,24 @@ class TierReviewEscalation(_Signal):
         return '第一档目标价已到，复核第 4 步'
 
 
+ValuationMetric = Literal['pe_ttm', 'pb', 'ps_ttm']
+_VALUATION_NAMES = {'pe_ttm': 'PE TTM', 'pb': 'PB', 'ps_ttm': 'PS TTM'}
+
+
+class ValuationExitEscalation(_Signal):
+    reason_code: Literal['valuation_exit_review'] = 'valuation_exit_review'
+    metric: ValuationMetric
+    window_years: StrictInt
+    percentile: Money
+    sell_line: StrictInt
+    market_date: str
+
+    def render_zh(self) -> str:
+        extra = '，另须核实收入增速 <15%' if self.metric == 'ps_ttm' else ''
+        return (f'{_VALUATION_NAMES[self.metric]} 近 {self.window_years} 年分位 {self.percentile:.2f}%'
+                f'（{self.market_date} 收盘），超过卖出线 {self.sell_line}%，复核估值卖出{extra}')
+
+
 class AlertDueEscalation(_Signal):
     reason_code: Literal['alert_review_due'] = 'alert_review_due'
     alert_reason: str
@@ -240,7 +258,7 @@ class DataConflictEscalation(_Signal):
 
 Escalation = Annotated[
     PriceStopEscalation | DailyDropEscalation | RelativeUnderperformanceEscalation | TierReviewEscalation
-    | AlertDueEscalation | L3Escalation | ThesisReviewEscalation | RiskBudgetEscalation
+    | ValuationExitEscalation | AlertDueEscalation | L3Escalation | ThesisReviewEscalation | RiskBudgetEscalation
     | QuoteGapEscalation | DenominatorMissingEscalation | DataConflictEscalation,
     Field(discriminator='reason_code'),
 ]
@@ -267,11 +285,8 @@ class MonitorQuote(Value):
     relative_change_pct: Money | None = None
 
 
-ValuationMetric = Literal['pe_ttm', 'pb', 'ps_ttm']
-
-
 class ValuationPercentile(Value):
-    """Percentile of the latest ratio in its own history. An observation: it gates no action or data status."""
+    """Percentile of the latest ratio in its own history. Above the sell line it raises a review; unavailable is silent."""
     status: Literal['ready', 'unavailable']
     metric: ValuationMetric
     window_years: StrictInt

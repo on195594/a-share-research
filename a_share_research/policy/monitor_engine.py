@@ -18,7 +18,7 @@ from a_share_research.policy import models, research_cards, risk
 from a_share_research.policy.domain import (
     BENCHMARK, PriceQuote, evaluate_holding_status, is_a_share_trading_hours, stop_phrase, stop_price,
 )
-from a_share_research.policy.framework_catalog import valuation_framework
+from a_share_research.policy.framework_catalog import VALUATION_PERCENTILES, valuation_framework
 
 
 class CycleEvent(Value):
@@ -367,7 +367,7 @@ def _concentration(rows, industries, denominator, limit):
 
 
 _PRIORITY = ('price_stop_1', 'price_stop_2', 'daily_drop', 'relative_underperformance', 'tier_review_due',
-             'alert_review_due', 'l3_review_due', 'l3_candidate', 'l3_watch', 'research_thesis_review',
+             'valuation_exit_review', 'alert_review_due', 'l3_review_due', 'l3_candidate', 'l3_watch', 'research_thesis_review',
              'risk_budget_exceeded', 'quote_gap', 'denominator_missing', 'data_conflict')
 
 
@@ -424,7 +424,14 @@ def evaluate_monitor(
         code = facts.cycle.code
         row, pending = _monitor_row(facts, quotes.get(code), session.isoformat(), now, denominator,
                                     code in duplicate_codes, industries.get(code), gaps, escalations)
-        rows.append(row | {'valuation_percentile': (valuation_percentiles or {}).get(code)})
+        found = (valuation_percentiles or {}).get(code)
+        rows.append(row | {'valuation_percentile': found})
+        if found and found.status == 'ready':
+            line = VALUATION_PERCENTILES[row['valuation_framework']][2]
+            if found.percentile > line:
+                escalations.append(models.ValuationExitEscalation(
+                    code=code, metric=found.metric, window_years=found.window_years, percentile=found.percentile,
+                    sell_line=line, market_date=found.market_date))
         unresolved |= pending
     active = len(rows)
     priced = sum(r['quote']['price'] is not None for r in rows)
@@ -786,6 +793,8 @@ def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, lis
             add(code, "action", f"异常跌幅 {item['quote']['daily_change_pct']:+.2f}%，待查归因")
         elif reason == "relative_underperformance":
             add(code, "action", f"跑输行业 {-item['quote']['relative_change_pct']:.1f} 个点，待查归因")
+        elif reason == "valuation_exit_review":
+            add(code, "action", models.ValuationExitEscalation.model_validate(event).render_zh())
         elif reason == "research_thesis_review":
             add(code, "action", models.ThesisReviewEscalation.model_validate(event).render_zh())
         elif reason == "risk_budget_exceeded":

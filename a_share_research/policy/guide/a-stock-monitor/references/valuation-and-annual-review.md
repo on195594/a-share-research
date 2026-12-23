@@ -2,7 +2,7 @@
 
 框架判断读 `valuation_framework`，`framework` 只决定止损宽度。动作优先级以快照与[决策表](decision-table.json)为准。指标取当次最新研究与有效行情、财务表，缺失、过期或口径待核时写“暂无法判定”。
 
-个股历史分位读快照持仓行的 `valuation_percentile`：按估值框架给 A 近 5 年 PE_TTM、B 近 10 年 PB、F 近 5 年 PS_TTM 的 `percentile`。`status` 为 `unavailable` 时按 `reason` 写“暂无法判定”；`first_sample_date` 明显晚于窗口起点时注明实际起点。
+个股历史分位读快照持仓行的 `valuation_percentile`：按估值框架给 A 近 5 年 PE_TTM、B 近 10 年 PB、F 近 5 年 PS_TTM 的 `percentile`。`status` 为 `unavailable` 时按 `reason` 写“暂无法判定”；`first_sample_date` 明显晚于窗口起点时注明实际起点。分位超过下表 A/B/F 的卖出线时快照报 `valuation_exit_review`，按该行复核；F 另须核实收入增速。
 
 ## 一、研究提醒
 

@@ -153,7 +153,7 @@ def _percentiles(stocks, industries: dict, day: date) -> dict[str, models.Valuat
     for facts in stocks:
         code = facts.cycle.code
         if rule := VALUATION_PERCENTILES.get(engine.holding_valuation_framework(facts, industries.get(code))):
-            wanted[code] = rule
+            wanted[code] = rule[:2]
     if not wanted:
         return {}
     pool = ThreadPoolExecutor(max_workers=min(8, len(wanted)))
@@ -193,9 +193,8 @@ def _collect(capture: Capture, action: str, database: Path) -> Capture:
                 values = None if industries.value is None else {code: industries.value[code] for code in codes
                                                                 if code in industries.value}
                 capture.industry_result = replace(industries, value=values, error_message=None)
-            if action == 'monitor':
-                found = capture.industry_result.value if capture.industry_result else None
-                capture.valuation_percentiles = _percentiles(stocks, found or {}, capture.now.date())
+            found = capture.industry_result.value if capture.industry_result else None
+            capture.valuation_percentiles = _percentiles(stocks, found or {}, capture.now.date())
         else:
             quotes = {}
         if action == 'daily_brief' and codes:

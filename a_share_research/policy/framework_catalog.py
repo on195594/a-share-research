@@ -51,7 +51,10 @@ FRAMEWORK_ROUTING = {
 }
 
 # (daily_basic column, window in years) of the percentile read by each framework's valuation exit and Tier 2.
-VALUATION_PERCENTILES: dict[str, tuple[Literal["pe_ttm", "pb", "ps_ttm"], int]] = {"A通用": ("pe_ttm", 5), "B银行": ("pb", 10), "F科技": ("ps_ttm", 5)}
+# The third item is the valuation exit's sell line: a holding above it is reported for review (F's exit also
+# needs revenue growth below 15%).
+VALUATION_PERCENTILES: dict[str, tuple[Literal["pe_ttm", "pb", "ps_ttm"], int, int]] = {
+    "A通用": ("pe_ttm", 5, 85), "B银行": ("pb", 10, 70), "F科技": ("ps_ttm", 5, 80)}
 
 _UNSUPPORTED_FINANCIAL_KEYWORDS = ("保险", "券商", "证券")
 DEFAULT_STOP_LOSS_PCT = (Decimal("0.85"), Decimal("0.8"))

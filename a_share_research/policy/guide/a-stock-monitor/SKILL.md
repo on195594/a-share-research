@@ -19,7 +19,7 @@ license: Proprietary
 | 触发 | 资料 |
 |---|---|
 | `research_thesis_review`、异动、公告、止损与 P3、活动预警、L3、报告核对 | `references/daily-monitoring-and-l3.md` |
-| `review_prompts`、估值或技术复查、C/D 试探加仓、A/E/F 分批止盈与补仓、12 个月复查 | `references/valuation-and-annual-review.md` |
+| `review_prompts`、`valuation_exit_review`、估值或技术复查、C/D 试探加仓、A/E/F 分批止盈与补仓、12 个月复查 | `references/valuation-and-annual-review.md` |
 | `risk_budget_exceeded`、集中度、组合复盘、换仓、定仓、卖出试算、对账与状态写入 | `references/portfolio-risk.md` |
 
 `l3_watch` 期间暂停该股新增仓位。`next_review` 在 7 天内或已到期才列入首屏，更远的不列，但仍冻结新增。
