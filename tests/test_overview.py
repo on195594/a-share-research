@@ -468,7 +468,7 @@ def test_a_silenced_thesis_alert_leaves_one_line_for_the_missing_thesis(ledger_m
 
 
 @pytest.mark.parametrize(('thresholds', 'completed_at', 'notes'), [
-    ((234.0, 189.0), '2026-12-23T00:25:00+08:00', '两次研究未都到价，研究在决定之后出现'),
+    ((234.0, 189.0), '2026-12-23T00:25:00+08:00', '未满足两研到价，研究在决定之后出现'),
     ((234.0, 210.0), '2026-12-19T01:31:00+08:00', ''),
 ])
 def test_home_research_reminder_says_when_the_company_is_not_ready(monkeypatch, thresholds, completed_at, notes):

@@ -711,7 +711,7 @@ def _research_prompts(conn, saved, decision_at):
             card = research_queries.card_or_none(conn, code, history=history)
             evidence = ready_set.period_evidence(conn, card, day)
             if not (card and card['status'] == '有效' and evidence.is_ready(history.close(code)['last_close'])):
-                notes.append('两次研究未都到价')
+                notes.append('未满足两研到价')
             if card and decision_at and research_queries.aware_shanghai(card['completed_at']) > decision_at:
                 notes.append('研究在决定之后出现')
         lines.append(dict(who=names.get(code, code), text='、'.join(found), notes='，'.join(notes)))

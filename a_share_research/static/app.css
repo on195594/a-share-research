@@ -1651,7 +1651,6 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .library-table .far :is(th,.report-cell) .code { margin-left: 8px; }
   .library-table .far :is(.company, .library-verdict) { display: inline-flex; flex-direction: row; align-items: center; gap: 8px; min-height: 32px; white-space: nowrap; }
   .library-table .far .report-cell small { display: inline; margin-left: 8px; }
-  .library-table .far .ruler { height: 24px; }
 }
 .library-table .price span { display: inline-block; width: 4.6em; }
 .library-table .price .hurdle { width: 5.2em; color: var(--muted); }
