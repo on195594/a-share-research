@@ -16,7 +16,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field, PositiveInt, ValidationError, field_validator
 
 from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
-from a_share_research.checking import ANCHOR_HURDLE_DRIFT_PCT, ANCHOR_INPUT_DRIFT_PCT, check
+from a_share_research.checking import check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.gate import canonical
@@ -224,15 +224,12 @@ def _holdings_status(material: Material) -> str | None:
 def _author_fields(material: Material) -> dict:
     """Only the author sees this request's agenda and the program's valuation constraints."""
     prior = material.extra.get("prior")
-    anchor = (prior or {}).get("valuation_anchor") or {}
     base = forecasts.base_period(material.table)
     request = material.request
     return dict(question=bool(material.question), prior=bool(prior), events=bool(material.extra.get("events")),
                 discovery=request.trigger if isinstance(request, report.DiscoveryScreenRun) else None,
-                prior_anchored=anchor.get("same_period_no_events") is True, prior_pure=material.pure_continuation,
                 years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
                 hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}",
-                anchor_input_drift_pct=ANCHOR_INPUT_DRIFT_PCT, anchor_hurdle_drift_pct=ANCHOR_HURDLE_DRIFT_PCT,
                 verdicts=report.VERDICTS)
 
 

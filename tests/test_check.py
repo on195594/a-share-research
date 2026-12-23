@@ -8,7 +8,7 @@ import pytest
 
 from a_share_research.material import Material
 from a_share_research.checking import check
-from a_share_research.report import ContinuationRun, UserQuestionRun
+from a_share_research.report import UserQuestionRun
 from support.reports import MATERIAL, SALES, SALES_ROW, report
 
 
@@ -144,119 +144,6 @@ def test_note_number_above_an_amount_is_not_part_of_it():
     cite = {'source': 'D3', 'page': sample['page'], 'quote': sample['head'] + '\n' + sample['tail']}
     bad = report(body=[{'text': f"金额{float(sample['value']):,.2f}元。", 'cites': [cite]}])
     assert [p['where'] for p in check(bad, material())] == ['body[0]']
-
-
-def _anchored_case(*, same_period_no_events=True, request=ContinuationRun(), prior_urls=()):
-    from copy import deepcopy
-    from a_share_research import forecasts, valuation
-    from support.valuation import assumptions, material as val_material
-
-    mat = val_material()
-    mat.request = request
-    base_val = assumptions()
-    calc = valuation.compute(base_val, mat.table, mat.market_date)
-    prior_period = max([mat.doc.period] + [p for r in mat.table if r["id"].startswith("T.") for p in r["values"]])
-    anchor = {
-        "basis": base_val["basis"],
-        "years": base_val["years"],
-        "payout_pct": base_val["payout_pct"],
-        "scenarios": deepcopy(base_val["scenarios"]),
-        "hurdle_price": round(float(calc["v2"]["support_below"]), 4),
-        "researched": "2026-11-28",
-        "same_period_no_events": same_period_no_events,
-    }
-    mat.extra = {
-        "prior": {
-            "report_id": 37,
-            "researched": "2026-11-28",
-            "period": prior_period,
-            "announcement_searches": [],
-            "market_date": mat.market_date,
-            "risks": [],
-            "checkpoints": [],
-            "valuation_anchor": anchor,
-        },
-        "prior_source_urls": list(prior_urls),
-    }
-    base = forecasts.base_period(mat.table)
-    next_p = forecasts.next_period(base)
-    profit_val = next(iter(next(r for r in mat.table if r["id"] == "T.net_profit")["values"].values()))
-    draft = {
-        "verdict": "需要谨慎",
-        "summary": f"归母净利润{profit_val}亿元。",
-        "risks": [{"text": "盈利承压。", "cites": [{"ref": "T.net_profit"}]}],
-        "body": [{"text": "业务保持稳定。", "cites": [{"ref": "T.revenue"}]},
-                 {"text": f"归母净利润{profit_val}亿元。", "cites": [{"ref": "T.net_profit"}]}],
-        "checkpoints": [{
-            "text": f"下期归母净利润若低于{profit_val}亿元需关注。",
-            "cites": [{"ref": "T.net_profit"}],
-            "forecast": {"metric": "T.net_profit", "period": next_p, "low": 1, "high": 50, "confidence": 60},
-        }],
-        "prior_status": [],
-        "valuation": deepcopy(base_val),
-        "stance": {"action": "回避", "text": "维持观察。", "cites": [{"ref": "T.net_profit"}]},
-    }
-    return mat, draft
-
-
-def test_prior_valuation_anchor_allows_within_tolerance_and_blocks_each_drift():
-    from copy import deepcopy
-    from decimal import Decimal
-
-    mat, draft = _anchored_case()
-    assert check(draft, mat) == []
-
-    # Exact +8% neutral Y3 profit and -8% exit_pe (within +/-8%), with hurdle within +/-5%: allowed.
-    tol = deepcopy(draft)
-    tol["valuation"]["scenarios"]["中性"]["profit"][2] = float(
-        Decimal(str(tol["valuation"]["scenarios"]["中性"]["profit"][2])) * Decimal("1.08")
-    )
-    tol["valuation"]["scenarios"]["中性"]["exit_pe"] = float(
-        Decimal(str(tol["valuation"]["scenarios"]["中性"]["exit_pe"])) * Decimal("0.92")
-    )
-    assert check(tol, mat) == []
-
-    # 1) basis switched
-    bad_basis = deepcopy(draft)
-    bad_basis["valuation"]["basis"] = "core_profit"
-    probs = check(bad_basis, mat)
-    assert [p["where"] for p in probs] == ["valuation.rationale"] and "basis" in probs[0]["problem"]
-
-    # 2) neutral Y3 profit drift > 8% (keep 保守 <= 中性 <= 乐观)
-    bad_profit = deepcopy(draft)
-    new_y3 = round(bad_profit["valuation"]["scenarios"]["中性"]["profit"][2] * 0.90, 4)
-    bad_profit["valuation"]["scenarios"]["中性"]["profit"][2] = new_y3
-    bad_profit["valuation"]["scenarios"]["保守"]["profit"][2] = round(new_y3 * 0.90, 4)
-    probs = check(bad_profit, mat)
-    assert [p["where"] for p in probs] == ["valuation.rationale"] and "中性情景 Y3 利润" in probs[0]["problem"]
-
-    # 3) neutral exit_pe drift > 8%
-    bad_pe = deepcopy(draft)
-    bad_pe["valuation"]["scenarios"]["中性"]["exit_pe"] = round(
-        bad_pe["valuation"]["scenarios"]["中性"]["exit_pe"] * 0.90, 4
-    )
-    probs = check(bad_pe, mat)
-    assert [p["where"] for p in probs] == ["valuation.rationale"] and "exit_pe" in probs[0]["problem"]
-
-    # 4) hurdle_price drift > 5% while neutral Y3 profit and exit_pe are unchanged
-    bad_hurdle = deepcopy(draft)
-    bad_hurdle["valuation"]["scenarios"]["保守"]["profit"][2] = 10.0
-    bad_hurdle["valuation"]["scenarios"]["保守"]["exit_pe"] = 8.0
-    bad_hurdle["valuation"]["scenarios"]["保守"]["probability"] = 80
-    bad_hurdle["valuation"]["scenarios"]["中性"]["probability"] = 15
-    bad_hurdle["valuation"]["scenarios"]["乐观"]["probability"] = 5
-    probs = check(bad_hurdle, mat)
-    assert [p["where"] for p in probs] == ["valuation.rationale"] and "期望回报门槛价" in probs[0]["problem"]
-
-    from a_share_research import checking, research_mcp
-    rendered = research_mcp.author_prompt(mat, model_calls=40, run_seconds=1800)["prompt"]
-    assert f"±{checking.ANCHOR_INPUT_DRIFT_PCT}%" in rendered and f"±{checking.ANCHOR_HURDLE_DRIFT_PCT}%" in rendered
-    assert f"±{checking.ANCHOR_HURDLE_DRIFT_PCT}%" in probs[0]["problem"]
-    assert "重新调用" not in probs[0]["problem"] and "基线报告未读过的原始出处" not in probs[0]["problem"]
-    custom_mat = deepcopy(mat)
-    custom_mat.request = UserQuestionRun()
-    custom_probs = check(bad_hurdle, custom_mat)
-    assert "基线报告未读过的原始出处" in custom_probs[0]["problem"] and "重新调用" not in custom_probs[0]["problem"]
 
 
 def test_sign_and_non_compound_currency_unit_consistency():

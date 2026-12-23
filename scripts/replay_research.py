@@ -157,7 +157,6 @@ def replay(conn, original_id: int) -> int:
         scan_events=lambda conn, material, frozen: extra.get("events", []),
         _research_context=lambda *a, **k: extra.get("context", []),
         _prior_report=lambda *a, **k: extra.get("prior"),
-        _prior_source_urls=lambda *a, **k: extra.get("prior_source_urls", []),
         run_method_catalog=lambda *a, **k: extra.get("method_catalog", []),
     ), patch.object(EvidenceSession, "_record", _mark_live(tools)):
         research.execute(conn, run_id)

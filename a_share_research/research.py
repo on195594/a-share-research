@@ -75,7 +75,7 @@ def _corrected_agenda(conn, body: report_body.Report) -> dict | None:
     if row is None:
         return None
     item = _agenda(conn, row)
-    item.pop("valuation_anchor", None)
+    item.pop("valuation", None)
     return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
 
 
@@ -86,8 +86,8 @@ def _baseline_window(row, body: report_body.Report) -> dict:
     ]}
 
 
-def _valuation_anchor(body: report_body.Report, researched: str) -> dict | None:
-    """Priced valuation summary from a prior report for same-period continuation drift checks."""
+def _prior_valuation(body: report_body.Report) -> dict | None:
+    """What the last report assumed, so a changed view can say what it changed from."""
     value = body.get("valuation")
     support_below = stances.hurdle_price(body)
     if value is None or "not_priced" in value or support_below is None or support_below <= 0:
@@ -104,7 +104,7 @@ def _valuation_anchor(body: report_body.Report, researched: str) -> dict | None:
             return None
         anchored[name] = {k: scenario[k] for k in fields}
     return {**{k: value[k] for k in inputs}, "scenarios": anchored,
-            "hurdle_price": round(float(support_below), 4), "researched": researched}
+            "hurdle_price": round(float(support_below), 4)}
 
 
 def _agenda(conn, row) -> dict:
@@ -114,25 +114,9 @@ def _agenda(conn, row) -> dict:
            "market_date": body.get("market_date"),
            "risks": [item["text"] for item in body["risks"]],
            "checkpoints": [item["text"] for item in body["checkpoints"]]}
-    if anchor := _valuation_anchor(body, researched):
-        out["valuation_anchor"] = anchor
+    if value := _prior_valuation(body):
+        out["valuation"] = value
     return out
-
-
-def _prior_source_urls(conn, report_id: int) -> list[str]:
-    """Sorted URLs of main document (D0) and supplementary sources in the prior report, kept outside model prompts."""
-    row = conn.execute("SELECT body FROM reports WHERE id = ?", (report_id,)).fetchone()
-    if row is None:
-        return []
-    body = report_body.load_report_body(row["body"], conn)
-    if "evidence_index" in body:
-        cited = evidence.cited_pages(body["evidence_index"])
-        return sorted({s["document"]["url"] for key, s in body["sources"].items()
-                       if s["document"].get("url") and (s.get("read_pages") or key in cited)})
-    docs = [body.get("document")] + [
-        item["document"] for item in body["sources"].values() if item.get("pages") or not item.get("disposition")
-    ]
-    return sorted({doc["url"] for doc in docs if doc and doc.get("url")})
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:
@@ -389,15 +373,12 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
     if not (isinstance(request, report_body.UserQuestionRun) and parent_id is not None):
         if not independent and (prior := _prior_report(conn, material.code, run_id, holdings=holdings, parent_id=parent_id)):
             material.extra["prior"] = prior
-            material.extra["prior_source_urls"] = _prior_source_urls(conn, prior["report_id"])
         with runner_process.time_left(deadline):
             frozen = (request.events if isinstance(request, (report_body.EventReviewRun, report_body.DiscoveryScreenRun))
                       else [])
             events = scan_events(conn, material, [event.model_dump() for event in frozen])
         if events:
             material.extra["events"] = events
-        if (prior := material.extra.get("prior")) and (anchor := prior.get("valuation_anchor")):
-            anchor["same_period_no_events"] = _coverage_period(material) == prior["period"] and not events
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
     material.extra["replay_start"] = material.replay_start()
     with runner_process.time_left(deadline):

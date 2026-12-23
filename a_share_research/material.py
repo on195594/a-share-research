@@ -10,7 +10,7 @@ import pandas as pd
 from a_share_research import db, evidence, gate, sources
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.formats import render_format
-from a_share_research.report import ContinuationRun, RunRequest, UserQuestionRun
+from a_share_research.report import RunRequest, UserQuestionRun
 from a_share_research.sources import Document
 
 # (id, label, unit, statement, column, divisor)
@@ -93,10 +93,6 @@ class Material:
     @property
     def question(self) -> str:
         return self.request.question if isinstance(self.request, UserQuestionRun) else ""
-
-    @property
-    def pure_continuation(self) -> bool:
-        return isinstance(self.request, ContinuationRun)
 
     def replay_start(self) -> dict:
         """Mark append-only prefixes and the D0 pages held before workspace preload."""

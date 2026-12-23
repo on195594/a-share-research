@@ -1,8 +1,6 @@
 """Mechanical report checks: structure, citations and figures against the material."""
 
 import re
-from datetime import date
-from decimal import Decimal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -135,177 +133,6 @@ def _stale_valuation(linked: dict[str, dict], current: dict | None) -> list[str]
                   and calc.get("operation") == valuation.PROGRAM_OPERATION and calc.get("valuation") != current)
 
 
-_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
-
-
-def _valid_iso_date(value) -> str | None:
-    if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
-        return None
-    try:
-        date.fromisoformat(value)
-    except ValueError:
-        return None
-    return value
-
-
-def _cite_doc(src: str, material: Material) -> dict | None:
-    if src == "D0":
-        return material.doc.info()
-    entry = (material.extra.get("sources") or {}).get(src)
-    return entry.get("document") if isinstance(entry, dict) and isinstance(entry.get("document"), dict) else None
-
-
-def _estimate_announced(ref: str, rows: dict[str, dict]) -> str | None:
-    """Extract disclosure date from X.forecast/X.express row metadata or id (`X.<kind>.<code>.<period>.<announced>.<col>`)."""
-    row = rows.get(ref) or {}
-    if date_str := _valid_iso_date((row.get("source") or {}).get("announced")):
-        return date_str
-    parts = ref.split(".")
-    return _valid_iso_date(parts[4]) if len(parts) >= 5 else None
-
-
-def _has_revaluation_evidence(cites: list[dict], material: Material, anchor: dict) -> bool:
-    """True when cites reference post-prior disclosures/estimates (or unread sources on custom questions)."""
-    rows = {r["id"]: r for r in material.table}
-    researched = _valid_iso_date(anchor.get("researched"))
-    allow_unread = not material.pure_continuation
-    prior_urls = set(material.extra.get("prior_source_urls") or [])
-
-    def doc_qualifies(src: str) -> bool:
-        doc = _cite_doc(src, material)
-        if not doc:
-            return False
-        announced = _valid_iso_date(doc.get("announced"))
-        # Strict `>`: same-day chained runs must not treat same-day already-available disclosures as new.
-        if announced and researched and announced > researched:
-            return True
-        if allow_unread:
-            url = doc.get("url")
-            if isinstance(url, str) and url and url not in prior_urls:
-                return True
-        return False
-
-    pending = [c["ref"] for c in cites if isinstance(c.get("ref"), str)]
-    seen = set()
-    while pending:
-        ref = pending.pop()
-        if ref in seen or ref not in rows:
-            continue
-        seen.add(ref)
-        if ref.startswith(("X.forecast.", "X.express.")):
-            est_date = _estimate_announced(ref, rows)
-            if est_date and researched and est_date > researched:
-                return True
-        calc = rows[ref].get("calculation") or {}
-        for inp in calc.get("inputs", []):
-            if isinstance(inp, dict):
-                if isinstance(inp.get("ref"), str):
-                    pending.append(inp["ref"])
-                elif "quote" in inp and doc_qualifies(str(inp.get("source") or "D0")):
-                    return True
-
-    return any("quote" in cite and doc_qualifies(str(cite.get("source") or "D0")) for cite in cites)
-
-
-ANCHOR_INPUT_DRIFT = Decimal("0.08")
-ANCHOR_HURDLE_DRIFT = Decimal("0.05")
-ANCHOR_INPUT_DRIFT_PCT = f"{float(ANCHOR_INPUT_DRIFT) * 100:g}"
-ANCHOR_HURDLE_DRIFT_PCT = f"{float(ANCHOR_HURDLE_DRIFT) * 100:g}"
-
-
-def _prior_valuation_drift(report: dict, material: Material) -> list[dict]:
-    """Reject unanchored same-period valuation drift unless post-prior disclosure evidence is cited."""
-    prior = material.extra.get("prior")
-    if not isinstance(prior, dict):
-        return []
-    anchor = prior.get("valuation_anchor")
-    if not isinstance(anchor, dict) or anchor.get("same_period_no_events") is not True:
-        return []
-    value = report.get("valuation")
-    if not isinstance(value, dict):
-        return []
-    if "not_priced" in value:
-        not_priced_cites = [c for c in ((value.get("not_priced") or {}).get("cites") or []) if isinstance(c, dict)]
-        if _has_revaluation_evidence(not_priced_cites, material, anchor):
-            return []
-        researched = anchor.get("researched") or "上次研究日"
-        required_evidence = (
-            f"公告日（announced）晚于 {researched} 的新披露或研究日后预告快报行"
-            if material.pure_continuation
-            else f"公告日（announced）晚于 {researched} 的新披露、研究日后预告快报行，或基线报告未读过的原始出处"
-        )
-        return [{
-            "where": "valuation.not_priced",
-            "problem": (
-                f"前次研究（{prior.get('period')}）已给出有效估值锚点（门槛价 {anchor.get('hurdle_price')} 元），"
-                f"本期财务覆盖期未变且无新事件，valuation.not_priced 未引用{required_evidence}，不能改判为 not_priced。"
-            ),
-        }]
-    if value.get("years") != anchor.get("years"):
-        return []
-
-    drifted = []
-    old_basis, new_basis = anchor.get("basis"), value.get("basis")
-    if old_basis and new_basis != old_basis:
-        drifted.append(f"basis 由 {old_basis} 改为 {new_basis}")
-
-    def neutral_inputs(pricing):
-        scenario = (pricing.get("scenarios") or {}).get("中性") or {}
-        profits = scenario.get("profit")
-        year_three = profits[2] if isinstance(profits, list) and len(profits) == 3 else None
-        return [valuation.finite_number(v) for v in (year_three, scenario.get("exit_pe"))]
-
-    for (label, unit), old, new in zip((("Y3 利润", "亿元"), ("exit_pe ", "倍")), neutral_inputs(anchor), neutral_inputs(value)):
-        if old is not None and old > 0 and new is not None:
-            pct = (new - old) / old
-            if abs(pct) > ANCHOR_INPUT_DRIFT:
-                drifted.append(
-                    f"中性情景 {label}由 {float(old):g} {unit}变为 {float(new):g} {unit}"
-                    f"（{float(pct):+.1%}，超出 ±{ANCHOR_INPUT_DRIFT_PCT}%）"
-                )
-
-    old_h = valuation.finite_number(anchor.get("hurdle_price"))
-    if old_h is not None and old_h > 0:
-        try:
-            calc = valuation.compute_validated(value, material.table, material.market_date)
-            new_h = valuation.finite_number((calc.get("v2") or {}).get("support_below"))
-        except ValueError:
-            new_h = None
-        if new_h is not None:
-            pct = (new_h - old_h) / old_h
-            if abs(pct) > ANCHOR_HURDLE_DRIFT:
-                drifted.append(
-                    f"期望回报门槛价由 {float(old_h):g} 元变为 {round(float(new_h), 4):g} 元"
-                    f"（{float(pct):+.1%}，超出 ±{ANCHOR_HURDLE_DRIFT_PCT}%）"
-                )
-
-    if not drifted:
-        return []
-
-    rationale_cites = [
-        c for item in (value.get("rationale") or [])
-        if isinstance(item, dict) and isinstance(item.get("cites"), list)
-        for c in item["cites"] if isinstance(c, dict)
-    ]
-    if _has_revaluation_evidence(rationale_cites, material, anchor):
-        return []
-
-    researched = anchor.get("researched") or "上次研究日"
-    required_evidence = (
-        f"公告日（announced）晚于 {researched} 的新披露或新财报期/预告快报行"
-        if material.pure_continuation
-        else f"公告日（announced）晚于 {researched} 的新披露、新财报期/预告快报行，或基线报告未读过的原始出处"
-    )
-    return [{
-        "where": "valuation.rationale",
-        "problem": (
-            f"本期财务覆盖期仍为 {prior.get('period')} 且无新事件，valuation.rationale 未引用{required_evidence}，"
-            f"估值相对 prior.valuation_anchor 超出允许范围（相同 basis、中性情景 Y3 利润与 exit_pe ±{ANCHOR_INPUT_DRIFT_PCT}%、"
-            f"期望回报门槛价 ±{ANCHOR_HURDLE_DRIFT_PCT}%）：{'；'.join(drifted)}。"
-        ),
-    }]
-
-
 _SOURCE_DOCS = TypeAdapter(list[SourceDoc])
 
 
@@ -371,8 +198,6 @@ def check(report: dict, material: Material) -> list[dict]:
     value = report.get("valuation")
     val_problems = [{"where": "valuation", "problem": p} for p in valuation.problems(value, material.table)]
     problems += val_problems
-    if not val_problems:
-        problems += _prior_valuation_drift(report, material)
     if isinstance(value, dict):
         if "not_priced" in value:
             item_sections.append(("valuation.not_priced", [value["not_priced"]]))

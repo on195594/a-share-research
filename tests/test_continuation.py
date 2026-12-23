@@ -71,9 +71,9 @@ def test_since_prior_treats_a_later_valuation_date_as_a_move_not_a_gap():
 def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda(
         tmp_path, monkeypatch, intent, request_args, expected_prior):
     from copy import deepcopy
-    from a_share_research import checking, research, research_mcp, service
-    from a_share_research.report import BatchScreenRun, ContinuationRun
-    from support.reports import MATERIAL, SALES
+    from a_share_research import research, service
+    from a_share_research.report import BatchScreenRun
+    from support.reports import MATERIAL
 
     conn = db.migrate_database(tmp_path / 'continuation.db')
     load(conn, code='600519.SH')
@@ -99,17 +99,6 @@ def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda
     if expected_prior is not None:
         assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30'}
         assert body['prior_status']
-        # Same-period priced variant: the annual report was available but absent from the prior's source URLs.
-        prior = material.extra['prior']
-        assert material.doc.announced < prior['researched'] and material.doc.url not in material.extra['prior_source_urls']
-        prior['valuation_anchor'] = {'same_period_no_events': True, 'researched': prior['researched']}
-        prompt = research_mcp.author_prompt(material)['prompt']
-        pure = deepcopy(material)
-        pure.request = ContinuationRun()
-        assert (prompt == research_mcp.author_prompt(pure)['prompt']) is (intent == 'continuation')
-        changed = {'valuation': {'not_priced': {'cites': [SALES]}}}
-        drift = checking._prior_valuation_drift(changed, material)
-        assert [p['where'] for p in drift] == (['valuation.not_priced'] if intent == 'continuation' else [])
     else:
         assert 'prior' not in body and material.extra['context'][0]['report_id'] == request_args['parent_report_id']
     assert body['question'] == request_args.get('question', '')
@@ -235,7 +224,6 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     assert (status, passed) == ("done", 1)
     assert "material_sha256" not in body and "review_binding" not in body
     assert "prior" not in seen["extra"]
-    assert "prior_source_urls" not in seen["extra"]
     assert "prior" not in body
     assert seen["extra"]["context"] == []
     assert [e["url"] for e in seen["extra"]["events"]] == ["https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf"]

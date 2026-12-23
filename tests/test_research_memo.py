@@ -264,7 +264,7 @@ def test_blind_second_check_workspace_has_no_prior_agenda_or_question(conn, monk
         assert "prior.json" not in files
         company = (role / "company.md").read_text(encoding="utf-8")
         assert "## 本次问题" not in company and "待核查上下文" not in company
-        assert not any("valuation_anchor" in (role / f).read_text(encoding="utf-8") for f in files)
+        assert not any("hurdle_price" in (role / f).read_text(encoding="utf-8") for f in files)
     assert workspace.root(blind.run_id) != workspace.root(followup.run_id)
 
 
