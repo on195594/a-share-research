@@ -196,6 +196,7 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     captured, account = receipt['result']['holdings'][0], receipt['result']['account']
     # This fixture has no quote, so the row shows neither weight nor gain rather than a guess.
     assert captured['market_value'] is None and old['policy']['weight_pct'] is old['policy']['gain_pct'] is None
+    assert old['policy']['daily_change_pct'] is None
     figures = invoke(ctx, 'account_portfolio_overview', {})['data']['policy']['figures']
     assert (figures['total_assets'], figures['cash'], figures['stop_risk_pct']) == (
         account['portfolio_value'], account['ledger_cash'], account['total_stop_risk_pct'])
@@ -903,3 +904,16 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
         retry={'label': '重新运行这次研究', 'note': None})
     assert failed_body['summary'] not in failed_html and '不展示结论' in failed_html
     assert failed_body['gaps'][0] in failed_html
+
+
+def test_holding_row_takes_the_day_change_from_the_evaluations_own_quote():
+    class Saved(dict):
+        snapshot = None
+
+    captured = dict(cycle_id='c', code='000001', shares=100, cost_price='10', market_value=Decimal('900'),
+                    stop_loss_15=8.5, stop_risk_pct=1.0, portfolio_weight_pct=5.0, quote=dict(daily_change_pct=-3.5))
+    saved = Saved(id=1, identity='i', activation_id=1, created_at='t', capture_context={'source': {'account_version': 1}},
+                  result=dict(as_of='t', holdings=[captured], escalations=[], data_gaps=[]))
+    position = {'cycle_id': 'c'}
+    assert overview._policy(saved, position, current=True)['daily_change_pct'] == -3.5
+    assert overview._policy(saved, position, current=False)['daily_change_pct'] is None

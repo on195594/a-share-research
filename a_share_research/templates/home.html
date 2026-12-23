@@ -121,7 +121,7 @@
 {% set largest = view.holdings|map(attribute='policy')|select|map(attribute='weight_pct', default=none)|select|map('float')|max|default(0) %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="ledger-table holdings-table" id="holdings">
   <thead><tr><th scope="col">证券</th><th scope="col" class="num">市值<small>仓位</small></th>
-    <th scope="col" class="num">浮动盈亏<small>较成本</small></th><th scope="col" class="num">现价<small>成本</small></th>
+    <th scope="col" class="num">浮动盈亏<small>较成本</small></th><th scope="col" class="num">现价<small>当日涨跌</small></th>
     <th scope="col" class="num">距第一档止损<small>止损价</small></th><th scope="col" class="num">距加仓门槛<small>门槛价</small></th>
     <th scope="col" class="num">止损风险<small>占总资产</small></th></tr></thead>
   <tbody>
@@ -130,17 +130,21 @@
     {% set position = company.position %}
     {% set r = company.research %}
     <tr><th scope="row"><a href="/stock/{{ company.code }}"><span>{{ company.name or company.code }}</span>
-      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股{% endif %}</small></a></th>
+      <small>{{ company.code }}{% if position %} · {{ position.shares }} 股 <span class="nowrap">· 成本 {{ fmt(position.cost_price, '.2f') }}</span>{% endif %}</small></a></th>
       <td class="num weight" data-label="市值 / 仓位">{{ fmt(p.market_value, ',.0f') }}
         <small>{{ fmt(p.weight_pct, '.1f', '%') }}</small>
         {% if largest and p and p.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(p.weight_pct|float / largest * 100) }}%" height="3" rx="1.5"/></svg>{% endif %}</td>
-      {% set tone = '' if not p or p.gain is not defined or p.gain is none or p.gain|float == 0 else ('pos' if p.gain|float > 0 else 'flag') %}
-      {% set sign = '+' if tone == 'pos' else '' %}
+      {# Caution colour is kept for what may need action; an ordinary loss reads from its sign. #}
+      {% set tone = 'pos' if p and p.gain is defined and p.gain is not none and p.gain|float > 0 else '' %}
+      {% set sign = '+' if tone else '' %}
+      {% set change = p.daily_change_pct if p else none %}
+      {% set dropped = p and p.escalations|selectattr('reason_code', 'equalto', 'daily_drop')|list %}
+      {% set broken = p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
       <td class="num gain {{ tone }}" data-label="浮动盈亏">{{ fmt(p.gain, sign ~ ',.0f') }}
         <small>{{ fmt(p.gain_pct, sign ~ '.1f', '%') }}</small></td>
-      <td data-label="现价 / 成本" class="num">{{ fmt(p.price, '.2f') }}
-        <small>{{ fmt(position.cost_price, '.2f') }}</small></td>
-      <td data-label="距止损线" class="num{% if p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %} flag{% endif %}">{{ distance(p.stop_distance_pct, p.stop_price) }}</td>
+      <td data-label="现价 / 当日" class="num">{{ fmt(p.price, '.2f') }}
+        <small{% if dropped %} class="flag"{% endif %}>{{ fmt(change, '+.1f', '%') }}</small></td>
+      <td data-label="距第一档止损" class="num{% if broken %} flag{% endif %}">{% if broken %}已破&nbsp;{% endif %}{{ distance(p.stop_distance_pct, p.stop_price) }}</td>
       <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct if p else none, r.add_threshold) }}</td>
       <td data-label="止损风险" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
   {% endfor %}

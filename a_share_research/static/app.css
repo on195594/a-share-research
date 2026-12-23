@@ -646,7 +646,7 @@ form.inline { display: inline; margin: 0; }
 .holdings-table :is(td, th) { padding: 10px 16px; }
 .holdings-table thead { background: var(--band); }
 .holdings-table tbody th a { display: block; min-height: 44px; font-size: var(--text-body); text-decoration: none; }
-.holdings-table tbody th a span { text-decoration: underline; }
+.holdings-table tbody th a > span { text-decoration: underline; }
 .holdings-table tbody .num { font-size: var(--text-body); }
 .holdings-table .weight svg { display: block; width: 72px; height: 3px; margin: 4px 0 0 auto; transform: scaleX(-1); }
 .holdings-table .weight rect { fill: var(--chart-1); }
@@ -660,6 +660,7 @@ form.inline { display: inline; margin: 0; }
 .ledger-table td.pos, .ledger-table td.flag { font-weight: 650; }
 .ledger-table td.pos small { color: var(--positive); }
 .ledger-table td.flag small { color: var(--caution); }
+.ledger-table small.flag { color: var(--caution); font-weight: 650; }
 .table-note { margin: 6px 0 0; }
 h2 > .small { font-weight: 400; margin-left: 4px; }
 #analysis { margin-top: 16px; padding-block: 16px; }
@@ -1460,15 +1461,16 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   /* Stack each amount over its basis; retain both prices when the wide header is hidden. */
   .ledger-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .ledger-table, .ledger-table tbody { display: block; }
-  .holdings-table tr { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px 2px; padding: 12px; }
+  .holdings-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 4px; padding: 6px 12px 10px; }
   .holdings-table tr + tr { border-top: 1px solid var(--line); }
   .holdings-table tbody :is(th, td.num) { border: 0; padding: 0; }
-  .holdings-table tbody th { grid-column: span 5; min-width: 0; }
+  .holdings-table tbody th { grid-column: 1 / -1; min-width: 0; }
+  .holdings-table tbody th a { display: flex; flex-wrap: wrap; align-content: center; align-items: baseline; gap: 0 8px; margin-bottom: -8px; }
   .holdings-table tbody th small { white-space: normal; }
-  .holdings-table td[data-label] { grid-column: span 3; font-size: var(--text-sm); white-space: normal; }
-  .holdings-table td.weight { grid-column: span 4; }
-  .holdings-table td:nth-child(n+4) { text-align: left; }
-  .holdings-table td:last-child { text-align: right; }
+  /* Three figures a row, each amount beside its basis. */
+  .holdings-table td[data-label] { font-size: var(--text-sm); white-space: normal; text-align: left; }
+  .holdings-table td[data-label]:nth-child(3n+1) { text-align: right; }
+  .holdings-table td[data-label] small { display: inline; margin-left: 4px; }
   .holdings-table td[data-label]::before { display: block; content: attr(data-label); color: var(--muted); font-size: var(--text-compact); font-weight: 400; }
   .holdings-table .weight svg { display: none; }
 }

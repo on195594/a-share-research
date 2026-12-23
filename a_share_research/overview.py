@@ -484,7 +484,7 @@ def _policy(saved, holding=None, *, current=False, stale_reason=None):
         return None
     if not current:
         return reference | {'stop_risk_pct': None, 'weight_pct': None, 'gain_pct': None,
-                            'market_value': None, 'price': None, 'gain': None,
+                            'market_value': None, 'price': None, 'daily_change_pct': None, 'gain': None,
                             'stop_price': None, 'stop_distance_pct': None,
                             'escalations': [], 'data_gaps': []}
     value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
@@ -496,6 +496,7 @@ def _policy(saved, holding=None, *, current=False, stale_reason=None):
                         'weight_pct': captured['portfolio_weight_pct'],
                         'market_value': value,
                         'price': price,
+                        'daily_change_pct': (captured.get('quote') or {}).get('daily_change_pct'),
                         'stop_price': stop,
                         'stop_distance_pct': _pct(price, stop) - 100 if price and stop else None,
                         'gain': Decimal(str(value)) - basis if value is not None and basis is not None else None,
