@@ -4,25 +4,20 @@
     <span class="{{ 'pos' if value|float > 0 else 'flag' }}">{{ number(value, '+,.2f') }}</span>
   {%- endif -%}
 {%- endmacro %}
+{% set states = {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'} %}
 {% set f = analysis.facts if analysis else none %}
 <section class="card" id="analysis" aria-labelledby="analysis-title">
   <div class="card-head">
     <h2 id="analysis-title">AI 持仓分析</h2>
-    {% if not refresh %}
-    <form action="/portfolio/analysis" method="post">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="request_id" value="{{ analysis_request }}">
-      <button class="btn secondary" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
-    </form>
-    {% endif %}
   </div>
   {% if analysis %}
   <p class="card-meta" role="status">
-    <span>#{{ analysis.task_id }} · {{ {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'}[analysis.status] }}</span>
+    <span>#{{ analysis.task_id }} · {{ states[analysis.status] }}</span>
     <span>{% if not analysis.completed_at %}提交于 {% endif %}{{ (analysis.completed_at or analysis.created_at)|shanghai_minute }}</span>
     {% if analysis.model %}<span>本次模型 <bdi>{{ analysis.model }}</bdi></span>{% endif %}
   </p>
   {% endif %}
+  {% if analysis and analysis.question %}<p class="analysis-question"><strong>本次问题</strong> {{ analysis.question }}</p>{% endif %}
   {% if refresh %}
   <p class="card-note">每 {{ refresh }} 秒自动刷新。离开页面不会中断分析，稍后可回到首页查看结果。</p>
   {% else %}
@@ -69,5 +64,24 @@
     </div>
     {% endif %}
   </details>
+  {% endif %}
+  {% set others = analysis_history | default([]) | rejectattr('id', 'equalto', analysis.task_id if analysis else 0) | list %}
+  {% if others %}
+  <details class="card-fold" id="analysis-history">
+    <summary>其他分析 <span class="muted">{{ others | length }} 份</span></summary>
+    <ul class="list">{% for item in others %}
+      <li><a href="{{ item.path }}">#{{ item.id }} · {{ item.question | truncate(60) if item.question else '通盘分析' }}</a>
+        <span class="small muted">{{ item.created_at|shanghai_minute }}{% if item.status != 'done' %} · {{ states[item.status] }}{% elif item.stale %} · 账本此后有变动{% endif %}</span></li>
+    {% endfor %}</ul>
+  </details>
+  {% endif %}
+  {% if not refresh %}
+  <form action="/portfolio/analysis" method="post" class="search">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="request_id" value="{{ analysis_request }}">
+    <label for="analysis-ask">这次想弄清什么？（选填，留空则通盘分析）</label>
+    <textarea id="analysis-ask" name="question" rows="2" maxlength="{{ max_question }}">{{ analysis.question or '' if analysis and analysis.status == 'failed' }}</textarea>
+    <button class="btn secondary" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
+  </form>
   {% endif %}
 </section>

@@ -453,7 +453,7 @@ form.inline { display: inline; margin: 0; }
 .active-runs .list > li { padding: 0; }
 .active-runs a { display: flex; justify-content: space-between; gap: 10px; align-items: center; min-height: 48px; text-decoration: none; }
 .active-runs a:hover strong { text-decoration: underline; }
-.attention-group .list > li > a { display: inline-flex; align-items: center; min-height: 44px; }
+.attention-group .list > li > a, #analysis-history .list > li > a { display: inline-flex; align-items: center; min-height: 44px; }
 
 .decision-sheet { padding: 22px 26px 14px; }
 .decision-sheet h2 { margin: 0; }
@@ -686,6 +686,8 @@ h2 > .small { font-weight: 400; margin-left: 4px; }
 #analysis .notice { margin: 12px 0 0; }
 #analysis .notice > :last-child { margin-bottom: 0; }
 #analysis .card-fold + .card-fold { margin-top: 0; }
+#analysis .search { margin-top: 16px; }
+.analysis-question { margin: 12px 0 0; white-space: pre-line; }
 #analysis summary { width: 100%; font-weight: 650; }
 #analysis summary .muted { margin-left: auto; text-align: right; font-weight: 400; }
 #analysis article { max-width: 74ch; margin-inline: auto; line-height: 1.8; padding: 12px 0; }

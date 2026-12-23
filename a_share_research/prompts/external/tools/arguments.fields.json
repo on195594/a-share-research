@@ -2,6 +2,7 @@
   "account_portfolio_analysis.request_id": "发起分析时生成的唯一编号；结果未知时沿用原号重试，主动重新分析才换号",
   "account_portfolio_analysis.task_id": "已受理任务的编号，只读查回状态和原报告",
   "account_portfolio_analysis.latest": "true 时只读当前绑定账户最近一次持仓分析，不新建任务",
+  "account_portfolio_analysis.question": "仅随 request_id 选填：持有人这次想弄清的具体问题，用其原意，不夹带已有研报或政策结论；省略则通盘分析",
   "cycle_baseline": "The service freezes the active policy's identity and coefficients for this framework.",
   "event": "一条账本事件，字段按 kind 组合：\nbuy/sell 填 code、正 shares 与 price，佣金与过户费填 fees、卖出印花税填 tax，省略 cash（现金变动由程序按股数×价格及费税计算）；\nfees+tax 不超过成交额的法定上限（佣金≤{{ commission }}‰且最低{{ minimum }}元、过户与经手费≤{{ venue }}‰、卖出印花税）；\ndividend 填 code 与税后到账 cash；adjustment 填 code 与非零 shares（送转）；\ndeposit/withdrawal/fee/cash_income 只填正 cash、不带 code，fee 只记不属于某笔成交的扣款。",
   "event.tax": "股票卖出印花税按成交日法定税率：{{ cut }}（上海时间）起 {{ rate }}‰，此前 {{ previous }}‰；券商单列时照实填写，未单列的卖出按该税率推算并注明，买入不填",

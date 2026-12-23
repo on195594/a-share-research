@@ -314,6 +314,54 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     assert '空仓' in analysis.latest(conn, actor)['body']
 
 
+def test_question_reaches_the_author_and_past_answers_stay_reachable(web, owner_request, bound_book, quotes, monkeypatch):
+    import json
+    from bs4 import BeautifulSoup
+    from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
+    from a_share_research.tools.registry import Context, ToolError, invoke
+
+    path, conn, actor, _, _ = bound_book
+    prompts = []
+
+    def respond(session):
+        prompts.append(json.loads(session.prompt))
+        complete(session)
+    monkeypatch.setattr(runner_process, 'run_fast', respond)
+    ctx = Context(conn, path, actor)
+
+    def ask(**arguments):
+        return invoke(ctx, 'account_portfolio_analysis', arguments)['data']
+    general = ask(request_id='general', question='  ')
+    assert analysis.run_one(conn)
+    asked = ask(request_id='asked', question=' 600001 跌破止损，\n该不该走？ ')
+    assert ask(request_id='asked', question='600001 跌破止损，\n该不该走？') == asked
+    with pytest.raises(ToolError) as reused:
+        ask(request_id='asked', question='换个问题')
+    assert reused.value.status == 409
+    for arguments in (dict(latest=True, question='问'), dict(task_id=asked['task_id'], question='问'),
+                      dict(request_id='long', question='问' * (analysis.MAX_QUESTION + 1))):
+        with pytest.raises(ToolError):
+            ask(**arguments)
+    assert analysis.run_one(conn) and not analysis.run_one(conn)
+    assert general['question'] is None and 'question' not in prompts[0]
+    assert prompts[1] == prompts[0] | dict(question='600001 跌破止损，\n该不该走？', captured_at=prompts[1]['captured_at'])
+
+    api_keys.enable_web_proxy(conn)
+
+    def section(task_id):
+        page = web.home(owner_request('/'), analysis=task_id)
+        return BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
+    old, new = section(general['task_id']), section(asked['task_id'])
+    assert '该不该走' in new.select_one('.analysis-question').text and old.select_one('.analysis-question') is None
+    assert old.select_one('#analysis-history a')['href'] == asked['path']
+    assert new.select_one('#analysis-history a')['href'] == general['path']
+    assert new.select_one('textarea[name=question]').text == ''
+    # A failed attempt keeps the question in the form, so a retry does not mean typing it again.
+    conn.execute("UPDATE portfolio_analysis_tasks SET status='failed',facts=NULL,body=NULL,completed_at=NULL,error='x' "
+                 "WHERE id=?", (asked['task_id'],))
+    assert '该不该走' in section(asked['task_id']).select_one('textarea[name=question]').text
+
+
 def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quotes, monkeypatch):
     import anyio
     import json

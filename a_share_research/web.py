@@ -333,9 +333,11 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
             task = (portfolio_analysis.request(conn, actor, task_id=analysis) if analysis is not None
                     else portfolio_analysis.latest(conn, actor))
         except LedgerError as exc:
-            return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None}
+            return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None,
+                    "max_question": portfolio_analysis.MAX_QUESTION}
         pending = task and task["status"] in ("queued", "running")
         return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
+                    analysis_history=portfolio_analysis.history(conn, actor), max_question=portfolio_analysis.MAX_QUESTION,
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     def json_report(conn, _view):
@@ -355,12 +357,14 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
 
 
 @pages.post("/portfolio/analysis")
-async def request_portfolio_analysis(request: Request, request_id: str = Form(""), csrf: str = Form("")):
+async def request_portfolio_analysis(request: Request, request_id: str = Form(""), question: str = Form(""),
+                                     csrf: str = Form("")):
     session = current_session(request)
     if error := owner_form_error(request, session, csrf):
         return error
     try:
-        result = await web_account.invoke(request, "account_portfolio_analysis", {"request_id": request_id})
+        result = await web_account.invoke(request, "account_portfolio_analysis",
+                                          {"request_id": request_id, "question": question.replace("\r\n", "\n")})
     except ToolError as exc:
         return message(request, session, "无法提交持仓分析", str(exc), exc.status)
     return RedirectResponse(result["path"], status_code=303)

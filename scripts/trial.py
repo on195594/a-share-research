@@ -14,6 +14,7 @@ import subprocess
 import time
 from contextlib import closing
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -92,10 +93,10 @@ def _capital(conn, _code) -> dict:
                 result={key: json.loads(saved[key]) for key in ("proposal", "ruling")} if saved else None)
 
 
-def _portfolio(conn, _code) -> dict:
+def _portfolio(conn, _code, question=None) -> dict:
     from a_share_research import portfolio_analysis, worker
 
-    task = portfolio_analysis.request(conn, _actor(conn, "assistant"), request_id="trial")
+    task = portfolio_analysis.request(conn, _actor(conn, "assistant"), request_id="trial", question=question)
     worker.run_once(conn, "fast")
     row = conn.execute("SELECT * FROM portfolio_analysis_tasks WHERE id=?", (task["task_id"],)).fetchone()
     return dict(task_id=row["id"], status=row["status"], error=row["error"], calls=json.loads(row["calls"]), result=row["body"])
@@ -126,7 +127,7 @@ def _compact_calls(calls: list[dict]) -> dict:
                 identity=calls[-1]["identity"] if calls else None)
 
 
-def run(capability: str, code: str | None) -> dict:
+def run(capability: str, code: str | None, question: str | None = None) -> dict:
     from a_share_research import db, prompts
 
     started = time.monotonic()
@@ -134,7 +135,7 @@ def run(capability: str, code: str | None) -> dict:
         # Work accepted before the backup belongs to production; the copy must not repeat it.
         for table in ("runs", "capital_decision_tasks", "portfolio_analysis_tasks"):
             conn.execute(f"UPDATE {table} SET status='failed', error='试跑副本不执行' WHERE status IN ('queued', 'running')")
-        outcome = {"research": _research, "capital": _capital, "portfolio": _portfolio,
+        outcome = {"research": _research, "capital": _capital, "portfolio": partial(_portfolio, question=question),
                    "announcement": _announcement}[capability](conn, code)
     if "calls" in outcome:
         outcome["calls"] = _compact_calls(outcome["calls"])
@@ -147,17 +148,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("capability", choices=CAPABILITIES)
     parser.add_argument("code", nargs="?", help="股票代码，仅 research 需要")
     parser.add_argument("--database", type=Path, default=LIVE, help="来源库，默认线上；可指向备份目录里的 app.db")
+    parser.add_argument("--question", help="持仓分析要回答的问题，仅 portfolio 可用")
     parser.add_argument("--models", type=Path, help="试用的 models.json；默认沿用来源库旁的配置")
     parser.add_argument("--output", type=Path, help="全新目录，默认建在评估目录下")
     args = parser.parse_args(argv)
     if (args.capability == "research") != (args.code is not None):
         parser.error("research 需要股票代码，其他能力不需要")
+    if args.question and args.capability != "portfolio":
+        parser.error("--question 仅用于 portfolio")
     if args.models and not args.models.is_file():
         parser.error(f"模型配置不存在：{args.models}")
     os.umask(0o077)
     output = (args.output or TRIALS / f"trial-{args.capability}-{datetime.now():%Y%m%d-%H%M%S}").resolve()
     prepare(args.database.resolve(), output / "data", args.models)
-    summary = run(args.capability, args.code)
+    summary = run(args.capability, args.code, args.question)
     text = json.dumps(summary, ensure_ascii=False, indent=2, default=str)
     (output / "trial.json").write_text(text + "\n", encoding="utf-8")
     print(text)

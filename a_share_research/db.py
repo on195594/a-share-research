@@ -18,7 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 44
+SCHEMA_VERSION = 45
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -491,7 +491,12 @@ SELECT 'portfolio',id,status FROM portfolio_analysis_tasks WHERE status IN ('que
 """
 
 # Append one function per later schema version; the first upgrades BASELINE_VERSION to BASELINE_VERSION + 1.
-POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = ()
+def _add_analysis_question(conn: sqlite3.Connection) -> None:
+    """v45: what the holder asked of one portfolio analysis; NULL for a general review."""
+    conn.execute("ALTER TABLE portfolio_analysis_tasks ADD COLUMN question TEXT")
+
+
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_add_analysis_question,)
 
 
 def now() -> str:
@@ -580,6 +585,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT capture_context FROM policy_evaluations",
                   "SELECT role,kind,client,revoked_at,token_hash FROM api_keys",
                   "SELECT scope,close_day,ledger_version FROM capital_decision_tasks",
+                  "SELECT question FROM portfolio_analysis_tasks",
                   "SELECT kind,id,status FROM fast_task_activity",
                   "SELECT close_day,ledger_version FROM capital_recommendations"):
         conn.execute(query + " LIMIT 1").fetchone()

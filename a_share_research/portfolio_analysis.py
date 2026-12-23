@@ -24,6 +24,7 @@ INSTRUCTION_TEMPLATE = 'portfolio/system.md'
 INSTRUCTION_SOURCE = f'a_share_research/prompts/{INSTRUCTION_TEMPLATE}'
 FIELD_SOURCE = 'portfolio/facts.fields.json'
 MAX_EVIDENCE_READS = 12
+MAX_QUESTION = 1000
 AUDIT = record_call_tool([STAGE])
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 FINISH = tool('finish_text', 'runner-only：交付本轮完整正文', {'text': {'type': 'string', 'minLength': 1}})
@@ -47,6 +48,10 @@ def _load_instruction() -> str:
     return text
 
 
+def _path(task_id: int) -> str:
+    return f'/?analysis={task_id}#analysis'
+
+
 def _view(row, account, version):
     if row is None or row['account_id'] != account:
         raise ledger.LedgerError('没有找到该账户的持仓分析', 404)
@@ -60,8 +65,9 @@ def _view(row, account, version):
         match json.loads(row['calls']):
             case [*_, {'identity': {'actual': {'model': str(name)}}}]:
                 model = name
-    return dict(task_id=row['id'], status=row['status'], model=model, path=f"/?analysis={row['id']}#analysis",
-                created_at=row['created_at'], completed_at=row['completed_at'], stale=row['ledger_version'] != version,
+    return dict(task_id=row['id'], status=row['status'], model=model, path=_path(row['id']),
+                question=row['question'], created_at=row['created_at'], completed_at=row['completed_at'],
+                stale=row['ledger_version'] != version,
                 error=row['error'], facts=facts, body=row['body'] if facts else None)
 
 
@@ -74,9 +80,10 @@ def _bound(conn, key_id):
     return tuple(row)
 
 
-def request(conn, principal, *, request_id=None, task_id=None):
+def request(conn, principal, *, request_id=None, task_id=None, question=None):
     if (request_id is None) == (task_id is None):
         raise ledger.LedgerError('请只提供 request_id 或 task_id 其中一个', 422)
+    question = (question or '').strip() or None
     tx = (nullcontext() if (conn.in_transaction and request_id is None)
           else db.transaction(conn, immediate=request_id is not None))
     with tx:
@@ -89,9 +96,11 @@ def request(conn, principal, *, request_id=None, task_id=None):
             if row is None:
                 fast_admission.require(conn, 'portfolio')
                 row = conn.execute("""INSERT INTO portfolio_analysis_tasks
-                    (account_id,ledger_version,created_by,request_id,created_at,status)
-                    VALUES(?,?,?,?,?,'queued') RETURNING *""",
-                    (account, version, principal.key_id, request_id, db.now())).fetchone()
+                    (account_id,ledger_version,created_by,request_id,question,created_at,status)
+                    VALUES(?,?,?,?,?,?,'queued') RETURNING *""",
+                    (account, version, principal.key_id, request_id, question, db.now())).fetchone()
+            elif row['question'] != question:
+                raise ledger.LedgerError('请求编号已用于不同问题，请换一个编号', 409)
         return _view(row, account, version)
 
 
@@ -101,6 +110,15 @@ def latest(conn, principal):
         row = conn.execute('SELECT * FROM portfolio_analysis_tasks WHERE account_id=? ORDER BY id DESC LIMIT 1',
                            (account,)).fetchone()
         return _view(row, account, version) if row else None
+
+
+def history(conn, principal) -> list[dict]:
+    """Every analysis of the bound account, newest first, without report bodies."""
+    with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
+        account, version = _bound(conn, principal.key_id)
+        return [dict(row) | dict(path=_path(row['id']), stale=row['ledger_version'] != version) for row in conn.execute(
+            """SELECT id,status,question,created_at,ledger_version FROM portfolio_analysis_tasks
+               WHERE account_id=? ORDER BY id DESC""", (account,))]
 
 
 def latest_required(conn, principal):
@@ -125,7 +143,8 @@ class AnalysisSession:
         self.system_prompt = _load_instruction()
         self.audit = active.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
-        self.prompt = gate.canonical(facts.model_input() | {'fields': fields})
+        question = {'question': task['question']} if task['question'] else {}
+        self.prompt = gate.canonical(facts.model_input() | {'fields': fields} | question)
         self.evidence = portfolio_evidence.Evidence(
             {line.code for line in facts.lines if line.shares}, datetime.fromisoformat(facts.captured_at))
         self.reads = 0

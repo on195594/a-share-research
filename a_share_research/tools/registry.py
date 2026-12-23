@@ -142,11 +142,14 @@ class PortfolioAnalysis(Arguments):
         default=None, description=service.REQUEST_ID)
     task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
     latest: bool = False
+    question: str | None = Field(default=None, max_length=portfolio_analysis.MAX_QUESTION)
 
     @model_validator(mode='after')
     def _one_selector(self):
         if (self.request_id is not None) + (self.task_id is not None) + self.latest != 1:
             raise ValueError('请只提供 request_id、task_id 或 latest=true 其中一个')
+        if self.question is not None and self.request_id is None:
+            raise ValueError('question 只能随 request_id 发起新分析时提供')
         return self
 
 
@@ -268,6 +271,7 @@ class PortfolioAnalysisData(TypedDict):
     status: str
     model: str | None
     path: str
+    question: str | None
     created_at: str
     completed_at: str | None
     stale: bool
@@ -683,7 +687,7 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_reports": (CompanyReports, ("include_holdings",)),
     "research_request": (service.ResearchRequest, ("question", "independent")),
     "research_status": (ResearchStatus, ("run_id", "request_id")),
-    "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest")),
+    "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
     "event": (ledger.Event, (None, "tax")),
 }, templates={
@@ -913,7 +917,7 @@ _TOOLS = (
     _tool('account_portfolio_analysis', PortfolioAnalysis, PortfolioAnalysisData, lambda c, a: Payload(
               data=(portfolio_analysis.latest_required(c.connection, c.principal) if a.latest
                     else portfolio_analysis.request(c.connection, c.principal,
-                                                    request_id=a.request_id, task_id=a.task_id))),
+                                                    request_id=a.request_id, task_id=a.task_id, question=a.question))),
           access='write'),
     _tool('account_portfolio_overview', Arguments, PortfolioOverviewData, partial(_ledger_view, overview.portfolio_overview)),
     _tool('account_nav', AccountNav, AccountNavData, _account_nav, collects=True),
