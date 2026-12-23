@@ -66,7 +66,7 @@
       </th>
       <td class="report-cell">{{ report_link(c.report, year=year) }}
         {% if c.report and c.report.coverage != coverage %}<small>财务至 {{ c.report.coverage or '未记录' }}</small>{% endif %}</td>
-      <td class="watch">{% if c.watch %}<a class="plain" href="{{ c.report.id|item_link('checkpoints[0]') }}">{{ c.watch|plain_text }}</a>{% endif %}</td>
+      <td class="watch">{% if c.watch and c.group != 'far' %}<a class="plain" href="{{ c.report.id|item_link('checkpoints[0]') }}">{{ c.watch|plain_text }}</a>{% endif %}</td>
       <td class="num price"><span class="close">{{ c.close|decimal_format('.2f') if c.close is not none else '—' }}</span><span class="hurdle">{{ c.threshold|decimal_format('.2f') if c.threshold is not none else '—' }}</span>
         {% if c.close is not none and c.close_date != close_date %}<small>{{ c.close_date or '收盘日未记录' }}</small>{% endif %}</td>
       <td class="distance{% if c.ready %} pos{% endif %}">{% if c.distance is not none %}<strong class="num">{{ (c.distance * 100)|decimal_format('+.1f') }}%</strong>{{ ruler(c.distance|float) }}{% else %}<span class="muted">—</span>{% endif %}</td>

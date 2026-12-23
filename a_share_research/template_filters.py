@@ -45,11 +45,14 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
     """Escalations, then data gaps; the same line for several holdings collapses into one."""
     items = [_ESCALATION.validate_python(item) for item in policy.get('escalations', [])]
     gaps = [models.DataGap.model_validate(item) for item in policy.get('data_gaps', [])]
-    return models.group_monitor_lines([*items, *gaps], _names(policy), own_code)
+    return models.group_monitor_lines([*items, *models.drop_echoed_thesis_gaps(items, gaps)], _names(policy), own_code)
 
 
 def _prompt_line(prompt, names):
     code, detail = prompt.get('code'), prompt['detail']
+    # The line is already headed by the company name; do not open the sentence with it again.
+    if code and (name := names.get(code)) and detail.startswith(f'{name} {code}'):
+        detail = detail[len(name) + 1:]
     if code and detail.startswith(code):
         rest = detail[len(code):]
         if not rest or rest[0] in (' ', '：', ':', '·'):
@@ -81,7 +84,7 @@ def monitor_page(policy: dict) -> dict:
     holdings = []
     for h in policy.get('holdings') or []:
         price, stop = (h.get('quote') or {}).get('price'), h.get('stop_loss_15')
-        holdings.append({'code': h['code'], 'name': h.get('name') or h['code'], 'price': price,
+        holdings.append({'code': h['code'], 'name': names.get(h['code'], h['code']), 'price': price,
                          'stop_1': stop, 'stop_2': h.get('stop_loss_20'),
                          'distance_pct': (price / stop - 1) * 100 if price and stop else None,
                          'stop_risk_pct': h.get('stop_risk_pct'), 'weight_pct': h.get('portfolio_weight_pct')})

@@ -585,7 +585,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
         research.update(add_threshold=threshold,
                         add_distance_pct=_pct(price, threshold) - 100 if price and threshold else None)
     if position and not position['theses'] and not benchmark:
-        gaps.append('本次持仓周期缺少在仓论点')
+        gaps.append(_NO_THESIS)
     if held and policy is None and not benchmark:
         gaps.append('本次持仓周期暂无可引用的监控评估')
     return dict(code=code, name=card['name'] if card else (position or {}).get('name'), path=path,
@@ -683,6 +683,25 @@ def _reviewed_items(recommendation):
             for item in recommendation.get('review_items', ())}
 
 
+_NO_THESIS = '本次持仓周期缺少在仓论点'
+_PROMPT_LABELS = {'research_opportunity': '进入测算支持区', 'opportunity_cost': '预期回报高于现持仓',
+                  'valuation_stretched': '持仓估值偏高'}
+
+
+def _research_prompts(saved):
+    """One short line per research-driven reminder; the evaluation page keeps the full wording."""
+    if saved is None:
+        return []
+    snapshot = saved.snapshot
+    assert snapshot is not None
+    names = models.monitor_names(snapshot.research, ((h.code, h.name) for h in snapshot.holdings))
+    labels = {}
+    for prompt in snapshot.review_prompts:
+        if label := _PROMPT_LABELS.get(prompt['kind']):
+            labels.setdefault(prompt['code'], []).append(label)
+    return [dict(who=names.get(code, code), text='、'.join(found)) for code, found in labels.items()]
+
+
 def _decision_attention(saved, reviewed, decision_at):
     """Current alerts annotated with the decision's responses, and the review items no alert matches."""
     if saved is None:
@@ -756,6 +775,13 @@ def home_overview(conn: sqlite3.Connection) -> dict:
         if capital['task'] is not None:
             view['task'] = capital['task']
         saved = state.saved if state.monitor_current else None
+        if saved is not None:
+            flagged = models.thesis_alert_codes(saved.snapshot.escalations)
+            for company in view['holdings'] or []:
+                if company['code'] in flagged:
+                    company['gaps'] = [g for g in company['gaps'] if g != _NO_THESIS]
+        if prompts := _research_prompts(saved):
+            view['research_prompts'] = dict(items=prompts, path=view['policy']['path'])
         if decision_at is None:
             return view | {'attention': attention(saved)}
         alerts, remaining = _decision_attention(saved, _reviewed_items(recommendation), decision_at)

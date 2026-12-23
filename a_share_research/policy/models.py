@@ -522,7 +522,18 @@ def monitor_status(policy: MonitorSnapshot) -> str:
 def monitor_names(research: dict, holdings: Iterable[tuple[str, str | None]]) -> dict[str, str]:
     names = {r['code']: r['card'].get('name') or r['code'] for group in ('candidates', 'holdings')
              for r in research.get(group) or [] if r.get('card')}
-    return names | {code: name or code for code, name in holdings}
+    return names | {code: name or names.get(code) or code for code, name in holdings}
+
+
+def thesis_alert_codes(escalations: Iterable[Escalation]) -> set[str]:
+    """Holdings already flagged for having no current thesis."""
+    return {e.code for e in escalations if e.reason_code == 'l3_candidate' and e.contract in ('legacy', 'none')}
+
+
+def drop_echoed_thesis_gaps(escalations: Iterable[Escalation], gaps: Iterable[DataGap]) -> list[DataGap]:
+    """A missing thesis is one thing to fix: the alert speaks for the matching data gap."""
+    flagged = thesis_alert_codes(escalations)
+    return [g for g in gaps if not (g.code in flagged and g.field == 'l3' and g.action_code == 'supply_active_thesis')]
 
 
 def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
@@ -572,5 +583,5 @@ def monitor_attention_groups(policy: MonitorSnapshot) -> dict:
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
         names.get(e.code, e.code) for e in escalations if e.reason_code == 'l3_candidate'))
     return dict(urgent=list(_monitor_line_groups(urgent, names)),
-                review=list(_monitor_line_groups([*review, *policy.data_gaps], names)),
+                review=list(_monitor_line_groups([*review, *drop_echoed_thesis_gaps(escalations, policy.data_gaps)], names)),
                 watch=watch, unverified=unverified)

@@ -77,6 +77,9 @@
 </ul>
 {% elif alerts %}<p class="muted">暂无待处理事项</p>
 {% endif %}
+{% if view.research_prompts %}
+<p class="small research-prompts">研究提醒：{% for item in view.research_prompts['items'] %}<strong>{{ item.who }}</strong> {{ item.text }}{{ '；' if not loop.last }}{% endfor %} · <a href="{{ view.research_prompts.path }}">看依据</a></p>
+{% endif %}
 {% if alerts and alerts.watch %}
 <details class="watch-list">
   <summary>观察中 · {{ alerts.watch|length }} 项</summary>

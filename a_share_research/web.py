@@ -442,9 +442,12 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
             context["error"] = str(exc)
     overview = _overview()
     with db.transaction(conn, immediate=False):
-        scores = overview.capital_scores(conn, overview.bound_scope(conn), nav_view=context["view"])
+        scope = overview.bound_scope(conn)
+        scores = overview.capital_scores(conn, scope, nav_view=context["view"])
+        codes = {leg["code"] for row in scores["rows"] for leg in row["legs"]}
+        names = overview.code_names(conn, scope, codes) if codes else {}
     trend = _nav_chart(context["view"]["days"]) if context["view"] else None
-    return render(request, "nav.html", session, scores=scores, trend=trend, **context)
+    return render(request, "nav.html", session, scores=scores, names=names, trend=trend, **context)
 
 
 def _policy_page(request: Request, session: str, status: int = 200, **extra):

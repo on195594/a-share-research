@@ -48,9 +48,20 @@
     {% set others = view.companies | rejectattr('code', 'in', traded) | list %}
     {% for company in view.companies if company.code in traded %}{{ company_records(company) }}{% endfor %}
     {% if others %}
-    <details class="block"{% if not traded %} open{% endif %}><summary>维持的持仓 {{ others | length }} 只</summary>
-      {% for company in others %}{{ company_records(company) }}{% endfor %}
+    {# Only a company with something new since the decision gets its own block; the rest take one line each. #}
+    {% set changed, unchanged = [], [] %}
+    {% for company in others %}{% set _ = (changed if company.later_reports or company.disclosures or not company.reports else unchanged).append(company) %}{% endfor %}
+    {% for company in changed %}{{ company_records(company) }}{% endfor %}
+    {% if unchanged %}
+    <details class="block"{% if not traded and not changed %} open{% endif %}><summary>此后没有新报告或披露的持仓 {{ unchanged | length }} 只</summary>
+      <ul class="list">
+      {% for company in unchanged %}
+        <li><a href="/stock/{{ company.code }}">{{ company.reports[0].name or company.code }}</a>
+          {% for report in company.reports %} · <a href="{{ report.path }}">当时采用 #{{ report.id }}{% if report.verdict %} · {{ report.verdict }}{% endif %}</a> <span class="small muted date">{{ report.completed_at|shanghai_minute }}</span>{% endfor %}</li>
+      {% endfor %}
+      </ul>
     </details>
+    {% endif %}
     {% endif %}
     {% if not view.companies %}<p class="muted">没有关联标的。</p>{% endif %}
   </section>

@@ -446,6 +446,17 @@ def test_overview_reads_the_ledger_projection_and_detects_a_stale_cost_book(ledg
     assert stale['held'] is None and stale['account_gaps']
 
 
+def test_a_missing_thesis_is_listed_once_while_real_alerts_stay(ledger_monitor, web, owner_request):
+    (_, conn, *_), _, _, _ = ledger_monitor
+    save_monitor(ledger_monitor)
+    view = overview.home_overview(conn)
+    lines = [row['text'] for group in ('urgent', 'review') for row in view['attention'][group]]
+    assert sum('论点' in text for text in lines) == 1, lines
+    assert all('缺少在仓论点' not in gap for company in view['holdings'] for gap in company['gaps'])
+    # The company's own read model keeps the fact; only the list that already alerts on it stays quiet.
+    assert '本次持仓周期缺少在仓论点' in overview.company_overview(conn, '600001')['gaps']
+
+
 @pytest.mark.parametrize(('scenario', 'conflict'), [
     ('matched', None),
     ('after_decision', None),
@@ -628,6 +639,13 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
     followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '账本未匹配建议成交 0 笔' in followed_text and '执行与模拟口径差' in followed_text
+    # The horizon column only exists once some change has reached a horizon; until then one sentence says so.
+    assert '模拟期限差额' in followed_text
+    young = followed_scores | {'rows': [row | {'simulation': row['simulation'] and row['simulation'] | {'checkpoints': {}}}
+                                        for row in followed_scores['rows']]}
+    young_html = render_template('nav.html', view=None, scores=young, error=None, start='', end='', session=None)
+    young_text = BeautifulSoup(young_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
+    assert '模拟期限差额' not in young_text and '期限差额均未到期' in young_text
     for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
         assert gap_name in followed_text
 

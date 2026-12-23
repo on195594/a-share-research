@@ -35,7 +35,7 @@
 <ol class="card-list {{ cls }}">
 {% for t in items %}{% set ref = section ~ '[' ~ loop.index0 ~ ']' %}
   <li>
-    <a class="plain" href="{{ c.links.get(ref) or c.id | item_link(ref) }}">{{ t }} <span>报告原文 <b aria-hidden="true">→</b></span></a>
+    <a class="plain" href="{{ c.links.get(ref) or c.id | item_link(ref) }}">{{ t|plain_text }} <span>报告原文 <b aria-hidden="true">→</b></span></a>
     {% if checks and ref in checks %}{{ disclosure_check(checks[ref]) }}{% endif %}
   </li>
 {% endfor %}
@@ -69,12 +69,12 @@
   {% if c.passed %}
   {{ coverage_note(c.consensus) }}
   {% if c.verdict %}{{ verdict_scale(c.verdict) }}{% endif %}
-  <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary or '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
+  <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary|plain_text if c.summary else '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
   {% if c.decision_change %}{{ decision_change(c.decision_change) }}{% endif %}
   {{ cautions(c) }}
   {% if c.stance %}<section class="card-section" aria-label="报告时点研究立场">
     <p><strong>报告时点研究立场：{{ c.stance.action }}</strong></p>
-    {% if c.stance.text %}<p>{{ c.stance.text }}</p>{% endif %}
+    {% if c.stance.text %}<p>{{ c.stance.text|plain_text }}</p>{% endif %}
     <p class="card-note">行情截至 {{ c.stance_market_date or '未记录' }}，未按现价更新。</p>
     {% if c.stance.has_prices %}<p class="card-note">报告收盘价 {{ '%.2f'|format(c.stance.close) }} 元 · 期望回报门槛价 {{ '%.2f'|format(c.stance.hurdle) }} 元{% if c.stance.valid_until %}（原有效期至 {{ c.stance.valid_until }}）{% endif %}。</p>{% endif %}
 {% for ref in ('add_trigger', 'trigger') %}{% if ref in c.checks %}{% set check = c.checks[ref] %}
