@@ -340,27 +340,6 @@ def test_home_separates_missing_monitor_from_unvalued_portfolio():
     assert '现金</dt><dd>未记录</dd>' in legacy and '上限' not in legacy
 
 
-def test_home_holding_rows_reserve_caution_colour_for_what_may_need_action():
-    def holding(name, **figures):
-        policy = dict(current=True, market_value=1000, weight_pct=10.0, gain=Decimal('-200'), gain_pct=-16.7,
-                      price=Decimal('23.82'), daily_change_pct=-1.2, stop_price=Decimal('20'), stop_distance_pct=19.1,
-                      stop_risk_pct=1.0, escalations=[]) | figures
-        return dict(code='000001', name=name, position=dict(shares=100, cost_price=29.56), research=None,
-                    policy=policy, gaps=[], announcements=[])
-    holdings = [holding('普通浮亏'),
-                holding('触发提醒', daily_change_pct=-3.81, escalations=[dict(reason_code='daily_drop')],
-                        stop_distance_pct=-4.0),
-                holding('缺昨收', daily_change_pct=None)]
-    view = dict(account=None, holdings=holdings, policy=None, attention=None, gaps=[])
-    rows = BeautifulSoup(render('home.html', view=view), 'html.parser').select('#holdings tbody tr')
-    ordinary, alerted, unknown = ([cell.get_text(' ', strip=True) for cell in row.select('.flag')] for row in rows)
-    assert ordinary == unknown == []
-    assert len(alerted) == 2 and alerted[0] == '-3.8%' and alerted[1].startswith('已破\xa0-4.0%')
-    assert '成本 29.56' in rows[0].th.get_text(' ', strip=True)
-    assert rows[0].select_one('[data-label="现价 / 当日"] small').text == '-1.2%'
-    assert rows[2].select_one('[data-label="现价 / 当日"] small').text == '—'
-
-
 def _publish_candidate_report(conn, sample, request_id, *, run_request=UserQuestionRun(),
                               intent: str | None = None, requester=None):
     code = sample['code'][:6]

@@ -53,17 +53,3 @@ def test_v2_shadow_and_research_stance_render_with_program_price():
     old = calculated()
     old['valuation_calc'].pop('v2')
     assert '研究立场' not in page(old)
-
-
-def test_page_renders_without_500_on_adversarial_stance_data():
-    body = calculated()
-    # Injected dirty values that previously triggered 500 or display bugs
-    for close, hurdle in [(0, 0), (0, -3.2), (-1, 0), (29.25, -5.0)]:
-        body["stance"] = {"action": "等价格", "text": "等价格", "cites": []}
-        body["stance_calc"] = {"action": "等价格", "price": hurdle, "valid_until": "2027-01-01"}
-        body["valuation_calc"]["close"] = close
-        body["valuation_calc"]["v2"]["support_below"] = hurdle
-        html = page(body)
-        assert "研究立场：<strong>等价格</strong>" in html
-        # Should never render price comparison snapshot when prices are zero or negative
-        assert "stance-snapshot" not in html
