@@ -144,7 +144,9 @@ class AnalysisSession:
         self.audit = active.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
         question = {'question': task['question']} if task['question'] else {}
-        self.prompt = gate.canonical(facts.model_input() | {'fields': fields} | question)
+        self.prompt = gate.canonical(facts.model_input() | question | {
+            'fields': fields, 'evidence_reads_limit': MAX_EVIDENCE_READS,
+        })
         self.evidence = portfolio_evidence.Evidence(
             {line.code for line in facts.lines if line.shares}, datetime.fromisoformat(facts.captured_at))
         self.reads = 0
