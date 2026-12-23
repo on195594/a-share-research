@@ -5,28 +5,38 @@ description: 通过统一 A 股服务读取研究报告与论点卡、处理账�
 
 # A 股服务入口
 
-沿用宿主已配置的服务与私有凭据，先通过 MCP `tools/list`（返回 `inputSchema`/`outputSchema`）或 CLI `ashare --config <私有配置> tools`（映射为 `input_schema`/`output_schema`）发现当前授权可见的工具与参数约束，以实时发现结果为准组织调用。凭据令牌由宿主配置管理（原生 MCP 配置通过环境变量引用，CLI 存于私有 JSON 配置文件中），勿在输出或命令参数中明文回显。服务连接、鉴权或数据存在缺口时，直接根据回执错误码说明缺失项与恢复步骤。
+先用 MCP `tools/list` 或 `ashare --config <私有配置> tools` 查看当前可用的工具和参数，以实时结果为准。令牌由宿主配置管理，不写进输出或命令参数。连接、鉴权或数据有缺口时，按回执错误码说明缺什么、怎么恢复。
 
-## 核心不变量与表达原则
+## 原则
 
-- **所有权边界**：服务负责事实存证、研究分析、风控测算与模拟记分；真实交易指令与政策切换由账户所有者本人执行，账本入账回执代表对已发生事实的记账确认。
-- **溯源与工具计算**：引用原始披露与服务回执，清晰区分已证实事实、程序派生值与情景假设。
-- **直接结论**：优先呈现核心判断、支撑依据、数据截至时点、具体行动项与待补缺口，省去免责套话与冗余否定句。
+- **所有权**：服务只做存证、研究、风控测算与模拟记分。真实交易和政策切换由账户所有者本人执行，入账回执只确认已发生的事实。
+- **溯源**：引用原始披露与服务回执，分清已证实事实、程序派生值与情景假设。
+- **直接**：先给判断、依据、数据时点、行动项和缺口，不写免责套话。
 
-## 任务路由
+## 研究
 
-- **研究与跟踪**：
-  - 查已有研究时，公司简称先用 `research_company_lookup` 定位六位代码。`research_card` 读最新正式盲研的立场、覆盖期与待核事项，历史报告用 `research_reports`。
-  - `research_search` 按需检索段落，沿结果链接核对原段落，旧报告沿用原章节。
-  - `research_report` 先读摘要、立场和复核意见，核对出处时再展开全文，区分已下载、已读和实际引用的页。遇到分歧，连同受影响的判断一起说明。
-  - 提交新研究（`research_request`，支持 `holdings_context=true` 发起隔离于盲研的知仓研究）时生成新 `request_id`，返回 `run_id` 与回执 `page_url`；后续用 `research_status` 查询进度，队列与失败任务用 `research_queue`，重试在进度页进行。
-  - 披露扫描与年度初筛先查摘要状态，按需用 `research_scan_request` 发起补扫，再按需展开明细；批次列表与年度受理由 `research_batch_list`、`research_batch_annual_request`、`research_batch_request` 处理。
-- **资金决定、总览与政策监控**：
-  - 收盘资金去向用 `capital_decision_request` 与 `capital_recommendation`（历史模拟记分查 `capital_scores`）；以宿主裁决可执行股数、有效期及账本变动提示为准，入账更新后可重调 `capital_decision_request` 追加重算。
-  - 用户要独立分析当前持仓时，直接调用 `account_portfolio_analysis`，等待时给出回执 `page_url`。交付原报告和时点，不用已有判断二次改写。追问不自动重跑，明确重看才换号；有未入账交易先提示核账。
-  - 组合与公司全景先读 `account_portfolio_overview`、`research_company_overview`。
-  - 持仓监控先调 `policy_current` 确认生效身份，再用 `policy_guide` 加载当前监控指南并照做。
-- **账户凭证、对账与净值**：
-  - 账户工具默认作用于唯一绑定账本，可用 `account_current` 读取已核实持仓与现金。先经 `account_evidence` 上传原图或交割单，用返回的 SHA-256 引用：成交要素齐备时展示拟入账事件与期末快照（券商未单列的佣金按现金差额推算填入 `fees`，推算值注明来源），获用户确认后调 `account_submit`；仅有资产汇总截图时核对时序后调 `account_observe`。
-  - 区间单位净值与基准对比调 `account_nav`（留意 `gaps` 截至日）；持仓周期论点、L3、预警与 Tier 经 `account_cycle_analysis_current/history` 读取，确认后按预期版本与证据调 `account_cycle_analysis_initialize/update`。
-- **异常恢复**：`invalid_arguments` 按字段路径修正重提；`conflict` 核对原请求与账本状态；`busy`、`unavailable`、`auth_unavailable`、`service_failure` 稍后按原凭据与原参数重试；502、超时或断连结果未知时先查回执。只有真正的新任务才生成新 `request_id`。
+- 公司简称先用 `research_company_lookup` 定位代码。最新立场、覆盖期与待核事项看 `research_card`，历史看 `research_reports`，按内容找段落用 `research_search`，再沿链接核对原文。
+- `research_report` 先读摘要、立场和复核意见，核对出处时再展开全文。分清已下载、已读和实际引用的页，有分歧时说明影响哪项判断。
+- 提交 `research_request` 用新的 `request_id`，立即给出 `run_id` 与 `page_url`，本轮不轮询。`holdings_context=true` 是知仓研究，与盲研隔离。进度查 `research_status`，重试在进度页进行。
+- 披露扫描与年度初筛先看摘要状态，缺了再补扫或受理，按需展开明细。
+
+## 持仓与资金
+
+- 全景先读 `account_portfolio_overview` 或 `research_company_overview`。
+- **持仓监控**：先调 `policy_current` 确认生效身份，再用 `policy_guide` 加载当前监控指南并照做。
+- **收盘资金去向**：`capital_decision_request` 发起，`capital_recommendation` 读取。以宿主裁决的可执行股数、有效期和账本变动提示为准，入账后可再次发起重算。
+- **独立分析当前持仓**：直接调 `account_portfolio_analysis`，等待时给出 `page_url`。交付原报告和时点，不用已有判断二次改写。追问不自动重跑，用户明确要求重看才换号；有未入账交易先提示核账。
+
+## 账户
+
+- **成交入账**：先用 `account_evidence` 上传原图或交割单，后续引用返回的 SHA-256。成交要素齐备时，展示拟入账事件与期末快照，用户确认后才调 `account_submit`。券商未单列的佣金按现金差额推算填入 `fees`，注明是推算值。
+- **只有资产汇总截图**：核对时序后调 `account_observe`。
+- **净值与基准**：`account_nav`，留意 `gaps` 的截至日。
+- **论点、L3、预警与 Tier**：先读 `account_cycle_analysis_current`，用户确认后按预期版本与证据调 `account_cycle_analysis_initialize` 或 `account_cycle_analysis_update`。
+
+## 异常恢复
+
+- `invalid_arguments`：按字段路径修正后重提。
+- `conflict`：核对原请求与账本状态。
+- `busy`、`unavailable`、`auth_unavailable`、`service_failure`：稍后用原凭据和原参数重试。
+- 502、超时或断连：结果未知，先查回执。只有真正的新任务才换 `request_id`。
