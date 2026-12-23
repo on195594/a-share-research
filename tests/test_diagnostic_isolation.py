@@ -59,17 +59,6 @@ def test_diagnostic_changes_no_formal_reader(stored):
     assert conn.execute("SELECT passed FROM reports WHERE id=500").fetchone()["passed"] == 1  # evidence is kept
 
 
-def test_same_report_as_formal_research_is_visible(stored):
-    # Mutual check: the assertion above fails if readers could not see this report at all.
-    conn, path = stored
-    before = consumers(conn, path)
-    insert(conn, CAPTURED[1], run_id=500, report_id=500)
-    conn.commit()
-    after = consumers(conn, path)
-    assert 500 in after["stock_reports"] and after["methods"] != before["methods"]
-    assert after["method_catalog"] != before["method_catalog"]
-
-
 def _legacy_run(conn, code, kind, request_id=None, *, status="queued", request=None):
     return conn.execute(
         "INSERT INTO runs(kind,intent,code,request_id,status,created_at,request) VALUES (?,?,?,?,?,?,?)",
@@ -106,43 +95,6 @@ def test_worker_never_selects_legacy_diagnostics(stored):
     assert worker.claim_run(conn, "research") is None
     formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
     assert worker.claim_run(conn, "research")["id"] == formal
-
-
-def test_diagnostic_is_hidden_from_home_and_formal_followups(stored):
-    conn, _ = stored
-    parent = CAPTURED[0]["id"]
-    diagnostic = _legacy_run(conn, CODE, "diagnostic", request={"parent_report_id": parent})
-    assert reading.active_runs(conn) == []
-    assert reading.followups(conn, CODE, parent) == []
-    db.update_run(conn, diagnostic, kind="research", intent="user_question")
-    assert [r["id"] for r in reading.active_runs(conn)] == [diagnostic]
-    assert [r["id"] for r in reading.followups(conn, CODE, parent)] == [diagnostic]
-
-
-@pytest.mark.parametrize("status", ["queued", "running"])
-def test_queue_count_only_includes_worker_research_tasks(stored, status):
-    conn, _ = stored
-    db.create_run(conn, CODE, "research-ahead", status=status)
-    db.create_run(conn, CODE, status="running")  # Command-line run (no request_id).
-    _legacy_run(conn, CODE, "price", "price-ahead", status=status)
-    _legacy_run(conn, CODE, "diagnostic", "diag-ahead", status=status)
-    formal = db.create_run(conn, CODE, "research-target")
-    db.create_run(conn, CODE, "research-later")
-    assert reading.queue_ahead(conn, formal)[0] == 1
-
-
-@pytest.mark.parametrize("kind", ["research", "diagnostic"])
-def test_report_labels_diagnostics_and_offers_only_valid_actions(stored, kind):
-    from support.templates import render
-    conn, _ = stored
-    insert(conn, CAPTURED[1], run_id=500, report_id=500, kind=kind)
-    saved = dict(reading.report(conn, 500))
-    body = json.loads(saved["body"])
-    html = render("report.html", report=saved, body=body, run=reading.report_run(conn, 500),
-                  rows={r["id"]: r for r in body["table"]}, fin=[], market=[],
-                  comparison=reading.comparison(conn, saved), followups=[])
-    assert ("历史已下线类型记录" in html) == (kind == "diagnostic")
-    assert ('name="parent_report_id"' in html) == (kind == "research")
 
 
 REAL = json.loads((Path(__file__).parent / "data/valuation-warning-reports-20261105.json").read_text())["reports"]

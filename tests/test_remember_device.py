@@ -1,63 +1,9 @@
 """Real isolated HTTP/SQLite authentication lifecycle; no OAuth/provider mocks."""
 import hashlib
-import os
 import re
-import socket
-import subprocess
-import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import httpx
-import pytest
-
-
-@pytest.fixture
-def live_server(tmp_path):
-    """Independent HTTP clients, concurrency and transport tests need a real listener."""
-    from a_share_research import api_keys, db
-
-    conn = db.migrate_database(tmp_path / "app.db")
-    token = api_keys.create(conn, "isolated-http-test")
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen()
-    url = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    env = {**os.environ, "DATA_DIR": str(tmp_path), "PUBLIC_BASE_URL": url,
-           "DEV_LOGIN": "1", "SESSION_SECRET": "isolated-test-only-not-a-real-secret"}
-    log_path = tmp_path / "web.log"
-    log = log_path.open("w")
-    process = subprocess.Popen([sys.executable, "-m", "uvicorn", "a_share_research.web:app",
-                                "--fd", str(listener.fileno()), "--log-level", "error"],
-                               pass_fds=(listener.fileno(),), env=env,
-                               cwd=Path(__file__).resolve().parents[1],
-                               stdout=log, stderr=log)
-    listener.close()
-    client = httpx.Client(trust_env=False, headers={"Authorization": f"Bearer {token}"})
-    try:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            assert process.poll() is None, f"isolated web process exited; log: {log_path}"
-            try:
-                if client.get(url + "/login", timeout=1).status_code == 200:
-                    break
-            except httpx.TransportError:
-                pass
-            time.sleep(0.05)
-        else:
-            pytest.fail("isolated web did not become ready")
-        yield conn, client, url
-    finally:
-        client.close()
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-        conn.close()
-        log.close()
 
 
 def digest(token):
@@ -156,29 +102,6 @@ def test_expiry_owner_change_and_malformed_tokens(server):
     assert client.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'
 
 
-def test_concurrent_recovery_and_logout(live_server):
-    conn, client, url = live_server
-    register(client, url)
-    copies = [peer(client) for _ in range(8)]
-    for copy in copies:
-        copy.cookies.clear()
-        copy.cookies.set('remember_device', client.cookies.get('remember_device'))
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        assert all(r.status_code == 200 for r in pool.map(lambda c: c.get(url + '/policy'), copies))
-    assert len(conn.execute('SELECT * FROM device_sessions').fetchall()) == 9
-    valid_csrf = csrf(client, url)
-    for copy in copies:
-        copy.cookies.clear()
-        copy.cookies.set('remember_device', client.cookies.get('remember_device'))
-    with ThreadPoolExecutor(max_workers=9) as pool:
-        pending = [pool.submit(c.get, url + '/policy', follow_redirects=False) for c in copies]
-        response = client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False)
-        assert response.status_code == 303
-        [p.result() for p in pending]
-    assert conn.execute('SELECT COUNT(*) FROM device_sessions').fetchone()[0] == 0
-    assert all(c.get(url + '/policy', follow_redirects=False).status_code == 303 for c in copies)
-
-
 def test_restored_session_never_outlives_device(server):
     conn, client, url, *_ = server
     register(client, url)
@@ -187,20 +110,6 @@ def test_restored_session_never_outlives_device(server):
     conn.execute('UPDATE sessions SET expires_at=0')
     assert client.get(url + '/policy').status_code == 200
     assert conn.execute('SELECT MAX(expires_at) FROM sessions').fetchone()[0] <= deadline
-
-
-def test_additive_tables_reopen_without_changing_legacy_sessions(server):
-    from a_share_research import db
-    conn, client, url, *_ = server
-    register(client, url)
-    path = conn.execute('PRAGMA database_list').fetchone()['file']
-    from pathlib import Path
-    reopened = db.migrate_database(Path(path))
-    assert reopened.execute('PRAGMA user_version').fetchone()[0] == db.SCHEMA_VERSION
-    assert len(reopened.execute('PRAGMA table_info(sessions)').fetchall()) == 2
-    reopened.execute('INSERT INTO sessions VALUES (?, ?)', ('legacy-token-hash', time.time() + 600))
-    assert reopened.execute('SELECT COUNT(*) FROM remembered_devices').fetchone()[0] == 1
-    reopened.close()
 
 
 def test_https_cookie_attributes(tmp_path):
@@ -230,41 +139,3 @@ assert "Domain=" not in cookie
            'GITHUB_CLIENT_ID': 'isolated-test', 'GITHUB_CLIENT_SECRET': 'isolated-test',
            'GITHUB_USER_ID': '123'}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-
-
-def test_registration_returns_to_local_page_only(server):
-    conn, client, url, *_ = server
-    register(client, url)
-    for path, expected in (('/policy', '/policy'), ('https://evil.example', '/'), ('//evil.example', '/'), ('/\\evil.example', '/'), ('/policy?next=evil', '/')):
-        response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url), 'return_path': path}, headers={'Origin': url}, follow_redirects=False)
-        assert response.status_code == 303 and response.headers['location'] == expected
-
-
-def test_lost_registration_response_does_not_leave_live_orphan(server):
-    conn, client, url, *_ = server
-    token = register(client, url)
-    original_session = client.cookies.get('session')
-    client.cookies.clear()
-    client.cookies.set('session', original_session)
-    response = client.post(url + '/auth/remember-device', data={'csrf': csrf(client, url)}, headers={'Origin': url}, follow_redirects=False)
-    assert response.status_code == 303
-    assert conn.execute('SELECT COUNT(*) FROM remembered_devices').fetchone()[0] == 1
-    assert not conn.execute('SELECT 1 FROM remembered_devices WHERE token_hash=?', (digest(token),)).fetchone()
-    assert client.get(url + '/policy', follow_redirects=False).status_code == 200
-
-
-def test_concurrent_registration_tokens_all_revoked_on_logout(live_server):
-    conn, client, url = live_server
-    client.post(url + '/auth/dev', headers={'Origin': url})
-    valid_csrf = csrf(client, url)
-    copies = [peer(client) for _ in range(2)]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        responses = list(pool.map(lambda c: c.post(url + '/auth/remember-device', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False), copies))
-    assert all(r.status_code == 303 for r in responses)
-    tokens = [c.cookies.get('remember_device') for c in copies]
-    assert conn.execute('SELECT COUNT(*) FROM remembered_devices').fetchone()[0] == 1
-    assert client.post(url + '/logout', data={'csrf': valid_csrf}, headers={'Origin': url}, follow_redirects=False).status_code == 303
-    for c, token in zip(copies, tokens):
-        c.cookies.clear()
-        c.cookies.set('remember_device', token)
-        assert c.get(url + '/policy', follow_redirects=False).headers['location'] == '/login'

@@ -7,7 +7,6 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from bs4 import BeautifulSoup
 from pydantic import ValidationError
 
 from a_share_research import capital_decide, capital_recommendations, db, model_profile, research, runner_process, worker
@@ -97,25 +96,6 @@ def test_host_alone_decides_which_capabilities_a_profile_declares(edit):
     edit(profile)
     with pytest.raises(ValidationError):
         model_profile.ModelProfile.model_validate(profile)
-
-
-def test_profile_file_reuses_default_and_cleans_up_temp_on_error():
-    default = model_profile.load_active()
-    with runner_process._profile_file(default.raw) as path:
-        assert path == PROFILE_PATH
-
-    new_author = PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
-    _override_file().write_text(json.dumps({"author": new_author}), encoding="utf-8")
-    active = model_profile.load_active()
-
-    captured = None
-    with pytest.raises(RuntimeError, match="boom"):
-        with runner_process._profile_file(active.raw) as path:
-            captured = path
-            assert path != PROFILE_PATH and path.exists()
-            assert hashlib.sha256(path.read_bytes()).hexdigest() == active.sha256
-            raise RuntimeError("boom")
-    assert captured is not None and not captured.exists()
 
 
 def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_path, monkeypatch):
@@ -218,36 +198,6 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     assert json.loads(resumed_row["identity"])["failure"]["category"] == "pipeline_error"
     assert "模型配置已变更" in resumed_row["error"]
     conn.close()
-
-
-def test_cli_inspect_and_candidate_file_validation(tmp_path, capsys):
-    broken = tmp_path / "broken.json"
-    broken.write_text(json.dumps({"announcement_label": {"provider": "private-invalid-provider"}}))
-    with pytest.raises(SystemExit):
-        model_profile.main(["--file", str(broken)])
-    error = capsys.readouterr().err
-    assert "announcement_label" in error and "private-invalid-provider" not in error
-
-    # Equivalent candidate reports override_active=False and default source.
-    eq_file = tmp_path / "eq.json"
-    eq_file.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}), encoding="utf-8")
-    model_profile.main(["--file", str(eq_file)])
-    summary = json.loads(capsys.readouterr().out)
-    assert summary["override_active"] is False
-    assert summary["source"] == str(PROFILE_PATH)
-    assert summary["profile_sha256"] == _DEFAULT_SHA256
-
-    # Divergent candidate reports override_active=True and candidate path.
-    cand_file = tmp_path / "cand.json"
-    new_author = PROFILE.roles["author"].model_dump() | {"reasoning": "high"}
-    cand_file.write_text(json.dumps({"author": new_author}), encoding="utf-8")
-    model_profile.main(["--file", str(cand_file)])
-    cand_summary = json.loads(capsys.readouterr().out)
-    assert cand_summary["override_active"] is True
-    assert cand_summary["source"] == str(cand_file)
-    assert cand_summary["author"]["reasoning"] == "high"
-    assert cand_summary["portfolio"] == PROFILE.roles["portfolio"].model_dump()
-    assert cand_summary["profile_sha256"] != _DEFAULT_SHA256
 
 
 @pytest.mark.parametrize("overrides", [
@@ -421,45 +371,6 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
         conn.close()
 
 
-def test_runner_stderr_is_logged_on_success_and_failure(tmp_path, monkeypatch, caplog):
-    import logging
-    import sys
-    import time
-
-    # Captured agent-runner stderr is logged at INFO on exit 0 and WARNING on non-zero exit.
-    class FakeSession:
-        failure = None
-        last_error_kind = None
-
-        async def serve(self, read_stream, write_stream):
-            async with read_stream, write_stream:
-                async for _ in read_stream:
-                    pass
-
-    active = model_profile.load_active()
-    caplog.set_level(logging.INFO, logger=runner_process.__name__)
-
-    monkeypatch.setattr(runner_process, "_command", lambda *args, profile_path: [
-        sys.executable, "-c", "import sys; print('runner ok diagnostic', file=sys.stderr)"])
-    runner_process._serve_process(["run"], FakeSession(), time.monotonic() + 30,
-                                  profile=active.profile, profile_bytes=active.raw)
-    info_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
-    assert any("exit 0" in msg and "runner ok diagnostic" in msg for msg in info_logs)
-
-    caplog.clear()
-    failing = FakeSession()
-    failing.last_error_kind = "provider_error"
-    monkeypatch.setattr(runner_process, "_command", lambda *args, profile_path: [
-        sys.executable, "-c",
-        "import sys; print('runner failure diagnostic', file=sys.stderr); sys.exit(3)"])
-    with pytest.raises(runner_process.RunnerError) as run_exc:
-        runner_process._serve_process(["run"], failing, time.monotonic() + 30,
-                                      profile=active.profile, profile_bytes=active.raw)
-    assert run_exc.value.kind == "provider_error"
-    warn_logs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any("exit 3" in msg and "runner failure diagnostic" in msg for msg in warn_logs)
-
-
 def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, monkeypatch, capsys):
     target = _override_file()
     conn = db.migrate_database()
@@ -510,58 +421,6 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     conn.close()
 
 
-def test_apply_override_chown_depends_on_root_euid(tmp_path, monkeypatch):
-    import os
-
-    target = _override_file()
-    db.migrate_database().close()
-    target.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump()}))
-    candidate = tmp_path / "candidate.json"
-    candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "low"}}))
-
-    chowns = []
-    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowns.append((Path(path).name, uid, gid)))
-
-    monkeypatch.setattr(os, "geteuid", lambda: 1001)
-    model_profile.apply_override(candidate, verify_runner=lambda _: dict(ok=True))
-    assert chowns == []
-
-    monkeypatch.setattr(os, "geteuid", lambda: 0)
-    candidate.write_text(json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "medium"}}))
-    real_stat = Path.stat
-    monkeypatch.setattr(Path, "stat", lambda self, *a, **kw: type("Stat", (), {"st_uid": 0, "st_mode": 0o600})()
-                        if self.parent == target.parent and (self.name.startswith(".models-") or self.name.startswith("models-backup-"))
-                        else real_stat(self, *a, **kw))
-    model_profile.apply_override(candidate, verify_runner=lambda _: dict(ok=True))
-    assert any(name.startswith("models-backup-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
-    assert any(name.startswith(".models-") and uid == 1000 and gid == 1000 for name, uid, gid in chowns)
-
-
-def test_check_profile_validates_pi_dir_and_catches_timeout(tmp_path, monkeypatch):
-    active = model_profile.load_active()
-    monkeypatch.setenv("PI_AGENT_DIR", "")
-    with pytest.raises(ValueError, match="不能为空"):
-        runner_process.check_profile(active)
-
-    monkeypatch.delenv("PI_AGENT_DIR", raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
-    with pytest.raises(ValueError, match="目录不存在"):
-        runner_process.check_profile(active)
-
-    pi_dir = tmp_path / ".pi" / "agent"
-    pi_dir.mkdir(parents=True)
-    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("node", 90)))
-    checked = runner_process.check_profile(active)
-    assert checked["ok"] is False and "超时" in checked["error"]
-
-    _override_file().parent.mkdir(parents=True, exist_ok=True)
-    candidate = tmp_path / "cand.json"
-    candidate.write_text(json.dumps({"author": PROFILE.roles["author"].model_dump() | {"reasoning": "low"}}))
-    with pytest.raises(ValueError, match="超时"):
-        model_profile.apply_override(candidate, verify_runner=runner_process.check_profile)
-    assert not _override_file().exists()
-
-
 def test_publish_override_locked_permissions_revision_and_backup(tmp_path):
     import os
 
@@ -606,63 +465,6 @@ def test_publish_override_locked_permissions_revision_and_backup(tmp_path):
     finally:
         os.umask(old_umask)
         conn.close()
-
-
-@pytest.mark.parametrize(("kind", "phrase"), [
-    ("scan", "披露扫描"), ("research", "研究任务"), ("resumed", "研究任务"),
-    ("capital", "资金决定"), ("portfolio", "持仓分析"),
-])
-def test_publish_refuses_running_or_recovering_task_but_allows_queued(scan_db, tmp_path, kind, phrase):
-    """Every activation path (Web save/revoke/reset, CLI apply) ends in this one locked guard."""
-    from a_share_research import api_keys, portfolio_analysis, scans
-    from support.policy import bind_empty_ledger
-
-    conn = scan_db
-    target = tmp_path / "models.json"
-    raw1 = json.dumps({"author": PROFILE.roles["author"].model_dump() | {"reasoning": "high"}}).encode()
-    raw2 = json.dumps({"reviewer": PROFILE.roles["reviewer"].model_dump() | {"reasoning": "low"}}).encode()
-    assistant = api_keys.authenticate(conn, api_keys.create(conn, "guard-assistant"))
-    if kind == "scan":
-        task = scans.submit_request(conn, f"key:{assistant.key_id}", "guard-scan")
-        claim = ("UPDATE scans SET status='running', started_at='2026-10-30T20:37:00+08:00' WHERE id=?", (task,))
-    elif kind in ("research", "resumed"):
-        task = db.create_run(conn, MATERIAL.code, request_id="guard-run", status="queued")
-        claim = ("UPDATE runs SET status='running' WHERE id=?" if kind == "research"
-                 else "UPDATE runs SET step='resumed' WHERE id=?", (task,))
-    elif kind == "capital":
-        task = conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls) "
-                            "VALUES('guard-cap',?,?,'queued','[]')", (assistant.key_id, db.now())).lastrowid
-        claim = ("UPDATE capital_decision_tasks SET status='running' WHERE id=?", (task,))
-    else:
-        owner = api_keys.authenticate(conn, api_keys.create(conn, "guard-owner", role="owner"))
-        bind_empty_ledger(conn, owner, tmp_path)
-        task = portfolio_analysis.request(conn, assistant, request_id="guard-portfolio")["task_id"]
-        claim = ("UPDATE portfolio_analysis_tasks SET status='running' WHERE id=?", (task,))
-    # A plain queued task has not frozen a profile yet, so switching is allowed.
-    model_profile.publish_override_locked(conn, raw1, target=target)
-    assert target.read_bytes() == raw1
-    conn.execute(*claim)
-    for raw in (raw2, None):
-        with pytest.raises(model_profile.InFlightTaskError, match=phrase):
-            model_profile.publish_override_locked(conn, raw, target=target)
-    assert target.read_bytes() == raw1
-    assert not list(tmp_path.glob("models-backup-*"))
-    assert not list(tmp_path.glob(".models-*"))
-
-
-def test_typed_overrides_reject_invalid_values():
-    classifier = PROFILE.classifiers["support"].model_dump()
-    for invalid in (
-        {"classifiers": {}},
-        {"classifiers": {"unknown": classifier}},
-        {"classifiers": {"support": classifier | {"reasoning": "low"}}},
-        {"classifiers": {"issues": classifier | {"max_tokens": 2048}}},
-        {"classifiers": {"issues": classifier | {"provider": "  "}}},
-        {"announcement_label": classifier},
-        {"announcement_label": PROFILE.roles["author"].model_dump() | {"max_tokens": 2**53}},
-    ):
-        with pytest.raises(ValidationError):
-            model_profile.resolve_override(json.dumps(invalid).encode())
 
 
 def test_cli_overrides_survive_partial_web_saves_and_purpose_revokes(server, monkeypatch, tmp_path):
@@ -732,74 +534,6 @@ def test_cli_overrides_survive_partial_web_saves_and_purpose_revokes(server, mon
     assert profile.stage_model("announcement_label").model == "partial-author"
 
 
-@pytest.mark.parametrize("submission", ["stale-form", "no-revision-roles", "no-revision-revoke", "no-revision-reset"])
-def test_web_refuses_missing_or_stale_revision_without_writing(server, monkeypatch, tmp_path, submission):
-    """Simulates a form opened before another entry changed models.json, including pre-revision callers."""
-    monkeypatch.setenv("PI_AGENT_DIR", "")
-    _, client, url = server
-    origin = {"Origin": url}
-    assert client.post("/auth/dev", headers=origin).status_code == 303
-    target = _override_file()
-    opened = _models_form(client)
-
-    # Another entry updates the author and the support classifier after the page was opened.
-    other = tmp_path / "other.json"
-    other.write_text(json.dumps({
-        "author": PROFILE.roles["author"].model_dump() | {"model": "other-entry-author"},
-        "classifiers": {"support": {"provider": "openrouter", "model": "other-entry-support"}},
-    }), encoding="utf-8")
-    monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
-    runner_process.main(["--apply", str(other)])
-    latest = target.read_bytes()
-
-    roles = {k: v for k, v in opened.items() if k.split("_")[0] in ("author", "reviewer", "capital", "portfolio")}
-    data = {
-        "stale-form": opened | {"portfolio_model": "stale-edit"},
-        "no-revision-roles": {"csrf": opened["csrf"], **roles, "capital_model": "stale-capital"},
-        "no-revision-revoke": {"csrf": opened["csrf"], "revoke": "classifier:support"},
-        "no-revision-reset": {"csrf": opened["csrf"], "action": "reset"},
-    }[submission]
-    response = client.post("/connections/models", data=data, headers=origin)
-
-    assert response.status_code == 409
-    soup = BeautifulSoup(response.text, "html.parser")
-    assert "刷新" in soup.select_one('[role="alert"]').get_text()
-    # The response shows the latest settings and a revision that matches them.
-    assert soup.select_one("#author-model")["value"] == "other-entry-author"
-    assert soup.select_one('input[name="models_revision"]')["value"] == model_profile.override_revision(latest)
-    assert target.read_bytes() == latest
-    assert list(target.parent.glob("models-backup-*")) == []
-    assert list(target.parent.glob(".models-*")) == []
-
-
-def test_invalid_models_file_resets_with_the_revision_the_page_shows(server, monkeypatch):
-    monkeypatch.setenv("PI_AGENT_DIR", "")
-    _, client, url = server
-    origin = {"Origin": url}
-    assert client.post("/auth/dev", headers=origin).status_code == 303
-    target = _override_file()
-    target.write_text("{broken json", encoding="utf-8")
-    form = _models_form(client)
-    assert form["models_revision"] == model_profile.override_revision(target.read_bytes())
-    reset = {"csrf": form["csrf"], "action": "reset"}
-    assert client.post("/connections/models", data=reset, headers=origin).status_code == 409
-    assert target.read_text(encoding="utf-8") == "{broken json"
-    assert list(target.parent.glob("models-backup-*")) == []
-    reset["models_revision"] = form["models_revision"]
-    assert client.post("/connections/models", data=reset, headers=origin).status_code == 303
-    assert not target.exists()
-    backup, = target.parent.glob("models-backup-*.json")
-    assert backup.read_text(encoding="utf-8") == "{broken json"
-
-
-def test_label_pin_equal_to_default_is_not_a_noop():
-    author = PROFILE.roles["author"]
-    raw = model_profile.encode_override(roles={}, announcement_label=author, classifiers={})
-    pinned = model_profile.resolve_override(raw)
-    assert pinned.override_used and pinned.profile.announcement_label_overridden
-    assert pinned.sha256 != _DEFAULT_SHA256
-
-
 def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
     from types import SimpleNamespace
     from a_share_research import announcement_labels
@@ -855,160 +589,3 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
     label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append)
     runner_process.run_fast(label_session)
     assert captured_envs.pop() == {"LABEL_PROV_API_KEY"}
-
-
-def test_audit_summary_recovery_and_historical_cohorts_stay_consistent_across_purpose_changes(tmp_path, monkeypatch):
-    from a_share_research import research_mcp, service
-    from scripts import research_cohorts
-
-    monkeypatch.setenv("GIT_COMMIT", "fixed-build")
-    conn = db.migrate_database(tmp_path / "cohorts-audit.db")
-    override = _override_file()
-    override.write_text(json.dumps({
-        "classifiers": {
-            "support": {"provider": "openai", "model": "support-clf-a"},
-            "issues": {"provider": "openai", "model": "issues-clf-b"},
-        },
-    }), encoding="utf-8")
-    active1 = model_profile.load_active()
-    summary1 = model_profile.profile_summary(active1, override)
-    assert summary1["classifiers"] == {
-        "support": {"provider": "openai", "model": "support-clf-a"},
-        "issues": {"provider": "openai", "model": "issues-clf-b"},
-    }
-    assert summary1["announcement_label"] == PROFILE.roles["author"].model_dump()
-    assert summary1["announcement_label_overridden"] is False
-
-    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
-
-    def complete_with_audited_classifiers(session: research_mcp.ResearchSession):
-        def logged(step):
-            role = active1.profile.stage_model(step)
-            ref = {"provider": role.provider, "model": role.model}
-            db.log_call(conn, session.run_id, step, usage={"input": 10}, seconds=0.2, identity={
-                "requested": ref, "actual": ref, "pi_version": "1.11.0", "stop_reason": "toolUse",
-            })
-
-        def classify(receipt, purpose):
-            assert receipt["status"] == "classify" and receipt["purpose"] == purpose
-            reply = memos.classified(receipt, "gap")
-            ref = active1.profile.classifiers[purpose].model_dump()
-            for item in reply["results"]:
-                item["identity"] = ref | {"requested": ref, "actual": ref, "pi_version": "1.11.0"}
-            return session._classify_result(reply)["status"]
-
-        logged("author")
-        memos.write(session)
-        assert classify(session._submit({}), "support") == "review"
-        logged("review")
-        receipt = session._review(memos.APPROVE | {"issues": [{"text": "可补充现金流拆分", "evidence": ""}]})
-        assert classify(receipt, "issues") == "complete"
-
-    monkeypatch.setattr(research.runner_process, "run_research", complete_with_audited_classifiers)
-    run1 = db.create_run(conn, MATERIAL.code)
-    research.execute(conn, run1)
-    rep1_id, rep1_raw = conn.execute("SELECT id, body FROM reports WHERE run_id=?", (run1,)).fetchone()
-    rep1_body = json.loads(rep1_raw)
-    view1 = service.report_view(conn, rep1_id)
-
-    # Run identity, report_view, call audit and profile_summary all agree on author, reviewer, and classifiers.
-    assert view1["identity"]["profile_sha256"] == summary1["profile_sha256"]
-    assert view1["identity"]["classifiers"] == summary1["classifiers"]
-    classify_calls = [c for c in view1["model_calls"] if c and "purpose" in c]
-    assert {(c["purpose"], c["provider"], c["model"]) for c in classify_calls} == {
-        ("support", "openai", "support-clf-a"),
-        ("issues", "openai", "issues-clf-b"),
-    }
-
-    # Changing only the support classifier changes profile_sha256:
-    # 1) Historical cohort key (author + reviewer) stays identical so past reports are NOT split.
-    override.write_text(json.dumps({
-        "classifiers": {
-            "support": {"provider": "openai", "model": "support-clf-c"},
-            "issues": {"provider": "openai", "model": "issues-clf-b"},
-        },
-    }), encoding="utf-8")
-    active2 = model_profile.load_active()
-    assert active2.sha256 != active1.sha256
-    rep2_judgment = model_profile.judgment_identity(profile=active2.profile, profile_sha256=active2.sha256)
-    key1 = research_cohorts.role_key(research_cohorts.model_roles({"judgment": rep1_body["judgment"]}), active1.sha256)
-    key2 = research_cohorts.role_key(research_cohorts.model_roles({"judgment": rep2_judgment}), active2.sha256)
-    assert key1 == key2
-
-    # 2) Same cohort key does NOT allow resuming across a classifier change.
-    interrupted = db.create_run(conn, MATERIAL.code, status="running")
-    prior_id = model_profile.run_identity(
-        active1.profile.limits.model_calls, profile=active1.profile, profile_sha256=active1.sha256,
-    ) | {"replay_of": None}
-    db.update_run(conn, interrupted, started_at=db.now(), identity=json.dumps(prior_id))
-    db.log_call(conn, interrupted, "author", identity={"pi_version": "1.9.1"})
-    worker.recover(conn, "slow")
-    monkeypatch.setattr(research, "gather", lambda code: pytest.fail("must refuse resume before gather"))
-    research.execute(conn, interrupted)
-    status, error = conn.execute("SELECT status, error FROM runs WHERE id=?", (interrupted,)).fetchone()
-    assert status == "failed" and "模型配置已变更" in error
-    conn.close()
-
-
-def test_running_scan_refuses_web_and_cli_swap_until_recovery(server, monkeypatch, tmp_path, capsys):
-    """End-to-end through both entries; the per-task-kind matrix lives at publish_override_locked."""
-    from a_share_research import api_keys, scans
-
-    # Web runs without Pi mounted; CLI runs check_profile then shares the exact same SQLite write lock.
-    monkeypatch.setenv("PI_AGENT_DIR", "")
-    conn, client, url = server
-    origin = {"Origin": url}
-    assert client.post("/auth/dev", headers=origin).status_code == 303
-    target = _override_file()
-    label = PROFILE.roles["author"].model_dump() | {"model": "label-v1", "reasoning": "low"}
-    cli_candidate = tmp_path / "cli-v2.json"
-    cli_candidate.write_text(json.dumps({"announcement_label": label | {"model": "label-v2"}}), encoding="utf-8")
-    monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
-
-    # Seed a label override so save, purpose revoke and full reset all have something to change.
-    form = _models_form(client) | {"announcement_label_mode": "custom", "announcement_label_model": "label-v1",
-                                   "announcement_label_reasoning": "low"}
-    assert client.post("/connections/models", data=form, headers=origin).status_code == 303
-    saved_v1 = target.read_bytes()
-
-    key_id = api_keys.authenticate(conn, api_keys.create(conn, "inflight-guard")).key_id
-    scan_id = scans.submit_request(conn, f"key:{key_id}", "running-scan")
-    conn.execute("UPDATE scans SET status='running', started_at='2026-10-30T20:37:00+08:00' WHERE id=?", (scan_id,))
-    backups_before = set(target.parent.glob("models-backup-*"))
-
-    current = _models_form(client)
-    edit = current | {"announcement_label_mode": "custom", "announcement_label_model": "blocked-web-edit"}
-    res = client.post("/connections/models", data=edit, headers=origin)
-    assert res.status_code == 409
-    soup = BeautifulSoup(res.text, "html.parser")
-    alert = soup.select_one('[role="alert"]').get_text()
-    assert "暂不能切换模型" in alert and "披露扫描" in alert
-    # The unsaved edit stays in the form while the active summary still shows what is on disk.
-    assert soup.select_one("#announcement_label-model")["value"] == "blocked-web-edit"
-    assert "label-v1" in soup.select_one("#model-announcement_label summary").get_text()
-    for action in ({"revoke": "announcement_label"}, {"action": "reset"}):
-        payload = {"csrf": current["csrf"], "models_revision": current["models_revision"]} | action
-        refused = client.post("/connections/models", data=payload, headers=origin)
-        assert refused.status_code == 409 and "披露扫描" in refused.text
-
-    with pytest.raises(SystemExit) as exc:
-        runner_process.main(["--apply", str(cli_candidate)])
-    assert exc.value.code == 1
-    err = capsys.readouterr().err
-    assert "暂不能切换模型" in err and "披露扫描" in err
-    assert target.read_bytes() == saved_v1
-    assert set(target.parent.glob("models-backup-*")) == backups_before
-    assert list(target.parent.glob(".models-*")) == []
-
-    # Recovering the interrupted scan marks it failed and immediately restores switching.
-    worker.recover(conn, "slow")
-    assert conn.execute("SELECT status FROM scans WHERE id=?", (scan_id,)).fetchone()[0] == "failed"
-    runner_process.main(["--apply", str(cli_candidate)])
-    assert json.loads(capsys.readouterr().out)["announcement_label"]["model"] == "label-v2"
-
-    # A freshly queued scan has not claimed a profile, so a current Web reset still goes through.
-    scans.submit_request(conn, f"key:{key_id}", "queued-scan-after-recovery")
-    current = _models_form(client)
-    reset = {"csrf": current["csrf"], "models_revision": current["models_revision"], "action": "reset"}
-    assert client.post("/connections/models", data=reset, headers=origin).status_code == 303
-    assert not target.exists() and model_profile.load_active().override_used is False

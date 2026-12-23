@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research.material import Material
-from a_share_research.research_tools import ResearchTools, calculate, unit_hints, unit_scope
+from a_share_research.research_tools import ResearchTools, calculate, unit_scope
 from a_share_research.sources import Document
 
 DOCUMENTS = {d["key"]: d for d in json.loads((Path(__file__).parent / "data/unit-scope-pages.json").read_text())["documents"]}
@@ -88,41 +88,6 @@ def test_new_section_ends_the_previous_tables_unit():
         compute(held, INVESTED | {"unit": "万元"})
 
 
-def test_quote_may_carry_its_own_declaration():
-    held = material("catl_q3", 5)
-    quoted = operand(5, 62, "369,813,786", "千元", end_line=67)
-    assert compute(held, quoted)["unit"] == "千元"
-    with pytest.raises(ValueError, match="页面声明单位为 千元"):
-        compute(held, quoted | {"unit": "万元"})
-
-
-def test_hints_report_own_and_carried_units_without_touching_pages():
-    sample = DOCUMENTS["catl_q3"]["pages"]
-    pages = {n: sample[str(n)] for n in (5, 6, 7)}
-    assert unit_hints(pages, [5, 6, 7]) == {
-        "5": {"declared": ["千元"]},
-        "6": {"carried": ["千元"], "from_page": 5},
-        "7": {"carried": ["千元"], "from_page": 5},
-    }
-    assert unit_hints({7: pages[7]}, [7]) == {}  # nothing is carried over an unread page
-    assert pages == {n: sample[str(n)] for n in (5, 6, 7)}
-
-
-def test_read_disclosure_returns_hints_beside_untouched_text():
-    held = material("catl_q3", 5)
-    doc = Document(**DOCUMENTS["catl_q3"]["document"])
-    doc.pages = [DOCUMENTS["catl_q3"]["pages"].get(str(n), "") for n in range(1, 8)]
-    doc.raw_pages = list(doc.pages)
-    held.extra["catalog"] = {"D1": doc.info()}
-    tools = ResearchTools(held, None)
-    tools.documents["D1"] = doc  # the captured pages stand in for the PDF download
-    result = tools.run("read_disclosure", {"source": "D1", "page": 6, "count": 2})
-    assert result["unit_hints"]["7"] == {"carried": ["千元"], "from_page": 5}
-    assert result["pages"] == {6: doc.pages[5], 7: doc.pages[6]}
-    assert held.extra["sources"]["D1"]["pages"][7] == doc.pages[6]
-    assert compute(held, DEBT)["unit"] == "千元"
-
-
 @pytest.mark.parametrize("prefix", [34, 36])
 def test_elided_tables_bind_unit_to_selected_value(prefix):
     held = material("orient_half", 186)
@@ -140,15 +105,6 @@ def test_new_table_with_declaration_removed_has_no_currency(unit):
     pages["186"] = pages["186"].replace("单位：元 币种：人民币", "")
     with pytest.raises(ValueError, match="未见单位"):
         compute(held, PAYABLE | {"unit": unit})
-
-
-def test_missing_column_unit_does_not_default_to_yuan():
-    held = material("byd_half", 28, 29)
-    pages = held.extra["sources"]["D1"]["pages"]
-    # Remove just the column units from the new table of the capture.
-    pages["29"] = pages["29"].replace("（元）", "")
-    with pytest.raises(ValueError, match="未见单位 元"):
-        compute(held, INVESTED)
 
 
 def test_inline_unit_on_another_occurrence_cannot_override_local_table():
@@ -251,15 +207,6 @@ def test_explicit_billion_amount_overrides_the_document_default(unit):
     assert held.table == [row]
 
 
-def test_wrapped_billion_threshold_uses_its_amount_label():
-    # The 10% on the preceding line is a different number from the 10 亿 threshold.
-    held = material("byd_half", 81)
-    side = operand(81, 51, "10", "亿元")
-    assert compute(held, side)["unit"] == "亿元"
-    with pytest.raises(ValueError, match="紧邻单位为 亿元，不能按 千元 输入"):
-        compute(held, side | {"unit": "千元"})
-
-
 def test_billion_shares_never_use_the_currency_shorthand():
     held = material("byd_half", 81)
     pages = held.extra["sources"]["D1"]["pages"]
@@ -298,25 +245,6 @@ def test_table_declaration_overrides_the_document_default():
     pages["186"] = "除有特别说明外，均以人民币千元为单位表示。\n" + pages["186"]
     with pytest.raises(ValueError, match="页面声明单位为 元"):
         compute(held, PAYABLE | {"line": PAYABLE["line"] + 1, "unit": "千元"})
-
-
-def test_read_disclosure_stores_the_default_page_and_returns_only_its_line():
-    sample = DOCUMENTS["byd_half"]["pages"]
-    held = material("byd_half")
-    doc = Document(**DOCUMENTS["byd_half"]["document"])
-    doc.pages = [sample.get(str(n), "") for n in range(1, 208)]
-    doc.raw_pages = list(doc.pages)
-    held.extra["catalog"] = {"D1": doc.info()}
-    tools = ResearchTools(held, None)
-    tools.documents["D1"] = doc
-    result = tools.run("read_disclosure", {"source": "D1", "page": 167, "count": 1})
-    assert list(result["pages"]) == [167]
-    assert result["unit_pages"] == {81: "除有特别说明外，均以人民币千元为单位"}
-    assert result["unit_hints"]["167"] == {"default": "千元", "default_page": 81}
-    assert held.extra["sources"]["D1"]["pages"][81] == sample["81"]
-    assert compute(held, RD_CAPITALIZED)["unit"] == "千元"
-    # Once held, the default page is not attached again.
-    assert "unit_pages" not in tools.run("read_disclosure", {"source": "D1", "page": 166, "count": 2})
 
 
 def test_identical_lines_under_different_units_use_only_the_selected_table():

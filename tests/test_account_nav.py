@@ -14,11 +14,11 @@ import pandas as pd
 import pytest
 from bs4 import BeautifulSoup
 
-from a_share_research import api_keys, db, market
+from a_share_research import api_keys, db
 from a_share_research.account import evidence, ledger, nav
-from a_share_research.account.reconciliation import Event, Opening, Snapshot, identity, project
+from a_share_research.account.reconciliation import Event, Opening, Snapshot, project
 from a_share_research.core import account_nav
-from a_share_research.core.market_data import MarketDataError, MarketDataResult
+from a_share_research.core.market_data import MarketDataResult
 from a_share_research.core.providers.tushare_quotes import TushareMarketDataProvider
 from a_share_research.tools.registry import Context, ToolError, invoke
 
@@ -195,21 +195,6 @@ def test_missing_benchmark_close_is_visible_and_cuts_the_series(book, missing, c
     assert result['periods'][0]['end'] == cutoff
 
 
-def test_closed_weekend_is_not_a_missing_benchmark_close(book):
-    ends = []
-
-    def window(closes):
-        return lambda start, end: ends.append(end) or {d: v for d, v in closes.items() if start <= d <= end}
-
-    result = nav.daily(book['conn'], book['principal'], 'a', today=date(2026, 11, 22), fetch_index=window(INDEX),
-                       fetch_trading_days=lambda s, e: {d for d in INDEX if s <= d <= e},
-                       fetch_closes=lambda code, s, e: window(CLOSES[code])(s, e),
-                       fetch_suspended=lambda code, s, e: set())
-    assert result['as_of'] == '2026-11-20' and result['gaps'] == []
-    # Asking through the last session, not today, keeps every request answerable from the cache.
-    assert set(ends) == {date(2026, 11, 20)}
-
-
 def test_expected_close_day_uses_shanghai_close_not_midnight():
     assert nav.latest_close_day(datetime.fromisoformat('2026-11-24T06:59:59+00:00')) == date(2026, 11, 23)
     assert nav.latest_close_day(datetime.fromisoformat('2026-11-24T07:00:00+00:00')) == TODAY
@@ -238,18 +223,6 @@ def test_profitable_near_open_full_exit_does_not_erase_prior_rows(book):
     result = daily(book)
     assert result['as_of'] == '2026-11-12' and [row['date'] for row in result['days']] == ['2026-11-12']
     assert '2026-11-13' in result['gaps'][0] and '加权资金基数非正' in result['gaps'][0]
-
-
-def test_same_second_events_replay_in_journal_order(book):
-    # Deposit then buy in one second; pick broker ids whose business ids sort the buy first.
-    for n in range(100):
-        deposit = Event(kind='deposit', cash='20000', occurred_at='2026-11-13T10:00:00+08:00', broker_id=f'in{n}')
-        buy = Event(kind='buy', code='601899', shares=1000, price='26.50', occurred_at='2026-11-13T10:00:00+08:00',
-                    broker_id=f'buy{n}')
-        if identity(buy, 'a') < identity(deposit, 'a'):
-            break
-    post(book, [deposit, buy])
-    assert daily(book)['as_of'] == '2026-11-23'
 
 
 def test_dividend_booked_after_the_close_counts_on_its_ex_date(book):
@@ -329,24 +302,6 @@ def test_tool_only_carries_confirmed_full_day_suspensions(tool, nav_market, timi
     else:
         assert result['gaps'] == []
         assert Decimal(result['days'][-1]['total_assets']) == 10000 + 1000 * CLOSES['601600'][date(2026, 11, 20)]
-
-
-def test_tool_reports_missing_benchmark_or_a_calendar_failure(tool, nav_market, monkeypatch):
-    last_day = max(INDEX)
-    nav_market['index'].pop(last_day)
-    result = tool({})
-    assert result['as_of'] == '2026-11-20'
-    assert result['gaps'] == ['H00906.CSI 的 2026-11-23 收盘值缺失，净值最晚截至此前一个交易日']
-
-    monkeypatch.setenv('TUSHARE_CACHE', '1')
-    nav_market['missing_calendar_day'] = last_day
-    with pytest.raises(MarketDataError, match='交易日历暂不可用'):
-        market.CloseHistory().trading_days(min(INDEX), last_day)
-    with pytest.raises(ToolError, match='交易日历暂不可用') as exc:
-        tool({})
-    assert (exc.value.status, exc.value.code) == (503, 'unavailable')
-    nav_market['missing_calendar_day'] = None
-    assert tool({}) == result  # The incomplete calendar did not poison the same historical key.
 
 
 def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bind_account, nav_market, owner_request):

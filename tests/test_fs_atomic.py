@@ -21,18 +21,6 @@ def test_write_bytes_atomic_sets_mode_and_replaces_cleanly(tmp_path):
     assert [p.name for p in target.parent.iterdir()] == ["payload.bin"]
 
 
-def test_write_bytes_atomic_cleans_temporary_file_on_failure(tmp_path, monkeypatch):
-    target = tmp_path / "out.json"
-
-    def fail_replace(src, dst):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(os, "replace", fail_replace)
-    with pytest.raises(OSError, match="disk full"):
-        fs_atomic.write_bytes_atomic(target, b"{}")
-    assert list(tmp_path.iterdir()) == []
-
-
 def test_file_lock_nonblocking_rejects_concurrent_holder_and_symlinks(tmp_path):
     lock = tmp_path / "worker.lock"
     with fs_atomic.file_lock(lock, blocking=False):

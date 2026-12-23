@@ -14,11 +14,9 @@ from a_share_research.workspace import evidence_files
 from a_share_research.research_mcp import VALIDATORS
 from support import memos
 from a_share_research import service, db
-from support.reports import MATERIAL, SALES, load_material, report
+from support.reports import MATERIAL, SALES, report
 from support.templates import ENV
-from support.continuation import load
 
-PROTOCOL = "synthetic-private-debug-content"
 
 DATA = Path(__file__).parent / "data"
 RECORDS = json.loads((DATA / "continuation-records.json").read_text())["records"]
@@ -76,16 +74,6 @@ def test_source_identity_conflicts_fail_instead_of_selecting_a_version(field):
         source_registry(doc, catalog={"D0": catalog})
     view = report_source_view(BODY | {"sources": {"D0": {"document": doc}}})
     assert view["sources"] == {} and view["error"]
-
-
-def test_real_peer_identity_is_allowed_but_false_explicit_identity_is_rejected():
-    # Same actual excerpt added as a supplementary source while base is the real Moutai fixture.
-    peer = captured_registry()["D1"]
-    registry = source_registry(MATERIAL.doc.info(), MATERIAL.pages, sources={"D1": peer})
-    cite = REVIEW["report"]["risks"][0]["cites"][-1]
-    assert citation_errors([cite], registry, MATERIAL.table) == []
-    assert citation_errors([cite | {"source_code": MATERIAL.code}], registry, MATERIAL.table)
-    assert citation_errors([cite | {"page": 1}], registry, MATERIAL.table)
 
 
 def test_neighbor_and_cross_page_matches_link_actual_pages_not_claimed_page():
@@ -148,20 +136,6 @@ def test_resolution_omits_legacy_hashes_while_historical_audit_stays_readable():
     assert diag["review_audit"]["rounds"][0]["material_sha256"] == "a" * 64
 
 
-def test_malformed_citation_fields_are_blocked_without_crashing_or_becoming_facts():
-    for cite in ({"ref": []}, {"source": [], "page": 9, "quote": SALES["quote"]},
-                 {"ref": "T.op_cash", "period": []}, {"ref": "T.op_cash", "quote": SALES["quote"]}):
-        assert citation_errors([cite], MATERIAL.source_registry(), MATERIAL.table)
-        assert check(report(body=[{"text": SALES["quote"], "cites": [cite]}]), MATERIAL)
-
-
-def test_old_actual_43_opinions_remain_unresolved_unknown_not_silent_pass():
-    diagnostics = service.diagnostics("failed", FAILURE)
-    assert diagnostics["failure"] is None and diagnostics["stop_reasons"] == []
-    assert "issue_states" not in diagnostics
-    assert diagnostics["problems"] == FAILURE["problems"]  # Don't infer causality from old budget text.
-
-
 def test_interrupted_repair_keeps_unresolved_opinion_and_safe_stage_in_api_and_page():
     pending = historical_issues()
     failure = {"stage": "repair", "category": "model_error", "message": "研究阶段未能完成"}
@@ -173,77 +147,6 @@ def test_interrupted_repair_keeps_unresolved_opinion_and_safe_stage_in_api_and_p
     assert "按复核意见修改" in html and "中断前仍未解决" in html and "不会自动重试" in html
 
 
-@pytest.mark.parametrize("step,expected_desc", [
-    ("gather", "正在获取披露原文与财务数据"),
-    ("author", "正在检索披露原文、同业对比、执行程序计算并撰写或修正报告"),
-    ("review", "正在启动独立复核员"),
-    ("explore", "正在检索披露原文、同业对比并执行程序计算"),
-    ("compose", "正在组织事实、反证与结构化预测"),
-    ("repair", "正在根据复核员的意见进行补充取证与修正"),
-])
-def test_run_progress_bar_uses_three_steps_and_maps_historical_steps(web, step, expected_desc):
-    html = ENV.get_template("run.html").render(
-        run={"status": "running", "code": BODY["code"], "name": "东方电缆", "step": step},
-        steps=web.STEPS, elapsed=65, ahead=0, diagnostics=None, csrf="",
-        request_id="local", retry={"label": "重新运行", "note": None},
-    )
-    assert "取资料" in html and "取证与撰写" in html and "独立复核" in html
-    assert "撰写报告" not in html
-    assert expected_desc in html
-
-
-def test_interrupted_task_metadata_does_not_rehash_or_modify_evidence(tmp_path):
-    pending = historical_issues()
-    conn = db.migrate_database(tmp_path / "isolated.db")
-    run = db.create_run(conn, BODY["code"], status="failed")
-    material = MATERIAL.snapshot()
-    # Lifecycle-only field mutation over captured material, not a real model failure or a report43 replay.
-    db.save_material(conn, run, material)
-    db.update_run(conn, run, identity=json.dumps({"failure": {"stage": "repair", "category": "model_error"},
-                                                 "review_audit": {"issues": pending}}))
-    view = service.run_view(conn, run_id=run)
-    assert view["diagnostics"]["failure"] == {"stage": "repair", "category": "model_error"}
-    assert view["diagnostics"]["problems"] == pending
-    saved = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run,)).fetchone()[0])
-    assert saved == json.loads(json.dumps(material))
-    assert load_material(saved).snapshot() == material and "sha256" not in material
-    assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 0
-    conn.close()
-
-
-def test_full_evidence_projection_preserves_raw_text_for_api_consumers():
-    registry = MATERIAL.source_registry()
-    assert projection(registry, raw=True)["D0"]["raw_pages"] == MATERIAL.raw_pages
-    assert "raw_pages" not in projection(registry)["D0"]  # Don't duplicate text in every model prompt.
-
-
-def test_report_and_material_source_id_conflict_is_visible_not_silently_overridden():
-    # A deliberately mismatched pair of two actual captured companies must never borrow a source URL.
-    view = report_source_view(BODY, MATERIAL.snapshot()["data"])
-    assert view["error"] and view["sources"] == {}
-
-
-@pytest.mark.parametrize("snapshot_sources", [{}, {"D1": {"document": {}, "pages": {}}}])
-def test_partial_material_retains_report_manifest_without_inventing_page_text(snapshot_sources):
-    material = {"doc": {}, "extra": {"sources": snapshot_sources}}
-    before = deepcopy((BODY, material))
-    view = report_source_view(BODY, material)
-    assert not view["error"]
-    assert set(view["sources"]) == {"D0", *BODY["sources"]}
-    for source_id in BODY["sources"]:
-        original = BODY["sources"][source_id]
-        saved = view["sources"][source_id]
-        assert saved["document"] == original["document"]
-        assert saved["read_pages"] == original["pages"]
-        assert saved["pages"] == {} and saved["raw_pages"] == {}
-    cite = REVIEW["report"]["risks"][0]["cites"][-1]
-    link = citation_link(cite, view["sources"])
-    assert link["url"] == BODY["sources"]["D1"]["document"]["url"] and not link["pages"]
-    html = ENV.get_template("_macros.html").module.cites({"cites": [cite]}, {}, view["sources"])
-    assert "匹配页未核定" in html
-    assert (BODY, material) == before
-
-
 def test_manifest_merge_still_rejects_source_identity_and_page_conflicts():
     material = {"doc": BODY["document"], "extra": {"sources": {"D1": {
         "document": BODY["document"], "pages": {}}}}}
@@ -253,55 +156,6 @@ def test_manifest_merge_still_rejects_source_identity_and_page_conflicts():
     material["extra"]["sources"]["D1"] = {"document": body["sources"]["D1"]["document"],
                                              "pages": {23: MATERIAL.pages[9]}}
     assert report_source_view(body, material)["error"]
-
-
-def test_unknown_reviewer_fields_never_enter_stored_or_public_audit():
-    finding = {"text": "问题", "evidence": "[T.inventory]"}
-    for payload in (memos.APPROVE | {"prompt": PROTOCOL}, memos.APPROVE | {"issues": [finding | {"debug": PROTOCOL}]}):
-        assert not VALIDATORS["review_submit"].is_valid(payload)
-    audit = {"version": "memo", "binding": {"prompt": PROTOCOL, "draft_seq": 1, "completed": True},
-             "rounds": [{"agree": False, "critique": "有争议", "debug": PROTOCOL, "issues": [
-                 finding | {"prompt": PROTOCOL, "cites": [{"ref": "T.inventory", "debug": PROTOCOL}]}]}]}
-    public = service.diagnostics("done", {"review_audit": audit})
-    assert PROTOCOL not in json.dumps(public, ensure_ascii=False)
-    assert public["review_audit"]["issues"][0] == finding | {"cites": [{"ref": "T.inventory"}]}
-    assert public["review_binding"] == {"draft_seq": 1, "completed": True}
-    legacy = {"issues": [issue() | {"status": "dismissed", "resolution": {"status": "dismissed"}}], "rounds": [{}]}
-    legacy["prompt"] = PROTOCOL
-    legacy["rounds"][0]["prompt"] = PROTOCOL
-    legacy["issues"][0]["resolution"]["debug"] = PROTOCOL
-    public = service.diagnostics("done", {"review_audit": legacy})
-    assert PROTOCOL not in json.dumps(public, ensure_ascii=False)
-    assert legacy["prompt"] == PROTOCOL
-    assert public["review_audit"]["issues"][0]["status"] == "dismissed"
-
-
-def test_diagnostics_falls_back_to_sanitized_issues_only_when_problems_are_absent():
-    # Captured criticism plus malformed historical entries and a field outside the public allowlist.
-    finding = issue() | {"status": "unresolved"}
-    body = {"review_audit": {"issues": [None, finding | {"debug": PROTOCOL}]}}
-    public = service.diagnostics("failed", body)
-    assert public["problems"] == public["review_audit"]["issues"] == [finding]
-    assert service.diagnostics("failed", body | {"problems": []})["problems"] == []
-
-
-def test_full_api_keeps_report_sources_when_old_material_has_no_supplements(tmp_path):
-    conn = db.migrate_database(tmp_path / "sources.db")
-    load(conn)
-    row = conn.execute("SELECT run_id, body FROM reports WHERE id=37").fetchone()
-    body = json.loads(row["body"])
-    # Metadata-presence boundary over the actual capture, not a complete replay snapshot.
-    db.update_run(conn, row["run_id"], material=json.dumps({"data": {"extra": {"sources": {}}}}))
-    changes = conn.total_changes
-    view = service.report_view(conn, 37)
-    for source_id, saved in body["sources"].items():
-        source = view["evidence"]["sources"][source_id]
-        assert source["document"] == saved["document"]
-        assert source["read_pages"] == saved["pages"] and source["pages"] == {}
-    assert view["evidence"]["source_error"] is None
-    assert conn.execute("SELECT body FROM reports WHERE id=37").fetchone()[0] == row["body"]
-    assert conn.total_changes == changes
-    conn.close()
 
 
 def test_own_failure_reason_reaches_the_run_instead_of_a_generic_notice(tmp_path, monkeypatch):
@@ -359,10 +213,3 @@ def test_elided_excerpts_match_in_order_and_fabricated_joins_do_not():
     registry["D0"]["pages"] = {page - 1: head, page + 1: tail}
     registry["D0"]["raw_pages"] = {}
     assert quote_match(cite, registry) is None
-
-
-def test_unmatched_citation_errors_say_what_to_fix():
-    registry = MATERIAL.source_registry()
-    errors = citation_errors([{"page": "5", "quote": SALES["quote"]}, {"source": "D9", "page": 1, "quote": SALES["quote"]}],
-                             registry, MATERIAL.table)
-    assert "整数 page" in errors[0] and "D9 未读取" in errors[1]

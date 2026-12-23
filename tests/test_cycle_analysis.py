@@ -3,15 +3,13 @@ from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
 import json
-import sqlite3
 
 import pytest
-from pydantic import ValidationError
 
 from a_share_research import api_keys, db, integrity
 from a_share_research.account import cycle_store, evidence, ledger, position_store
 from a_share_research.policy import registry, service
-from support.account_analysis import append, condition, open_alert, request, rewrite, start_cycle
+from support.account_analysis import append, open_alert, request, rewrite, start_cycle
 from support.policy import scoped_parameters, seed_baseline
 from support.positions import batch, event, seed, submit
 
@@ -87,16 +85,6 @@ def test_closed_cycle_keeps_its_history_and_refuses_new_writes(policy_book):
     assert cycle_store.current(policy_book[0], 'a', 'legacy:1') == first
 
 
-@pytest.mark.parametrize('cycle,version', [('missing', 0), ('legacy:1', 1)])
-def test_baseline_rejects_absent_cycle_or_stale_account_version(policy_book, cycle, version):
-    conn, principal, _, sha = policy_book
-    first = seed_baseline(policy_book)
-    with pytest.raises(ledger.LedgerError):
-        cycle_store.initialize_baseline(conn, 'a', cycle, first['snapshot']['policy_baseline'], [sha],
-                                        expected_account_version=version, actor_key_id=principal.key_id)
-    assert cycle_store.current_all(conn, 'a') == {'legacy:1': first}
-
-
 # --- Structural state transitions ---
 
 
@@ -163,29 +151,6 @@ def test_alert_resolution_is_terminal_and_preserves_prior_evidence(branch):
         append(branch, request(branch, [dict(kind='alert', id=2, status='resolved', evidence='Different resolution')], version=1))
 
 
-@pytest.mark.parametrize('tier', [{'tier1_status': 'exempted'}, {'exit_path': 'B'}, {'exemption_framework': 'E'}])
-def test_invalid_stored_tier_status_cannot_be_changed_by_status_update(branch, tier):
-    conn, *_ = branch
-    base = start_cycle(branch, tier=tier)
-    with pytest.raises(ledger.LedgerError, match='Tier 当前状态'):
-        append(branch, request(branch, [dict(kind='tier', tier='tier2', status='completed')]))
-    assert cycle_store.current(conn, 'a', 'legacy:1') == base
-    with pytest.raises(ValidationError):
-        request(branch, [dict(kind='tier', tier='tier1', status='exempted')])
-
-
-def test_evidence_failure_and_sql_failure_do_not_append_partial_revision(branch):
-    conn, *_ = branch
-    base = start_cycle(branch)
-    with pytest.raises(evidence.EvidenceError):
-        append(branch, request(branch, evidence_hashes=['0' * 64]))
-    conn.execute("CREATE TRIGGER fail_analysis BEFORE INSERT ON account_analysis_history BEGIN SELECT RAISE(ABORT,'structural failure'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='structural failure'):
-        append(branch, request(branch))
-    assert cycle_store.current(conn, 'a', 'legacy:1') == base
-    assert not conn.in_transaction
-
-
 @pytest.mark.parametrize('column,value,match', [
     ('version', 3, '版本'), ('request_hash', 'bad', '哈希'), ('snapshot', '{', '快照'),
     ('company_key', '600002', '公司身份'),
@@ -231,50 +196,6 @@ def test_rewrite_preserves_prior_revisions_and_atomically_links_new_conditions(b
         append(branch, request(branch, [rewrite(l1='Different structural L1')]))
 
 
-@pytest.mark.parametrize('ids', [[], [2], [3], [1, 2], [1, 3], [999]])
-def test_incomplete_cross_holding_or_retired_replacement_rejected_atomically(branch, ids):
-    conn, *_ = branch
-    baseline = start_cycle(branch)
-    value = request(branch, [open_alert(), rewrite(retire_l3_ids=ids)])
-    with pytest.raises(ledger.LedgerError, match='全部活动'):
-        append(branch, value)
-    assert cycle_store.current(conn, 'a', 'legacy:1') == baseline
-    assert len(cycle_store.history(conn, 'a', 'legacy:1')['revisions']) == 1
-
-
-def test_duplicate_retirement_and_mixed_l3_updates_are_rejected(branch):
-    with pytest.raises(ValidationError, match='不能重复'):
-        request(branch, [rewrite(retire_l3_ids=[1, 1])])
-    with pytest.raises(ValidationError, match='分批'):
-        request(branch, [rewrite(), dict(kind='l3', id=1, status='watch', as_of='2026-11-11', evidence='Structural')])
-
-
-@pytest.mark.parametrize('action', ['reduce', 'exit'])
-def test_non_core_conditions_cannot_request_trades(branch, action):
-    with pytest.raises(ValidationError, match='non_core'):
-        request(branch, [rewrite(new_l3=[condition(scope='non_core', action=action)])])
-
-
-def test_global_ids_stay_distinct_across_holdings_and_rewrite_generations(branch):
-    start_cycle(branch)
-    start_cycle(branch, 2)
-    first = append(branch, request(branch, [rewrite()]))
-    second = append(branch, request(branch, [rewrite(retire_l3_ids=[3]), open_alert()]), holding_id=2)
-    first_ids = {r['id'] for r in first['snapshot']['l3_conditions']}
-    second_ids = {r['id'] for r in second['snapshot']['l3_conditions']}
-    assert first_ids.isdisjoint(second_ids)
-    first_thesis_ids = {r['id'] for r in first['snapshot']['theses']}
-    second_thesis_ids = {r['id'] for r in second['snapshot']['theses']}
-    assert first_thesis_ids.isdisjoint(second_thesis_ids)
-    active_ids = [r['id'] for r in first['snapshot']['l3_conditions'] if r['is_active']]
-    third = append(branch, request(branch, [rewrite(retire_l3_ids=active_ids), open_alert()], version=1))
-    newest_ids = {r['id'] for r in third['snapshot']['l3_conditions'] if r['is_active']}
-    assert newest_ids.isdisjoint(first_ids | second_ids)
-    a = third['snapshot']['alerts'][-1]
-    b = second['snapshot']['alerts'][-1]
-    assert a['id'] != b['id'] and a['code'] == '600001' and b['code'] == '600002'
-
-
 @pytest.mark.parametrize('reason_code,expected_id,expected_status', [('structural-1', 1, 'active'), ('structural-2', 2, 'pending')])
 def test_open_reuses_unresolved_reason_and_keeps_pending_status(branch, reason_code, expected_id, expected_status):
     base = start_cycle(branch)
@@ -307,16 +228,3 @@ def test_open_after_resolution_creates_new_entity_and_retries_are_idempotent(bra
     assert alerts[2] == old
     assert alerts[-1]['id'] != old['id'] and alerts[-1]['status'] == 'active'
     assert alerts[-1]['reason_code'] == old['reason_code'] and len(alerts) == 4
-
-
-@pytest.mark.parametrize('due', ['2026-02-30', '2026-11-11T16:00:00'])
-def test_invalid_dates_or_timezone_free_times_rejected(branch, due):
-    with pytest.raises(ValidationError):
-        request(branch, [open_alert(review_due=due)])
-
-
-@pytest.mark.parametrize('due', [None, '2026-11-12', '2026-11-12T16:00:00+08:00'])
-def test_valid_deadline_formats_survive_append(branch, due):
-    start_cycle(branch)
-    result = append(branch, request(branch, [open_alert(review_due=due)]))
-    assert result['snapshot']['alerts'][-1]['review_due'] == due

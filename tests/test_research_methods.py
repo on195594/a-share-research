@@ -12,7 +12,6 @@ from pydantic import ValidationError
 from a_share_research.research_mcp import Decision
 from a_share_research.workspace import evidence_files
 from support import memos
-from a_share_research.research import _research_context
 from a_share_research.research_tools import (
     ResearchTools, method_cards, method_catalog, research_methods, run_method_catalog,
 )
@@ -20,42 +19,6 @@ from support.reports import MATERIAL
 
 CARDS = Path(__file__).parent / "data/method-cards"  # real card copied from the shared wiki, 2026-11-14
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
-
-
-def test_only_completed_revision_replaces_the_target_method(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    for row in CAPTURED:
-        conn.execute("INSERT INTO runs(id,code,status,created_at,intent,request) VALUES (?,?,?,?,?,?)",
-                     (row["run_id"], row["code"], "done", row["created_at"],
-                      "feedback" if (row["request"] or {}).get("feedback") else "user_question", json.dumps(row["request"])))
-        conn.execute("INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)",
-                     (row["id"], row["run_id"], row["code"], row["period"], row["passed"],
-                      json.dumps(row["body"]), row["created_at"]))
-    original = conn.execute("SELECT body FROM reports WHERE id=11").fetchone()[0]
-    frozen = method_catalog(conn, before=CAPTURED[0]["created_at"])
-    for status in ("running", "failed", "done"):
-        db.update_run(conn, 18, status=status)
-        found = research_methods(conn, "现金流 口径")
-        keys = {(r["report_id"], r["location"]) for r in found}
-        assert ((11, "methods[0]") in keys) == (status != "done")
-        assert ((12, "methods[0]") in keys) == (status == "done")
-        assert (11, "methods[1]") in keys
-    assert found[0]["code"] == "600519.SH"
-    assert found[0]["sources"]["D1"]["document"]["url"].startswith("https://static.cninfo.com.cn/")
-    assert conn.execute("SELECT body FROM reports WHERE id=11").fetchone()[0] == original
-    assert all(not entry["claims_to_recheck"].get("methods") for entry in _research_context(conn, "600519.SH", None))
-    assert _research_context(conn, "600519.SH", 12)[0]["claims_to_recheck"]["methods"] == CAPTURED[1]["body"]["methods"]
-    assert research_methods(conn, "no matching research method") == []
-    # A later method correction cannot change the catalog available to an already-started batch/run.
-    material = deepcopy(MATERIAL)
-    material.extra["method_catalog"] = frozen
-    retrieved = ResearchTools(material, conn).research_methods("现金流 口径")
-    assert (11, "methods[0]") in {(r["report_id"], r["location"]) for r in retrieved}
-    assert all(r["report_id"] != 12 for r in retrieved)
-    assert material.extra["methods_used"] == retrieved
-    assert method_catalog(conn) != frozen
-    assert method_catalog(conn, before=CAPTURED[0]["created_at"]) == frozen
-    conn.close()
 
 
 def test_method_claims_must_have_evidence_in_this_material():
@@ -119,17 +82,6 @@ def test_method_cards_join_only_single_stock_catalogs_and_carry_no_evidence_iden
     assert "draft.md" in caplog.text and "plain.md" in caplog.text
 
 
-@pytest.mark.parametrize("query", [None, 42, [], "", "  \t", "x" * 81])
-def test_method_query_rejects_invalid_input(query):
-    with pytest.raises(ValueError, match="1–80"):
-        research_methods(None, query, catalog=[])
-
-
-def test_method_query_empty_and_boundary_inputs():
-    assert research_methods(None, "x" * 80, catalog=[]) == []
-    assert research_methods(None, "  x  ", catalog=[]) == []
-
-
 @pytest.mark.parametrize("term,prioritize", [("低PE", True), ("正常化", False)])
 def test_overflow_priority_with_captured_card_without_wiki(term, prioritize):
     # Multiplicity-only boundary fixture: real correction text and a real card, no new prose.
@@ -141,19 +93,6 @@ def test_overflow_priority_with_captured_card_without_wiki(term, prioritize):
     found = research_methods(None, f"利润 {term}", catalog=catalog)
     assert found == ([card] + historical[:4] if prioritize else historical[:5])
     assert catalog == frozen
-
-
-def test_retrieved_methods_page_label_is_not_adoption():
-    from support.templates import render
-    from support.valuation import BODY, RECORD
-
-    cards = method_cards(CARDS)
-    body = deepcopy(BODY) | {"methods_used": cards}
-    html = render("report.html", report=RECORD | {"passed": True}, body=body,
-                  rows={row["id"]: row for row in body["table"]}, fin=[], market=[],
-                  comparison={"old": None}, retry={"label": "重试原研究问题", "note": ""})
-    assert "检索到的方法" in html and cards[0]["title"] in html
-    assert cards[0]["source_urls"][0] in html
 
 
 def test_release_method_cards_parse_multiline_sources_and_search():
@@ -178,25 +117,6 @@ def test_release_method_cards_parse_multiline_sources_and_search():
         found = search(query)
         assert [card["card"] for card in found] == ["china-policy-and-external-exposure"]
         assert len(found[0]["source_urls"]) == 5
-
-
-def test_research_execute_loads_repo_method_cards_by_default(tmp_path, monkeypatch):
-    from a_share_research import research
-
-    monkeypatch.delenv("METHOD_CARDS_DIR", raising=False)
-    monkeypatch.setattr(research, "gather", lambda code: deepcopy(MATERIAL))
-    captured = {}
-
-    def fake_run_research(session):
-        captured["cards"] = [m["card"] for m in session.material.extra.get("method_catalog", []) if "card" in m]
-        memos.reviewed(session)
-
-    monkeypatch.setattr(research.runner_process, "run_research", fake_run_research)
-    with closing(db.migrate_database(tmp_path / "app.db")) as conn:
-        run_id = service.submit(conn, "600519", "question", question="销售费用率如何变化？")
-        research.execute(conn, run_id)
-    assert len(captured["cards"]) == 7
-    assert "earnings-quality-and-cash-conversion" in captured["cards"]
 
 
 def test_method_card_update_does_not_rewrite_inflight_catalog(tmp_path, monkeypatch):

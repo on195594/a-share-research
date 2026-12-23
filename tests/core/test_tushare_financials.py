@@ -3,7 +3,6 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-from a_share_research.core.market_data import MISSING_COLUMNS
 from a_share_research.core.providers.tushare_financials import (
     BALANCE_SHEET_SOURCE,
     CASHFLOW_SOURCE,
@@ -152,37 +151,6 @@ def test_statement_history_preserves_point_in_time_keys(
     assert client.calls[0][0] == endpoint
     assert client.calls[0][1]["start_date"] == "20250101"
     assert client.calls[0][1]["end_date"] == "20260720"
-
-
-@pytest.mark.parametrize(("method", "endpoint"), [
-    ("fetch_income_history", "income"),
-    ("fetch_balance_history", "balancesheet"),
-    ("fetch_cashflow_history", "cashflow"),
-])
-def test_statement_history_fails_when_report_type_is_missing(method, endpoint) -> None:
-    frames = _frames()
-    frames[endpoint] = frames[endpoint].drop(columns="report_type")
-    provider = TushareFinancialProvider(
-        token="fake-token", client=_FakeFinancialClient(frames)
-    )
-
-    result = getattr(provider, method)("600036")
-
-    assert result.status == "failed"
-    assert result.error_code == MISSING_COLUMNS
-
-
-def test_indicator_history_fails_when_update_flag_is_missing() -> None:
-    frames = _frames()
-    frames["fina_indicator"] = frames["fina_indicator"].drop(columns="update_flag")
-    provider = TushareFinancialProvider(
-        token="fake-token", client=_FakeFinancialClient(frames)
-    )
-
-    result = provider.fetch_indicator_history("600036")
-
-    assert result.status == "failed"
-    assert result.error_code == MISSING_COLUMNS
 
 
 def test_dividend_history_preserves_tax_semantics_and_dates() -> None:

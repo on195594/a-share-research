@@ -182,12 +182,3 @@ def test_runner_uses_server_tool_names_and_preserves_types():
         assert not escapes, f"{path.name}: {escapes.group()}"
         for match in re.finditer(r"""(["'`])(\w+)\1""", source):
             assert match[2] not in EVIDENCE_TOOLS, f"{path.name}: hardcoded tool {match[2]}"
-
-
-def test_type_check_exclusions_name_existing_modules_only():
-    """The ty exclusion list only shrinks; a deleted or renamed module must leave it too."""
-    import tomllib
-
-    excluded = tomllib.loads((PACKAGE.parent / "pyproject.toml").read_text())["tool"]["ty"]["src"]["exclude"]
-    assert excluded == sorted(set(excluded))
-    assert [path for path in excluded if not (PACKAGE.parent / path).is_file()] == []

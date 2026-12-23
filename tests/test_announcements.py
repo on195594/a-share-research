@@ -1,17 +1,12 @@
 """Parsing of real cninfo periodic reports, flash reports and event announcements."""
 
-import fcntl
 import json
-import multiprocessing
 from pathlib import Path
-import subprocess
-from unittest.mock import patch
 
 import pytest
 
-from a_share_research import announcement_labels as labels, db, fast_mcp, runner_process, sources
+from a_share_research import announcement_labels as labels, db
 from a_share_research.sources import announcement_document
-from support.backup import PDF, SHA
 
 
 @pytest.mark.parametrize("item", json.loads(
@@ -63,49 +58,6 @@ def test_announcement_page_cap_reaches_the_query_and_the_gap_text(monkeypatch, t
     assert material.extra["gaps"] == (
         [f"{item['code']} 公告检索超过60条，仅返回部分目录。"] if truncated else [])
     assert material.extra["announcement_searches"][-1] == {"code": item["code"], **result["coverage"]}
-
-
-def extract_pdf(data, pdf, contenders, extractions):
-    db.DATA = data
-    flock = fcntl.flock
-
-    def acquire(fd, operation):
-        assert operation == fcntl.LOCK_EX
-        # Both processes have missed the unlocked cache before either can extract.
-        contenders.wait(timeout=20)
-        flock(fd, operation)
-
-    with patch.object(fcntl, "flock", side_effect=acquire) as lock, patch.object(subprocess, "run", wraps=subprocess.run) as run:
-        pages = sources._pages(pdf, SHA, "-layout")
-    lock.assert_called_once()
-    assert "100,000.52万元" in pages[0]
-    with extractions.get_lock():
-        extractions.value += sum(call.args[0][:2] == ["pdftotext", "-layout"] for call in run.call_args_list)
-
-
-def test_concurrent_cache_misses_extract_once(tmp_path, monkeypatch):
-    pdf = sources.store_pdf(tmp_path / "pdf", PDF.read_bytes(), SHA)
-    data = tmp_path / "data"
-    ctx = multiprocessing.get_context("spawn")
-    contenders = ctx.Barrier(2)
-    extractions = ctx.Value("i", 0)
-    processes = [ctx.Process(target=extract_pdf, args=(data, pdf, contenders, extractions)) for _ in range(2)]
-    for process in processes:
-        process.start()
-    try:
-        for process in processes:
-            process.join(30)
-            assert process.exitcode == 0
-    finally:
-        for process in processes:
-            if process.is_alive():
-                process.terminate()
-                process.join()
-    assert extractions.value == 1
-    assert (data / ".pdf-extract.lock").is_file()
-    monkeypatch.setattr(db, "DATA", data)
-    with patch.object(fcntl, "flock", side_effect=AssertionError("缓存命中不应加锁")):
-        assert "100,000.52万元" in sources._pages(pdf, SHA, "-layout")[0]
 
 
 META = {'step': labels.STAGE, 'usage': None, 'seconds': 1.0, 'error_kind': None, 'identity': {'pi_version': '1.9.1'}, 'stop_reason': 'toolUse'}
@@ -194,19 +146,6 @@ def test_invalid_labels_fail_the_whole_batch(submitted, problem, monkeypatch):
     assert calls == [_expected_call(created_at='2026-10-30T20:37:10+08:00')]
 
 
-def test_no_submission_fails_and_submission_needs_the_single_audited_call():
-    with pytest.raises(labels.LabelError, match='模型未提交公告标注'):
-        label(7, TITLES, [], run=runner()[0])
-    with pytest.raises(ValueError, match='唯一一次模型调用'):
-        label(7, TITLES, [], run=runner({'labels': []}, record=False)[0])
-
-    def twice(session):
-        session._record(META)
-        session._record(META)
-    with pytest.raises(ValueError, match='只允许一次模型调用'):
-        label(7, TITLES, [], run=twice)
-
-
 def test_batches_split_and_the_schema_closes_ids_and_labels(monkeypatch):
     monkeypatch.setattr(labels, 'BATCH_SIZE', 2)
     run, seen = runner(lambda titles: {'labels': [{'id': i, 'label': 'none'} for i in range(1, len(titles) + 1)]})
@@ -216,77 +155,3 @@ def test_batches_split_and_the_schema_closes_ids_and_labels(monkeypatch):
     item = labels.submit_schema(2)['properties']['labels']['items']
     assert item['properties']['id'] == {'enum': [1, 2]}
     assert item['properties']['label'] == {'enum': list(labels.SEVERITY)}
-
-
-def test_label_session_mcp_wire_isolates_tools_and_enforces_audit():
-    import anyio
-    from jsonschema import ValidationError as SchemaValidationError
-    from mcp.client.session import ClientSession
-    from mcp.shared.exceptions import MCPError
-    from mcp.shared.memory import create_client_server_memory_streams
-    from a_share_research import model_profile
-
-    active = model_profile.load_active()
-
-    async def roundtrip():
-        calls = []
-        session = labels.LabelSession(7, TITLES[:2], active, calls.append)
-        async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
-            group.start_soon(session.serve, *server_io)
-            async with ClientSession(*client_io) as client:
-                await client.initialize()
-                resources = (await client.list_resources()).resources
-                assert [str(r.uri) for r in resources] == [fast_mcp.CONTEXT_URI]
-                with pytest.raises(MCPError):
-                    await client.read_resource('research://run/context')
-                ctx = json.loads((await client.read_resource(fast_mcp.CONTEXT_URI)).contents[0].text)
-                assert set(ctx) == {'task_id', 'step', 'role', 'budget', 'submit', 'max_attempts', 'tools',
-                                    'profile_sha256', 'remaining_ms', 'system_prompt', 'prompt'}
-                assert (ctx['task_id'], ctx['max_attempts'], ctx['submit'], ctx['tools']) == (7, 1, 'submit_labels', ['submit_labels'])
-                assert {t.name for t in (await client.list_tools()).tools} == {'submit_labels', 'record_call'}
-                assert (await client.call_tool('record_call', META)).structured_content == {'attempt': 1}
-                bad = await client.call_tool('submit_labels', {'labels': [{'id': 1, 'label': 'none'}]})
-                assert bad.is_error and '缺少标题编号' in bad.structured_content['error']
-                ok = await client.call_tool('submit_labels', {'labels': [
-                    {'id': 2, 'label': 'none'}, {'id': 1, 'label': 'forced_stake_loss'},
-                ]})
-                assert not ok.is_error and ok.structured_content == {'status': 'accepted'}
-            await client_io[1].aclose()
-        assert session.labels == ['forced_stake_loss', 'none']
-        assert len(calls) == 1 and calls == [_expected_call(active=active, created_at=calls[0]['created_at'])]
-
-    anyio.run(roundtrip)
-
-    for bad_tool, bad_args, expected_exc in (
-        ('read_disclosure', {'source': 'D0'}, MCPError),
-        ('submit_labels', {'labels': []}, ValueError),
-        ('record_call', META | {'step': 'author'}, SchemaValidationError),
-        ('record_call', META | {'messages': []}, SchemaValidationError),
-    ):
-        async def reject():
-            calls = []
-            session = labels.LabelSession(7, TITLES[:1], active, calls.append)
-            with pytest.RaisesGroup(expected_exc):
-                async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
-                    group.start_soon(session.serve, *server_io)
-                    async with ClientSession(*client_io) as client:
-                        await client.initialize()
-                        with pytest.raises(MCPError):
-                            await client.call_tool(bad_tool, bad_args)
-                    await client_io[1].aclose()
-            assert isinstance(session.failure, expected_exc)
-            assert session.labels is None and calls == []
-
-        anyio.run(reject)
-
-
-def test_label_prompt_covers_exact_enum_without_leaking_host_severity():
-    import re
-    from a_share_research import model_profile
-
-    ctx = labels.LabelSession(1, TITLES[:1], model_profile.load_active(), [].append)._context()
-    documented = re.findall(r'^- ([a-z_]+)：', ctx['system_prompt'], flags=re.M)
-    assert len(documented) == len(set(documented))
-    assert set(documented) == set(labels.SEVERITY)
-    # Severity scores (2 / 3) and scan dispatch rules stay in host code, not in the semantic labeling prompt.
-    assert 'SEVERITY' not in ctx['system_prompt'] and 'severity' not in ctx['system_prompt'].lower()

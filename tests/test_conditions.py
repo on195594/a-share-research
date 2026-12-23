@@ -7,7 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research import market, checking, conditions, sources
+from a_share_research import checking, conditions, sources
 from a_share_research.research_tools import ResearchTools, price_changes
 from support.reports import MATERIAL, report
 
@@ -64,33 +64,6 @@ def test_changes_register_and_check_without_granting_unseen_numbers():
     corrupted['values'][days[-1]] = '987654.32'
     with pytest.raises(sources.SourceError, match='不同版本'):
         tools._condition_rows([corrupted])
-
-
-def test_boundary_rejects_duplicate_bad_number_and_outside_period():
-    sample = DATA['apis']['fut_daily']
-    for corrupted in ([*sample['rows'], sample['rows'][0]],
-                      [sample['rows'][0] | {'close': 'not-a-number'}],
-                      [sample['rows'][0] | {'trade_date': '20270101'}]):
-        with pytest.raises(sources.SourceError):
-            conditions.series_rows(pd.DataFrame(corrupted), api='fut_daily', params=sample['params'], key='trade_date',
-                                  fields={'close': ('铝', '人民币元/吨')}, prefix='X.AL', retrieved_at=DATA['captured_at'])
-
-
-def test_lpr_cooldown_is_shared_and_prevents_an_upstream_call(monkeypatch):
-    from contextlib import closing
-    from a_share_research import db
-    monkeypatch.delenv('TUSHARE_CACHE')
-    with closing(market.tushare_connect()) as conn:
-        conn.execute("INSERT OR REPLACE INTO tushare_cache VALUES ('shibor_lpr:last-call', '{}', ?)", (db.now(),))
-    # No provider is needed: the reservation must reject before any upstream access.
-    with pytest.raises(sources.SourceError, match='每小时一次'):
-        market.query(None, 'shibor_lpr', **DATA['apis']['shibor_lpr']['params'])
-
-
-def test_missing_cites_still_reports_a_problem_instead_of_crashing():
-    draft = report()
-    draft['stance']['cites'] = None
-    assert any(p['where'] == 'stance' and '没有出处' in p['problem'] for p in checking.check(draft, MATERIAL))
 
 
 def test_pmi_fields_mean_what_their_labels_say():

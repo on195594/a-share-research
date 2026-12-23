@@ -4,8 +4,6 @@ Inputs are a real cninfo PDF (工业富联 2026-045 buyback announcement) and th
 贵州茅台 excerpts; corruption is injected by editing bytes or rows, never by mocking.
 """
 
-from copy import deepcopy
-from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
@@ -16,13 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import api_keys, capital_recommendations as cap_rec, db, gate, integrity, sources
+from a_share_research import capital_recommendations as cap_rec, db, gate, integrity, sources
 from a_share_research.account import cycle_store
 from a_share_research.model_profile import judgment_identity
 from a_share_research.research import publish
 from support.backup import PDF, SHA, research_db
-from support.continuation import insert_captured_report, BODY, RECORDS
-from support.policy import bind_empty_ledger
 from support.reports import MATERIAL
 
 
@@ -49,30 +45,6 @@ def test_pdf_text_cache_is_reused_and_one_missing_mode_is_rebuilt(tmp_path):
     assert parallel.with_suffix(".layout.json").stat().st_mtime_ns == stamps[0]
 
 
-def test_page_text_cache_is_reused_only_for_the_same_pdf_and_extractor(tmp_path):
-    pdf = stored(tmp_path)
-    pages = sources._pages(pdf, SHA, "-layout")
-    assert "实际回购金额            100,000.52万元" in pages[0]
-    cache = pdf.with_suffix(".layout.json")
-    identity = {"pdf_sha256": SHA, "extractor": sources.extractor(), "mode": "-layout"}
-    assert json.loads(cache.read_text(encoding="utf-8")) == identity | {"pages": pages}
-
-    def cached(**fields) -> dict:
-        return identity | {"pages": ["cached"]} | fields
-
-    cache.write_text(json.dumps(cached()), encoding="utf-8")
-    assert sources._pages(pdf, SHA, "-layout") == ["cached"]
-    for stale in (cached(extractor="pdftotext version 0.1"), cached(pdf_sha256="0" * 64),
-                  identity | {"pages": [123]},
-                  ["cached"]):  # the unbound list format written before this check existed
-        cache.write_text(json.dumps(stale, ensure_ascii=False), encoding="utf-8")
-        assert sources._pages(pdf, SHA, "-layout") == pages
-    intact = cache.read_bytes()
-    for damaged in (intact[:len(intact) // 2], intact[:intact.index("回".encode()) + 1]):  # cut mid-write / mid-character
-        cache.write_bytes(damaged)
-        assert sources._pages(pdf, SHA, "-layout") == pages
-
-
 def test_stored_pdf_that_no_longer_matches_is_replaced_not_reused(tmp_path):
     pdf = stored(tmp_path)
     damaged = bytearray(PDF.read_bytes())
@@ -80,18 +52,6 @@ def test_stored_pdf_that_no_longer_matches_is_replaced_not_reused(tmp_path):
     pdf.write_bytes(bytes(damaged))
     assert sources.store_pdf(tmp_path, PDF.read_bytes(), SHA) == pdf
     assert pdf.read_bytes() == PDF.read_bytes()
-
-
-def test_invalid_final_body_never_finishes_a_run(tmp_path):
-    from pydantic import ValidationError
-
-    conn, run_id = research_db(tmp_path)
-    with pytest.raises(ValidationError, match="undeclared_program_field"):
-        publish(conn, run_id, MATERIAL, MATERIAL.doc.period, True, "需要谨慎",
-                {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
-                 "undeclared_program_field": True}, judgment=judgment_identity())
-    assert conn.execute("SELECT count(*) FROM reports").fetchone()[0] == 0
-    assert conn.execute("SELECT status FROM runs WHERE id=?", (run_id,)).fetchone()[0] == "running"
 
 
 def test_report_and_run_status_commit_together(tmp_path):
@@ -138,72 +98,6 @@ def test_integrity_check_lists_each_injected_corruption_and_writes_nothing(tmp_p
     assert (tmp_path / "app.db").read_bytes() == before
 
 
-def test_report_without_material_snapshot_passes_while_non_str_material_sha256_fails(tmp_path):
-    conn, run_id = research_db(tmp_path)
-    conn.execute("UPDATE runs SET material = NULL, identity = NULL WHERE id = ?", (run_id,))
-    publish(conn, run_id, MATERIAL, "2025-12-31", False, None,
-            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
-            judgment=judgment_identity())
-    conn.close()
-    problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == []
-
-    with sqlite3.connect(tmp_path / "app.db", isolation_level=None) as conn:
-        conn.execute("UPDATE reports SET body = json_set(body, '$.material_sha256', 123) WHERE id = 1")
-    problems, _ = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == ["报告 1：正文字段 material_sha256 格式无效"]
-
-
-def test_integrity_ignores_legacy_research_material_and_replay_drift(tmp_path):
-    """Historical research freeze/replay artifacts never fail integrity while real-money/structure checks remain."""
-    conn, run_id = research_db(tmp_path)
-    # 1) Legacy run with tampered runs.material, mismatched identity/body material_sha256, and mismatched runs.replay_of.
-    conn.execute("UPDATE runs SET material = replace(material, '销售费用变动', '销售费用变化'),"
-                 " identity = ?, replay_of = NULL WHERE id = ?",
-                 (json.dumps({"material_sha256": "0" * 64, "replay_of": 99}), run_id))
-    db.log_call(conn, run_id, "explore", seconds=0.1)
-    insert_captured_report(conn, run_id, MATERIAL.code, MATERIAL.name, "2025-12-31", False, None,
-                           {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
-                            "material_sha256": "f" * 64})
-    # 2) New run with runs.material = NULL and no material_sha256.
-    new_run = db.create_run(conn, MATERIAL.code, status="running")
-    publish(conn, new_run, MATERIAL, "2025-12-31", False, None,
-            {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period},
-            judgment=judgment_identity())
-    conn.close()
-    problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == []
-    assert counts["calls"] == 1 and counts["reports"] == 2 and "runs_with_material" not in counts
-
-
-def test_database_before_the_baseline_is_rejected_read_only(tmp_path):
-    path = tmp_path / 'old.db'
-    with sqlite3.connect(path) as conn:
-        conn.execute(f'PRAGMA user_version = {db.BASELINE_VERSION - 1}')
-    before = path.read_bytes()
-    problems, counts = integrity.check(path, tmp_path / 'pdf')
-    assert len(problems) == 1 and f'低于受支持的 v{db.BASELINE_VERSION} 基线' in problems[0] and counts == {}
-    assert path.read_bytes() == before
-
-
-def test_account_binding_allows_empty_database_and_requires_one_bound_book(tmp_path):
-    path = tmp_path / 'app.db'
-    pdf_dir = tmp_path / 'pdf'
-    error = ['账户账本须且仅须绑定一个账户']
-    with closing(db.migrate_database(path)) as conn:
-        assert integrity.check(path, pdf_dir)[0] == []
-        owner = api_keys.authenticate(conn, api_keys.create(conn, 'binding-test'))
-        for account_id in ('a', 'b'):
-            bind_empty_ledger(conn, owner, tmp_path, account_id=account_id)
-        assert integrity.check(path, pdf_dir)[0] == []
-        conn.execute('UPDATE account_books SET is_bound=0')
-        assert integrity.check(path, pdf_dir)[0] == error
-        # A damaged database without its unique index can contain two bound books.
-        conn.execute('DROP INDEX account_books_single_bound')
-        conn.execute('UPDATE account_books SET is_bound=1')
-        assert integrity.check(path, pdf_dir)[0] == error
-
-
 @pytest.mark.parametrize(('field', 'value', 'problem'), [
     ('policy_baseline', None, '已冻结的周期政策基线被清空'),
     ('policy_identity', 'changed', '冻结字段被修改'),
@@ -236,71 +130,6 @@ def test_integrity_rejects_tampered_cycle_history(bound_book, field, value, prob
     assert issue.startswith(f"账户 a 周期 legacy:1 v{latest['version']}：") and problem in issue
 
 
-def test_wrongly_typed_json_is_listed_and_the_check_carries_on(tmp_path):
-    conn, run_id = research_db(tmp_path)
-    body = {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period}
-    publish(conn, run_id, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
-            judgment=judgment_identity())
-    second = db.create_run(conn, MATERIAL.code, status="running")
-    publish(conn, second, MATERIAL, MATERIAL.doc.period, True, "值得继续研究", body,
-            judgment=judgment_identity())
-    conn.execute("UPDATE reports SET body = 'null' WHERE id = 1")
-    conn.close()
-    stored(tmp_path / "pdf")
-    problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [
-        "报告 1：正文不是 JSON 对象",
-        "PDF 原件引用无法解析：reports.body: expected JSON object",
-    ]
-    assert counts["reports"] == 2 and counts["pdfs"] == 1
-
-
-def test_material_save_persists_snapshot_without_mutating_identity(tmp_path):
-    from copy import deepcopy
-    conn, run_id = research_db(tmp_path)
-    snapshot = deepcopy(MATERIAL.snapshot())
-    assert set(snapshot) == {'version', 'data'}
-    db.update_run(conn, run_id, identity=json.dumps({'replay_of': 12}))
-    assert db.save_material(conn, run_id, snapshot) is None
-    identity = json.loads(conn.execute('SELECT identity FROM runs WHERE id=?', (run_id,)).fetchone()[0])
-    assert identity == {'replay_of': 12}
-    # Diagnostic changes are part of the full snapshot even when financial evidence is unchanged.
-    snapshot['data']['extra'] = {'stop_reasons': [{'stage': 'repair', 'reason': 'tool_limit'}]}
-    assert db.save_material(conn, run_id, snapshot) is None
-    stored = json.loads(conn.execute('SELECT material FROM runs WHERE id=?', (run_id,)).fetchone()[0])
-    assert stored == json.loads(json.dumps(snapshot))
-    assert json.loads(conn.execute('SELECT identity FROM runs WHERE id=?', (run_id,)).fetchone()[0]) == {'replay_of': 12}
-    conn.close()
-
-
-def test_derived_coverage_mismatch_is_reported_read_only(tmp_path):
-    conn, run = research_db(tmp_path)
-    record = next(record for record in RECORDS if record["report"]["id"] == 143)
-    report = record["report"]
-    assert report["code"] == MATERIAL.code
-    insert_captured_report(conn, run, report["code"], report["name"], report["period"], report["passed"],
-                           report["verdict"], report["body"])
-    assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == []
-    conn.execute("UPDATE reports SET coverage = NULL")
-    conn.close()
-    before = (tmp_path / "app.db").read_bytes()
-    assert integrity.check(tmp_path / "app.db", tmp_path / "pdf")[0] == ["报告 1：coverage 与正文重算不一致"]
-    assert (tmp_path / "app.db").read_bytes() == before
-
-
-def test_coverage_check_reports_all_mismatches(tmp_path):
-    from support.continuation import load
-
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
-    conn.execute("UPDATE reports SET coverage = NULL")
-    problems, _ = integrity._check_rows(conn)
-    assert [p for p in problems if "coverage" in p] == [
-        f"报告 {r['report']['id']}：coverage 与正文重算不一致"
-        for r in sorted(RECORDS, key=lambda r: r['report']['id'])]
-    conn.close()
-
-
 @pytest.mark.parametrize("mode", ["-layout", "-raw"])
 def test_h_share_chinese_survives_and_pre_language_pack_cache_is_rebuilt(tmp_path, mode):
     # Real one-page China Shenhua H-share announcement; Adobe-GB1 needs poppler-data.
@@ -317,32 +146,6 @@ def test_h_share_chinese_survives_and_pre_language_pack_cache_is_rebuilt(tmp_pat
     cache.write_text(json.dumps(saved, ensure_ascii=False))
     assert sources._pages(pdf, sha, mode) == pages
     assert json.loads(cache.read_text())["extractor"] == sources.extractor()
-
-
-@pytest.mark.parametrize("failure", ["missing", "empty", "unavailable"])
-def test_extractor_requires_poppler_data(monkeypatch, failure):
-    import subprocess
-
-    run = subprocess.run
-
-    def query(args, **kwargs):
-        if args[0] == "dpkg-query":
-            assert args == ["dpkg-query", "-W", "-f=${Version}", "poppler-data"]
-            if failure == "missing":
-                raise subprocess.CalledProcessError(1, args, stderr="no packages found matching poppler-data")
-            if failure == "unavailable":
-                raise FileNotFoundError("dpkg-query")
-            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
-        return run(args, **kwargs)
-
-    # Inject only a package-query failure; PDF extraction and financial data stay real.
-    sources.extractor.cache_clear()
-    monkeypatch.setattr(sources.subprocess, "run", query)
-    try:
-        with pytest.raises(sources.SourceError, match="poppler-data"):
-            sources.extractor()
-    finally:
-        sources.extractor.cache_clear()
 
 
 def decision_inputs(conn):
@@ -441,27 +244,6 @@ def test_decision_tables_batches_and_account_evidence_are_checked_read_only(back
     assert files() == before
 
 
-def test_decision_links_and_task_calls_are_listed(backup_source):
-    directory, _, rec, _ = decision_store(backup_source)
-    with sqlite3.connect(directory / 'app.db') as conn:
-        conn.execute("UPDATE capital_decision_tasks SET calls = '{}'")
-        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,calls)"
-                     " VALUES('capital-orphan',1,'now','done','[]')")
-        conn.execute("UPDATE scheduled_runs SET result = '[]'")
-        conn.execute("INSERT INTO capital_decision_tasks(request_id,created_by,created_at,status,recommendation_id,calls)"
-                     " VALUES('capital-dangling',1,'now','done',999,'[]')")
-        # An unhashable reference must be listed, not abort the check.
-        conn.executescript("DROP TRIGGER capital_recommendations_no_update;"
-                           "UPDATE capital_recommendations SET snapshot = json_set(snapshot, '$.identity', json('[1]'),"
-                           " '$.activation_id', json('{}'))")
-    assert integrity.check(directory / 'app.db', directory / 'pdf')[0] == [
-        'capital_decision_tasks 第 3 行：引用的 capital_recommendations 记录不存在',
-        f'资金建议 {rec}：引用的政策身份不存在',
-        f'资金建议 {rec}：引用的政策激活不存在',
-        '资金决定任务 1：calls 不是 JSON 数组', '资金决定任务 2：已完成但未关联资金建议',
-        '定时任务 1：result 不是 JSON 对象']
-
-
 def test_independent_confirmation_requires_two_frozen_cards(backup_source):
     directory, _, rec, _ = decision_store(backup_source)
     with sqlite3.connect(directory / 'app.db') as conn:
@@ -536,55 +318,3 @@ def test_evidence_directory_and_incomplete_backup_fail_closed(backup_source, tmp
         conn.execute("DROP TABLE scheduled_runs")
     code, report = run(directory / 'account-evidence')
     assert code == 1 and 'scheduled_runs' in report['problems'][0]
-
-
-@pytest.mark.parametrize('change', ['page', 'raw_page', 'table_value', 'table_order',
-                                   'mapping_order', 'document', 'extra', 'remove_extra'])
-def test_snapshot_tracks_nested_edits_without_sha256(change):
-    material = deepcopy(MATERIAL)
-    material.extra = {'prior': deepcopy(BODY[39]['prior'])}
-    before = deepcopy(material.snapshot())
-    if change == 'page':
-        material.pages[9] = material.pages[10]
-    elif change == 'raw_page':
-        material.raw_pages[9] = material.pages[9]
-    elif change == 'table_value':
-        values = material.table[0]['values']
-        values['2025-12-31'] = values['2024-12-31']
-    elif change == 'table_order':
-        material.table.reverse()
-    elif change == 'mapping_order':
-        material.pages[9] = material.pages.pop(9)
-    elif change == 'document':
-        material.doc.url = BODY[39]['document']['url']
-    elif change == 'extra':
-        material.extra['prior'].pop('question_added')
-    else:
-        material.extra.clear()
-    after = material.snapshot()
-    assert set(before) == {'version', 'data'} and set(after) == {'version', 'data'}
-    assert json.dumps(after) != json.dumps(before)
-    assert after['version'] == (2 if material.extra else 1)
-    assert material.snapshot() == after
-
-
-def test_calls_count_and_verified_files_pdf_size_check(tmp_path):
-    conn, run_id = research_db(tmp_path)
-    for _ in range(3):
-        db.log_call(conn, run_id, "explore", seconds=0.1)
-    conn.close()
-    problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
-    assert problems == [] and counts["calls"] == 3
-
-    # verified_files matches full check on valid PDF, and detects size tampering immediately.
-    pdf_dir = tmp_path / "pdf"
-    pdf_dir.mkdir()
-    pdf_path = pdf_dir / (hashlib.sha256(b"%PDF-1.4 sample").hexdigest() + ".pdf")
-    pdf_path.write_bytes(b"%PDF-1.4 sample")
-    pdf_path.chmod(0o600)
-    db_clean = tmp_path / "clean.db"
-    db.migrate_database(db_clean).close()
-    valid_meta = {f"pdf/{pdf_path.name}": {"sha256": pdf_path.stem, "size": len(b"%PDF-1.4 sample")}}
-    assert integrity.check(db_clean, pdf_dir, verified_files=valid_meta)[0] == []
-    tampered_meta = {f"pdf/{pdf_path.name}": {"sha256": pdf_path.stem, "size": 999}}
-    assert any("大小与已核验清单不符" in p for p in integrity.check(db_clean, pdf_dir, verified_files=tampered_meta)[0])

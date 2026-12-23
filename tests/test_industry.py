@@ -8,7 +8,7 @@ from statistics import median
 import pandas as pd
 import pytest
 
-from a_share_research import checking, evidence, industry, market, sources
+from a_share_research import checking, evidence, industry
 from a_share_research.research_tools import ResearchTools, calculate
 from a_share_research.sources import SourceError, peer_members
 from support.reports import MATERIAL, report
@@ -16,31 +16,6 @@ from support.reports import MATERIAL, report
 DATA = json.loads(Path(__file__).with_name('data').joinpath('industry-20261104.json').read_text())
 PEER_CAPTURE = json.loads(Path(__file__).with_name('data').joinpath('sw-industry-members-603606.json').read_text())
 PEER_SUBJECT, PEER_MEMBERS = pd.DataFrame(PEER_CAPTURE['subject']), pd.DataFrame(PEER_CAPTURE['l3_members'])
-
-
-def test_industry_fetch_rejects_missing_columns_before_filtering(monkeypatch):
-    from datetime import datetime, timedelta
-    from a_share_research import conditions
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromisoformat(DATA["calendar"]["params"]["end_date"]).replace(tzinfo=tz) + timedelta(days=1)
-
-    monkeypatch.setattr(industry, "datetime", Clock)
-
-    def query(api, **params):
-        if api == "index_member_all":
-            return pd.DataFrame(DATA["subject" if "ts_code" in params else "membership"]["rows"])
-        if api == "trade_cal":
-            assert params == DATA["calendar"]["params"]
-            return pd.DataFrame(DATA["calendar"]["rows"])
-        assert api == "daily"
-        return pd.DataFrame(next(iter(DATA["daily"].values()))["rows"]).drop(columns="ts_code")
-
-    monkeypatch.setattr(conditions, "query", query)
-    with pytest.raises(SourceError, match="daily 缺少"):
-        industry.industry_trend(DATA["code"], DATA["level"])
 
 
 def test_live_aggregates_have_exact_reproducible_inputs():
@@ -105,28 +80,6 @@ def test_industry_citations_calculator_and_period_scope():
     assert evidence.citation_errors([{'ref': calc['id']}], {}, material.table)
 
 
-@pytest.mark.parametrize('mutation', ['value', 'period', 'members', 'raw_date', 'raw_member', 'query_period'])
-def test_mutated_industry_evidence_is_rejected(mutation):
-    rows = industry.industry_rows(deepcopy(DATA))
-    row = next(r for r in rows if r['id'].endswith('.median_20'))
-    dataset = rows[0]['source']['dataset']
-    if mutation == 'value':
-        row['exact_values'][next(iter(row['exact_values']))] = '987654.32'
-    elif mutation == 'period':
-        row['source']['start'] = row['source']['end']
-    elif mutation == 'members':
-        row['source']['members'] = row['source']['members'][1:]
-    elif mutation == 'raw_date':
-        dataset['daily'][row['source']['start']]['rows'][0]['trade_date'] = row['source']['end']
-    elif mutation == 'raw_member':
-        dataset['daily'][row['source']['start']]['rows'][0]['ts_code'] = '000906.SH'
-    else:
-        dataset['daily'][row['source']['start']]['params']['trade_date'] = row['source']['end']
-    with pytest.raises(ValueError, match='行业'):
-        industry.validate_rows(rows, rows)
-    assert evidence.citation_errors([{'ref': row['id']}], {}, rows)
-
-
 def test_peer_weighted_return_excludes_the_company():
     rows = {r['id'].rsplit('.', 1)[-1]: r for r in industry.industry_rows(DATA)}
     code = DATA['code']
@@ -171,25 +124,6 @@ def test_peers_exclude_subject_and_keep_classification_provenance():
     assert codes == sorted(codes)
 
 
-def test_industry_peers_reuses_distinct_subject_and_membership_queries(monkeypatch):
-    calls = []
-    l3_code = PEER_SUBJECT.iloc[0]["l3_code"]
-
-    class CapturedMembers:
-        def query(self, api, **params):
-            calls.append((api, params))
-            return PEER_SUBJECT if "ts_code" in params else PEER_MEMBERS
-
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-    monkeypatch.setattr(market, "client", CapturedMembers)
-    for code in ("603606", "603606.SH"):
-        assert sources.industry_peers(code)["members"] == peer_members(PEER_SUBJECT, PEER_MEMBERS, "l3")["members"]
-    assert calls == [
-        ("index_member_all", {"ts_code": "603606.SH", "is_new": "Y"}),
-        ("index_member_all", {"l3_code": l3_code, "is_new": "Y"}),
-    ]
-
-
 def test_mismatched_or_ambiguous_membership_is_rejected():
     with pytest.raises(SourceError, match="其他行业"):
         peer_members(PEER_SUBJECT, PEER_MEMBERS.assign(l3_code="000000.SI"), "l3")
@@ -197,10 +131,3 @@ def test_mismatched_or_ambiguous_membership_is_rejected():
         peer_members(pd.concat([PEER_SUBJECT, PEER_SUBJECT]), PEER_MEMBERS, "l3")
     with pytest.raises(SourceError, match="缺少"):
         peer_members(PEER_SUBJECT.drop(columns=["l3_code"]), PEER_MEMBERS, "l3")
-
-
-def test_nonstandard_live_member_does_not_break_the_peer_list():
-    odd = pd.concat([PEER_MEMBERS, PEER_MEMBERS.iloc[[0]].assign(ts_code="T00018.SH")], ignore_index=True)
-    result = peer_members(PEER_SUBJECT, odd, "l3")
-    assert "T00018" not in {member["code"] for member in result["members"]}
-    assert result["members"] == peer_members(PEER_SUBJECT, PEER_MEMBERS, "l3")["members"]

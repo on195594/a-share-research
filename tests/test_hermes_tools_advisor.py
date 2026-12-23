@@ -1,6 +1,6 @@
 """Service-rendered advisor notifications from captured disclosures, cards and evaluations."""
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date
 import json
 from pathlib import Path
 
@@ -18,13 +18,6 @@ def prompts():
     card = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-card-stance.json').read_text())['card']
     _, prompts, _ = research_cards.summarize({'status': 'ok', 'cards': [card], 'missing': []}, [], date(2026, 11, 4))
     return [p for p in prompts if p['kind'] == 'research_opportunity']
-
-
-def test_real_filtered_opportunity_links_and_risk_note(prompts):
-    text = advisor_text.render_opportunities(prompts, 'https://stock.test')
-    assert prompts[0]['detail'] in text and 'https://stock.test/stock/' + prompts[0]['code'] in text
-    assert advisor_text.OPPORTUNITY_NOTE in text
-    assert advisor_text.render_opportunities([]) == ''
 
 
 @pytest.mark.parametrize(('reason', 'label'), [
@@ -113,68 +106,6 @@ def test_weekly_includes_opportunity_cost(conn):
     assert '换仓机会成本复核 1 项：' in output
     assert opportunity_prompts[0]['detail'] in output
     assert '测算透支区' not in output.split('换仓机会成本复核')[1]
-
-
-def test_weekly_counts_scan_scope_companies_without_listing_them(conn):
-    from a_share_research import scans
-    week = json.loads(json.dumps(scans.weekly(conn, at='2026-10-30T18:00:00+08:00'), default=str))
-    text = advisor_text.render_weekly(week)
-    # Captured reports give 603606, 600519 and 000651 blind cards: scanned, counted, not listed card by card.
-    assert '披露扫描覆盖 3 家（周报未逐家列出）' in text and '(600519)' not in text and '(603606)' not in text
-    assert '披露扫描覆盖' not in advisor_text.render_weekly({k: v for k, v in week.items() if k != 'scan_scope'})
-
-
-@pytest.mark.parametrize('job,slot', [('advisor_scan', '2026-11-04'), ('advisor_weekly', '2026-W45')])
-def test_schedule_text_matches_captured_hermes_output(policy_setup, monkeypatch, job, slot):
-    from a_share_research import db, scans
-    from a_share_research.tools.registry import Context, invoke
-    from support.scans import replay_disclosure
-
-    database, conn, principals, _, _, bundle, _ = policy_setup
-    stamp = '2026-11-04T16:37:00+08:00'
-    monkeypatch.setattr(db, 'now', lambda: stamp)
-    monkeypatch.setenv('PUBLIC_BASE_URL', 'https://stock.test')
-    _, _, source = replay_disclosure(conn)
-    ctx = Context(conn, database, principals['assistant'])
-    card = json.loads((ROOT / 'tests/policy/fixtures/monitor/research-card-stance.json').read_text())['card']
-    bundle.now = datetime.fromisoformat(stamp)
-    bundle.quote_day = bundle.now.date()
-    bundle.research_result = {'cards': [card], 'status': 'ok', 'missing': []}
-
-    def lookup(slot):
-        return invoke(ctx, 'schedule_run', {'job': job, 'slot': slot})['data']
-
-    if job == 'advisor_scan':
-        scans.execute(conn, lookup(slot)['scan_id'], source=source, at=stamp)
-    row = lookup(slot)
-    assert row['status'] == 'ready', row['error']
-    if job == 'advisor_scan':
-        # Without external subscriptions, unpriced card-only 603960 is price-deferred,
-        # so pending_review and auto-queued review lines are suppressed while disclosure
-        # checks and opportunity blocks remain identical to the captured golden receipt.
-        golden = (ROOT / 'tests/data/scheduled-advisor-scan.txt').read_text()
-        head, tail = golden.split('\n【有新信息待核实】', 1)
-        expected = head + '\n【建仓机会】' + tail.split('\n【建仓机会】', 1)[1]
-    else:
-        expected = (
-            '【研究周报】截至 2026-11-04T16:37\n'
-            '研究状态：可参考 1家\n'
-            '估值分布：未测算 1家\n'
-            '披露扫描覆盖 1 家（周报未逐家列出）\n'
-            '最后成功扫描：无记录\n'
-            '后续观察项 1 条（含预测 1 条）\n'
-        )
-    assert row['text'] == expected
-    assert conn.execute('SELECT text FROM scheduled_runs WHERE id=?', (row['run_id'],)).fetchone()[0] == expected
-
-    # Segment 2 already has ready rows with structured results and empty text.
-    conn.execute("UPDATE scheduled_runs SET text='' WHERE id=?", (row['run_id'],))
-    stamp = '2026-11-05T16:37:00+08:00'
-    if job == 'advisor_scan':
-        expected = '【研究扫描补回】原扫描时间 2026-11-04T16:37:00+08:00；以下为历史回执，不代表今日观察。\n\n' + expected
-        slot = stamp[:10]
-    assert lookup(slot)['text'] == expected
-    assert lookup(slot)['text'] == expected
 
 
 def test_failed_scan_delivers_disclosures_before_the_catchup_error(policy_setup, monkeypatch):

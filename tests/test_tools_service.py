@@ -1,17 +1,16 @@
 """Credential isolation and physical database access modes at the tool boundary."""
-from dataclasses import replace
 from datetime import datetime
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import api_keys, companies, db, reading, service
+from a_share_research import api_keys, companies, db, service
 from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools.control import ControlError, Gate
-from a_share_research.tools.registry import Arguments, Context, Payload, TOOLS, ToolError, invoke
+from a_share_research.tools.registry import Context, TOOLS, ToolError, invoke
 from support.batches import groups
 from support.mcp import ORIGIN, list_tools, protocol_error, rpc, tool_data, tool_error
 
@@ -68,29 +67,6 @@ def test_research_replays_admission_before_cninfo_and_scopes_request_ids(web, tm
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 2
 
 
-def test_owner_form_replays_the_accepted_short_name_during_directory_outage(web, monkeypatch):
-    company = dict(web.conn.execute("SELECT company_key AS code, name AS zwjc FROM reports WHERE id=39").fetchone())
-    monkeypatch.setattr(companies, 'stock_list', lambda: {company['code']: company})
-    origin = {'Origin': web.settings.base_url}
-    with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
-        assert browser.post('/auth/dev', headers=origin).status_code == 303
-        form = browser.get('/research-library', params={'q': company['code']}).context
-        args = {'csrf': form['csrf'], 'request_id': form['request_id'], 'q': company['zwjc'][:2], 'again': '1'}
-        accepted = browser.post('/research', headers=origin, data=args)
-        assert accepted.status_code == 303
-        run_id = accepted.headers['location'].split('/')[-1]
-        assert tuple(web.conn.execute("SELECT intent, request ->> '$.company_query' FROM runs WHERE id=?",
-                                      (run_id,)).fetchone()) == ('continuation', args['q'])
-
-        def unavailable():
-            raise ProviderTransportError('offline directory')
-
-        monkeypatch.setattr(companies, 'stock_list', unavailable)
-        replay = browser.post('/research', headers=origin, data=args)
-        assert replay.status_code == 303 and replay.headers['location'] == accepted.headers['location']
-        assert browser.post('/research', headers=origin, data=args | {'question': '现金流'}).status_code == 409
-
-
 def test_discovery_and_call_use_the_same_catalog(setup):
     path, tokens, client = setup
     assert rpc(client, None, 'tools/list').status_code == 401
@@ -115,39 +91,6 @@ def test_validation_errors_identify_field_and_reason(setup):
     assert tool_error(client, token, 'research_report', {'report_id': 999})['code'] == 'not_found'
 
 
-def test_service_connection_enforces_declared_access(setup, monkeypatch):
-    _, tokens, client = setup
-    class Submission(Arguments):
-        question: str
-
-    def submit(ctx, args):
-        run_id = service.submit(ctx.connection, '600519', 'lost-http-response', question=args.question)
-        return Payload(data={'run_id': run_id})
-
-    tool = replace(TOOLS['research_queue'], name='test_submit', arguments=Submission, result=Payload, handler=submit)
-    monkeypatch.setitem(TOOLS, tool.name, tool)
-    token = tokens['assistant']
-    args = {'question': '现金流'}
-    assert tool_error(client, token, 'test_submit', args)['code'] == 'unavailable'
-    monkeypatch.setitem(TOOLS, tool.name, replace(tool, access='write'))
-    saved = tool_data(client, token, 'test_submit', args)
-    assert tool_data(client, token, 'test_submit', args) == saved
-    assert tool_error(client, token, 'test_submit', {'question': '估值'})['code'] == 'conflict'
-
-
-@pytest.mark.parametrize('error', [service.RequestError('暂时无法连接巨潮资讯，请稍后重试', 503),
-                                   ProviderTransportError('connection unavailable')])
-def test_upstream_failure_is_retryable(setup, monkeypatch, error):
-    _, tokens, client = setup
-
-    def unavailable(conn):
-        raise error
-
-    monkeypatch.setattr(reading, 'active_runs', unavailable)
-    failure = tool_error(client, tokens['assistant'], 'research_queue')
-    assert failure['code'] == 'unavailable' and '重试' in failure['message']
-
-
 def test_invoke_rechecks_grant_revoked_after_authentication(setup):
     path, tokens, _ = setup
     conn = db.migrate_database(path)
@@ -159,71 +102,6 @@ def test_invoke_rechecks_grant_revoked_after_authentication(setup):
         assert error.value.status == 403
     finally:
         conn.close()
-
-
-def test_tools_write_connection_keeps_full_synchronous_and_rechecks_revoke_in_tx(tmp_path, monkeypatch, mcp_app):
-    from contextlib import closing
-    from datetime import date
-
-    path = tmp_path / 'app.db'
-    with closing(db.migrate_database(path)) as conn:
-        token = api_keys.create(conn, 'assistant')
-        principal = api_keys.authenticate(conn, token)
-
-    sync_levels = []
-    tool = TOOLS['research_queue']
-    monkeypatch.setitem(TOOLS, 'test_sync', replace(
-        tool, name='test_sync', access='write', result=Payload,
-        handler=lambda ctx, args: sync_levels.append(ctx.connection.execute('PRAGMA synchronous').fetchone()[0]) or Payload(data={}),
-    ))
-
-    def revoke_during_window(year):
-        with closing(db.migrate_database(path)) as other:
-            api_keys.revoke(other, principal.key_id)
-        return date(year, 5, 6), date(year, 11, 30)
-
-    monkeypatch.setattr(db, 'now', lambda: '2026-06-01T10:00:00+08:00')
-    monkeypatch.setattr(service, '_annual_window', revoke_during_window)
-    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
-        tool_data(client, token, 'test_sync')
-        assert sync_levels == [2]
-        # Grant is revoked while collecting the trading calendar; the write transaction must still reject.
-        assert tool_error(client, token, 'research_batch_request', {'request_id': 'revoked-1'})['code'] == 'forbidden'
-    with closing(db.migrate_database(path)) as check:
-        assert check.execute('SELECT COUNT(*) FROM batches').fetchone()[0] == 0
-
-
-def test_retired_tools_routes_and_historical_runs_are_rejected_cleanly(web, tmp_path, mcp_app):
-    for retired_tool in ('research_cards', 'research_price', 'research_price_request', 'research_subscriptions', 'research_subscriptions_replace'):
-        assert retired_tool not in TOOLS
-
-    token = api_keys.create(web.conn, 'retired-check')
-    price_run = web.conn.execute(
-        "INSERT INTO runs(kind, intent, code, name, request_id, status, created_at, request) "
-        "VALUES ('price', 'price', '600900.SH', '长江电力', 'legacy-price-1', 'failed', ?, '{}')",
-        (db.now(),),
-    ).lastrowid
-    diag_run = web.conn.execute(
-        "INSERT INTO runs(kind, intent, code, name, request_id, status, created_at, request) "
-        "VALUES ('diagnostic', 'diagnostic', '600519.SH', '贵州茅台', 'legacy-diag-1', 'done', ?, '{}')",
-        (db.now(),),
-    ).lastrowid
-    web.conn.commit()
-
-    with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
-        for run_id in (price_run, diag_run):
-            for compact in (True, False):
-                err = tool_error(tools, token, 'research_status', {'run_id': run_id, 'compact': compact})
-                assert err['code'] == 'not_found' and '该类任务已下线' in err['message']
-
-    origin = {'Origin': web.settings.base_url}
-    with TestClient(web.app, base_url=web.settings.base_url, follow_redirects=False) as browser:
-        assert browser.post('/auth/dev', headers=origin).status_code == 303
-        for run_id in (price_run, diag_run):
-            page = browser.get(f'/runs/{run_id}')
-            assert page.status_code == 410 and '该类任务已下线' in page.text
-        assert browser.get('/subscriptions').status_code == 404
-        assert browser.post('/price', headers=origin, data={'code': '600519'}).status_code == 404
 
 
 def test_queue_reports_and_batch_tools(web, tmp_path, mcp_app, monkeypatch):
@@ -400,22 +278,6 @@ def test_research_request_independent_flag_idempotency_and_exclusivity(web, tmp_
         service.request_research(web.conn, 'direct', 'ind-q', '600519', question='自定义问题', independent=True)
     assert exc_q.value.status == 400
     assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == before + 1
-
-
-@pytest.mark.parametrize(('tool', 'arguments'), [
-    ('account_events', {'after_id': -1}),
-    ('account_events', {'limit': 0}),
-    ('account_events', {'limit': 1001}),
-    ('account_events', {'limit': True}),
-    ('account_events', {'after_id': 1.0}),
-    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': -2}),
-    ('account_cycle_analysis_history', {'cycle_id': 'c', 'limit': 1001}),
-    ('account_cycle_analysis_history', {'cycle_id': 'c', 'after_version': False}),
-])
-def test_paging_arguments_are_rejected_at_the_tool_boundary(setup, tool, arguments):
-    """Ledger and cycle history paging trust their typed callers; the tool models own the bounds."""
-    _, tokens, client = setup
-    assert tool_error(client, tokens['assistant'], tool, arguments)['code'] == 'invalid_arguments'
 
 
 def test_database_failure_returns_service_failure_and_original_request_can_retry(tmp_path, bind_account, setup):

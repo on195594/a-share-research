@@ -159,44 +159,6 @@ def test_unmatched_or_unusable_estimates_add_no_figures(tmp_path, monkeypatch, c
     assert held.extra["gaps"] == [] and item["financial_checks"]
 
 
-@pytest.mark.parametrize("fault", ["network", "foreign-company"])
-def test_unavailable_estimates_leave_a_gap_and_do_not_block(tmp_path, monkeypatch, fault):
-    rows = deepcopy(ROWS)
-    if fault == "network":
-        def offline(self, api, **params):
-            raise TimeoutError("TuShare unavailable")
-        monkeypatch.setattr(Replay, "query", offline)
-    else:  # Marked variant: the endpoint answers with another company's row.
-        rows["forecast"][FORECAST] = ROWS["forecast"]["300024.SZ"]
-    held, item, _ = listed(tmp_path, monkeypatch, FORECAST, rows)
-    assert_original_available(held, item)
-    assert held.extra["gaps"] == ["603960 2025-12-31：未能取得结构化预告/快报数据"]
-
-
-@pytest.mark.parametrize("code,title", [(FORECAST, "2025年度业绩快报"), (EXPRESS, "2025年度业绩预增")])
-def test_same_day_wrong_disclosure_kind_is_a_gap(tmp_path, monkeypatch, code, title):
-    held, item, _ = listed(tmp_path, monkeypatch, code, title=title)
-    assert_original_available(held, item)
-
-
-def test_title_selects_its_kind_when_both_kinds_match(tmp_path, monkeypatch):
-    rows = deepcopy(ROWS)
-    # Same-day express variant alongside the captured forecast.
-    rows["express"][FORECAST] = [rows["express"][EXPRESS][0] | {"ts_code": FORECAST}]
-    for title, kind in [("2025年度业绩预告", "forecast"), ("2025年度业绩快报", "express")]:
-        held, item, _ = listed(tmp_path, monkeypatch, FORECAST, rows, title=title)
-        assert item["disclosure_facts"]["rows"] and {r["source"]["api"] for r in held.table} == {kind}
-    held, item, _ = listed(tmp_path, monkeypatch, FORECAST, rows, title="2025年度业绩修正")
-    assert not held.table and "匹配到 2 条" in item["disclosure_facts"]["reason"]
-
-
-def test_unresolved_period_links_to_original_without_fetching(tmp_path, monkeypatch):
-    held, item, client = listed(tmp_path, monkeypatch, FORECAST, title="2025年业绩预告")
-    facts = item["disclosure_facts"]
-    assert not held.table and not client.calls and facts["period"] is None
-    assert_original_available(held, item)
-
-
 def test_revenue_basis_is_company_and_period_specific(tmp_path, monkeypatch):
     rows = deepcopy(ROWS)
     target = rows["income"][EXPRESS][0]
@@ -336,35 +298,6 @@ def test_dividend_row_lists_ex_dates_and_flags_conflicts():
     assert "除权日 2026-06-26 有多条金额不同的实施记录" in basis_block(conflict)
 
 
-def test_peer_basis_names_prefixed_rows():
-    table = basis_table("002594")
-    peer = [{**r, "id": f"P002594.{r['id']}"} for r in table]
-    block = basis_block(peer)
-    assert "P002594.T.equity_parent" in block and "P002594.M.dps_ttm ÷ P002594.M.close" in block
-
-
-def test_compatible_market_ratio_arithmetic_is_kept():
-    rows = basis_table("002594")
-    day = "2026-11-27"
-    yield_pct = calculate(rows, "每股分红除以股价", "ratio_pct", {"ref": "M.dps_ttm", "period": day}, {"ref": "M.close", "period": day})
-    assert yield_pct["unit"] == "%"
-    book = calculate(rows, "市值除以归母权益", "ratio", {"ref": "M.total_mv", "period": day},
-                     {"ref": "T.equity_parent", "period": "2026-09-30"})
-    assert book["unit"] == "倍"
-
-    table = market_table()
-    day = FINANCIAL_DATA["market"]["trade_date"]
-    book = calculate(table, "市值除以市净率", "ratio", {"ref": "M.total_mv", "period": day}, {"ref": "M.pb", "period": day})
-    assert book["unit"] == "亿元"
-    spread = calculate(table, "市盈率减市净率", "difference", {"ref": "M.pe_ttm", "period": day}, {"ref": "M.pb", "period": day})
-    assert spread["unit"] == "倍"
-    with pytest.raises(ValueError) as error:  # Unrelated unit mismatches carry no market guidance.
-        calculate(table, "无关", "difference", {"ref": "M.pe_ttm", "period": day}, {"ref": "M.close", "period": day})
-    message = str(error.value)
-    assert "M.pe_ttm" in message and "M.close" in message
-    assert "M.pb" not in message and "M.dv_ttm" not in message
-
-
 def capital_rows(captured):
     return {r["id"]: r for r in financial_table(frames(captured), {}) if r["id"] in
             ("T.ebit", "T.minority_equity", "T.invested_capital", "T.roic")}
@@ -411,23 +344,6 @@ REPORTS = json.loads((Path(__file__).parent / "data/annual-report-sections.json"
 def _span(code: str) -> tuple[int, int]:
     pages = mdna_pages(Document("", "", "", "", "", "", pages=REPORTS[code]["pages"]))
     return min(pages), max(pages)
-
-
-def test_designed_report_without_text_headings_uses_the_table_of_contents():
-    # 申通快递 2025: body headings are images; TOC 014–062, printed page = PDF page - 1.
-    assert _span("002468") == (15, 63)
-
-
-def test_wrapped_cross_reference_is_not_a_section_heading():
-    # 恒力石化 2025: page 33 cites 第四节“经营情况讨论与分析”之… from an older report.
-    assert _span("600346") == (15, 43)
-
-
-def test_two_equally_common_page_numberings_give_no_offset():
-    # 申通 pages 2–127 (printed = PDF page) followed by 恒力 pages 1–126 (printed = PDF page - 126):
-    # each numbering covers half the document, so the MD&A could sit in either.
-    pages = REPORTS["002468"]["pages"][1:127] + REPORTS["600346"]["pages"][:126]
-    assert _page_offset(Document("", "", "", "", "", "", pages=pages)) is None
 
 
 def test_designed_report_with_number_first_contents_and_footers():

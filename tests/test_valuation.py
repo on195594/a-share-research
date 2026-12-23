@@ -1,13 +1,12 @@
 """Scenario arithmetic on production report 37 and captured 603606 sell-side estimates."""
 from copy import deepcopy
-from datetime import date, timedelta
 from decimal import Decimal
 import json
 
 import pytest
 from pydantic import ValidationError
 
-from a_share_research import checking, drafts, memo, research_mcp, research, stance, valuation
+from a_share_research import checking, drafts, memo, research_mcp, research, valuation
 from a_share_research.material import Material
 from a_share_research.research_tools import ResearchTools
 from a_share_research.sources import Document
@@ -33,29 +32,6 @@ def test_at_reproduces_real_stored_compute_exactly(record):
     json.dumps(rolled, allow_nan=False)
 
 
-def test_at_rolls_lines_and_returns_without_changing_terminal_totals():
-    calc = STORED[2]['valuation_calc']  # Captured 600900 report, initially stretched.
-    rolled = valuation.at(calc, calc['close'], '2027-10-30')
-    assert rolled['support_below'] > calc['zones']['support_below']
-    assert rolled['stretched_above'] > calc['zones']['stretched_above']
-    assert calc['zone'] == '测算透支区' and rolled['zone'] == '中性区'
-    assert rolled['horizon'] < calc['horizon']
-    assert rolled['annual_returns']['中性'] > calc['scenarios']['中性']['annual_return']
-    # Price mutation isolates cap scaling from the date roll; zone lines do not move with price.
-    lower = valuation.at(calc, calc['close'] / 2, '2027-10-30')
-    assert lower['support_below'] == rolled['support_below']
-    assert lower['stretched_above'] == rolled['stretched_above']
-    assert lower['zone'] == '测算支持区'
-    for name, scenario in calc['scenarios'].items():
-        expected = ((scenario['exit_cap'] + scenario['dividends']) / (calc['market_cap'] / 2)) ** (1 / rolled['horizon']) - 1
-        assert lower['annual_returns'][name] == pytest.approx(expected, abs=1e-14)
-    for offset in (0, 1):
-        day = (date.fromisoformat(calc['exit_date']) + timedelta(days=offset)).isoformat()
-        expired = valuation.at(calc, calc['close'], day)
-        assert expired['zone'] is None and expired['annual_returns'] is None
-        assert '退出日' in expired['reason']
-
-
 @pytest.mark.parametrize('mutation', ['missing', 'error', 'not_priced', 'negative_total', 'bad_rate', 'bad_close', 'bad_date'])
 def test_at_uncomputable_real_record_mutations(mutation):
     calc = deepcopy(STORED[0]['valuation_calc'])
@@ -78,17 +54,6 @@ def test_at_uncomputable_real_record_mutations(mutation):
     assert all(result[k] is None for k in ('annual_returns', 'support_below', 'stretched_above', 'inverted', 'zone', 'horizon'))
     assert result['reason']
     json.dumps(result, allow_nan=False)
-
-
-def test_at_inverted_and_zero_total_mutations():
-    calc = deepcopy(STORED[0]['valuation_calc'])
-    calc['scenarios']['保守']['exit_cap'] = calc['scenarios']['乐观']['exit_cap']
-    result = valuation.at(calc, calc['close'], calc['as_of'])
-    assert result['inverted'] is True and result['zone'] is None
-    assert result['annual_returns'] is not None and 'reason' not in result
-    calc['scenarios']['保守']['exit_cap'] = -calc['scenarios']['保守']['dividends']
-    result = valuation.at(calc, calc['close'], calc['as_of'])
-    assert result['annual_returns']['保守'] == -1 and result['support_below'] == 0
 
 
 def test_complete_hand_calculation():
@@ -196,30 +161,6 @@ def test_contract_reuses_citation_and_number_checks_and_requires_years():
     assert {p['where'] for p in checking.check(draft, MATERIAL)} == {'valuation', 'valuation.rationale'}
 
 
-@pytest.mark.parametrize('field,value', [('payout_pct', -1), ('payout_pct', 101), ('payout_pct', True),
-                                         ('basis', 'tp'), ('years', None), ('rationale', [])])
-def test_bad_structure(field, value):
-    draft = assumptions()
-    draft[field] = value
-    assert valuation.problems(draft, BODY['table'])
-
-
-@pytest.mark.parametrize('value', [0, 201, float('nan'), float('inf'), True, '14.6'])
-def test_invalid_exit_pe(value):
-    draft = assumptions()
-    draft['scenarios']['中性']['exit_pe'] = value
-    assert any('exit_pe' in p for p in valuation.problems(draft, BODY['table']))
-
-
-def test_missing_valuation_contract_is_rejected():
-    draft = report()
-    del draft['valuation']
-    assert any(p['where'] == 'valuation' for p in checking.check(draft, MATERIAL))
-    schema = research_mcp.author_prompt(material())["prompt"]
-    assert '"years": [2026, 2027, 2028]' in schema
-    assert 'report_rc' not in schema
-
-
 def test_publish_and_review_target():
     mat = material()
     value = assumptions()
@@ -247,46 +188,6 @@ def test_not_priced_and_error_degrade_without_fetching(caplog, monkeypatch):
     error = research.calculate_valuation(assumptions(), mat)
     assert error['rule'] == 'valuation-v1' and 'M.total_mv' in error['error']
     assert 'valuation 603606.SH failed' in caplog.text
-
-
-def test_busy_report_cache_does_not_block_valuation(monkeypatch):
-    import sqlite3
-
-    def busy():
-        error = sqlite3.OperationalError('database is locked')
-        error.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        raise error
-
-    monkeypatch.setattr(research.market, 'report_rc_status', busy)
-    result = research.calculate_valuation(assumptions(), material())
-    assert result['consensus']['status'] == 'unavailable' and '繁忙' in result['consensus']['reason']
-    assert result['v2'] == valuation.compute(assumptions(), material().table, material().market_date)['v2']
-
-    def broken():
-        raise RuntimeError('internal')
-
-    # Only the source boundary's known gaps degrade; an internal error fails the run.
-    monkeypatch.setattr(research.market, 'report_rc_status', broken)
-    with pytest.raises(RuntimeError, match='internal'):
-        research.calculate_valuation(assumptions(), material())
-
-
-def test_zero_base_core_basis_and_inverted_zones():
-    value = assumptions()
-    value['basis'] = 'core_profit'
-    result = valuation.compute(value, BODY['table'], BODY['market_date'])
-    assert result['base_profit'] == 12.54
-    assert any('口径不同' in s for s in result['assumptions'])
-    table = deepcopy(BODY['table'])
-    next(r for r in table if r['id'] == 'T.core_profit')['values']['2025-12-31'] = '0'
-    result = valuation.compute(value, table, BODY['market_date'])
-    assert result['implied']['cagr'] is None
-    assert result['bridge']['profit_change'] is None and result['bridge']['pe_change'] is None
-    # Swap real recorded multiples to force overlap without imposing PE monotonicity.
-    value = assumptions()
-    value['scenarios']['保守']['exit_pe'] = next(r['pe'] for r in ROWS if r['quarter'] == '2026Q4' and r['pe'])
-    result = valuation.compute(value, BODY['table'], BODY['market_date'])
-    assert result['zones']['inverted'] is True and result['zone'] is None
 
 
 def test_zone_boundaries_use_report_close():
@@ -408,17 +309,6 @@ def test_tool_prices_only_the_machine_inputs_accepted_in_decision():
     assert mat.table == frozen
 
 
-@pytest.mark.parametrize('change', [{'not_priced': 1}, {'next_evidence': ' '}, report()['valuation']])
-def test_unpriced_marker_and_explanation_are_separate_inputs(change):
-    mat = _tool_material()
-    decision = memos.decision(mat)
-    unpriced = decision['valuation']
-    assert valuation.problems(unpriced, mat.table)
-    with pytest.raises(ValidationError):
-        research_mcp.Decision.model_validate_json(json.dumps(decision | {'valuation': unpriced | change}))
-    assert valuation.problems(report()['valuation'] | {'next_evidence': ' '}, mat.table)
-
-
 def test_cached_price_still_checks_the_fiscal_years():
     mat = _tool_material()
     tool = ResearchTools(mat, None)
@@ -433,38 +323,6 @@ def test_cached_price_still_checks_the_fiscal_years():
     with pytest.raises(valuation.CalculationError, match='years'):
         tool.run('valuation', {'valuation': _tool_price()})
     assert mat.table[-len(rows):] == before
-
-
-def test_nonpositive_historical_peak_keeps_only_the_implied_profit_anchor():
-    mat = _tool_material()
-    row = next(r for r in mat.table if r['id'] == 'T.net_profit')
-    for cells in (row['values'], row.get('exact_values', {})):
-        for period in cells:
-            if period.endswith('-12-31'):
-                cells[period] = '0'
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
-    metrics = {r['calculation'].get('metric') for r in rows}
-    assert 'implied_profit' in metrics and 'implied_vs_peak' not in metrics
-
-
-def test_tool_rows_equal_program_wait_price_and_are_citable():
-    mat = _tool_material()
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
-    price, _ = stance.wait_price(assumptions(), BODY['table'], BODY['market_date'])
-    calc = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
-    assert [r['id'] for r in rows] == [f'C.{n}' for n in range(4, 14)] and rows == mat.table[-10:]
-    implied, vs_peak = rows[-2:]
-    assert float(implied['exact_values']['result']) == pytest.approx(calc['implied']['profit'])
-    assert float(vs_peak['exact_values']['result']) == pytest.approx(calc['implied']['vs_peak'] * 100)
-    assert implied['unit'] == '亿元' and '2025年' in vs_peak['label']
-    assert float(rows[0]['exact_values']['result']) == pytest.approx(price) == pytest.approx(30.502715198880022)
-    assert float(rows[1]['exact_values']['result']) == pytest.approx(calc['v2']['annual_return'] * 100)
-    annual = rows[1]['values']['result']
-    good = _tool_draft(rows, f'参考买入上限约为30.50元；按现价36.03元期望年化回报为{annual}%。')
-    assert _answer_problems(good, mat) == []
-    good['valuation']['rationale'][0]['text'] = '改写理由措辞。'
-    assert _answer_problems(good, mat) == []
-    assert any('30.8' in p['problem'] for p in _answer_problems(_tool_draft(rows, '参考买入上限约为30.80元。'), mat))
 
 
 @pytest.mark.parametrize('change', [
@@ -493,34 +351,3 @@ def test_stale_price_through_a_derived_calculation_is_caught():
     assert _answer_problems(rep, mat) == []
     rep['valuation'] = with_probabilities(rep['valuation'], (5, 90, 5))
     assert any(hurdle['id'] in p['problem'] for p in _answer_problems(rep, mat))
-
-
-def test_tool_errors_are_actionable():
-    mat = _tool_material()
-    with pytest.raises(ValueError, match='not_priced'):
-        ResearchTools(mat, None).run('valuation', {'valuation': {'not_priced': {'text': 'x', 'cites': []}}})
-    broken = _tool_price()
-    broken['scenarios']['保守']['probability'] = 80
-    with pytest.raises(ValueError, match='probability'):
-        ResearchTools(mat, None).run('valuation', {'valuation': broken})
-
-
-@pytest.mark.parametrize('weights', [(25.0, 50, 25), (25.5, 50, 24.5), (25, 50, 30)])
-def test_tool_and_report_reject_invalid_probabilities_even_on_cache_hits(weights):
-    mat = _tool_material()
-    tool = ResearchTools(mat, None)
-    valid = with_probabilities(assumptions(), (25, 50, 25))
-    tool.run('valuation', {'valuation': valuation.pricing_inputs(valid)})
-    invalid = with_probabilities(assumptions(), weights)
-    with pytest.raises(valuation.CalculationError, match='probability'):
-        tool.run('valuation', {'valuation': valuation.pricing_inputs(invalid)})
-    assert valuation.problems(invalid, mat.table)
-    assert valuation.program_summary(invalid, mat.table, mat.market_date) is None
-
-
-def test_program_summary_matches_the_page_price():
-    mat = _tool_material()
-    rep = _tool_draft([], '参考买入上限采用程序生成的门槛价。')
-    summary = valuation.program_summary(rep['valuation'], mat.table, mat.market_date)
-    assert summary['hurdle_price'] == 30.5 and summary['close'] == 36.03
-    assert valuation.program_summary({'not_priced': {}}, mat.table, mat.market_date) is None

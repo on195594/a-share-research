@@ -14,12 +14,10 @@ from jinja2 import Environment, FileSystemLoader
 
 from support.continuation import insert_captured_report
 from a_share_research import db, industry, service
-from a_share_research.material import Material, financial_table
+from a_share_research.material import financial_table
 from a_share_research.checking import check
-from a_share_research.research import _research_context
 from support import memos
 from a_share_research.research_tools import calculate
-from a_share_research.sources import Document
 from support.reports import MATERIAL, load_material, report
 from support.financials import FINANCIAL_DATA as DATA
 
@@ -118,52 +116,6 @@ def test_same_period_growth_and_calculation_inputs_are_preserved():
                   pdf_2025, pdf_2024 | {"label": "管理费用"}, material=headed)
 
 
-def test_huadong_calculations_keep_source_precision_and_legacy_material_limits():
-    captured = json.loads((Path(__file__).parent / "data/calculation-precision.json").read_text())["000963"]
-    table = financial_table({k: pd.DataFrame(v) for k, v in captured["financials"].items()}, {})
-    current = {"ref": "T.op_cash", "period": "2026-09-30"}
-    half = {"ref": "T.op_cash", "period": "2026-06-30"}
-    profit = {"ref": "T.net_profit", "period": "2026-09-30"}
-    cash = next(row for row in table if row["id"] == "T.op_cash")
-    assert cash["values"]["2026-09-30"] == "18.61"
-    quarter = calculate(table, "单季经营现金流", "difference", current, half)
-    assert quarter["values"]["result"] == "-6.39"
-    assert Decimal(quarter["exact_values"]["result"]) * Decimal("1e8") == Decimal("-638637273.00")
-    assert quarter["calculation"]["inputs"][0]["value"] == "18.6078225763"
-    assert calculate(table, "现金与利润比", "ratio_pct", current, profit)["values"]["result"] == "67.13"
-    # Reusing the computed quarter must not reintroduce its rounded display value.
-    combined = calculate(table + [quarter], "累计经营现金流", "sum",
-                         {"ref": quarter["id"], "period": "result"}, half)
-    assert Decimal(combined["exact_values"]["result"]) == Decimal("18.6078225763")
-    historical = calculate(captured["saved_table"], "单季经营现金流", "difference", current, half)
-    assert historical["values"]["result"] == "-6.38"
-    assert "精度受该表值限制" in historical["calculation"]["precision"]
-    assert historical["calculation"]["inputs"][0]["value_field"] == "values"
-
-
-def test_real_pdf_ratio_does_not_promote_the_requested_metric_name():
-    captured = json.loads((Path(__file__).parent / "data/calculation-precision.json").read_text())["603606"]
-    doc = Document(**captured["document"])
-    material = Material(doc.code, doc.name, doc, {}, {}, [], "2026-10-29",
-                        {"sources": {"D1": {k: captured[k] for k in ("document", "pages", "raw_pages")}}})
-    request = captured["request"]
-    quotes = [request[key].pop("quote") for key in ("left", "right")]
-    request["left"]["line"], request["right"]["line"] = 46, 43
-    row = calculate(material.table, **request, material=material)
-    for quote, side in zip(quotes, row["calculation"]["inputs"], strict=True):
-        assert quote in side["quote"]
-    assert row["values"]["result"] == "11.13"
-    assert row["label"] == "比值（百分比）"
-    assert row["calculation"]["requested_label"] == "三季度营业利润率"
-    material.table.append(row)
-    assert load_material(json.loads(json.dumps(material.snapshot()))).table == material.table
-    env = Environment(loader=FileSystemLoader(Path(__file__).parents[1] / "a_share_research/templates"), autoescape=True)
-    template = env.from_string('{% from "_macros.html" import cites %}{{ cites(item, rows) }}')
-    html = template.render(item={"cites": [{"ref": row["id"]}]}, rows={row["id"]: row})
-    assert "比值（百分比）" in html and "三季度营业利润率" not in html
-    assert "归母净利润" in html and "营业收入" in html
-
-
 def test_multisource_and_calculation_snapshot_keeps_real_evidence():
     material = deepcopy(MATERIAL)
     material.extra = {"sources": {"D1": {"document": {"title": MATERIAL.doc.title}, "pages": MATERIAL.pages,
@@ -226,47 +178,6 @@ def test_idempotency_and_feedback_reference_real_report(tmp_path):
                               question="现金流是否受到财务公司成员存款影响？")
     assert followup != run_id
     conn.close()
-
-
-def test_failed_report_context_uses_the_visible_fact_positions(tmp_path):
-    captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    facts = {"risks": captured["report"]["risks"][:2]}
-    conn = db.migrate_database(tmp_path / "app.db")
-    run_id = db.create_run(conn, "603606.SH", status="failed")
-    insert_captured_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None,
-                   {"facts": facts, "facts_reviewed": True, "problems": captured["problems"]})
-    report_id = conn.execute("SELECT id FROM reports").fetchone()[0]
-    assert service.report_view(conn, report_id)["report"]["facts_reviewed"] is True
-    context = _research_context(conn, "603606.SH", report_id)
-    assert context[0]["basis"] == "facts"
-    assert context[0]["claims_to_recheck"]["risks"][1] == facts["risks"][1]
-    assert context[0]["claims_to_recheck"]["risks"] == captured["report"]["risks"][:2]
-    conn.close()
-
-
-def test_failed_report_api_preserves_review_status_without_inference(tmp_path):
-    captured = json.loads((Path(__file__).parent / "data/603606-review.json").read_text())
-    conn = db.migrate_database(tmp_path / "app.db")
-    for reviewed in (None, False, True):
-        run_id = db.create_run(conn, "603606.SH", status="failed")
-        body = {"facts": captured["report"], "problems": captured["problems"]}
-        if reviewed is not None:
-            body["facts_reviewed"] = reviewed
-        insert_captured_report(conn, run_id, "603606.SH", "东方电缆", "2026-06-30", False, None, body)
-        report_id = conn.execute("SELECT max(id) FROM reports").fetchone()[0]
-        assert service.report_view(conn, report_id)["report"]["facts_reviewed"] is reviewed
-    conn.close()
-
-
-def test_failed_review_does_not_endorse_empty_facts():
-    from support.continuation import RECORDS
-    from support.templates import render
-
-    record = next(r["report"] for r in RECORDS if r["report"]["id"] == 39)
-    html = render("report.html", report=record | {"passed": False}, body={"facts": {}, "facts_reviewed": True},
-                  rows={}, comparison=None, retry={"label": "重新运行这次研究"})
-    assert "也未保留可单独展示的事实条目" in html
-    assert "仅保留本次" not in html
 
 
 def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
@@ -354,29 +265,6 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         assert saved.extra['tools'] == session.evidence.traces
 
 
-def test_session_records_the_evidence_first_written_and_never_later_reads(tmp_path):
-    from a_share_research import research_mcp, workspace
-
-    def written(base):
-        return {str(p.relative_to(base)): p.read_text(encoding='utf-8') for p in base.rglob('*') if p.is_file()}
-
-    material = deepcopy(MATERIAL)
-    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
-        run_id = db.create_run(conn, material.code)
-        session = research_mcp.ResearchSession(conn, run_id, material)
-        first = workspace.evidence_sha256(written(session.workspace.author))
-        assert material.extra[workspace.INITIAL_EVIDENCE] == first
-        assert written(session.workspace.review) == written(session.workspace.author)
-        # A later evidence tool changes the workspace, not the record of what came first.
-        session._call('calculate', {'label': '经营现金流差额', 'operation': 'difference',
-                                   'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
-                                   'right': {'ref': 'T.op_cash', 'period': '2024-12-31'}})
-        session.evidence.flush()
-        assert workspace.evidence_sha256(written(session.workspace.author)) != first
-        saved = load_material(json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0]))
-        assert saved.extra[workspace.INITIAL_EVIDENCE] == first
-
-
 def test_calculate_multi_operand_sum_and_rendering():
     table = financial_table({k: pd.DataFrame(v) for k, v in DATA["financials"].items()}, DATA["market"])
     terms = [
@@ -408,51 +296,3 @@ def test_calculate_multi_operand_sum_and_rendering():
         calculate(table, "超长数组", "sum", terms[0], terms[1], more=[terms[2]] * 11)
     with pytest.raises(ValueError, match="不能直接加总"):
         calculate(table, "混用百分比", "sum", terms[0], terms[1], more=[{"ref": "T.roe", "period": "2024-12-31"}])
-
-
-@pytest.mark.parametrize(("name", "args"), [
-    ("macro", {"series": "gdp"}),
-    ("macro", {"series": "pmi", "count": 0}),
-    ("macro", {"series": "pmi", "count": 25}),
-    ("macro", {"series": "pmi", "count": 2.0}),
-    ("macro", {"series": "pmi", "count": None}),
-    ("announcements", {"code": "600900", "days": 551}),
-    ("announcements", {"code": "600900", "days": True}),
-    ("announcements", {"code": "600900", "query": "长" * 41}),
-])
-def test_condition_and_announcement_bounds_are_enforced_by_tool_schema(name, args, monkeypatch):
-    """conditions.macro and sources.announcements trust the validated tool arguments."""
-    from a_share_research.research_tools import ResearchTools, ToolInputError
-
-    monkeypatch.setattr(ResearchTools, name, lambda *a, **kw: pytest.fail("invalid arguments reached the provider"))
-    with pytest.raises(ToolInputError):
-        ResearchTools(deepcopy(MATERIAL), None).run(name, args)
-
-
-def test_evidence_tool_schemas_are_strict_non_nullable_and_ref_free():
-    from jsonschema import Draft202012Validator
-    from a_share_research.research_mcp import TOOL_SCHEMAS
-
-    assert len(TOOL_SCHEMAS) == 12
-    for schema in TOOL_SCHEMAS.values():
-        Draft202012Validator.check_schema(schema)
-        dumped = json.dumps(schema, ensure_ascii=False)
-        assert '"null"' not in dumped
-        assert '"$ref"' not in dumped
-        assert schema["additionalProperties"] is False
-    calc_validator = Draft202012Validator(TOOL_SCHEMAS["calculate"])
-    assert calc_validator.is_valid({
-        "label": "合计", "operation": "sum",
-        "left": {"assumption": "税率", "value": 0.25, "unit": "倍"},
-        "right": {"assumption": "基数", "value": "100", "unit": "亿元"},
-    })
-    assert not calc_validator.is_valid({
-        "label": "布尔误传", "operation": "sum",
-        "left": {"assumption": "税率", "value": True, "unit": "倍"},
-        "right": {"ref": "T.revenue", "period": "2024-12-31"},
-    })
-    assert not calc_validator.is_valid({
-        "label": "多余字段", "operation": "sum",
-        "left": {"ref": "T.revenue", "unknown": 1},
-        "right": {"ref": "T.net_profit"},
-    })

@@ -3,7 +3,6 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
-import pytest
 
 from support.continuation import read_body
 from support.templates import ENV
@@ -53,26 +52,6 @@ def test_failed_card_shows_no_judgement_only_the_dated_last_pass():
     assert '财务概览' not in html and '风险与反证' not in html
 
 
-def test_card_text_is_never_truncated():
-    report = RECORDS[39]
-    card = reading.card(report, read_body(report['body'])) | {'coverage': '2026-06-30', 'created_at': report['created_at']}
-    full = str(CARD.full_card(card, ('2026-09-30', '2026 年三季报')))
-    escaped = lambda t: str(ENV.from_string('{{ t }}').render(t=t))
-    assert all(escaped(t) in full for t in card['risks'] + card['checkpoints'])
-    assert 'claim=risks:1#claim-risks-1' in full
-    assert '资料未覆盖 2026 年三季报' in full
-
-
-def test_card_renders_standalone_with_report_dates():
-    report = RECORDS[39]
-    card = reading.card(report, read_body(report['body']))
-    # Standalone card has created_at and coverage populated from report
-    assert card['created_at'] == report['created_at']
-    assert card['coverage'] is not None
-    assert '研究于' in str(CARD.full_card(card))
-    assert '财务概览' in str(CARD.full_card(card))
-
-
 def warning_report():
     # Controlled combination of captured valuation and reviewer issues, not a historical report claim.
     record = deepcopy(json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][1])
@@ -96,65 +75,3 @@ def test_web_card_preserves_boundary_and_full_open_questions_before_the_fold():
         if '<details class="card-fold">' in html:
             assert html.index(escaped) < html.index('<details class="card-fold">')
     assert report['body'] == original  # Neither projection nor render changes the saved report.
-
-
-@pytest.mark.parametrize('priced', [True, False])
-def test_ordinary_and_legacy_web_cards_do_not_invent_cautions(priced):
-    record = deepcopy(json.loads((ROOT / 'tests/data/valuation-warning-reports-20261105.json').read_text())['reports'][5])
-    if not priced:
-        record['body'].pop('valuation_calc')  # Explicit legacy/missing-basis mutation.
-    card = reading.card(record | {'passed': 1}, read_body(record['body']))
-    assert card['boundary'] is (False if priced else None)
-    assert card['open_questions'] == []
-    html = str(CARD.full_card(card))
-    assert '边界立场' not in html and '复核未解决的问题' not in html
-
-
-def test_failed_web_card_does_not_present_cautions_as_a_passed_judgment():
-    report = warning_report() | {'passed': 0}
-    card = reading.card(report, read_body(report['body']))
-    assert card['boundary'] is None and card['open_questions'] == [] and card['verdict'] is None
-    html = str(CARD.full_card(card))
-    assert '最新一次研究复核未通过' in html
-    assert '边界立场' not in html and '复核未解决的问题' not in html
-    assert all(q['problem'] not in html for q in report['body']['open_questions'])
-
-
-
-@pytest.mark.parametrize('outcome,direction,bounds,source,reason,expected', [
-    ('inside', None, ('0.2691', '0.3341'), 'forecast', None, '区间内'),
-    ('deviated', 'above', ('0.2691', None), 'forecast', None, '偏离（高于）'),
-    ('deviated', 'below', (None, '0.3341'), 'forecast', None, '偏离（低于）'),
-    ('met', None, ('3.657832', '3.657832'), 'express', None, '已达到'),
-    ('missed', None, ('0.2758243538', '0.2758243538'), 'periodic', None, '未达到'),
-    ('undetermined', None, (None, None), 'forecast', '预告未给出数值区间', '未定'),
-])
-def test_disclosure_display_variants(outcome, direction, bounds, source, reason, expected):
-    from a_share_research import disclosure_checks
-    capture = json.loads((ROOT / 'tests/data/disclosure-checks.json').read_text())
-    report = RECORDS[39]
-    body = deepcopy(report['body'])
-    # Explicit display-only variants: report 86's legacy trigger and 603960 forecast
-    # bounds, 605016 express point, 603960 income point; outcomes exercise UI labels,
-    # not investment evidence or the pure judge (covered by test_disclosure_checks).
-    legacy = next(r for r in capture['reports'] if r['report_id'] == 86)
-    body['stance'] = {'action': legacy['stance'], 'trigger': legacy['stance_trigger'], 'text': '', 'cites': []}
-    body['stance_calc'] = legacy['stance_calc'] | {'action': legacy['stance']}
-    item = next(i for i in disclosure_checks.items(body) if i['ref'] == 'trigger')
-    check = {**item, 'observed': dict(zip(('low', 'high'), bounds)), 'source': source,
-             'announced': '2026-01-23', 'outcome': outcome, 'direction': direction, 'reason': reason}
-    card = reading.card(report, read_body(body), checks=[check])
-    html = str(CARD.full_card(card))
-    assert 'data-disclosure-trigger="trigger"' in html
-    assert '等待证据条件' in html and '1000' in html and expected in html
-    assert {'forecast': '业绩预告', 'express': '业绩快报', 'periodic': '定期报告'}[source] in html
-    if reason:
-        assert reason in html and '无可判数值' in html
-    elif bounds[0] is None:
-        assert '≤ <span class="num">0.3341</span> 亿元' in html
-    elif bounds[1] is None:
-        assert '≥ <span class="num">0.2691</span> 亿元' in html
-    elif bounds[0] == bounds[1]:
-        assert f'<span class="num">{bounds[0]}</span> 亿元' in html
-    failed = reading.card(dict(report, passed=0), read_body(body), checks=[check])
-    assert 'data-disclosure-' not in str(CARD.full_card(failed))

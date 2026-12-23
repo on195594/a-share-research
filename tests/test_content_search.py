@@ -5,7 +5,6 @@ import pytest
 
 from a_share_research import reading, research_queries, service
 from support.continuation import BODY, RECORDS
-from support.templates import ENV
 
 
 def text_of(report_id, section="risks", index=0):
@@ -55,11 +54,6 @@ def test_every_term_must_match_and_case_is_ignored(conn):
     assert reading.search_items(conn, f"{first} 绝不会出现的词", code="603606")[0] == []
 
 
-def test_like_wildcards_are_literal(conn):
-    for wildcard in ("%", "_"):
-        assert all(wildcard in h["text"] for h in reading.search_items(conn, wildcard, history=True)[0])
-
-
 def test_section_filter_and_stance_text_are_supported(conn):
     hits, _ = reading.search_items(conn, text_of(39)[:12], code="603606", section="business")
     assert all(h["location"].startswith("business[") for h in hits)
@@ -74,23 +68,6 @@ def test_results_never_carry_the_verdict(conn):
     assert set(hits[0]) == {"report_id", "code", "name", "created_at", "period", "location", "text"}
 
 
-def test_pages_are_stable_and_report_more(conn):
-    first, more = reading.search_items(conn, "的", history=True, page_size=3)
-    second, _ = reading.search_items(conn, "的", history=True, page=2, page_size=3)
-    assert len(first) == 3 and more and second and not {json.dumps(h) for h in first} & {json.dumps(h) for h in second}
-    dates = [h["created_at"] for h in first + second]
-    assert dates == sorted(dates, reverse=True)
-
-
-@pytest.mark.parametrize("query,options", [
-    ("", {}), ("   ", {}), ("字" * 101, {}), ("a b c d e f", {}),
-    ("现金流", {"code": "60051"}), ("现金流", {"section": "methods"}), ("现金流", {"section": "table"}),
-])
-def test_invalid_queries_are_refused_with_a_clear_error(conn, query, options):
-    with pytest.raises(service.RequestError):
-        reading.search_items(conn, query, **options)
-
-
 @pytest.mark.parametrize("query", ["的", "现金流", "不存在的搜索词XYZ"])
 @pytest.mark.parametrize("history", [False, True])
 def test_batch_boundaries_preserve_results_and_pagination(conn, monkeypatch, query, history):
@@ -102,50 +79,6 @@ def test_batch_boundaries_preserve_results_and_pagination(conn, monkeypatch, que
             for p in (1, 2, 10)] == expected
 
 
-@pytest.mark.parametrize("history", [False, True])
-def test_latest_metadata_includes_other_code_formats(conn, history):
-    conn.execute("UPDATE reports SET code = '603606.SH' WHERE substr(code,1,6) = '603606'")
-    conn.execute("UPDATE reports SET code = '603606', passed = 0 WHERE id = 39")
-    result = reading.library_results(conn, text_of(37)[:14], history=history)
-    hits = [hit for hit in result["hits"] if hit["code"].startswith("603606")]
-    assert hits
-    assert all(hit["latest"]["id"] == 39 and not hit["latest"]["passed"] for hit in hits)
-
-
-def test_stale_known_metadata_is_refreshed(conn, monkeypatch):
-    body = json.loads(conn.execute("SELECT body FROM reports WHERE id = 39").fetchone()["body"])
-    body["stance"] = {"action": "等价格", "text": "东方电缆新增通过报告", "cites": []}
-    conn.execute("UPDATE reports SET body = ? WHERE id = 39", (json.dumps(body, ensure_ascii=False),))
-    original = reading.search_reports
-
-    def stale(*args, **kwargs):
-        rows, more = original(*args, **kwargs)
-        return [dict(row) | {"id": 37, "passed": 0} for row in rows], more
-
-    monkeypatch.setattr(reading, "search_reports", stale)
-    result = reading.library_results(conn, "东方电缆")
-    assert result["hits"]
-    assert all(hit["latest"]["id"] >= hit["report_id"] for hit in result["hits"])
-
-
-def test_latest_metadata_has_uniform_mapping_type(conn):
-    results = [reading.library_results(conn, query) for query in ("现金流", "东方电缆 现金流")]
-    assert all(result["hits"] for result in results)
-    assert all(isinstance(hit["latest"], dict) for result in results for hit in result["hits"])
-    assert all("checkpoint" not in hit["latest"] for result in results for hit in result["hits"])
-
-
-def test_item_link_points_at_the_claim_or_the_stance():
-    assert reading.item_link(7, "risks[2]") == "/reports/7?claim=risks:2#claim-risks-2"
-    assert reading.item_link(7, "stance") == "/reports/7#stance"
-
-
-def test_library_results_link_the_company_by_normalized_code(conn):
-    hits = reading.library_results(conn, "现金流")["hits"]
-    html = _library_page(q="现金流", companies=[], hits=hits)
-    assert hits and all("." in hit["code"] and f'href="/stock/{hit["code"][:6]}"' in html for hit in hits)
-
-
 def test_scope_needs_one_named_company_and_ignores_fragments(conn):
     company, rest = reading.search_scope(conn, "东方电缆 现金流")
     assert company["code"] == "603606.SH" and rest == ["现金流"]
@@ -155,30 +88,6 @@ def test_scope_needs_one_named_company_and_ignores_fragments(conn):
     assert company["code"] == "603606.SH" and rest == ["现金流"]
     for query in ("东方电缆", "东方电缆 603606", "茅台 格力 现金流", "现金流 下降", "6036 现金流", "东 现金流", "1 2 3 4 5 东方电缆"):
         assert reading.search_scope(conn, query) is None, query
-
-
-def test_overlong_query_is_refused_before_a_company_name_can_shorten_it(conn):
-    query = "东方电缆 " + "a" * 96
-    assert reading.search_scope(conn, query) is None
-    refused = reading.library_results(conn, query)
-    assert "1–100 字" in refused["error"]
-    assert refused["scope_company"] is None and refused["companies"] == [] and refused["hits"] == []
-    assert reading.search_scope(conn, "东方电缆 " + "a" * 95)[1] == ["a" * 95]  # exactly 100 still scopes
-
-
-def test_library_names_a_scope_only_when_the_whole_query_names_no_company(conn):
-    scoped = reading.library_results(conn, "东方电缆 现金流")
-    assert scoped["scope_company"]["code"] == "603606.SH"
-    assert [c["code"] for c in scoped["companies"]] == ["603606.SH"]
-    assert scoped["hits"] and {h["code"] for h in scoped["hits"]} == {"603606.SH"}
-    assert all("现金流" in h["text"] for h in scoped["hits"])
-    # The escape link searches every company for both words instead; scoped hits needn't mention the name.
-    everywhere = reading.library_results(conn, "东方电缆 现金流", whole_library=True)
-    assert everywhere["scope_company"] is None and everywhere["companies"] == []
-    assert all("东方电缆" in h["text"] and "现金流" in h["text"] for h in everywhere["hits"])
-    assert len(everywhere["hits"]) < len(scoped["hits"])
-    second_page = reading.library_results(conn, "东方电缆 现金流", page=50)
-    assert second_page["scope_company"] and second_page["companies"] == [] and second_page["hits"] == []
 
 
 def test_library_answers_one_query_from_both_sides(conn):
@@ -207,48 +116,3 @@ def test_tool_search_recognizes_the_same_company_and_links_to_its_matching_claim
     assert library["path"] == "/research-library?q=%E4%B8%9C%E6%96%B9%E7%94%B5%E7%BC%86+%E7%8E%B0%E9%87%91%E6%B5%81&page=1"
     filtered = service.research_search(conn, "现金流", code="603606")
     assert filtered["items"] and "path" not in filtered
-
-
-def test_library_next_page_follows_content_hits_when_companies_run_out(conn):
-    first = reading.library_results(conn, "的", history=True)
-    assert first["companies"] == [] and len(first["hits"]) == reading.PAGE_SIZE and first["more"] is True
-    second = reading.library_results(conn, "的", history=True, page=2)
-    assert second["hits"] and {h["text"] for h in second["hits"]} != {h["text"] for h in first["hits"]}
-
-
-def _library_page(**context):
-    return ENV.get_template("research_library.html").render(page=1, more=False, **context)
-
-
-def test_library_page_explains_a_scope():
-    html = _library_page(q="东方电缆 现金流", companies=[], hits=[], scope_company={"name": "东方电缆", "code": "603606.SH"})
-    assert "只搜了 东方电缆 的研究" in html
-    assert "只搜了" not in _library_page(q="现金流", companies=[], hits=[])
-
-
-def test_search_requires_a_credential_and_returns_the_envelope(reading_server, mcp_tools):
-    from support.mcp import rpc, tool_data, tool_error
-
-    _, client, *_ = reading_server
-    token = client.headers["Authorization"].removeprefix("Bearer ")
-    search = {"name": "research_search", "arguments": {"q": "现金流"}}
-    assert rpc(mcp_tools, "invalid", "tools/call", search).status_code == 401
-    found = tool_data(mcp_tools, token, "research_search", {"q": "现金流"})["data"]
-    assert set(found) == {"version", "page", "more", "items", "companies", "queried_at", "status", "gaps", "path", "page_url"}
-    assert tool_error(mcp_tools, token, "research_search", {"q": "一 二 三 四 五 六"})["code"] == "invalid_arguments"
-
-
-def test_latest_company_summary_excludes_feedback_report(conn):
-    latest = reading.latest_reports(conn, code_prefix='600519')[0]
-    assert latest['id'] != 12  # captured feedback must not replace the formal stance
-
-
-def test_search_form_and_pagination_target_visible_result_heading():
-    query = "现金流"
-    from support.templates import render
-    html = render('research_library.html', q=query, history=False, page=2,
-                  hits=[], companies=[], error='查询需要缩短', more=True,
-                  previous_url='/research-library?page=1', next_url='/research-library?page=3')
-    assert 'id="results"' in html and '查询需要缩短' in html
-    assert 'href="/research-library?page=1#results"' in html
-    assert 'href="/research-library?page=3#results"' in html

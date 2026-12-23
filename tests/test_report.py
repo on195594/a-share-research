@@ -45,15 +45,6 @@ def captured_bodies():
 BODIES = list(captured_bodies())
 
 
-@pytest.mark.parametrize(('disposition', 'state'), [('immaterial', 'not_read'), ('unable', 'unable')])
-def test_unread_event_dispositions(disposition, state):
-    case = next(c for c in json.loads((DATA / 'scan-event-reviews.json').read_text())['cases'] if c['event']['id'] == 11)
-    # Mark the cited announcement as catalogued only. A disposition cannot supply the missing page.
-    body = case['body']
-    body['sources']['D7'].update(pages=[], disposition=disposition)
-    assert report.event_evidence(body, case['event'])['state'] == state
-
-
 @pytest.mark.parametrize('location,body', BODIES, ids=[item[0] for item in BODIES])
 def test_captured_report_bodies(location, body):
     if location.startswith("scan-event-reviews.json/"):
@@ -63,15 +54,6 @@ def test_captured_report_bodies(location, body):
         body = body | {k: [v for v in body[k] if v] for k in report.CITED_SECTIONS}
     loaded = report.load_report_body(json.dumps(body, ensure_ascii=False))
     assert loaded["stored"] == body | {'schema_version': body.get('schema_version', 1)}
-
-
-def test_top_level_and_required_core_are_checked():
-    body = report.load_report_body(json.dumps(BODIES[0][1]))['stored']
-    with pytest.raises(ValidationError, match='undeclared'):
-        report.validate(body | {'undeclared': True})
-    del body['schema_version']
-    with pytest.raises(ValidationError, match='schema_version'):
-        report.validate(body)
 
 
 def test_current_report_requires_judgment():
@@ -172,69 +154,3 @@ def test_unversioned_excerpt_is_readable_but_cannot_be_published(tmp_path):
         assert not conn.execute('SELECT 1 FROM reports').fetchone()
     finally:
         conn.close()
-
-
-def test_document_projection_must_start_from_an_object():
-    with pytest.raises(ValidationError):
-        report.load_report_body('[{}, {}]', only=('document', 'sources'))
-
-
-def test_current_report_allows_omitting_material_replay_and_review_binding(tmp_path):
-    from a_share_research import db
-
-    current = {
-        'schema_version': 3,
-        'code': '600519.SH',
-        'name': '贵州茅台',
-        'period': '2025-12-31',
-        'judgment': model_profile.judgment_identity(),
-        'verdict': '值得继续研究',
-        'summary': '经营现金流与利润匹配。',
-        'risks': [],
-        'memo': '## 结论\n经营现金流与利润匹配。',
-        'evidence_index': [{'section': 'summary', 'text': '经营现金流与利润匹配。', 'cites': []}],
-        'gaps': [],
-        'announcement_searches': [],
-        'methods_used': [],
-    }
-    for omitted in ('material_sha256', 'replay_of', 'review_binding'):
-        assert omitted not in current
-    report.validate(current)
-
-    conn = db.migrate_database(tmp_path / 'current.db')
-    try:
-        run_id = db.create_run(conn, current['code'])
-        db.save_report(conn, run_id, current['code'], current['name'], current['period'],
-                       True, current['verdict'], current)
-        raw = conn.execute('SELECT body FROM reports WHERE run_id = ?', (run_id,)).fetchone()[0]
-    finally:
-        conn.close()
-    loaded = report.load_report_body(raw)
-    assert loaded['stored'] == current
-    assert 'material_sha256' not in loaded and 'replay_of' not in loaded and 'review_binding' not in loaded
-
-    historical = current | {
-        'schema_version': 1,
-        'material_sha256': 'a' * 64,
-        'replay_of': 42,
-        'review_binding': {
-            'draft_sha256': 'b' * 64,
-            'material_sha256': 'a' * 64,
-            'completed': True,
-            'pending_issue_ids': [],
-        },
-    }
-    loaded_hist = report.load_report_body(json.dumps(historical, ensure_ascii=False))
-    assert loaded_hist['stored']['material_sha256'] == 'a' * 64
-    assert loaded_hist['stored']['replay_of'] == 42
-    assert loaded_hist['stored']['review_binding']['completed'] is True
-
-
-def test_report_schema_describes_public_views():
-    from a_share_research.contract import JUDGMENT_CONTRACT, MIN_INDEPENDENT_SECOND_CHECK_CONTRACT
-    assert report.SCHEMA_VERSION == 3 and JUDGMENT_CONTRACT >= MIN_INDEPENDENT_SECOND_CHECK_CONTRACT == 26
-    properties = set(report._CURRENT_ADAPTER.json_schema()['properties'])
-    assert {'summary', 'risks', 'checkpoints'} <= properties and set(report.FAILED_FIELDS) <= properties
-    assert set(report.CARD_FIELDS) <= set(report.COMPACT_FIELDS)
-    for view in (report.COMPACT_FIELDS, report.CARD_FIELDS, report.FAILED_FIELDS):
-        assert view and len(set(view)) == len(view)

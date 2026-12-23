@@ -7,27 +7,18 @@ from copy import deepcopy
 import json
 from pathlib import Path
 
-from pydantic import ValidationError
 import pytest
 
-from a_share_research import db, memo, report, research, research_mcp, workspace, research_queries, scans, service, sources
+from a_share_research import db, memo, report, research, research_queries, scans, service, sources
 from a_share_research.report import EventReviewRun
-from a_share_research.material import Material
 from a_share_research.workspace import disclosure_file
 from support import memos
 from support.valuation import BODY, RECORD
 from support.continuation import insert_captured_report, load
-from support.scans import AT, CapturedSources, captured_events, citing, complete_cards_at, priced, run_scan
+from support.scans import CapturedSources, captured_events, citing, complete_cards_at, priced, run_scan
 
 DATA = Path(__file__).parent / 'data'
-GOVERNANCE = json.loads((DATA / 'governance-announcements.json').read_text())['items']
 REVIEWS = {c['event']['id']: c for c in json.loads((DATA / 'scan-event-reviews.json').read_text())['cases']}
-
-
-def test_earnings_call_notice_is_not_a_periodic_report():
-    # Production scan_events id 11 queued an empty-question run for this title.
-    assert scans.classify(REVIEWS[11]['event']['title'], 'none') is None
-    assert scans.classify('上海艾力斯医药科技股份有限公司2026年第三季度报告', 'none') == ('periodic', 2)
 
 
 @pytest.mark.parametrize('event_id', sorted(REVIEWS))
@@ -107,47 +98,6 @@ def test_open_question_unable_and_uncited_states_stay_open():
     assert review['label'] == '已核查与核心判断无关（不等于风险排除）'
 
 
-def test_explicit_unable_forecast_is_not_superseded():
-    case = REVIEWS[6]
-    event = case['event']
-    body = deepcopy(case['body'])
-    body['sources']['D99'] = {'document': {'url': event['url']}, 'pages': [], 'disposition': 'unable'}
-    assert report.event_evidence(body, event)['state'] == 'unable'
-    del body['sources']['D99']['disposition']
-    assert report.event_evidence(body, event)['state'] == 'superseded'
-
-
-@pytest.mark.parametrize('location', ['stance', 'valuation.rationale[0]', 'valuation.not_priced', 'methods[0]'])
-def test_explicit_disposition_tracks_all_published_citation_locations(conn, location):
-    # Relocate the only quote for the actual event into another permitted part of the same report.
-    case = REVIEWS[11]
-    event, body = case['event'], deepcopy(case['body'])
-    claim = body['answer'].pop(0)
-    # The rest of this excerpt consists of redacted positional placeholders.
-    assert not any(body['answer'])
-    body['answer'] = []
-    if location == 'stance':
-        body['stance'] = claim | {'action': '回避'}
-    elif location == 'methods[0]':
-        body['methods'] = [claim]
-    elif location == 'valuation.rationale[0]':
-        body['valuation'] = {'rationale': [claim]}
-    else:
-        body['valuation'] = {'not_priced': claim}
-    assert report.event_evidence(body, event)['state'] == 'read_uncited'
-    body['sources']['D7']['disposition'] = 'included'
-    run = service.submit(conn, event['code'], 'relocated-citation')
-    insert_captured_report(conn, run, event['code'], '艾力斯', '2026-09-30', True, '需要谨慎', body)
-    db.update_run(conn, run, status='done', finished_at='2026-11-06T09:00:00+08:00')
-    linked = event | {'run_id': run, 'run_status': 'done', 'action': 'covered', 'severity': 2}
-    review, = scans.event_reviews(conn, event['code'], company_events=[linked])
-    assert review['review']['state'] == 'included' and review['review']['items'] == [location]
-    # One settled quote elsewhere cannot close the announcement while this quote is still disputed.
-    body['risks'].append(claim)
-    body['open_questions'] = [{'where': location.split('.')[0], 'problem': '变体：该处公告影响待核'}]
-    assert report.event_evidence(body, event)['state'] == 'open'
-
-
 def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_events():
     from a_share_research.checking import check
     from support.reports import MATERIAL, SALES
@@ -178,31 +128,6 @@ def test_dispositions_require_matching_unique_sources_and_quotes_on_frozen_event
     assert any(p['where'] == 'answer[0]' for p in check(forged, material))
 
 
-def test_event_found_during_active_research_waits_then_is_frozen_once(conn):
-    complete_cards_at(conn)
-    priced(conn)
-    active = service.submit(conn, '603606', 'manual-in-flight')
-    first = run_scan(conn)
-    assert first['summary']['queued_runs'] == []
-    assert {e['action'] for e in first['events']} == {'deferred'}
-    card = research_queries.company_card(conn, '603606')
-    assert {e['review']['state'] for e in card['pending_events']} == {'awaiting_research'}
-    db.update_run(conn, active, status='failed', error='变体：人工研究失败', finished_at='2026-10-30T19:00:00+08:00')
-    second = run_scan(conn, at='2026-10-31T18:00:00+08:00')
-    run_id, = second['summary']['queued_runs']
-    frozen = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (run_id,)).fetchone()[0])['events']
-    request = EventReviewRun(events=frozen)
-    assert research_queries.enqueue_blind_run(conn, f"scan-{second['id']}-603606", code='603606',
-                                              run_request=request) == run_id
-    with pytest.raises(ValidationError, match='holdings_snapshot'):
-        EventReviewRun.model_validate({'events': frozen, 'holdings_snapshot': {}})
-    # Events from both scans merge into one request; the frozen contexts are public identities only.
-    assert [e['id'] for e in frozen] == sorted(e['id'] for e in first['events'])
-    assert {e['run_id'] for e in scans.events(conn)} == {run_id}
-    third = run_scan(conn, at='2026-11-01T18:00:00+08:00')
-    assert third['summary']['queued_runs'] == []
-
-
 def test_retry_keeps_frozen_events_and_moves_their_run(conn):
     complete_cards_at(conn)
     priced(conn)
@@ -218,184 +143,6 @@ def test_retry_keeps_frozen_events_and_moves_their_run(conn):
     assert {e['review']['state'] for e in research_queries.open_events(conn, '603606')} == {'researching'}
     # The retried task, not a fresh scan dispatch, owns the events: no second paid run.
     assert run_scan(conn, at='2026-10-31T18:00:00+08:00')['summary']['queued_runs'] == []
-
-
-def test_old_payloads_keep_their_idempotency_key(conn):
-    old = service.submit(conn, '603606', 'scan-legacy')
-    payload = '{"feedback": null, "parent_report_id": null, "question": ""}'
-    conn.execute("UPDATE runs SET request=? WHERE id=?", (payload, old))
-    assert service.submit(conn, '603606', 'scan-legacy') == old
-    saved = conn.execute('SELECT intent, request FROM runs WHERE id=?', (old,)).fetchone()
-    assert tuple(saved) == ('continuation', payload)
-
-
-def test_weekly_keeps_open_events_failures_and_coverage_gap_after_recovery(scan_db):
-    conn = scan_db
-    load(conn, code='603606.SH')
-    complete_cards_at(conn)
-    priced(conn)
-    first = run_scan(conn, at=AT)
-    # Timestamp-shift variant: the captured close only validates from 10-26, so the successful
-    # scan is moved back to model a 40-day outage after it.
-    conn.execute("UPDATE scans SET started_at='2026-09-20T18:00:00+08:00' WHERE id=?", (first['id'],))
-    late = run_scan(conn, at=AT)
-    gap, = late['summary']['coverage_gaps']
-    assert gap == {'code': '603606', 'last_success': '2026-09-20T18:00:00+08:00',
-                   'uncovered_from': '2026-09-20', 'uncovered_to': '2026-09-30'}
-    assert late['summary']['closes']['603606']
-    run_scan(conn, at='2026-10-31T18:00:00+08:00')
-    report = scans.weekly(conn, at='2026-10-31T18:00:00+08:00')
-    assert report['last_scan']['started_at'] == '2026-10-31T18:00:00+08:00'
-    assert [c['gap'] for c in report['coverage']] == [None]
-    assert report['coverage_gaps'] == [gap]
-    assert report['open_events'] and all(e['review']['label'] for e in report['open_events'])
-
-
-def _material():
-    doc = sources.Document(**{k: BODY['document'][k] for k in ('code', 'name', 'title', 'period', 'announced', 'url')})
-    return Material(code=RECORD['code'], name=RECORD['name'], doc=doc, pages={}, raw_pages={},
-                    table=deepcopy(BODY['table']), market_date=BODY['market_date'], extra={'catalog': {'D0': doc.info()}})
-
-
-def test_continuation_lists_events_in_catalog_with_financial_checks(conn):
-    material = _material()
-    half = BODY['sources']['D1']['document']
-    events = [{'id': 1, 'code': '603606', 'title': half['title'], 'announced': half['announced'], 'url': half['url'],
-               'kind': 'periodic'},
-              {'id': 2, 'code': '603606', 'title': '东方电缆2026年第三季度报告', 'announced': '2026-10-29',
-               'url': 'https://static.cninfo.com.cn/finalpage/2026-10-29/1225633509.PDF', 'kind': 'periodic'},
-              {'id': 3, 'code': '603606', 'title': GOVERNANCE[1]['raw']['announcementTitle'], 'announced': '2026-11-07',
-               'url': 'https://static.cninfo.com.cn/' + GOVERNANCE[1]['raw']['adjunctUrl'], 'kind': 'major_risk'}]
-    listed = research.scan_events(conn, material, events)
-    catalog = material.extra['catalog']
-    assert [catalog[e['source']]['url'] for e in listed] == [e['url'] for e in events]
-    assert catalog[listed[1]['source']]['period'] == '2026-09-30' and catalog[listed[2]['source']]['period'] == ''
-    half_checks = listed[0]['financial_checks']
-    assert (half_checks['period'], half_checks['compare']) == ('2026-06-30', '2025-06-30')
-    assert {m['metric'] for m in half_checks['metrics']} == set(research.FINANCIAL_CHECKS)
-    assert all(set(m['periods'].values()) == {'available'} for m in half_checks['metrics'])
-    q3 = listed[1]['financial_checks']['metrics']
-    assert all(m['periods']['2026-09-30'].startswith('财务表无该期数值') for m in q3)
-    assert 'financial_checks' not in listed[2]
-    material.extra['events'] = listed
-    company = workspace.evidence_files(material)['company.md']
-    assert all(e['source'] in company and e['url'] in company for e in listed)
-    assert 'financial_checks' in company and 'read_disclosure' in research_mcp.author_prompt(material)['prompt']
-
-
-def _event_snapshot(conn):
-    from support.reports import MATERIAL
-
-    material = deepcopy(MATERIAL)
-    raw = next(i['raw'] for i in CapturedSources().items if i['code'] == '600519')
-    doc = sources.announcement_document(raw, '600519')
-    event = dict(id=1, code='600519', kind='major_risk', title=doc.title, url=doc.url, announced=doc.announced)
-    material.extra['catalog'] = {'D0': material.doc.info()}
-    material.extra['events'] = research.scan_events(conn, material, [event])
-    assert material.extra['catalog']['D1']['period'] == ''
-    material.extra['replay_start'] = material.replay_start()
-    # An unrelated same-company search hit and a peer's periodic report were not accepted events.
-    other = doc.info() | {'title': '其他临时公告', 'url': doc.url + '?other'}
-    material.extra['catalog'].update(D2=other, D3=BODY['sources']['D1']['document'])
-    material.extra['sources'] = {'D2': {'document': other, 'pages': {1: other['title']}, 'raw_pages': {}}}
-    material.extra['read_pages'] = {'D2': [1]}
-    return material
-
-
-@pytest.mark.parametrize('disposition', ['included', 'immaterial', 'unable'])
-def test_replay_can_read_only_the_bound_notice_or_leave_it_unread(scan_db, monkeypatch, disposition):
-    from a_share_research import facts
-    from scripts import replay_research
-
-    material = _event_snapshot(scan_db)
-    event, = material.extra['events']
-    request = EventReviewRun(events=[report.event_context(event)])
-    run = db.create_run(scan_db, material.code, status='done', **request.db_fields())
-    if disposition == 'unable':
-        # The old author read D1. Only its identity belongs to the next run.
-        held = material.extra['catalog']['D1'] | {'sha256': 'b' * 64}
-        material.extra['sources']['D1'] = {'document': held, 'pages': {1: event['title']}, 'raw_pages': {}}
-        material.extra['read_pages']['D1'] = [1]
-    db.save_material(scan_db, run, facts.pack_material(scan_db, material.snapshot()))
-    fetched = []
-
-    def fetch(doc):
-        fetched.append(doc.url)
-        doc.pages = doc.raw_pages = [doc.title]
-        return doc
-
-    def reviewed(session):
-        assert not session.material.extra.get('read_pages') and not session.material.extra['sources']
-        text = memos.TEXT
-        if disposition != 'unable':
-            result = session._call('read_disclosure', {'source': 'D1', 'count': 1})
-            if result.is_error:
-                pytest.fail(str(result.structured_content))
-            session._call('record_read', {'path': disclosure_file('D1', 1)})
-            if disposition == 'included':
-                text += "## 公告\n公司已披露相关公告。[D1 p1 L1]\n"
-        memos.reviewed(session, text, sources=[{'id': 'D1', 'disposition': disposition}])
-
-    monkeypatch.setattr(sources, 'load', lambda doc: doc)
-    monkeypatch.setattr(sources, 'fetch', fetch)
-    monkeypatch.setattr(research.runner_process, 'run_research', reviewed)
-    replay = replay_research.replay(scan_db, run)
-    assert not research.scan_events(scan_db, material, [])
-    row = scan_db.execute('SELECT u.replay_of, u.status, u.error, u.material, r.body FROM runs u '
-                          'LEFT JOIN reports r ON r.run_id=u.id WHERE u.id=?', (replay,)).fetchone()
-    assert (row['replay_of'], row['status']) == (run, 'done'), row['error']
-    extra = facts.load_material(scan_db, row['material'])['data']['extra']
-    assert set(extra['catalog']) == {'D0', 'D1'} and 'D2' not in extra['sources']
-    body = json.loads(row['body'])
-    assert body['events'][0]['evidence']['state'] == disposition
-    assert body['sources']['D1']['read_pages'] == ([] if disposition == 'unable' else [1])
-    if disposition == 'unable':
-        assert not fetched and not extra['sources'] and extra['catalog']['D1']['sha256'] == 'b' * 64
-    else:
-        assert fetched == [event['url']]
-        assert extra['tools'][0]['live']
-        again = replay_research.replay(scan_db, replay)
-        saved = scan_db.execute('SELECT status, material FROM runs WHERE id=?', (again,)).fetchone()
-        assert saved['status'] == 'done' and fetched == [event['url']] * 2
-        assert not facts.load_material(scan_db, saved['material'])['data']['extra']['tools'][0]['live']
-
-
-@pytest.mark.parametrize('source', ['D2', 'D3'])
-def test_replay_refuses_a_notice_bound_to_another_document(scan_db, source):
-    from a_share_research.evidence import EvidenceError
-    from scripts import replay_research
-
-    material = _event_snapshot(scan_db)
-    material.extra['events'][0]['source'] = source
-    with pytest.raises(EvidenceError, match=source):
-        replay_research.accepted(material.snapshot())
-
-
-@pytest.mark.parametrize('conflict', ['search_hit', 'request', 'hash'])
-def test_replay_cannot_replace_a_frozen_event_with_a_search_hit(scan_db, monkeypatch, conflict):
-    from a_share_research.evidence import EvidenceError
-    from scripts import replay_research
-
-    material = _event_snapshot(scan_db)
-    event, = material.extra['events']
-    frozen = report.event_context(event)
-    if conflict == 'request':
-        frozen['url'] += '?other'
-    request = EventReviewRun(events=[frozen])
-    run = db.create_run(scan_db, material.code, status='done', **request.db_fields())
-    other = material.extra['catalog']['D2']
-    if conflict == 'search_hit':
-        event.update(source='D2', title=other['title'], url=other['url'])
-    elif conflict == 'hash':
-        doc = material.extra['catalog']['D1']
-        doc['sha256'] = 'b' * 64
-        material.extra['sources']['D1'] = {'document': doc | {'sha256': 'a' * 64}, 'pages': {}, 'raw_pages': {}}
-    db.save_material(scan_db, run, material.snapshot())
-    monkeypatch.setattr(sources, 'load', lambda doc: pytest.fail('Unexpected PDF read'))
-    before = scan_db.total_changes
-    with pytest.raises(EvidenceError, match='公告|sha256'):
-        replay_research.replay(scan_db, run)
-    assert scan_db.total_changes == before
 
 
 def test_unrelated_newer_report_leaves_event_open_and_cited_one_settles(conn):

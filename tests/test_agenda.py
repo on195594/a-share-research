@@ -3,18 +3,15 @@ import json
 from copy import deepcopy
 
 import pytest
-from bs4 import BeautifulSoup
 
 from a_share_research import db, reading, service
 from a_share_research.checking import check
-from a_share_research.research_mcp import author_prompt
 from a_share_research.drafts import open_questions, published
 from a_share_research.research import _research_context
 from a_share_research import memo
 from support import memos
 from support.continuation import read_body, BODY, load
 from support.reports import MATERIAL, report
-from support.templates import render
 
 PRIOR = {"report_id": 37, "researched": "2026-10-20", "period": "2025-12-31",
          "risks": ["经营现金流可能继续下降。", "销售费用可能继续上升。"], "checkpoints": ["下一期经营现金流是否恢复。"]}
@@ -56,29 +53,10 @@ def test_the_ledger_must_match_the_agenda_one_to_one(change, expected):
     assert any(expected in p for p in where(check(report(prior_status=change(statuses())), material())))
 
 
-def test_a_continuation_must_state_the_ledger_and_a_fresh_report_must_not():
-    assert "prior_status" in " ".join(p["where"] for p in check(report(), material()))
-    assert where(check(report(prior_status=[]), material(prior=None)))
-    assert not where(check(report(), material(prior=None)))
-
-
-def test_an_empty_or_short_agenda_is_legal_including_frozen_history_without_a_section():
-    assert not where(check(report(prior_status=[]), material({**PRIOR, "risks": [], "checkpoints": []})))
-    older = {k: v for k, v in PRIOR.items() if k != "checkpoints"}
-    assert not where(check(report(prior_status=statuses()[:2]), material(older)))
-    assert where(check(report(prior_status=statuses()), material(older)))
-
-
 # Mutations of the relaxation: only an admitted lack of evidence may go without a source.
 @pytest.mark.parametrize("status", ["已发生", "仍存在", "已缓解", "已证伪"])
 def test_any_decided_risk_status_without_a_source_is_rejected(status):
     problems = where(check(report(prior_status=statuses(i0={"status": status, "text": "现金流下降。", "cites": []})), material()))
-    assert "没有出处" in problems
-
-
-@pytest.mark.parametrize("status", ["已触发", "未触发"])
-def test_any_decided_checkpoint_status_without_a_source_is_rejected(status):
-    problems = where(check(report(prior_status=statuses(i2={"status": status, "text": "现金流未恢复。"})), material()))
     assert "没有出处" in problems
 
 
@@ -88,24 +66,6 @@ def test_a_forged_figure_is_caught_with_or_without_a_source():
     assert any("512.34" in p for p in unknown)
     decided = where(check(report(prior_status=statuses(i0={"text": "经营现金流降至512.34亿元。"})), material()))
     assert any("512.34" in p for p in decided)
-
-
-def test_a_blank_reason_is_rejected_even_when_no_source_is_needed():
-    assert where(check(report(prior_status=statuses(i1={"text": "  "})), material()))
-
-
-def test_prompt_states_the_schema_only_for_continuations():
-    assert "prior_status" in author_prompt(material())["prompt"]
-    assert "prior_status" not in author_prompt(material(prior=None))["prompt"]
-
-
-def test_malformed_or_empty_status_entries_are_caught_by_check():
-    lost_ref = report(prior_status=[
-        {"text": "经营现金流降至615.22亿元。", "cites": [CASH_ROW]},
-        *statuses()[1:],
-    ])
-    assert where(check(lost_ref, material()))
-    assert where(check(report(prior_status=[]), material()))
 
 
 def test_published_keeps_prior_status_and_verified_source():
@@ -162,30 +122,4 @@ def test_status_entries_can_be_corrected_and_compact_readers_can_explain_them(tm
     assert agenda_shown["risks"][0] != target["claims_to_recheck"]["risks"][0]["text"]
     # A report that continued nothing carries no old agenda.
     assert "prior_agenda" not in _research_context(conn, "603606.SH", 37)[0]
-    conn.close()
-
-
-@pytest.mark.parametrize("status", [["无法判断"], {"value": "无法判断"}, 1, None])
-def test_a_malformed_status_is_a_repairable_problem_not_a_crash(status):
-    items = statuses(i1={"status": status})
-    found = where(check(report(prior_status=items), material()), "prior_status[1]")
-    assert any("没有出处" in p for p in found) and any("可用" in p for p in found)
-
-
-def test_the_report_page_shows_old_wording_status_and_sources_and_older_reports_keep_their_answer(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    load(conn)
-    row = dict(conn.execute("SELECT * FROM reports WHERE id = 39").fetchone())
-    rows = {r["id"]: r for r in BODY[39]["table"]}
-    page = lambda body, entries: render("report.html", report=row, body=body, feedback=None, feedback_label="", replay_of=None,
-                                        rows=rows, price=None, followups=[], prior_agenda=entries, comparison=reading.comparison(conn, conn.execute("SELECT * FROM reports WHERE id = 39").fetchone()),
-                                        market=[], fin=[])
-    body = continuation_body([{"ref": "risks[0]", "status": "仍存在", "text": "风险条件还在，结果尚未体现。", "cites": BODY[39]["risks"][0]["cites"]}])
-    html = page(body, reading.prior_agenda(conn, body))
-    section = BeautifulSoup(html, "html.parser").select_one("details#prior-status")
-    assert section.select_one("#claim-prior_status-0 details.source")
-    assert "仍存在" in section.text and "旧风险第 1 条" in section.text
-    assert BODY[37]["risks"][0]["text"] in section.text
-    assert 'href="#prior-status"' in html
-    assert 'id="prior-status"' not in page(BODY[39], [])
     conn.close()

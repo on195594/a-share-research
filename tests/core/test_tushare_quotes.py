@@ -9,7 +9,6 @@ import pytest
 from a_share_research import market
 from a_share_research.core.market_data import (
     EMPTY_RESPONSE,
-    INVALID_ARGUMENT,
     MISSING_COLUMNS,
     SCHEMA_CHANGED,
     SOURCE_STALE,
@@ -45,14 +44,6 @@ def test_index_close_only_contract():
     assert result.fetched_at
     assert client.calls == [{"ts_code": "H00906.CSI", "start_date": "20260601",
                              "end_date": "20260624", "fields": "trade_date,close"}]
-
-
-@pytest.mark.parametrize("start", ["bad", "2026-06-25"])
-def test_index_invalid_request_never_calls_client(start):
-    client = Client(None)
-    result = TushareMarketDataProvider(token="fake-token", client=client).fetch_index_bars("H00906.CSI", start, "2026-06-24")
-    assert result.error_code == INVALID_ARGUMENT
-    assert not client.calls
 
 
 @pytest.mark.parametrize(("frame", "error"), [

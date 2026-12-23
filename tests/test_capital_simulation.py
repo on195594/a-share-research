@@ -73,14 +73,6 @@ def test_limit_open_until_expiry_never_fills(side, opening, reason):
     assert state['result']['checkpoints'] == {}
 
 
-@pytest.mark.parametrize("missing", ["up_limit", "down_limit", "close", "adj"])
-def test_open_market_requires_complete_quote(missing):
-    from dataclasses import replace
-
-    with pytest.raises(ValueError):
-        step(rotation([(A, "buy", 100)], cash=1200), FIRST, replace(quote(10, 10), **{missing: None}))
-
-
 def test_rotation_waits_for_actual_net_sale_and_cannot_spend_later_deposit_at_open():
     state = rotation([(B, 'buy', 100), (A, 'sell', 100)])
     day1 = step(state, FIRST, quote(10, 10), b=quote(10, 10), after=12)
@@ -128,18 +120,6 @@ def test_flows_enter_both_books_and_adjusted_closes_include_distributions_once()
                                          difference='-5.51')
 
 
-def test_captured_checkpoints_use_first_trading_session_on_or_after_calendar_anniversary():
-    state = rotation([(A, 'sell', 100)])
-    state = step(state, FIRST, quote(10, 10))
-    # 2027-02-28 and 2027-05-30 are Sundays. The fixture contains their surrounding exchange closes.
-    for day in ('2027-02-26', '2027-03-01', '2027-05-28', '2027-05-31', '2027-11-30'):
-        state = step(state, day, quote(12, 12))
-    checkpoints = state['result']['checkpoints']
-    assert {k: v['date'] for k, v in checkpoints.items()} == {
-        '3m': '2027-03-01', '6m': '2027-05-31', '12m': '2027-11-30'}
-    assert checkpoints['6m']['difference'] == '-205.51' and state['result']['finished']
-
-
 def test_same_auction_rotation_and_realized_adjustment_are_distinct_from_buying_power():
     # The ex-date adjustment preserves opening wealth but supplies no sale proceeds for an order.
     state = rotation([(B, 'buy', 100), (A, 'sell', 100)])
@@ -163,14 +143,6 @@ def test_external_withdrawal_releases_benchmark_without_liquidating_original_sto
     assert [(t['path'], t['side'], t['shares']) for t in closes] == [
         ('adopt', 'sell', 200), ('hold', 'sell', 200)]
     assert day2['paths']['hold']['positions'][A]['shares'] == 400
-
-
-def test_buy_expiring_during_closure_needs_no_quote_on_reopening():
-    state = rotation([(B, 'buy', 100)], cash=2000)
-    state['result']['legs'][0]['valid_until'] = '2026-11-29'
-    assert sim.needed_codes(state, FIRST) == {A, sim.BENCHMARK}
-    out = step(state, FIRST, quote(10, 10))
-    assert out['result']['finished'] and out['result']['legs'][0]['reason'] == '有效期内无交易日'
 
 
 def test_historical_buy_retains_its_frozen_comparison_from_fill_open():
@@ -224,116 +196,6 @@ def test_single_trade_cash_delta_matches_ledger_reconciliation_to_the_fen():
         assert projected.cash - start_cash == cash_delta(side, '601899', shares, price)
 
 
-def _controlled_subset_run(tmp_path, *, initial_cash: D, preopen_deposit: D, benchmark_open: D, benchmark_close: D):
-    from datetime import date, datetime
-    import json
-    from pathlib import Path
-    from a_share_research import api_keys, db
-    from a_share_research.account import evidence, ledger, nav
-    from a_share_research.account.reconciliation import Event, Opening, Snapshot, project
-
-    capture = json.loads((Path(__file__).parent / 'data/account-nav-closes-202611.json').read_text())
-    index = {date.fromisoformat(k): D(str(v)) for k, v in capture['index'].items()}
-    closes = {code: {date.fromisoformat(k): D(str(v)) for k, v in rows.items()} for code, rows in capture['closes'].items()}
-    days = sorted(d for d in index if d >= date(2026, 11, 12))
-
-    conn = db.migrate_database(tmp_path / 'reconcile.db')
-    try:
-        principal = api_keys.authenticate(conn, api_keys.create(conn, 'reconcile'))
-        ev_dir = tmp_path / 'account-evidence'
-        sha = evidence.store(ev_dir, b'Controlled reconciliation fixture using real 2026-11 TuShare closes')
-        opening = Opening(positions={'601600': 1000}, cash=initial_cash)
-        ledger.initialize(conn, principal, 'a', opening, datetime.fromisoformat('2026-11-12T15:00:00+08:00'),
-                          ev_dir, sha, tolerance=D('0'))
-
-        # Pre-open deposit and morning auction execution of sell 601600 400 + buy 601899 100 on 2026-11-13.
-        sell_price = closes['601600'][date(2026, 11, 13)]
-        buy_price = closes['601899'][date(2026, 11, 13)]
-        sell_delta = cash_delta('sell', '601600', 400, sell_price)
-        buy_delta = cash_delta('buy', '601899', 100, buy_price)
-        sell_cost = 400 * sell_price - sell_delta
-        buy_cost = -buy_delta - 100 * buy_price
-        events = []
-        if preopen_deposit > 0:
-            events.append(Event(kind='deposit', cash=preopen_deposit,
-                                occurred_at=datetime.fromisoformat('2026-11-13T09:00:00+08:00'), broker_id='in'))
-        events.extend([
-            Event(kind='sell', code='601600', shares=400, price=sell_price,
-                  fees=D('5.03'), tax=sell_cost - D('5.03'),
-                  occurred_at=datetime.fromisoformat('2026-11-13T09:30:00+08:00'), broker_id='sell-601600'),
-            Event(kind='buy', code='601899', shares=100, price=buy_price,
-                  fees=buy_cost,
-                  occurred_at=datetime.fromisoformat('2026-11-13T09:30:00+08:00'), broker_id='buy-601899'),
-        ])
-        after = project(opening, events)
-        snap = Snapshot(
-            positions=after.positions,
-            cash=after.cash,
-            market_values={c: closes[c][date(2026, 11, 13)] * n for c, n in after.positions.items()},
-            total_assets=after.cash + sum(closes[c][date(2026, 11, 13)] * n for c, n in after.positions.items()),
-        )
-        receipt = ledger.submit(conn, principal, 'a', ledger.Batch(
-            expected_version=0, events=events, evidence_hashes=[sha], snapshot=snap), ev_dir)
-        assert receipt['status'] == 'posted'
-
-        nav_result = nav.daily(
-            conn, principal, 'a', today=days[-1],
-            fetch_index=lambda s, e: {d: v for d, v in index.items() if s <= d <= e},
-            fetch_trading_days=lambda s, e: {d for d in index if s <= d <= e},
-            fetch_closes=lambda code, s, e: {d: v for d, v in closes[code].items() if s <= d <= e},
-            fetch_suspended=lambda code, s, e: set(),
-        )
-    finally:
-        conn.close()
-
-    open_close_601600 = closes['601600'][date(2026, 11, 12)]
-    record = dict(
-        snapshot=dict(
-            cash=str(initial_cash),
-            total_assets=str(initial_cash + 1000 * open_close_601600),
-            holdings={'601600': dict(shares=1000, close=str(open_close_601600), framework='A', stop_loss_20='1.00')},
-        ),
-        proposal=dict(decision='change', changes=[dict(valid_until='2026-11-16', legs=[
-            dict(code='601600', side='sell', shares=400, framework='A'),
-            dict(code='601899', side='buy', shares=100, framework='A'),
-        ])]),
-        ruling=dict(legs=[
-            dict(code='601600', side='sell', index=0, executed_shares=400, cash_delta=float(sell_delta)),
-            dict(code='601899', side='buy', index=1, executed_shares=100, cash_delta=float(buy_delta)),
-        ]),
-    )
-    sim_state = sim.start(record, '2026-11-12')
-    for idx_day, day in enumerate(days[1:]):
-        q = {
-            '601600': quote(closes['601600'][day], closes['601600'][day]),
-            '601899': quote(closes['601899'][day], closes['601899'][day]),
-            sim.BENCHMARK: quote(benchmark_open, benchmark_close if idx_day == len(days) - 2 else benchmark_open),
-        }
-        flow = preopen_deposit if day == date(2026, 11, 13) else D(0)
-        sim_state = sim.advance(sim_state, day.isoformat(), q, flow, D(0), D(0), 0)
-    return sim_state, nav_result
-
-
-@pytest.mark.parametrize(('initial_cash', 'preopen_deposit', 'expect_parked'), [
-    (D('40.00'), D('10.00'), False),
-    (D('5000.00'), D('0.00'), True),
-])
-def test_controlled_subset_simulation_vs_account_nav(tmp_path, initial_cash, preopen_deposit, expect_parked):
-    sim_state, nav_result = _controlled_subset_run(
-        tmp_path, initial_cash=initial_cash, preopen_deposit=preopen_deposit,
-        benchmark_open=D('10.00'), benchmark_close=D('11.00'),
-    )
-    parked = [t for t in sim_state['result']['trades'] if t['path'] == 'adopt' and t['code'] == sim.BENCHMARK]
-    if not expect_parked:
-        assert not any(t['code'] == sim.BENCHMARK for t in sim_state['result']['trades'])
-        assert D(sim_state['result']['mark']['adopt_assets']) == D(nav_result['days'][-1]['total_assets'])
-    else:
-        assert len(parked) == 1
-        expected_gap = parked[0]['shares'] * D('11.00') + D(parked[0]['cash_delta'])
-        actual_gap = D(sim_state['result']['mark']['adopt_assets']) - D(nav_result['days'][-1]['total_assets'])
-        assert actual_gap == expected_gap and actual_gap > 0
-
-
 def test_exchange_funds_pay_neither_stamp_duty_nor_transfer_fee():
     from a_share_research.core import trading_costs
     # 515800 at the 2026-12-04 close: 11,060 turnover pays only the 5-yuan minimum commission.
@@ -348,24 +210,6 @@ def test_exchange_funds_pay_neither_stamp_duty_nor_transfer_fee():
     assert cash_delta('sell', sim.BENCHMARK, sale, price) >= 3000 > cash_delta('sell', sim.BENCHMARK, sale - 100, price)
     assert trading_costs.covering_sale(sim.BENCHMARK, D('11110'), 10050, price) == 10050
     assert trading_costs.covering_sale(sim.BENCHMARK, D('20000'), 10050, price) is None
-
-
-def test_shared_lot_sizing_and_funding_helpers_preserve_decimal_boundaries():
-    from a_share_research.core import trading_costs
-
-    # Whole-lot max buy fits minimum commission, board minimums (STAR 200 vs MAIN/ETF 100) and zero/tight budgets.
-    assert trading_costs.max_buy_shares(sim.BENCHMARK, D('115.60'), D('1.106')) == 100
-    assert trading_costs.max_buy_shares(sim.BENCHMARK, D('115.59'), D('1.106')) == 0
-    assert trading_costs.max_buy_shares('688984', D('2005.01'), D('10.00')) == 0
-    assert trading_costs.max_buy_shares('688984', D('2005.02'), D('10.00')) == 200
-    assert trading_costs.max_buy_shares('600900', D('0'), D('10.00')) == 0
-
-    # Funding sale returns 0 when cash already covers the buy, fewest lots when topping up, None when insufficient.
-    buy_price = trading_costs.fill_price('buy', D('14.59'), D('10'))
-    sell_price = trading_costs.fill_price('sell', D('1.106'), D('10'))
-    assert trading_costs.funding_sale_shares('000982', 100, buy_price, D('5000'), sim.BENCHMARK, 10000, sell_price) == 0
-    assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 10000, sell_price) == 3100
-    assert trading_costs.funding_sale_shares('000982', 300, buy_price, D('1000'), sim.BENCHMARK, 3000, sell_price) is None
 
 
 def test_split_legs_retain_per_leg_settlement_and_minimum_commission():

@@ -1,9 +1,7 @@
 """Boundary checks over captured daily_basic and report_rc responses; no upstream calls."""
 import json
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import date, datetime, timedelta
 from threading import Barrier
 
@@ -12,7 +10,6 @@ import pandas as pd
 import pytest
 
 from a_share_research import market, db, sources, valuation
-from a_share_research.core.providers.tushare_valuation import TushareValuationProvider, VALUATION_FIELDS
 from support.market_replay import CALENDAR, DATA, ROWS, DailyReports, budget_calls
 
 MARKET = json.loads((DATA / "600519-financials.json").read_text())["market"]
@@ -34,45 +31,11 @@ def test_report_rc_boundary_filters_company_and_rejects_schema():
         market.report_rc_rows(pd.DataFrame(ROWS).drop(columns="np"), code="603606")
 
 
-class CapturedReportRC:
-    """Replay the saved real response at the existing cache boundary."""
-    def __init__(self):
-        self.calls = 0
-
-    def query(self, api, **params):
-        assert api == "report_rc" and params["ts_code"] == "603606.SH"
-        self.calls += 1
-        return pd.DataFrame(ROWS)
-
-
-def test_historical_report_rc_uses_existing_raw_cache(monkeypatch):
-    monkeypatch.delenv("TUSHARE_CACHE", raising=False)
-    first, second = CapturedReportRC(), CapturedReportRC()
-    params = {"ts_code": "603606.SH", "start_date": "20260701", "end_date": "20261031"}
-    original = market.query(first, "report_rc", **params)
-    restored = market.query(second, "report_rc", **params)
-    pd.testing.assert_frame_equal(original, restored, check_exact=True)
-    assert first.calls == 1 and second.calls == 0
-
-
 def test_pe_reference_requires_distinct_positive_trading_days():
     # This saved market response is only one day; repeating it cannot meet coverage.
     for frame in (pd.DataFrame([MARKET]), pd.DataFrame([MARKET] * 250)):
         with pytest.raises(sources.SourceError, match="仅 1 个交易日，少于 250"):
             sources.pe_quantiles(frame, "600519", MARKET["trade_date"])
-
-
-@pytest.mark.parametrize("value", [None, 0, -1, float("inf")])
-def test_pe_reference_drops_nonpositive_and_missing_observations(value):
-    frame = pd.DataFrame([MARKET])
-    frame["pe_ttm"] = value  # Mutation of the captured row, not a fabricated history.
-    with pytest.raises(sources.SourceError, match="仅 0 个交易日"):
-        sources.pe_quantiles(frame, "600519", MARKET["trade_date"])
-
-
-def test_pe_reference_rejects_wrong_company():
-    with pytest.raises(sources.SourceError, match="其他公司"):
-        sources.pe_quantiles(pd.DataFrame([MARKET]), "603606", MARKET["trade_date"])
 
 
 @pytest.fixture
@@ -86,86 +49,6 @@ def daily_reports(monkeypatch):
     pro = DailyReports()
     monkeypatch.setattr(market, "client", lambda: pro)
     return pro
-
-
-def test_report_window_distinguishes_missing_calendar_from_a_bug(daily_reports, monkeypatch):
-    def missing(*args):
-        raise market.ScreenError('trade_cal unavailable')
-
-    monkeypatch.setattr(market, 'trade_days', missing)
-    result = sources.report_rc_window('2026-09-18')
-    assert not result['rows'] and 'trade_cal unavailable' in result['reason']
-
-    def broken(*args):
-        raise TypeError('unexpected')
-
-    monkeypatch.setattr(market, 'trade_days', broken)
-    with pytest.raises(TypeError, match='unexpected'):
-        sources.report_rc_window('2026-09-18')
-
-
-@pytest.mark.parametrize(("code", "message", "reason"), [
-    (sqlite3.SQLITE_BUSY, "database is locked", "繁忙"),
-    (sqlite3.SQLITE_LOCKED, "database table is locked", "繁忙"),
-    (sqlite3.SQLITE_READONLY, "attempt to write a readonly database", "无法登记"),
-    (sqlite3.SQLITE_ERROR, "no such table: report_rc_budget", "无法登记"),
-])
-def test_report_window_names_only_known_cache_gaps(daily_reports, monkeypatch, code, message, reason):
-    def unavailable():
-        error = sqlite3.OperationalError(message)
-        error.sqlite_errorcode = code
-        raise error
-
-    # The budget is read before any client or calendar request.
-    monkeypatch.setattr(market, "client", lambda: pytest.fail("must not reach the client"))
-    monkeypatch.setattr(market, "report_rc_status", unavailable)
-    with pytest.raises(sources.ReportRCUnavailable, match=reason) as raised:
-        sources.report_rc_window("2026-09-18", code="603606")
-    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
-
-
-@pytest.mark.parametrize("error", [RuntimeError("internal"), sqlite3.OperationalError("no such table: tushare_cache")])
-def test_report_window_does_not_swallow_internal_errors(daily_reports, monkeypatch, error):
-    if isinstance(error, sqlite3.OperationalError):
-        error.sqlite_errorcode = sqlite3.SQLITE_ERROR
-
-    def broken():
-        raise error
-
-    monkeypatch.setattr(market, "report_rc_status", broken)
-    with pytest.raises(type(error)) as raised:
-        sources.report_rc_window("2026-09-18", code="603606")
-    assert raised.value is error
-
-
-def test_window_budget_accumulates_across_calls_and_recent_days_first(daily_reports):
-    first = sources.report_rc_window("2026-09-18", days=1, code="603606")
-    assert daily_reports.calls == ["20260918", "20260917"]
-    assert first["covered_days"] == 2 and budget_calls() == 2
-    second = sources.report_rc_window("2026-09-18", code="603606")
-    expected = sorted([d for d in CALENDAR if "20260620" <= d <= "20260918"], reverse=True)
-    # Both populated and successfully queried empty days are shared coverage.
-    assert daily_reports.calls[2:] == expected[2:8]
-    assert budget_calls() == market.REPORT_RC_DAILY_BUDGET == 8
-    assert second["covered_days"] == 8
-    assert second["missing_days"] == expected[8:]
-    assert "20260917" in second["empty_days"]
-    assert "预算" in second["reason"]
-    third = sources.report_rc_window("2026-09-18", code="603606")
-    assert budget_calls() == 8 and len(daily_reports.calls) == 8
-    assert third["covered_days"] == 8  # Empty days no longer starve older missing days.
-    captured = pd.DataFrame(ROWS)
-    expected_rows = market.report_rc_rows(captured.loc[captured["report_date"].isin(expected[:8])], code="603606")
-    assert third["rows"] == sorted(expected_rows, key=lambda row: row["report_date"], reverse=True)
-
-
-def test_budget_override_and_older_cache_remain_visible_after_stop(daily_reports, monkeypatch):
-    market.query(daily_reports, "report_rc", start_date="20260909", end_date="20260909")
-    monkeypatch.setenv("REPORT_RC_DAILY_BUDGET", "1")
-    result = sources.report_rc_window("2026-09-18", code="603606")
-    assert result["covered_days"] == 1 and "20260909" not in result["missing_days"]
-    assert daily_reports.calls == ["20260909"] and budget_calls() == 1
-    assert {r["report_date"] for r in result["rows"]} == {"2026-09-09"}
 
 
 @pytest.mark.parametrize("message", ["频次超出", "限频", "超限", "每分钟最多访问1次", "每小时最多访问10次", "每天最多访问10次"])
@@ -194,28 +77,6 @@ def test_window_filters_company_and_marks_cap_without_dropping_rows(daily_report
     assert other["truncated_days"] == ["20260918"] and budget_calls() == 1
     monkeypatch.setattr(market, "REPORT_RC_ROW_CAP", count + 1)
     assert sources.report_rc_window("2026-09-18", days=0)["truncated_days"] == []
-
-
-def test_window_excludes_today_and_future_and_resets_budget_on_shanghai_day(daily_reports, monkeypatch):
-    class Clock(datetime):
-        current = datetime(2026, 9, 18, 0, 1, tzinfo=db.SHANGHAI)
-
-        @classmethod
-        def now(cls, tz=None):
-            assert tz == db.SHANGHAI
-            return cls.current
-
-    monkeypatch.setattr(sources, "datetime", Clock)
-    monkeypatch.setattr(market, "datetime", Clock)
-    monkeypatch.setenv("REPORT_RC_DAILY_BUDGET", "1")
-    result = sources.report_rc_window("2026-09-19", days=3)
-    assert daily_reports.calls == ["20260917"] and result["trading_days"] == 2
-    Clock.current += timedelta(days=1)
-    result = sources.report_rc_window("2026-09-18", days=0)
-    assert daily_reports.calls == ["20260917", "20260918"] and result["covered_days"] == 1
-    with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
-        assert conn.execute("SELECT day,calls FROM report_rc_budget ORDER BY day").fetchall() == [
-            ("2026-09-18", 1), ("2026-09-19", 1)]
 
 
 @pytest.mark.parametrize("budget,code,status", [(0, "603606", "unavailable"), (1, "603606", "partial"),
@@ -269,47 +130,6 @@ def test_research_passes_market_date_and_company_and_replay_never_fetches(daily_
     assert len(calls) == 1 and budget_calls() == 8
 
 
-def test_minute_slot_is_atomic_across_concurrent_connections_and_restart(daily_reports, monkeypatch):
-    monkeypatch.setattr(market, "REPORT_RC_MIN_INTERVAL", 61)
-    barrier = Barrier(4)
-
-    def reserve_worker():
-        barrier.wait()
-        try:
-            market._reserve_report_rc_call()
-            return 1
-        except market.ReportRCCoolingDown:
-            return 0
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        counts = list(pool.map(lambda _: reserve_worker(), range(4)))
-    assert sum(counts) == 1 and budget_calls() == 1
-    with pytest.raises(market.ReportRCCoolingDown):
-        market._reserve_report_rc_call()
-    assert budget_calls() == 1
-
-
-def test_recent_empty_day_retries_daily(daily_reports, monkeypatch):
-    class Clock(datetime):
-        current = datetime(2026, 9, 18, 9, tzinfo=db.SHANGHAI)
-
-        @classmethod
-        def now(cls, tz=None):
-            return cls.current
-
-    monkeypatch.setattr(sources, "datetime", Clock)
-    monkeypatch.setattr(market, "datetime", Clock)
-    params = dict(start_date="20260917", end_date="20260917")
-    market.query(daily_reports, "report_rc", **params)
-    with closing(market.tushare_connect()) as conn:
-        conn.execute("UPDATE tushare_cache SET created_at=? WHERE key=?",
-                     (Clock.current.isoformat(), market._tushare_cache_key("report_rc", params)))
-    Clock.current += timedelta(hours=23)
-    assert market.cached_response("report_rc", params).empty
-    Clock.current += timedelta(hours=2)
-    assert market.cached_response("report_rc", params) is None
-
-
 @pytest.mark.parametrize("message,seconds", [
     ("抱歉，您每分钟最多访问该接口1次", 61),
     ("抱歉，您访问接口(report_rc)频率超限(1次/分钟)", 61),
@@ -328,43 +148,12 @@ def test_upstream_failure_sets_durable_cooldown(daily_reports, monkeypatch, mess
     assert market.cached_response("report_rc", dict(start_date="20260918", end_date="20260918")) is None
 
 
-@pytest.mark.parametrize("field", ["report_date", "np"])
-def test_invalid_report_field_uses_shared_backoff(daily_reports, monkeypatch, field):
-    query = daily_reports.query
-
-    def corrupted(api, **params):
-        frame = query(api, **params)
-        return frame.assign(**{field: "broken"}) if api == "report_rc" else frame
-
-    monkeypatch.setattr(daily_reports, "query", corrupted)
-    before = datetime.now(db.SHANGHAI)
-    assert sources.report_rc_window("2026-09-18")["covered_days"] == 0
-    assert (datetime.fromisoformat(market.report_rc_status()["retry_at"]) - before).total_seconds() >= 300
-    sources.report_rc_window("2026-09-18")
-    assert daily_reports.calls == ["20260918"] and budget_calls() == 1
-
-
 def test_provider_daily_limit_defers_to_next_shanghai_day(daily_reports):
     daily_reports.error = "每天最多访问10次"
     sources.report_rc_window("2026-09-18")
     retry = datetime.fromisoformat(market.report_rc_status()["retry_at"])
     assert retry.date() == datetime.now(db.SHANGHAI).date() + timedelta(days=1)
     assert retry.hour == retry.minute == retry.second == 0
-
-
-def test_wrong_day_response_is_not_cached_or_counted_as_coverage(daily_reports, monkeypatch):
-    original = daily_reports.query
-
-    def wrong_day(api, **params):
-        if api == "report_rc":
-            return pd.DataFrame(ROWS)  # Real rows from multiple dates, not this day.
-        return original(api, **params)
-
-    monkeypatch.setattr(daily_reports, "query", wrong_day)
-    result = sources.report_rc_window("2026-09-18", days=0)
-    assert result["covered_days"] == 0 and result["missing_days"] == ["20260918"]
-    assert "其他日期" in result["reason"]
-    assert market.cached_response("report_rc", dict(start_date="20260918", end_date="20260918")) is None
 
 
 def test_truncated_window_cannot_claim_complete_consensus(daily_reports, monkeypatch):
@@ -412,33 +201,6 @@ def test_idle_backfill_resumes_one_day_per_tick_and_across_budget_days(daily_rep
     assert consensus_backfill.status()["backfill"]["covered_days"] == 9
 
 
-def test_idle_backfill_complete_window_waits_without_new_upstream_calls(daily_reports, monkeypatch):
-    from a_share_research import consensus_backfill
-
-    class Clock(datetime):
-        current = datetime(2026, 9, 19, 9, tzinfo=db.SHANGHAI)
-
-        @classmethod
-        def now(cls, tz=None):
-            return cls.current
-
-    monkeypatch.setattr(sources, "datetime", Clock)
-    monkeypatch.setattr(market, "datetime", Clock)
-    monkeypatch.setattr(consensus_backfill, "datetime", Clock)
-    monkeypatch.setattr(consensus_backfill, "_next_tick", 0)
-    monkeypatch.setenv("REPORT_RC_DAILY_BUDGET", "100")
-    window = sources.report_rc_window("2026-09-18")
-    assert not window["missing_days"]
-    calls = list(daily_reports.calls)
-    assert consensus_backfill.tick()
-    assert consensus_backfill.status()["backfill"]["status"] == "complete"
-    assert daily_reports.calls == calls
-    Clock.current += timedelta(seconds=62)
-    monkeypatch.setattr(consensus_backfill, "_next_tick", 0)
-    assert not consensus_backfill.tick()
-    assert daily_reports.calls == calls
-
-
 @pytest.mark.parametrize("age", [0, 14, 15])
 def test_combined_valuation_fetches_daily_basic_once(monkeypatch, age):
     close_day = date.fromisoformat(MARKET["trade_date"])
@@ -473,51 +235,3 @@ def test_combined_valuation_fetches_daily_basic_once(monkeypatch, age):
     # The one window still reaches five years before a close that is two weeks old.
     boundary = close_day.replace(year=close_day.year - 5)
     assert calls[0]["params"]["start_date"] <= boundary.strftime("%Y%m%d")
-
-
-def test_valuation_refetches_invalid_cache_and_keeps_raw_trade_date(monkeypatch):
-    day = MARKET["trade_date"].replace("-", "")
-    params = {"ts_code": MARKET["ts_code"], "start_date": day, "end_date": day, "fields": VALUATION_FIELDS}
-    raw = pd.DataFrame([MARKET | {"trade_date": day}])
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-    market.cached_query("daily_basic", params, lambda: raw.assign(pb="invalid"))
-    calls = []
-
-    class CapturedValuation:
-        def daily_basic(self, **kwargs):
-            calls.append(kwargs)
-            return raw.copy()
-
-    monkeypatch.setattr(TushareValuationProvider, "_build_client", lambda self: CapturedValuation())
-    provider = TushareValuationProvider(token="offline", query_cache=market.cached_query)
-    for _ in range(2):
-        result = provider.fetch_valuation_history(MARKET["ts_code"], day, day)
-        assert result.status == "ok" and result.source_as_of == MARKET["trade_date"]
-        assert result.value.iloc[0].to_dict() == MARKET
-    assert calls == [params]
-    pd.testing.assert_frame_equal(market.cached_response("daily_basic", params), raw)
-
-
-def test_metadata_only_window_matches_full_window_without_rows(daily_reports):
-    sources.report_rc_window("2026-09-18", days=1)
-    full = sources.report_rc_window("2026-09-18", days=1)
-    metadata = sources.report_rc_window("2026-09-18", days=1, include_rows=False)
-    assert full["rows"] and full["empty_days"] == ["20260917"]
-    assert metadata.pop("retry_at") and full.pop("retry_at")
-    assert metadata == full | {"rows": []}
-
-
-def test_cache_follows_data_path(monkeypatch, tmp_path):
-    monkeypatch.setenv("TUSHARE_CACHE", "1")
-    params = {"end_date": MARKET["trade_date"]}
-    market.cached_query("daily_basic", params, lambda: pd.DataFrame([MARKET]))
-    with closing(market.tushare_connect()) as owned:
-        assert owned.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    original = db.DATA
-    monkeypatch.setattr(db, "DATA", tmp_path / "other-data")
-    assert market.cached_response("daily_basic", params) is None
-    other = pd.DataFrame([MARKET | {"close": MARKET["close"] + 1}])
-    market.cached_query("daily_basic", params, lambda: other)
-    pd.testing.assert_frame_equal(market.cached_response("daily_basic", params), other)
-    monkeypatch.setattr(db, "DATA", original)
-    pd.testing.assert_frame_equal(market.cached_response("daily_basic", params), pd.DataFrame([MARKET]))

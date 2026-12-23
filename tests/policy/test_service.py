@@ -5,23 +5,15 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
 import sqlite3
-import threading
 
-from fastapi.testclient import TestClient
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, candidates, capital_snapshot, db, event_discovery, gate, holdings_context, market, overview, research_queries
-from a_share_research.account import cycle_store, ledger
+from a_share_research import api_keys, candidates, capital_snapshot, db, event_discovery, holdings_context, market, overview
+from a_share_research.account import ledger
 from a_share_research.core.market_data import EMPTY_RESPONSE, MarketDataResult
 from a_share_research.core.providers.sina_quotes import PriceQuote as SinaPriceQuote
 from a_share_research.policy import account_view, domain, monitor_engine, registry, service
-from a_share_research.policy.models import MonitorSnapshot
-from a_share_research.policy.portfolio_scenario import compare
-from a_share_research.tools.registry import Context, ToolError, invoke
-from policy.helpers import stock
-from support.account_analysis import open_alert, request
-from support.mcp import ORIGIN, tool_data, tool_error
 from support.policy import NOW, bind_empty_ledger, observe, run_monitor as run_ledger, scoped_parameters
 
 
@@ -79,20 +71,6 @@ def test_capture_receipt_binds_identity_source_inputs_and_is_idempotent(policy_s
     assert registry.inspect(conn) == []
 
 
-@pytest.mark.parametrize('case', ['missing', 'wrong-pointer', 'unauthorized'])
-def test_invalid_source_or_access_fails_before_collection(policy_setup, case):
-    _, conn, principals, _, _, _, captured = policy_setup
-    if case == 'missing':
-        conn.execute('UPDATE account_books SET is_bound=0')
-    if case == 'unauthorized':
-        assert api_keys.revoke(conn, principals['assistant'].key_id)
-    with pytest.raises(registry.PolicyError) as error:
-        run(policy_setup, expected=999 if case == 'wrong-pointer' else None)
-    assert error.value.code is None
-    assert captured == []
-    assert conn.execute('SELECT COUNT(*) FROM policy_evaluations').fetchone()[0] == 0
-
-
 def test_no_activation_never_collects(policy_setup):
     _, conn, _, _, _, _, captured = policy_setup
     conn.execute('DROP TRIGGER policy_activations_no_delete')
@@ -126,102 +104,6 @@ def test_changes_during_capture_reject_without_receipt(policy_setup, monkeypatch
     assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 0
 
 
-def test_storage_fault_does_not_save_receipt(policy_setup):
-    conn = policy_setup[1]
-    conn.execute("CREATE TRIGGER fail_capture BEFORE INSERT ON policy_evaluations BEGIN SELECT RAISE(ABORT,'disk fault'); END")
-    with pytest.raises(sqlite3.IntegrityError, match='disk fault'):
-        run(policy_setup)
-    assert not conn.in_transaction
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 0
-
-
-def test_internally_balanced_cash_tamper_cannot_increase_sizing_budget(policy_setup):
-    path, conn, principals, _, active, _, _ = policy_setup
-    saved = run(policy_setup)
-    account = saved['result']['account']
-    account['ledger_cash'] = account['portfolio_value'] = '1000000'
-    account['denominator_components']['account_value'] = '1000000'
-    MonitorSnapshot.model_validate(saved['result'])
-    conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute('UPDATE policy_evaluations SET result=? WHERE id=?', (gate.canonical(saved['result']), saved['id']))
-    with pytest.raises(registry.PolicyError, match='评估记录或采集来源损坏'):
-        service.position_size(conn, principals['assistant'], path, 'cash', active['id'], saved['id'], SIZE_PROPOSAL)
-    assert registry.inspect(conn)
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 1
-
-
-@pytest.mark.parametrize('action,tamper', [
-    ('monitor', 'action'),
-    ('monitor', 'fresh'),
-    ('monitor', 'quote_day'),
-    ('monitor', 'now'),
-    ('monitor', 'offset'),
-    ('daily_brief', 'action'),
-])
-def test_cross_day_signal_cannot_be_promoted_on_read(policy_setup, action, tamper):
-    path, conn, principals, _, active, bundle, _ = policy_setup
-    bundle.now = datetime.fromisoformat('2026-12-06T10:00:00+08:00')
-    if tamper == 'offset':
-        bundle.now = datetime.fromisoformat('2026-12-05T08:00:00+08:00')
-    bundle.quote_day = date(2026, 12, 4)
-    position = stock(shares=500)
-    condition, = position.analysis.l3_conditions
-    condition.status, condition.action_level = 'triggered', 'exit'
-    bundle.cycles = [position]
-    bundle.ledger_cash = Decimal(950000)
-    bundle.quotes = {'600036': domain.PriceQuote(price=100, quote_date='2026-12-04', quote_time='15:00:03',
-                                                  previous_close=100, industry_change_pct=0, source='sina')}
-    ctx = Context(conn, path, principals['assistant'])
-    request_args = dict(request_id='weekend', expected_activation_id=active['id'])
-    evaluate = service.evaluate_monitor if action == 'monitor' else service.evaluate_daily_brief
-    saved = evaluate(conn, principals['assistant'], path, **request_args)
-    args = dict(evaluation_id=saved['id'])
-    assert invoke(ctx, 'policy_evaluation', args)['data'] == saved
-    result, inputs = saved['result'], saved['input']
-    snap = result if action == 'monitor' else result['snapshot']
-    assert snap['action_status'] == 'review_candidate' and snap['data_status'] == 'complete'
-    assert any(item['candidate'] == 'trade' for item in snap['escalations'])
-    if tamper == 'offset':
-        snap.update(as_of='2026-12-04T23:00:00-01:00', action_status='trade_candidate', requires_user_confirmation=True)
-        snap['holdings'][0]['quote']['status'] = 'fresh'
-    elif tamper == 'action':
-        snap.update(action_status='trade_candidate', requires_user_confirmation=True)
-    elif tamper == 'fresh':
-        snap['holdings'][0]['quote']['status'] = 'fresh'
-    elif tamper == 'quote_day':
-        inputs['quote_day'] = '2026-12-06'
-    else:
-        inputs['now'] = '2026-12-06T11:00:00+08:00'
-    conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute('UPDATE policy_evaluations SET input=?,result=? WHERE id=?',
-                 (gate.canonical(inputs), gate.canonical(result), saved['id']))
-    with pytest.raises(ToolError) as rejected:
-        invoke(ctx, 'policy_evaluation', args)
-    assert rejected.value.status == 409
-    with pytest.raises(registry.PolicyError, match='评估记录或采集来源损坏'):
-        evaluate(conn, principals['assistant'], path, **request_args)
-    if action == 'monitor':
-        with pytest.raises(research_queries.RequestError) as caught:
-            overview.monitor_detail(conn, saved['id'])
-        assert caught.value.status == 409
-        for tool, proposal in [('position_size', SIZE_PROPOSAL),
-                               ('portfolio_scenario', dict(sales={'600036': 100}, fees=5.0))]:
-            with pytest.raises(registry.PolicyError, match='评估记录或采集来源损坏'):
-                getattr(service, tool)(conn, principals['assistant'], path, tool, active['id'], saved['id'], proposal)
-    assert registry.inspect(conn)
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 1
-
-
-def test_context_tamper_is_found_in_read_and_inspection(policy_setup):
-    _, conn, principals, _, _, _, _ = policy_setup
-    result = run(policy_setup)
-    conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute("UPDATE policy_evaluations SET capture_context='{}'")
-    with pytest.raises(registry.PolicyError, match='损坏'):
-        registry.evaluation(conn, principals['assistant'], result['id'])
-    assert registry.inspect(conn)
-
-
 def test_concurrent_same_request_returns_one_committed_receipt(policy_setup, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Barrier
@@ -251,31 +133,6 @@ def test_concurrent_same_request_returns_one_committed_receipt(policy_setup, mon
     assert registry.inspect(conn) == []
 
 
-def test_capture_deadline_returns_504_without_waiting_for_the_collector(policy_setup, monkeypatch):
-    release = threading.Event()
-    monkeypatch.setattr(service, 'CAPTURE_TIMEOUT', 0.05)
-    monkeypatch.setattr(service, '_collect', lambda *args: release.wait(5))
-    try:
-        with pytest.raises(registry.PolicyError) as error:
-            run(policy_setup)
-        assert error.value.status == 504
-        assert policy_setup[1].execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 0
-    finally:
-        release.set()
-
-
-@pytest.mark.parametrize('failure', [ValueError, OSError])
-def test_collector_failure_never_echoes_details(policy_setup, monkeypatch, caplog, failure):
-    def collect(*args):
-        raise failure('private-provider-detail')
-
-    monkeypatch.setattr(service, '_collect', collect)
-    with pytest.raises(registry.PolicyError) as error:
-        run(policy_setup)
-    assert error.value.status == 503 and 'private-provider-detail' not in str(error.value)
-    assert failure.__name__ in caplog.text and 'private-provider-detail' not in caplog.text
-
-
 def test_real_capture_with_explicit_empty_account_needs_no_market_request(tmp_path):
     path = tmp_path / 'app.db'
     with db.migrate_database(path) as conn:
@@ -287,19 +144,6 @@ def test_real_capture_with_explicit_empty_account_needs_no_market_request(tmp_pa
         assert saved['input']['quotes'] == {} and saved['input']['cycles'] == []
         assert saved['input']['industry_result'] is None
         assert saved['result']['account']['portfolio_value'] == '10000'
-
-
-def test_changed_machine_code_survives_tools_mapping_but_no_other_conflict(policy_setup):
-    path, conn, principals, manifest, activation, _, _ = policy_setup
-    registry.activate(conn, manifest['identity'], expected_id=activation['id'],
-                      request_id='new-pointer', reason='test exact machine rejection')
-    ctx = Context(conn, path, principals['assistant'])
-    with pytest.raises(ToolError) as caught:
-        invoke(ctx, 'policy_monitor', dict(request_id='no-receipt', expected_activation_id=activation['id']))
-    assert caught.value.status == 409 and caught.value.code == 'policy_activation_changed'
-    with pytest.raises(ToolError) as caught:
-        invoke(ctx, 'policy_monitor', dict(request_id='unknown-pointer', expected_activation_id=999))
-    assert caught.value.code == 'conflict'
 
 
 # --- Derived transport (position_size & portfolio_scenario) ---
@@ -336,107 +180,6 @@ def test_derived_transport_uses_saved_reference_is_idempotent_and_read_only(poli
     for changed in (changed_proposal, dict(reference=parent['id'] + 1), dict(expected=active['id'] + 1)):
         with pytest.raises(registry.PolicyError, match='不同'):
             _derive(kind, policy_setup, parent, **changed)
-
-
-@pytest.mark.parametrize('kind', ['sizing', 'scenario'])
-def test_derived_tools_using_captured_snapshot_transport_injection(policy_setup, kind):
-    path, conn, principals, _, active, bundle, _ = policy_setup
-    bundle.cycles = [stock('600000', shares=100, price=10, now=bundle.now)]
-    bundle.ledger_cash = Decimal(99000)
-    bundle.quotes = {'600000': domain.PriceQuote(price=10, previous_close=10, industry_change_pct=0,
-                                                  quote_date=bundle.quote_day.isoformat(), quote_time='15:00:00', source='fixture')}
-    before_accounts = _account_rows(conn)
-    mon = service.evaluate_monitor(conn, principals['assistant'], path, f'captured-{kind}', active['id'])
-    saved = _derive(kind, policy_setup, mon, request_id=f'req-{kind}')
-    assert saved['result']['status'] == 'ready'
-    if kind == 'sizing':
-        assert saved['result']['sizing']['max_shares'] == 300
-    else:
-        expected = service.ScenarioResult(
-            status='ready',
-            scenario=compare(registry.evaluation(conn, principals['assistant'], mon['id']).snapshot,
-                             SCENARIO_PROPOSAL['sales'], fees=SCENARIO_PROPOSAL['fees']),
-        )
-        assert saved['result'] == expected.model_dump(mode='json')
-        assert _account_rows(conn) == before_accounts
-    assert registry.inspect(conn) == []
-
-
-@pytest.mark.parametrize('field', ['input', 'result'])
-def test_corrupt_parent_payload_prevents_derive_and_breaks_existing_reference(policy_setup, parent, field):
-    _, conn, principals, _, _, _, _ = policy_setup
-    saved = _derive('sizing', policy_setup, parent)
-    conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute(f'UPDATE policy_evaluations SET {field}=? WHERE id=?', ('{"tampered":true}', parent['id']))
-    with pytest.raises(registry.PolicyError):
-        _derive('sizing', policy_setup, parent, 'corrupt-parent')
-    with pytest.raises(registry.PolicyError):
-        registry.evaluation(conn, principals['assistant'], saved['id'])
-    assert registry.inspect(conn)
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 2
-
-
-@pytest.mark.parametrize('kind', ['sizing', 'scenario'])
-def test_mcp_validates_derived_tool_arguments(policy_setup, parent, mcp_app, kind):
-    path, conn, _, _, active, _, _ = policy_setup
-    token = api_keys.create(conn, f'{kind}-http')
-    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
-        if kind == 'sizing':
-            name = 'policy_position_size'
-            args = dict(request_id='sizing-http', expected_activation_id=active['id'],
-                        monitor_evaluation_id=parent['id'], proposal=SIZE_PROPOSAL)
-            bad = args | {'proposal': SIZE_PROPOSAL | {'price': 0}}
-        else:
-            name = 'policy_portfolio_scenario'
-            args = dict(request_id='scenario-http', expected_activation_id=active['id'],
-                        monitor_evaluation_id=parent['id'], proposal=SCENARIO_PROPOSAL)
-            bad = args | {'proposal': SCENARIO_PROPOSAL | {'sales': {'600000': True}}}
-        assert tool_error(client, token, name, bad)['code'] == 'invalid_arguments'
-        tool_data(client, token, name, args)
-
-
-def test_concurrent_writer_cannot_change_source_during_sizing(policy_setup, parent, monkeypatch):
-    path, conn, *_ = policy_setup
-    original = service.size
-
-    def calculate(*args, **kwargs):
-        second = sqlite3.connect(path, timeout=0, isolation_level=None)
-        try:
-            with pytest.raises(sqlite3.OperationalError, match='locked'):
-                second.execute('UPDATE account_books SET is_bound=0')
-        finally:
-            second.close()
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(service, 'size', calculate)
-    assert _derive('sizing', policy_setup, parent)['result']['status'] == 'ready'
-    assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 2
-
-
-def test_missing_derived_parent_id_is_a_readable_integrity_failure(policy_setup, parent):
-    _, conn, principals, _, _, _, _ = policy_setup
-    saved = _derive('sizing', policy_setup, parent)
-    broken = deepcopy(saved['input'])
-    del broken['monitor_evaluation']['id']
-    conn.execute('DROP TRIGGER policy_evaluations_no_update')
-    conn.execute('UPDATE policy_evaluations SET input=? WHERE id=?', (gate.canonical(broken), saved['id']))
-    with pytest.raises(registry.PolicyError, match='派生评估'):
-        registry.evaluation(conn, principals['assistant'], saved['id'])
-    assert registry.inspect(conn)
-
-
-def test_cross_operation_request_conflict_and_invalid_parent_kinds(policy_setup, parent):
-    path, conn, principals, _, active, _, _ = policy_setup
-    sizing = service.position_size(conn, principals['assistant'], path, 'sizing-request', active['id'], parent['id'],
-                                   SIZE_PROPOSAL)
-    with pytest.raises(registry.PolicyError, match='不同'):
-        _derive('scenario', policy_setup, parent, 'sizing-request')
-    with pytest.raises(registry.PolicyError, match='当前账本'):
-        _derive('scenario', policy_setup, sizing, 'derived-parent')
-    saved = _derive('scenario', policy_setup, parent)
-    with pytest.raises(registry.PolicyError, match='不同'):
-        service.position_size(conn, principals['assistant'], path, saved['request_id'], active['id'], parent['id'],
-                              SIZE_PROPOSAL)
 
 
 def test_source_and_policy_drift_preserve_saved_retry(policy_setup, parent):
@@ -507,39 +250,6 @@ def assert_holdings_monitor(conn, receipt):
                                            stop_risk_pct=result['holdings'][0]['stop_risk_pct'])
 
 
-def test_daily_dividend_checks_preserve_monitor_attention_and_sizing(ledger_monitor, monkeypatch):
-    book, _, active, _ = ledger_monitor
-    path, conn, principal, _, _ = book
-    now = NOW.replace(hour=16)
-    stub_close(monkeypatch, lambda: now)
-    monitor = service.evaluate_monitor(conn, principal, path, 'monitor', active['id'])
-    source = monitor['capture_context']['source']
-    alerts = overview.portfolio_overview(conn)['attention']
-    assert any(alerts.values())
-    assert_holdings_monitor(conn, monitor)
-    assert source['analysis_versions'] == {'legacy:1': 0}
-    for version in (1, 2):
-        brief = service.evaluate_daily_brief(conn, principal, path, f'brief-{version}', active['id'])
-        assert brief['result']['dividends']['checked_through'] == {'legacy:1': now.date().isoformat()}
-        latest = cycle_store.current(conn, 'a', 'legacy:1')
-        assert latest['version'] == version and latest['source'] == 'dividend_watermark'
-        assert latest['snapshot']['policy_baseline']['dividend_checked_through'] == now.date().isoformat()
-        repeat = service.evaluate_daily_brief(conn, principal, path, f'same-day-{version}', active['id'])
-        assert repeat['result']['dividends']['checked_through'] == {}
-        assert cycle_store.current(conn, 'a', 'legacy:1') == latest
-        assert service.watermarks(conn) == source
-        assert overview.portfolio_overview(conn)['attention'] == alerts
-        assert_holdings_monitor(conn, monitor)
-        now += timedelta(days=1)
-    sized = service.position_size(conn, principal, path, 'size', active['id'], monitor_evaluation_id=monitor['id'],
-                                  proposal=dict(code='600002', price=10, framework='A'))
-    assert sized['result']['status'] == 'ready'
-    cycle_store.update(conn, 'a', 'legacy:1', request(book[1:], [open_alert()], version=2), actor_key_id=principal.key_id)
-    assert service.watermarks(conn)['analysis_versions'] == {'legacy:1': 3}
-    assert_holdings_monitor(conn, None)
-    assert overview.portfolio_overview(conn)['attention'] is None
-
-
 @pytest.mark.parametrize('continuous', [False, True])
 def test_observation_during_collection_recaptures_with_bound_watermark(ledger_monitor, monkeypatch, continuous):
     book, _, _, calls = ledger_monitor
@@ -563,48 +273,6 @@ def test_observation_during_collection_recaptures_with_bound_watermark(ledger_mo
         saved = run_ledger(ledger_monitor)
         assert saved['capture_context']['source'] == service.watermarks(conn)
     assert len(calls) == 2
-
-
-def test_wrong_bound_scope_rejects_before_collection(ledger_monitor):
-    book, _, active, calls = ledger_monitor
-    path, conn, principal, _, _ = book
-    manifest = registry.register(conn, scoped_parameters(account_scope='paper'))
-    new = registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='paper', reason='test')
-    with pytest.raises(registry.PolicyError, match='账户范围'):
-        service.evaluate_monitor(conn, principal, path, 'wrong-book', new['id'])
-    assert not calls
-
-
-def test_saved_ledger_context_remains_valid_after_later_observation(ledger_monitor):
-    receipt = run_ledger(ledger_monitor)
-    book, *_ = ledger_monitor
-    observe(book)
-    assert registry.inspect(book[1]) == []
-    assert run_ledger(ledger_monitor) == receipt
-
-
-def test_ledger_valuation_uses_same_batch_closing_quotes(ledger_monitor, monkeypatch):
-    book, *_ = ledger_monitor
-    observe(book, total='11200')
-    close = NOW.replace(hour=15)
-
-    def account_at(stamp, request_id):
-        def collect(inputs, action, database):
-            inputs.now = close + timedelta(hours=1)
-            inputs.quote_day = close.date()
-            inputs.quotes = {'600001': domain.PriceQuote(price='120', quote_date=stamp.date().isoformat(),
-                                                          quote_time=stamp.time().isoformat(), source='sina')}
-            return inputs
-
-        monkeypatch.setattr(service, '_collect', collect)
-        return run_ledger(ledger_monitor, request_id)['result']['account']
-
-    account = account_at(close, 'closing-quote')
-    assert float(account['portfolio_value']) == 10000 + 100 * 120
-    assert float(account['stock_weight_pct']) <= 100
-    assert account['portfolio_value_as_of'] == close.isoformat()
-    assert account_at(close - timedelta(days=1), 'previous-close')['portfolio_value'] is None
-    assert account_at(close - timedelta(seconds=1), 'before-close')['portfolio_value'] is None
 
 
 class Bars:

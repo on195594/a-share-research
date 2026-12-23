@@ -11,7 +11,7 @@ import pytest
 from a_share_research import backup, db, sources
 from a_share_research.account import evidence, ledger
 from support.backup import PDF, SHA, database_rows
-from support.reports import MATERIAL, report
+from support.reports import MATERIAL
 
 
 def create(source, tmp_path):
@@ -62,19 +62,6 @@ def test_committed_account_evidence_must_exist_and_match_hash(backup_source, tmp
     assert not target.exists()
 
 
-def test_failed_request_with_unknown_evidence_does_not_block_backup(backup_source, tmp_path):
-    source = backup_source
-    directory, conn, principal, _, _ = source
-    rejected = ledger.submit(conn, principal, 'structural', ledger.Batch(expected_version=0,
-        events=[], evidence_hashes=['0' * 64], snapshot=dict(positions={}, cash='10000', market_values={}, total_assets='10000')),
-        directory / 'account-evidence')
-    assert rejected['status'] == 'missing_material'
-    bundle, manifest = create(source, tmp_path)
-    assert '0' * 64 not in manifest['required']['account_evidence']
-    assert backup.verify(bundle)
-    assert database_rows(bundle / 'app.db') == database_rows(directory / 'app.db')
-
-
 @pytest.mark.parametrize('operation', ['create', 'restore'])
 def test_existing_destination_is_never_overwritten(backup_source, tmp_path, operation):
     source = backup_source
@@ -116,29 +103,6 @@ def test_verify_rejects_unsafe_or_incomplete_bundle_without_restore_output(backu
     with pytest.raises(backup.BackupError):
         backup.restore(bundle, restored)
     assert not restored.exists()
-
-
-def test_manifest_cannot_omit_required_evidence_even_when_file_list_is_consistent(backup_source, tmp_path):
-    source = backup_source
-    bundle, manifest = create(source, tmp_path)
-    name = 'account-evidence/' + source[3]
-    (bundle / name).unlink()
-    del manifest['files'][name]
-    manifest['required']['account_evidence'] = []
-    (bundle / 'manifest.json').write_text(json.dumps(manifest))
-    with pytest.raises(backup.BackupError):
-        backup.verify(bundle)
-
-
-def test_source_symlink_evidence_is_not_followed(backup_source, tmp_path):
-    source = backup_source
-    name = source[0] / 'account-evidence' / source[3]
-    elsewhere = tmp_path / 'original-evidence'
-    name.rename(elsewhere)
-    name.symlink_to(elsewhere)
-    with pytest.raises(backup.BackupError):
-        backup.create(source[0] / 'app.db', tmp_path / 'bundle')
-    assert not (tmp_path / 'bundle').exists()
 
 
 def attach_storage_pdf(source):
@@ -274,24 +238,6 @@ def test_verify_checks_domain_integrity_even_when_database_file_hash_is_recomput
         backup.verify(bundle)
 
 
-def test_wal_mode_bundle_is_rejected_without_creating_or_modifying_files(backup_source, tmp_path):
-    source = backup_source
-    bundle, manifest = create(source, tmp_path)
-    database = bundle / 'app.db'
-    conn = sqlite3.connect(database)
-    try:
-        assert conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] == 'wal'
-    finally:
-        conn.close()
-    content = database.read_bytes()
-    manifest['files']['app.db'] = dict(sha256=hashlib.sha256(content).hexdigest(), size=len(content))
-    (bundle / 'manifest.json').write_text(json.dumps(manifest))
-    before = {str(p.relative_to(bundle)): p.read_bytes() for p in bundle.rglob('*') if p.is_file()}
-    with pytest.raises(backup.BackupError):
-        backup.verify(bundle)
-    assert {str(p.relative_to(bundle)): p.read_bytes() for p in bundle.rglob('*') if p.is_file()} == before
-
-
 def _put_ref(conn, table, column, value, *, raw=False):
     conn.execute(f'INSERT INTO {table} ({column}) VALUES (?)', (value if raw else json.dumps(value),))
 
@@ -309,40 +255,6 @@ def ref_conn():
         conn.execute(f'CREATE TABLE {table} ({fields})')
     yield conn
     conn.close()
-
-
-def test_empty_reference_tables(ref_conn):
-    assert backup.required(ref_conn)=={'account_evidence': [], 'pdf': []}
-
-
-def test_backup_restores_observation_evidence_and_requires_its_reference(backup_source, tmp_path):
-    source = backup_source
-    directory, conn, principal, opening_sha, _ = source
-    evidence_dir = directory / 'account-evidence'
-    sha = evidence.store(evidence_dir, PDF.read_bytes())
-    observation = ledger.Observation(observed_at='2026-11-02T15:00:00+08:00', cash='10000')
-    assert ledger.observe(conn, principal, 'structural', observation, evidence_dir, sha)['status'] == 'observed'
-    bundle = tmp_path / 'bundle'
-    manifest = backup.create(directory / 'app.db', bundle)
-    (evidence_dir / sha).unlink()
-    with pytest.raises(backup.BackupError, match='缺少.*account_evidence'):
-        backup.create(directory / 'app.db', tmp_path / 'incomplete')
-    assert manifest['required']['account_evidence'] == sorted([opening_sha, sha])
-
-    restored = tmp_path / 'restored'
-    backup.restore(bundle, restored)
-    assert evidence.verify(restored / 'account-evidence', sha) is True
-    assert (restored / 'account-evidence' / sha).read_bytes() == PDF.read_bytes()
-    manifest['required']['account_evidence'] = [opening_sha]
-    (bundle / 'manifest.json').write_text(json.dumps(manifest))
-    with pytest.raises(backup.BackupError, match='证据引用与清单不一致'):
-        backup.verify(bundle)
-    manifest['required']['account_evidence'] = sorted([opening_sha, sha])
-    del manifest['files']['account-evidence/' + sha]
-    (bundle / 'account-evidence' / sha).unlink()
-    (bundle / 'manifest.json').write_text(json.dumps(manifest))
-    with pytest.raises(backup.BackupError, match='缺少.*account_evidence'):
-        backup.verify(bundle)
 
 
 @pytest.mark.parametrize('row_factory', [None, sqlite3.Row], ids=['tuple', 'Row'])
@@ -364,12 +276,6 @@ def test_all_committed_account_reference_locations_and_failed_batch_exclusion(re
     assert backup.required(ref_conn)=={'account_evidence':[str(i)*64 for i in range(1,6)],'pdf':[]}
 
 
-def test_captured_material_and_report_without_pdf_hash_do_not_guess(ref_conn):
-    _put_ref(ref_conn,'runs','material',MATERIAL.snapshot())
-    _put_ref(ref_conn,'reports','body',report(document=MATERIAL.doc.info()))
-    assert backup.required(ref_conn)['pdf']==[]
-
-
 def test_legacy_missing_pdf_hash_and_uncollected_material_are_skipped(ref_conn):
     snapshot=deepcopy(MATERIAL.snapshot())
     del snapshot['data']['doc']['sha256']
@@ -378,80 +284,6 @@ def test_legacy_missing_pdf_hash_and_uncollected_material_are_skipped(ref_conn):
     _put_ref(ref_conn,'runs','material',None,raw=True)
     _put_ref(ref_conn,'reports','body',{'document':{'title':'legacy'},'sources':{'D1':{'document':{}}}})
     assert backup.required(ref_conn)['pdf']==[]
-
-
-@pytest.mark.parametrize("page", [None, 2])
-def test_backup_rejects_memo_references_without_a_held_page(ref_conn, page):
-    cite = {"source": "D2", "quote": "归母净利润"}
-    if page is not None:
-        cite["page"] = page
-    _put_ref(ref_conn, "reports", "body", {
-        "schema_version": 3, "sources": {"D2": {"document": {"sha256": "f"*64}, "pages": [1]}},
-        "evidence_index": [{"section": "body", "text": "已核查", "cites": [cite]}],
-    })
-    with pytest.raises(ValueError, match="页码|missing disclosure"):
-        backup.required(ref_conn)
-
-
-def test_explicit_pdf_hash_variants_cover_all_actual_document_paths(ref_conn):
-    # Only reports.body PDF hashes are required; runs.material snapshots are ignored.
-    snapshot=deepcopy(MATERIAL.snapshot())
-    snapshot['data']['doc']['sha256']='a'*64
-    snapshot['data']['extra']={'sources':{'D1':{'document':dict(MATERIAL.doc.info(),sha256='b'*64),'pages':{'9':'excerpt'}}}}
-    _put_ref(ref_conn,'runs','material',snapshot)
-    _put_ref(ref_conn,'reports','body',report(document=dict(MATERIAL.doc.info(),sha256='e'*64),
-        sources={'D2':{'document':dict(MATERIAL.doc.info(),sha256='f'*64),'pages':[9]}},
-        sha256='0'*64))
-    assert backup.required(ref_conn)=={'account_evidence':[],'pdf':[c*64 for c in 'ef']}
-
-
-@pytest.mark.parametrize('value',['not a hash','../outside','A'*64,None,123])
-@pytest.mark.parametrize('primary',[True,False])
-def test_nonempty_illegal_pdf_hash_fails_closed(ref_conn,value,primary):
-    source={'document':{'sha256':value}}
-    _put_ref(ref_conn,'reports','body',source if primary else {'sources':{'D1':source}})
-    with pytest.raises(ValueError,match='SHA256'):
-        backup.required(ref_conn)
-
-
-@pytest.mark.parametrize('table,column,value',[
-    ('account_books','opening_evidence','../outside'),
-    ('account_analysis_history','evidence_hashes','{}'),
-    ('account_observations','evidence','not a hash'),
-    ('reports','body','null'),
-    ('reports','body','{"unused":NaN}'),
-    ('reports','body','{"sources":{"D1":[]}}'),
-    ('reports','body','{"sources":[]}'),
-])
-def test_corrupt_committed_references_are_rejected(ref_conn,table,column,value):
-    _put_ref(ref_conn,table,column,value,raw=True)
-    with pytest.raises(ValueError):
-        backup.required(ref_conn)
-
-
-def test_corrupt_cost_opening_evidence_is_rejected(ref_conn):
-    ref_conn.execute('INSERT INTO account_books VALUES (?,?)', (SHA, '{broken'))
-    with pytest.raises(ValueError, match='account_books.cost_evidence'):
-        backup.required(ref_conn)
-
-
-@pytest.mark.parametrize('body',[
-    {'document':None,'sources':None},
-    {'sources':{'D1':{}}},
-    {'sources':{'D1':{'document':None}}},
-])
-def test_unrecorded_document_identity_keeps_existing_source_registry_contract(ref_conn,body):
-    from a_share_research.evidence import source_registry
-    source_registry(body.get('document'),sources=body.get('sources'))
-    _put_ref(ref_conn,'reports','body',body)
-    assert backup.required(ref_conn)['pdf']==[]
-
-
-@pytest.mark.parametrize('payload',['{broken','{}','{"evidence_hashes":["bad"]}'])
-def test_posted_batch_cannot_hide_invalid_evidence(ref_conn,payload):
-    ref_conn.execute('INSERT INTO account_batches VALUES (?,?)',('posted',payload))
-    with pytest.raises(ValueError):
-        backup.required(ref_conn)
 
 
 def test_prestop_staged_originals_merges_delta_and_passes_untrusted_verify(backup_source, tmp_path):

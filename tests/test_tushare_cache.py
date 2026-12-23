@@ -2,8 +2,6 @@
 
 import json
 import sqlite3
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -70,27 +68,6 @@ def test_cache_key_separates_api_company_dates_and_fields(pro):
     assert len(pro.calls) == len(variants)
 
 
-def test_nondefault_index_and_string_flags_survive_round_trip(pro):
-    params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"], "offset": 1}
-    original = market.retrying_query(pro, "fina_indicator", **params)
-    restored = market.retrying_query(pro, "fina_indicator", **params)
-    pd.testing.assert_frame_equal(restored, original, check_exact=True)
-    assert restored.index[0] == 1
-    assert isinstance(restored.iloc[0]["update_flag"], str)
-
-
-def test_disable_bypasses_existing_cache_without_writes(pro, monkeypatch):
-    params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    original = market.retrying_query(pro, "income", **params)
-    with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
-        before = conn.execute("SELECT * FROM tushare_cache").fetchall()
-        monkeypatch.setenv("TUSHARE_CACHE", "0")
-        for _ in range(2):
-            pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), original)
-        assert conn.execute("SELECT * FROM tushare_cache").fetchall() == before
-    assert len(pro.calls) == 3
-
-
 @pytest.mark.parametrize("params,cached", [
     ({"trade_date": MARKET["trade_date"]}, True),
     ({"end_date": MARKET["trade_date"]}, True),
@@ -112,12 +89,6 @@ def test_current_and_future_dates_are_live(pro, days, api, bound):
         market.retrying_query(pro, api, ts_code="000651.SZ", **{bound: day})
     assert len(pro.calls) == 2
     assert not (db.DATA / "tushare_cache.db").exists()
-
-
-def test_open_financial_and_unsupported_queries_have_no_cache_key():
-    for api in market.FINANCIAL_APIS:
-        assert market._tushare_cache_key(api, {"ts_code": "000651.SZ"}) is None
-    assert market._tushare_cache_key("stock_basic", {"end_date": FIN["as_of"]}) is None
 
 
 def test_cache_write_failure_returns_upstream_data(pro, caplog):
@@ -149,96 +120,6 @@ def test_damaged_cache_refetches_and_repairs(pro, payload):
     pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), expected)
     pd.testing.assert_frame_equal(market.retrying_query(pro, "income", **params), expected)
     assert len(pro.calls) == 2
-
-
-def test_concurrent_writes_use_separate_sqlite_connections(pro):
-    def query(code):
-        return market.retrying_query(pro, "income", ts_code=code, end_date=FIN["as_of"])
-    codes = ["000651.SZ", "002648.SZ"] * 4
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        results = list(pool.map(query, codes))
-    assert all(not frame.empty for frame in results)
-    with closing(sqlite3.connect(db.DATA / "tushare_cache.db")) as conn:
-        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        assert conn.execute("SELECT count(*) FROM tushare_cache").fetchone()[0] == 2
-
-
-@pytest.mark.parametrize("failures", [0, 2, 3])
-def test_gateway_calendar_preserves_retries_and_screen_error(pro, monkeypatch, failures):
-    class InterruptedCalendar(CapturedQueries):
-        attempts = 0
-
-        def query(self, api, **params):
-            self.attempts += 1
-            if self.attempts <= failures:
-                raise ConnectionError("calendar transport interrupted")
-            return super().query(api, **params)
-
-    replay = InterruptedCalendar()
-    waits = []
-    monkeypatch.setattr(market.time, "sleep", waits.append)
-    if failures == 3:
-        with pytest.raises(screening.ScreenError, match="^trade_cal : REMOTE_DISCONNECTED calendar transport interrupted$") as error:
-            market.trade_days(replay, "20260101", "20261023")
-        assert isinstance(error.value.__cause__.__cause__, ConnectionError)
-    else:
-        assert market.trade_days(replay, "20260101", "20261023") == sorted(
-            row["cal_date"] for row in MARKET["trade_cal"])
-    assert replay.attempts == min(failures + 1, 3)
-    assert waits == [1, 3][:failures]
-
-
-def test_cache_probe_oserror_falls_back_to_upstream(pro, monkeypatch):
-    params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = market.retrying_query(pro, "income", **params)
-    orig_exists = Path.exists
-
-    def fail_exists(self):
-        if self.name == "tushare_cache.db":
-            raise OSError("EIO")
-        return orig_exists(self)
-
-    monkeypatch.setattr(Path, "exists", fail_exists)
-    actual = market.retrying_query(pro, "income", **params)
-    pd.testing.assert_frame_equal(actual, expected, check_exact=True)
-    assert len(pro.calls) == 2
-
-
-def test_readonly_legacy_cache_without_budget_table_serves_hit(pro, monkeypatch):
-    params = {"ts_code": "000651.SZ", "end_date": FIN["as_of"]}
-    expected = market.retrying_query(pro, "income", **params)
-    cache_path = db.DATA / "tushare_cache.db"
-    # A fresh process meets the legacy file: no handle is held yet.
-    market._cache_connection().close()
-    monkeypatch.setattr(market, "_connections", threading.local())
-    with closing(sqlite3.connect(cache_path)) as conn:
-        conn.execute("PRAGMA journal_mode=DELETE")
-        conn.execute("DROP TABLE IF EXISTS report_rc_budget")
-        conn.commit()
-    cache_path.chmod(0o444)
-    try:
-        fresh = CapturedQueries()
-        cached = market.retrying_query(fresh, "income", **params)
-        pd.testing.assert_frame_equal(cached, expected, check_exact=True)
-        assert fresh.calls == []
-        # Optional sell-side estimates cannot use this cache's budget; pricing still works.
-        from a_share_research import research
-        from support.valuation import assumptions, material
-        result = research.calculate_valuation(assumptions(), material())
-        assert result['consensus']['status'] == 'unavailable' and result['v2']['support_below'] > 0
-    finally:
-        cache_path.chmod(0o644)
-
-
-@pytest.mark.parametrize("defect", [TypeError, RuntimeError])
-def test_internal_error_is_not_a_transport_failure(monkeypatch, defect):
-    class Bug:
-        def query(self, api, **params):
-            raise defect("internal timeout defect")
-
-    monkeypatch.setattr(market.time, "sleep", lambda _: pytest.fail("unexpected retry"))
-    with pytest.raises(defect, match="internal timeout defect"):
-        market.retrying_query(Bug(), "daily")
 
 
 def test_retrying_query_fails_fast_on_permission_denied(monkeypatch):

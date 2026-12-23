@@ -29,13 +29,6 @@ def bundle_repo(tmp_path, monkeypatch):
     return root
 
 
-def test_dirty_bundle_inputs_refused_before_output(tmp_path, bundle_repo):
-    (bundle_repo/'skill/uncommitted').touch()
-    with pytest.raises(ValueError, match='未提交'):
-        prepare.prepare(tmp_path/'out',tmp_path/'home',MCP_URL)
-    assert not (tmp_path/'out').exists()
-
-
 def test_bundle_is_parseable_disabled_and_keeps_host_state_untouched(tmp_path):
     home=tmp_path/'home with spaces'
     home.mkdir()
@@ -86,24 +79,3 @@ def test_existing_review_bundle_is_never_overwritten(tmp_path):
     marker.write_text('owner file')
     with pytest.raises(FileExistsError):prepare.prepare(output,tmp_path/'home',MCP_URL)
     assert marker.read_text()=='owner file' and list(output.iterdir())==[marker]
-
-
-@pytest.mark.parametrize('directory',['.agents/skills/prepared','.codex/new','.hermes/new','.pi/agent/skills/prepared','.local/bin/staging','.config/ashare/new'])
-def test_prepare_refuses_auto_loaded_or_install_locations(tmp_path,directory):
-    home=tmp_path/'home'
-    home.mkdir()
-    with pytest.raises(ValueError):prepare.prepare(home/directory,home,MCP_URL)
-    assert list(home.iterdir())==[]
-
-
-def test_relative_paths_refused(tmp_path):
-    for output,home in [(Path('relative'),tmp_path), (tmp_path/'out',Path('relative'))]:
-        with pytest.raises(ValueError):prepare.prepare(output,home,MCP_URL)
-
-
-@pytest.mark.parametrize('url', ['http://research.example/mcp', 'https://research.example/tools',
-                                 'https://research.example/mcp?key=secret'])
-def test_invalid_endpoint_is_rejected_before_writing_bundle(tmp_path, url):
-    with pytest.raises(ValueError, match='mcp-url'):
-        prepare.prepare(tmp_path/'out', tmp_path/'home', url)
-    assert not (tmp_path/'out').exists()

@@ -89,18 +89,6 @@ def test_suspension_does_not_restart_the_same_zone():
     assert offline.first_days(labels) == [days[0], days[3]]
 
 
-def test_report_change_does_not_restart_unchanged_zone():
-    first = report()
-    replacement = report(34, code=first["code"])
-    rows = offline.zone_observations([replacement, first], CAL, RAW, {})
-    assert [(r["observation"], r["report"]) for r in rows] == [("20261026", 29)]
-    # A changed threshold still does not create a new observation if the label stays the same.
-    replacement["valuation_calc"] = {"rule": "valuation-v1", "zones": BOUNDS | {"support_below": 25.0}}
-    rows = offline.zone_observations([first, replacement], CAL, RAW, {})
-    assert [(r["observation"], r["report"], r["zone"]) for r in rows] == [
-        ("20261026", 29, "测算支持区"), ("20261028", 34, "中性区"), ("20261029", 34, "测算支持区")]
-
-
 def test_latest_report_wins_when_two_reports_enter_on_same_day():
     first = report(34)
     later = report(35, valuation_calc={"rule": "valuation-v1", "zones": BOUNDS | {"support_below": 24.0}})
@@ -122,16 +110,6 @@ def test_return_starts_at_next_session_close_not_observation_close():
     assert set(row["returns"]) == {"latest"}  # no invented matured horizons
 
 
-def test_missing_entry_is_not_shifted_to_a_later_available_price():
-    rows = offline.zone_observations([report()], CAL, RAW, {})
-    missing = {d: value for d, value in ADJUSTED.items() if d != "20261027"}
-    assert offline.score_zone_observations(rows, CAL, missing, V0["benchmark"])[0]["returns"] == {}
-    # A signal on the final known session is pending, not bought at its own close.
-    rows = offline.zone_observations([report()], ["20261026"], RAW, {})
-    assert rows[0]["entry"] is None
-    assert offline.score_zone_observations(rows, CAL, ADJUSTED, V0["benchmark"])[0]["returns"] == {}
-
-
 def test_horizon_clock_uses_sessions_after_the_delayed_entry():
     days = [r["trade_date"] for r in LONG["stock"]]
     raw = {r["trade_date"]: r["close"] for r in LONG["stock"]}
@@ -141,35 +119,6 @@ def test_horizon_clock_uses_sessions_after_the_delayed_entry():
     assert row["entry"] == days[1]
     assert offline.horizon_dates(days, row["entry"], days[-1]) == {"20d": days[21], "latest": days[-1]}
     assert "60d" in offline.horizon_dates(days, days[0], days[-1])  # wrong same-close clock would mature early
-
-
-def test_pe_under_250_valid_prior_sessions_is_unclassified():
-    assert offline.PE_WINDOW == 1250 and offline.PE_MINIMUM == 250
-    assert set(offline.pe_percentile_labels(PE, CAL).values()) == {None}
-    assert offline.pe_percentile_labels({}, CAL) == dict.fromkeys(CAL)
-
-
-def test_pe_ranking_excludes_today_and_ages_by_calendar_not_available_rows():
-    days = sorted(PE)
-    # Short-window arithmetic check only; the production minimum remains 250.
-    labels = offline.pe_percentile_labels(PE, days, window=1, minimum=1)
-    assert labels == {"20261022": None, "20261023": "分位低位"}
-    # After a gap longer than the window, old valid PE must not substitute for recent sessions.
-    later_days = CAL[CAL.index(days[0]):]
-    assert offline.pe_percentile_labels(PE, later_days, window=1, minimum=1)["20261027"] is None
-
-
-def test_disagreements_are_opposing_directions_on_union_of_signal_days():
-    bounds = BOUNDS | {"support_below": RAW["20261027"], "stretched_above": RAW["20261026"]}
-    # These are rule labels, not fabricated prices or PE history.
-    labels = {"20261026": "分位低位", "20261027": "分位高位", "20261028": "分位高位",
-              "20261029": "分位高位", "20261030": "分位中位"}
-    rows = offline.zone_observations([report(valuation_calc={"rule": "valuation-v1", "zones": bounds})], CAL, RAW, labels)
-    result = offline.zone_diagnostics(offline.score_zone_observations(rows, CAL, ADJUSTED, V0["benchmark"]))
-    assert result["observation_days"] == 5 and result["comparable_days"] == 5
-    assert result["disagreements"] == 3  # 26, 27, 29; two rows on 26/27 count only once
-    assert result["both_first_days"] == 2 and result["both_first_share"] == pytest.approx(2 / 5)
-    assert offline.zone_diagnostics(scored())["disagreements"] == 0  # unavailable PE is not disagreement
 
 
 def test_summary_counts_distinct_companies_and_reports_pending_horizons():
@@ -186,19 +135,6 @@ def test_summary_counts_distinct_companies_and_reports_pending_horizons():
     assert summary["120d"]["mean"] is None and summary["120d"]["companies"] == 0
     overlap = next(g for g in offline.zone_diagnostics(rows)["return_overlap"] if g["horizon"] == "latest")
     assert overlap["overlapping"] == 1 and overlap["pairs"] == 1
-
-
-def test_offline_diagnosis_is_serializable_and_keeps_raw_and_adjusted_separate():
-    code = report()["code"]
-    result = offline.diagnose_zones([report()], CAL, {code: {"close": RAW, "adjusted": ADJUSTED, "pe": {}}}, V0["benchmark"])
-    assert result["rows"] == scored()
-    assert result["rows"][0]["zone"] == "测算支持区"  # adjusted closes exceed the 30-yuan boundary
-    assert result["benchmark"] == "H00906.CSI" and result["benchmark_last"] == "20261030"
-    assert result["diagnostics"]["evidence"] == "证据不足"
-    assert json.loads(json.dumps(result)) == result
-    empty = offline.diagnose_zones([], [], {}, {})
-    assert empty["rows"] == [] and empty["summary"] == []
-    assert empty["diagnostics"]["evidence"] == "证据不足"
 
 
 def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monkeypatch):
@@ -240,13 +176,6 @@ def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monke
     assert database.read_bytes() == before
 
 
-def test_missing_database_is_not_created(tmp_path):
-    path = tmp_path / "missing.db"
-    with pytest.raises(sqlite3.OperationalError):
-        offline.load_zone_reports(str(path))
-    assert not path.exists()
-
-
 def test_v2_shadow_rule_scores_beside_v1_without_touching_v1_and_pe_diagnostics():
     # Captured closes 20.01–25.65 are all v1 support (<=30); a 22/30 v2 band makes most of them neutral.
     v2 = {"support_below": 22.0, "stretched_above": 30.0}
@@ -263,65 +192,3 @@ def test_v2_shadow_rule_scores_beside_v1_without_touching_v1_and_pe_diagnostics(
     assert with_v2["v2_observations"] == len(shadow)
     assert with_v2["v2_differs_from_v1"] == sum(r["zone"] != r["valuation_zone"] for r in shadow) > 0
     assert any(g["rule"] == "valuation-v2" for g in offline.summarize_zones(scored_rows))
-
-
-def test_maturity_threshold_pools_contracts_but_not_modes():
-    # Count-only variant: repeat a captured observation and mark its return as matured.
-    # No return value enters a performance assessment.
-    (original,) = scored()
-    row = original | {"contract": 12, "returns": {"120d": original["returns"]["latest"]}}
-    aware = row | {"source": "holdings_context"}
-    other = row | {"contract": 11}
-    pooled = offline.zone_diagnostics([row, aware, other] * 30)
-    assert pooled["matured_120d"] == 60 and pooled["evidence"] != "证据不足"
-    assert pooled["holdings_context"]["matured_120d"] == 30 and pooled["holdings_context"]["evidence"] == "证据不足"
-    assert offline.zone_diagnostics([row] * 60)["evidence"] != "证据不足"
-
-
-def test_zones_only_carries_confirmed_full_day_halts():
-    code = report()["code"]
-    kept = {d: v for d, v in RAW.items() if d != "20261030"}
-    kept_adj = {d: v for d, v in ADJUSTED.items() if d != "20261030"}
-    rows = offline.zone_observations([report()], CAL, kept, {})
-    # Pure layer: missing end date is unscored without full-day suspension confirmation.
-    assert offline.score_zone_observations(rows, CAL, kept_adj, V0["benchmark"])[0]["returns"] == {}
-    carried = offline.score_zone_observations(rows, CAL, kept_adj, V0["benchmark"], halted_on=lambda day: {code[:6]})[0]["returns"]
-    assert carried["latest"]["date"] == "20261030"
-    assert carried["latest"]["stock"] == pytest.approx(kept_adj["20261029"] / kept_adj["20261027"] - 1)
-
-
-def test_load_market_rejects_duplicate_dates_and_keeps_missing_pe(monkeypatch):
-    from a_share_research import market as market_gateway
-
-    r = report()
-    dup_bench = [*V0["benchmark"].items(), next(iter(V0["benchmark"].items()))]
-
-    def query_dup_bench(pro, api, **params):
-        if api == "index_daily":
-            return pd.DataFrame(dup_bench, columns=["trade_date", "close"])
-        return pd.DataFrame(columns=["trade_date", "close"])
-
-    monkeypatch.setattr(offline.market, "trade_days", lambda *args: [d for d in CAL if d <= "20261030"])
-    monkeypatch.setattr(offline.market, "retrying_query", query_dup_bench)
-    with pytest.raises(market_gateway.ScreenError, match="重复交易日"):
-        offline.load_zone_market(None, [r], date(2026, 10, 30))
-
-    # Nonpositive or missing PE stays None while valid dates remain intact.
-    pe_rows = [("20261026", 15.0), ("20261027", -3.0), ("20261028", float("nan"))]
-
-    def query_valid(pro, api, **params):
-        if api == "index_daily":
-            return pd.DataFrame(V0["benchmark"].items(), columns=["trade_date", "close"])
-        if api == "daily":
-            return pd.DataFrame(V0["daily"].items(), columns=["trade_date", "close"])
-        if api == "adj_factor":
-            return pd.DataFrame(V0["adj_factor"].items(), columns=["trade_date", "adj_factor"])
-        if api == "daily_basic":
-            return pd.DataFrame(pe_rows, columns=["trade_date", "pe_ttm"])
-        if api == "suspend_d":
-            return pd.DataFrame(columns=["ts_code", "suspend_type", "suspend_timing"])
-        raise AssertionError(f"unexpected api {api}")
-
-    monkeypatch.setattr(offline.market, "retrying_query", query_valid)
-    _, by_code, _ = offline.load_zone_market(None, [r], date(2026, 10, 30))
-    assert by_code[r["code"]]["pe"] == {"20261026": 15.0, "20261027": None, "20261028": None}

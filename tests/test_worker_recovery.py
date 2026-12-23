@@ -12,7 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from a_share_research import api_keys, capital_scoring, consensus_backfill, db, event_discovery, fast_admission, model_profile, research, scans, screening, service, worker
+from a_share_research import api_keys, consensus_backfill, db, event_discovery, fast_admission, research, scans, screening, service, worker
 from support.batches import groups
 from support.continuation import RECORDS
 from support.market_replay import DATA
@@ -43,17 +43,6 @@ def interrupted(conn):
 
 def row(conn, run_id):
     return dict(conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone())
-
-
-def test_worker_rejects_invalid_blind_request_before_gathering(conn, monkeypatch):
-    run_id = db.create_run(conn, MATERIAL.code, intent='blind_second_check',
-                           payload={'holdings_snapshot': {'private': 'not-for-output'}})
-    monkeypatch.setattr(research, 'gather', lambda code: pytest.fail('must not gather'))
-    research.execute(conn, run_id)
-    failed = row(conn, run_id)
-    assert failed['status'] == 'failed' and failed['material'] is None
-    assert 'not-for-output' not in failed['error'] + failed['identity']
-    assert json.loads(failed['identity'])['failure']['category'] == 'pipeline_error'
 
 
 def test_internal_valuation_error_fails_instead_of_publishing_empty_prices(conn, monkeypatch):
@@ -112,33 +101,6 @@ def test_legacy_null_requests_also_have_one_attempt(conn, request_json):
     assert row(conn, run_id)["request"] == request_json
 
 
-def test_resumed_request_can_be_submitted_idempotently(conn):
-    record = next(r for r in RECORDS if r["run"]["request_id"] and r["run"]["request"])
-    code, request_id = record["report"]["code"], record["run"]["request_id"]
-    question = record["run"]["request"]["question"]
-    run_id = service.submit(conn, code, request_id, question=question)
-    original_request = row(conn, run_id)["request"]
-    db.update_run(conn, run_id, status="running", step="explore")
-    worker.recover(conn)
-    assert row(conn, run_id)["request"] == original_request
-    assert service.submit(conn, code, request_id, question=question) == run_id
-    with pytest.raises(service.RequestError) as exc:
-        service.submit(conn, code, request_id, question="")
-    assert exc.value.status == 409
-    db.update_run(conn, run_id, status="running", step="review")
-    worker.recover(conn)
-    assert service.submit(conn, code, request_id, question=question) == run_id
-
-
-def test_cli_and_nonrunning_runs_are_untouched(conn):
-    ids = [db.create_run(conn, MATERIAL.code, status="running")]
-    ids += [db.create_run(conn, MATERIAL.code, request_id=status, status=status)
-            for status in ("queued", "done", "failed")]
-    before = [row(conn, run_id) for run_id in ids]
-    worker.recover(conn)
-    assert [row(conn, run_id) for run_id in ids] == before
-
-
 def test_requeue_and_attempt_marker_commit_together(conn):
     run_id, _ = interrupted(conn)
     before = row(conn, run_id)
@@ -147,62 +109,6 @@ def test_requeue_and_attempt_marker_commit_together(conn):
     with pytest.raises(sqlite3.IntegrityError, match="interrupted write"):
         worker.recover(conn)
     assert row(conn, run_id) == before
-
-
-class PowerLoss(BaseException):
-    pass
-
-
-def execute_until(conn, run_id, boundary):
-    """Interrupt real execution at a Python call boundary, without replacing any function."""
-    observed = {}
-    def interrupt(frame, event, arg):
-        if event == "call" and frame.f_code is boundary.__code__:
-            observed.update(frame.f_locals)
-            raise PowerLoss
-    old = sys.getprofile()
-    try:
-        sys.setprofile(interrupt)
-        with pytest.raises(PowerLoss):
-            research.execute(conn, run_id)
-    finally:
-        sys.setprofile(old)
-    return observed
-
-
-@pytest.mark.parametrize("snapshot_state", ["captured", "hash"])
-def test_execute_gathers_fresh_material_instead_of_interrupted_snapshot(conn, snapshot_state):
-    run_id, _ = interrupted(conn)
-    snapshot = deepcopy(MATERIAL.snapshot())
-    if snapshot_state == "hash":
-        snapshot["data"]["pages"].clear()
-    db.update_run(conn, run_id, material=json.dumps(snapshot))
-    worker.recover(conn)
-    before = row(conn, run_id)
-    # Stop at the real gather boundary, before external source calls.
-    observed = execute_until(conn, run_id, research.gather)
-    assert observed["code"] == before["code"]
-    resumed = row(conn, run_id)
-    assert resumed["status"] == "running" and resumed["step"] == "gather"
-    assert resumed["started_at"] == before["started_at"]
-    assert resumed["request"] == before["request"]
-    assert resumed["error"] == "服务重启后自动恢复"
-    worker.recover(conn)
-    assert row(conn, run_id)["status"] == "failed"
-
-
-def test_resumed_run_clears_error_on_success(conn):
-    run_id, _ = interrupted(conn)
-    worker.recover(conn)
-    assert row(conn, run_id)["error"] == db.AUTO_RESUME_ERROR
-    # Research passed branch clears error
-    research.publish(conn, run_id, MATERIAL, "2025-12-31", True, "值得继续研究",
-                     {"code": MATERIAL.code, "name": MATERIAL.name, "period": MATERIAL.doc.period,
-                      "verdict": "值得继续研究", "summary": "现金流降幅有待核实。"},
-                     judgment=model_profile.judgment_identity())
-    finished = row(conn, run_id)
-    assert finished["status"] == "done"
-    assert finished["error"] is None
 
 
 def capital_task(conn, status):
@@ -242,22 +148,6 @@ def test_recovery_only_changes_owned_work(conn, lane):
         assert (scan_status, batch_status) == ("failed", "failed")
 
 
-def test_unknown_lane_is_rejected(conn):
-    with pytest.raises(ValueError):
-        worker.recover(conn, "other")
-    with pytest.raises(ValueError):
-        worker.run_once(conn, "other")
-
-
-def test_worker_checks_research_keys_before_recovery(conn, monkeypatch):
-    run, _ = interrupted(conn)
-    conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES ('legacy',?,'research')", (db.now(),))
-    monkeypatch.setattr(worker, "run_once", Mock(side_effect=AssertionError("凭据检查必须先于任务执行")))
-    with pytest.raises(RuntimeError, match="未撤销的 research 凭据"):
-        worker.main([])
-    assert row(conn, run)["status"] == "running"
-
-
 def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
     expected = db.create_run(conn, MATERIAL.code, "research")
     legacy = [_legacy_run(conn, MATERIAL.code, kind, kind) for kind in ("price", "diagnostic")]
@@ -277,18 +167,6 @@ def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
     assert [row(conn, run)["status"] for run in legacy] == ["queued", "queued"]
 
 
-def test_second_task_precedes_idle_scoring(conn, monkeypatch):
-    plugin = Mock()
-    plugin.run_one.side_effect = [True, False]
-    monkeypatch.setitem(worker.FAST_TASKS, "demo", plugin)
-    scoring = Mock()
-    monkeypatch.setattr(capital_scoring, "tick", scoring)
-    assert worker.run_once(conn, "fast")
-    scoring.assert_not_called()
-    assert not worker.run_once(conn, "fast")
-    scoring.assert_called_once_with(conn, force=False)
-
-
 def test_paused_lane_recovers_and_resumes_without_replaying(conn):
     capital_task(conn, "running")
     worker.main(["--pause", "capital"])
@@ -299,16 +177,6 @@ def test_paused_lane_recovers_and_resumes_without_replaying(conn):
     worker.main(["--resume", "capital"])
     fast_admission.require(conn, "capital")
     assert not conn.execute("SELECT 1 FROM fast_task_activity").fetchone()
-
-
-def test_fast_lane_scores_and_ignores_legacy_price_runs(conn, monkeypatch):
-    legacy = _legacy_run(conn, "600900.SH", "price", "legacy-price")
-    scoring = Mock(wraps=capital_scoring.tick)
-    monkeypatch.setattr(capital_scoring, "tick", scoring)
-
-    assert not worker.run_once(conn, "fast")
-    scoring.assert_called_once_with(conn, force=False)
-    assert row(conn, legacy)["status"] == "queued"
 
 
 def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):

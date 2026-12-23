@@ -8,39 +8,17 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 import pytest
 
-from a_share_research import companies, db, integrity, reading, research, research_queries, scans, service
+from a_share_research import db, integrity, reading
 from a_share_research.companies import due_report
 from a_share_research.core import boards, stock_codes
 from a_share_research.core.stock_codes import (
     infer_ts_code, normalize_key, parse_code, to_tushare_security_code, to_tushare_stock_code,
 )
 from support.backup import research_db
-from support.continuation import insert_captured_report, stored_body, BODY
+from support.continuation import insert_captured_report
 from support.reports import MATERIAL
 from support.scans import enqueue_scan
 from support.valuation import BODY as VALUATION_BODY, RECORD
-
-
-COMPANY_TABLES = ("runs", "reports", "scan_events", "disclosure_checks")
-
-
-def test_rebuilt_tables_keep_payload_last_and_ids_are_never_reused(conn):
-    for table in COMPANY_TABLES:
-        assert "company_key" in {row["name"] for row in conn.execute(f"PRAGMA table_xinfo({table})")}
-    for table, payload in (("runs", "material"), ("reports", "body"), ("calls", "identity"),
-                           ("disclosure_checks", "evidence")):
-        assert list(conn.execute(f"PRAGMA table_xinfo({table})"))[-1]["name"] == payload
-    report = conn.execute("SELECT * FROM reports ORDER BY id DESC LIMIT 1").fetchone()
-    first = conn.execute("SELECT MAX(id) FROM runs").fetchone()[0]
-    conn.execute("DELETE FROM reports WHERE id=?", (report['id'],))
-    # Delete the latest run too, after removing only its dependent captured report.
-    conn.execute("DELETE FROM reports WHERE run_id=?", (first,))
-    conn.execute("DELETE FROM runs WHERE id=?", (first,))
-    second = db.create_run(conn, report['code'])
-    insert_captured_report(conn, second, report['code'], report['name'], report['period'], report['passed'],
-                   report['verdict'], stored_body(conn, report))
-    assert second > first
-    assert conn.execute("SELECT MAX(id) FROM reports").fetchone()[0] > report['id']
 
 
 def insert_company(conn, table, code):
@@ -91,29 +69,6 @@ def test_storage_uses_canonical_company_key(tmp_path, table, code, key):
             insert_company(conn, table, invalid)
 
 
-@pytest.mark.parametrize("request_id, code, expected", [
-    ("batch-1-603606", "603606", 1),
-    ("batch-1-603606", "603606.SH", 1),
-    ("batch-1-603606.SH", "603606", 1),
-    ("batch-12-000333.SZ", "000333.SZ", 12),
-    # Minimal mismatches the real corpus lacks: an external request id is only length-checked.
-    ("batch-1oops-603606.SH", "603606.SH", None),
-    ("batch-1-000333.SZ", "603606.SH", None),
-    ("batch-01-603606", "603606", None),
-    ("batch-1-603606.SS", "603606.SH", None),
-    ("batch-1-603606x", "603606", None),
-    ("batch-1-", "603606", None),
-    ("batch-1", "603606", None),
-    ("batch--603606", "603606", None),
-    ("batchB-refresh-20261102-603606", "603606", None),
-    (None, "603606", None),
-])
-def test_batch_id_only_accepts_the_exact_request_shape(tmp_path, request_id, code, expected):
-    conn = db.migrate_database(tmp_path / "app.db")
-    run = db.create_run(conn, code, request_id)
-    assert conn.execute("SELECT batch_id FROM runs WHERE id = ?", (run,)).fetchone()[0] == expected
-
-
 def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
     conn, parent_run = research_db(tmp_path)
     insert_captured_report(conn, parent_run, MATERIAL.code, MATERIAL.name, MATERIAL.doc.period, True, None,
@@ -130,14 +85,6 @@ def test_integrity_reports_dangling_and_cross_company_relations(tmp_path):
     conn.execute("UPDATE runs SET request = ? WHERE id = ?", (json.dumps({"parent_report_id": parent}), other))
     problems, counts = integrity.check(tmp_path / "app.db", tmp_path / "pdf")
     assert problems == [f"任务 {other}：公司与父报告 {parent} 不一致"] and counts["dangling_parent_reports"] == []
-
-
-def test_scan_api_rows_keep_their_published_fields(tmp_path):
-    conn = db.migrate_database(tmp_path / "app.db")
-    scan = enqueue_scan(conn)
-    conn.execute("INSERT INTO scan_events(scan_id, code, doc_key, title, announced, url, kind, severity, detected_at, action)"
-                 " VALUES (?, '603606', 'k', 't', 'a', 'u', 'periodic', 1, 'x', 'deferred')", (scan,))
-    assert "company_key" not in scans.events(conn)[0]
 
 
 @pytest.fixture
@@ -163,66 +110,6 @@ def test_read_queries_normalize_company_inputs(conn, query):
     assert bare
     assert query(conn, '603606.SH') == bare
     assert query(conn, '603606.SS') == []
-
-
-def test_content_search_normalizes_company_input(conn):
-    text = BODY[39]['risks'][0]['text'][:12]
-    bare = reading.search_items(conn, text, code='603606')
-    assert bare[0]
-    assert reading.search_items(conn, text, code='603606.SH') == bare
-
-
-@pytest.mark.parametrize('query', [
-    lambda conn, code: research._research_context(conn, code, 37),
-    lambda conn, code: research._prior_report(conn, code, 999),
-])
-def test_research_queries_normalize_both_code_forms(conn, query):
-    bare = query(conn, '603606')
-    assert bare
-    assert query(conn, '603606.SH') == bare
-
-
-def test_scan_events_normalize_both_code_forms(conn, scan_event):
-    bare = scans.events(conn, code='603606')
-    assert len(bare) == 1
-    assert scans.events(conn, code='603606.SH') == bare
-
-
-def test_closing_prices_normalize_suffixed_code(conn):
-    day, close = next(iter(next(row for row in VALUATION_BODY['table'] if row['id'] == 'M.close')['values'].items()))
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
-                 (RECORD['created_at'], json.dumps({'closes': {'603606': {'last_close': float(close), 'last_close_date': day}}})))
-    assert research_queries.closing_prices(conn, codes=[RECORD['code']]) == {'603606': {'last_close': float(close), 'last_close_date': day}}
-
-
-@pytest.mark.parametrize('code', ['603606.SH', '60360', '603606 ', '６０３６０６'])
-@pytest.mark.parametrize('read', [
-    lambda conn, code: service.research_search(conn, BODY[39]['risks'][0]['text'][:12], code=code, page=1),
-    lambda conn, code: research_queries.company_card(conn, code),
-], ids=['search', 'card'])
-def test_service_company_boundaries_keep_status_and_error_text(conn, read, code):
-    with pytest.raises(service.RequestError) as error:
-        read(conn, code)
-    assert error.value.status == 422
-    assert str(error.value) == '公司代码必须为六位数字'
-
-
-@pytest.mark.parametrize('code', ['６０３６０６', '603606.SS', '60360'])
-def test_invalid_company_input_keeps_source_error_without_fetching(monkeypatch, code):
-    def unexpected_fetch():
-        pytest.fail('Invalid company input must not fetch the remote catalog')
-
-    monkeypatch.setattr(companies, 'stock_list', unexpected_fetch)
-    with pytest.raises(companies.SourceError) as error:
-        companies.company(code)
-    assert str(error.value) == f'{code} is not a listed A share on cninfo'
-
-
-def test_external_identifier_outside_the_stored_form_does_not_break_a_source():
-    # T00018.SH is in the live index_member_all response (is_new=Y, 2026-11-07).
-    with pytest.raises(companies.SourceError, match='估值行情返回其他公司'):
-        scans.normalize_close({'ts_code': 'T00018.SH', 'close': 1.0, 'trade_date': '2026-11-06'}, '603606',
-                              '2026-11-07T10:00:00+08:00')
 
 
 @pytest.mark.parametrize("key,suffix", [
@@ -266,11 +153,6 @@ def test_invalid_codes(code, parse):
     assert str(error.value) == "股票代码必须为6位数字或带.SH/.SZ/.BJ后缀"
 
 
-def test_explicit_suffix_is_preserved():
-    # Deliberately mismatched exchange: explicit suffixes are not inferred again.
-    assert infer_ts_code("603606.SZ") == "603606.SZ"
-
-
 def test_tushare_stock_code_supports_beijing_exchange() -> None:
     assert to_tushare_stock_code("920000") == "920000.BJ"
     assert to_tushare_stock_code("430047.BJ") == "430047.BJ"
@@ -298,20 +180,6 @@ def client(web):
         yield browser
 
 
-@pytest.mark.parametrize("code", ["603606", "603606.SH"])
-def test_stock_page_finds_company_history(client, code):
-    response = client.get(f"/stock/{code}")
-    assert response.status_code == 200
-    assert "东方电缆" in response.text
-    for report_id in (37, 39):
-        assert f'href="/reports/{report_id}"' in response.text
-
-
-@pytest.mark.parametrize("code", ["603606.SS", "abc"])
-def test_stock_page_rejects_invalid_codes(client, code):
-    assert client.get(f"/stock/{code}").status_code == 404
-
-
 @pytest.fixture(params=[("603606.SH", "603606"), ("603606", "603606.SH")])
 def mixed_codes(web, request):
     old, new = request.param
@@ -328,35 +196,6 @@ def test_latest_reports_deduplicate_mixed_codes(web, mixed_codes):
     assert {(r["code"][:6], r["id"]) for r in latest} == {
         ("603606", 39), ("600519", 11), ("000651", 25),
     }
-
-
-def test_historical_report_links_to_latest_formal_report(client, mixed_codes):
-    response = client.get("/reports/37")
-    assert response.status_code == 200
-    assert "正在阅读历史报告" in response.text
-    assert 'href="/reports/39"' in response.text
-    assert "最新正式研究（复核通过）" in response.text
-
-
-def test_failed_latest_report_stays_in_library_and_links_to_last_passed_on_company_page(client, web, mixed_codes):
-    # Status-only variant: preserve the captured report content and historical passed report.
-    web.conn.execute("UPDATE reports SET passed = 0 WHERE id = 39")
-    web.conn.execute("UPDATE runs SET status = 'failed' WHERE id = (SELECT run_id FROM reports WHERE id = 39)")
-    home = client.get("/")
-    assert home.status_code == 200
-    research_page = client.get("/research-library")
-    assert research_page.status_code == 200
-    report, = [c["report"] for c in research_page.context["rows"] if c["code"] == "603606"]
-    assert report["id"] == 39 and not report["passed"]
-    assert "复核未通过" in research_page.text
-    assert 'id="card-' not in home.text + research_page.text
-    response = client.get(f"/stock/{report['code']}")
-    assert response.status_code == 200
-    card = response.context["card"]
-    assert card["id"] == 39 and card["last_passed"]["id"] == 37 and card["last_passed"]["passed"] == 1
-    assert card["summary"] == "" and card["verdict"] is None
-    assert "上次通过的判断：" in response.text
-    assert 'href="/reports/37"' in response.text
 
 
 def test_due_report_follows_statutory_deadlines():

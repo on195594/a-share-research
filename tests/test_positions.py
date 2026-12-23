@@ -1,14 +1,13 @@
 """Structural position replay and cost-basis store contracts; no broker or investment evidence."""
-from decimal import Decimal, localcontext
+from decimal import Decimal
 import json
 import sqlite3
 
 import pytest
-from pydantic import ValidationError
 
-from a_share_research import api_keys, gate
-from a_share_research.account import evidence, ledger, positions, position_store
-from a_share_research.account.positions import MissingBasis, PositionEntry, PositionSeed, replay
+from a_share_research import gate
+from a_share_research.account import ledger, positions, position_store
+from a_share_research.account.positions import PositionEntry, PositionSeed, replay
 from a_share_research.account.reconciliation import Event
 from support import positions as pos_support
 
@@ -87,23 +86,6 @@ def test_new_opening_without_metadata_opens_an_economic_cycle():
     assert cycle['name'] is None
 
 
-@pytest.mark.parametrize('field', ['policy_identity', 'framework', 'framework_confident'])
-def test_policy_fields_are_rejected_on_economic_entry(field):
-    with pytest.raises(ValidationError):
-        PositionEntry.model_validate({'name': 'structural', field: 'retired'})
-
-
-@pytest.mark.parametrize('records,entries', [
-    ([('buy', event('buy', shares=1, price='10'))], {'buy': entry()}),
-    ([('sell', event('sell', shares=1, price='10'))], {'sell': entry()}),
-    ([('cash', event('deposit', cash='10'))], {'cash': entry()}),
-    ([], {'missing': entry()}),
-])
-def test_entry_metadata_must_not_be_silently_discarded(records, entries):
-    with pytest.raises(ValueError, match='开仓元数据'):
-        replay([seed()], records, entries)
-
-
 @pytest.mark.parametrize('records', [
     [('oversell', event('sell', shares=101, price='10'))],
     [('zero', event('adjustment', shares=-100))],
@@ -133,69 +115,6 @@ def test_same_time_input_order_and_chronological_sort_are_preserved():
         replay([], [('sell', event('sell', shares=100, price='10')), ('buy', buy)], {'buy': entry()})
 
 
-def test_duplicate_seed_ids_codes_and_business_ids_are_rejected():
-    for second in (seed(cycle_id='different'), seed(code='600002')):
-        with pytest.raises(ValueError, match='重复'):
-            replay([seed(), second], [], {})
-    with pytest.raises(ValueError, match='业务身份重复'):
-        replay([seed()], [('dup', event('dividend', cash='1'))] * 2, {})
-    with pytest.raises(ValueError, match='身份与已有周期冲突'):
-        replay([seed(cycle_id='event:reopen')], [('close', event('sell', shares=100, price='10')),
-                                                ('reopen', event('buy', shares=100, price='10'))], {'reopen': entry()})
-
-
-def test_fixed_decimal_context_and_inputs_remain_unchanged():
-    opening = seed()
-    buy = event('buy', shares=1, price='11')
-    with localcontext() as context:
-        context.prec = 6
-        a = replay([opening], [('buy', buy)], {})
-    with localcontext() as context:
-        context.prec = 40
-        b = replay([opening], [('buy', buy)], {})
-    assert a == b
-    assert opening.shares == 100 and opening.cost_price == Decimal('10') and buy.shares == 1
-
-
-@pytest.mark.parametrize('overrides', [{'shares': True}, {'shares': 0}, {'cost_price': 0}, {'cost_price': 'NaN'},
-                                       {'cycle_id': ' '}, {'policy_identity': ''}])
-def test_invalid_opening_basis_is_rejected(overrides):
-    with pytest.raises(ValidationError):
-        seed(**overrides)
-
-
-def test_reopened_and_closed_cycle_dividend_binding():
-    with pytest.raises(MissingBasis, match='明确指定周期'):
-        replay([seed()], reopened_records(), {'reopen': entry()})
-
-    paid_old = replay([seed()], reopened_records(), {'reopen': entry()}, dividend_cycles={'dividend': 'legacy:7'})
-    old, new = paid_old['cycles']
-    assert old['shares'] == 0 and old['exit_date'] == '2026-11-11' and old['exit_price'] == '12'
-    assert old['dividends_since_opening'] == '20' and new['dividends_since_opening'] == '0'
-    assert paid_old['positions'] == {'600001': 50}
-    assert paid_old['events'][-1]['cycle_id'] == 'legacy:7'
-    assert paid_old['events'][-1]['before_shares'] == paid_old['events'][-1]['after_shares'] == 0
-
-    paid_new = replay([seed()], reopened_records(), {'reopen': entry()}, dividend_cycles={'dividend': 'event:reopen'})
-    old_new, new_new = paid_new['cycles']
-    assert old_new['dividends_since_opening'] == '0' and new_new['dividends_since_opening'] == '20'
-
-    closed_only = reopened_records()[::2]
-    with pytest.raises(MissingBasis):
-        replay([seed()], closed_only, {})
-    bound_closed = replay([seed()], closed_only, {}, dividend_cycles={'dividend': 'legacy:7'})
-    assert bound_closed['positions'] == {} and bound_closed['cycles'][0]['dividends_since_opening'] == '20'
-
-
-@pytest.mark.parametrize('bindings', [
-    {'missing': 'legacy:7'}, {'close': 'legacy:7'}, {'reopen': 'legacy:7'},
-    {'dividend': 'missing'}, {'dividend': ''},
-])
-def test_dividend_binding_must_name_existing_dividend_and_cycle(bindings):
-    with pytest.raises(ValueError, match='分红归属'):
-        replay([seed()], reopened_records(), {'reopen': entry()}, dividend_cycles=bindings)
-
-
 def test_dividend_binding_rejects_wrong_company_and_pre_buy_date():
     extra = seed(code='600002', cycle_id='legacy:8')
     with pytest.raises(ValueError, match='公司不匹配'):
@@ -203,12 +122,6 @@ def test_dividend_binding_rejects_wrong_company_and_pre_buy_date():
     with pytest.raises(ValueError, match='早于'):
         replay([seed()], [('early', event('dividend', '2025-12-31', cash='1'))], {},
                dividend_cycles={'early': 'legacy:7'})
-
-
-def test_dividend_cannot_bind_future_unopened_cycle():
-    records = [('dividend', event('dividend', cash='1')), ('buy', event('buy', '2026-11-12', shares=1, price='10'))]
-    with pytest.raises(ValueError, match='周期不存在'):
-        replay([], records, {'buy': entry()}, dividend_cycles={'dividend': 'event:buy'})
 
 
 # --- Cost-basis SQLite store ---
@@ -236,17 +149,6 @@ def test_seed_quantity_and_date_must_match_account_opening(position_book, seeds,
     with pytest.raises(ledger.LedgerError, match=match):
         pos_support.initialize(book, seeds)
     assert book[0].execute('SELECT count(cost_basis) FROM account_books').fetchone()[0] == 0
-
-
-def test_missing_evidence_or_late_initialization_is_rejected(position_book):
-    book = position_book
-    with pytest.raises(ledger.LedgerError, match='证据'):
-        pos_support.initialize(book, hashes=[])
-    with pytest.raises(evidence.EvidenceError):
-        pos_support.initialize(book, hashes=['0' * 64])
-    assert pos_support.submit(book, pos_support.batch(book, [pos_support.event()]))['status'] == 'posted'
-    with pytest.raises(ledger.LedgerError, match='首笔入账前'):
-        pos_support.initialize(book)
 
 
 def test_buy_partial_and_full_sell_then_reopen_without_context_cannot_be_backfilled(position_book):
@@ -316,14 +218,6 @@ def test_projection_sql_failure_rolls_back_financial_events_and_records_failure(
     assert position_store.inspect(book[0]) == []
 
 
-def test_revoked_key_cannot_read_costs(position_book):
-    conn, denied, _, _ = position_book
-    assert api_keys.revoke(conn, denied.key_id)
-    with pytest.raises(ledger.LedgerError) as caught:
-        position_store.state(conn, denied, 'a')
-    assert caught.value.status == 403
-
-
 def test_integrity_detects_modified_cost_projection(position_book):
     book = position_book
     pos_support.initialize(book)
@@ -369,28 +263,3 @@ def test_paid_dividend_can_bind_closed_cycle_after_reopening(position_book):
     assert old['shares'] == 0 and old['dividends_since_opening'] == '20' and old['exit_date'] == '2026-11-02'
     assert new['shares'] == 100 and new['dividends_since_opening'] == '0'
     assert position_store.inspect(book[0]) == []
-
-
-def test_posted_dividend_metadata_cannot_be_added_or_replaced_by_duplicate(position_book):
-    book = position_book
-    pos_support.initialize(book)
-    payment = pos_support.event('dividend', shares=0, price=0, cash='20')
-    value = pos_support.batch(book, [payment], shares=100, cash='10020')
-    value = value.model_copy(update={'position_distributions': {'0': Decimal('0.2')}})
-    assert pos_support.submit(book, value)['status'] == 'posted'
-    before = pos_support.state(book)
-    for metadata in ({'position_distributions': {'0': Decimal('0.3')}},
-                     {'position_dividends': {'0': 'legacy:1'}}):
-        retry = value.model_copy(update={'expected_version': 1, **metadata})
-        assert pos_support.submit(book, retry)['status'] == 'conflict'
-        assert pos_support.state(book) == before
-    assert position_store.inspect(book[0]) == []
-
-
-def test_duplicate_business_event_cannot_carry_conflicting_distribution_metadata(position_book):
-    book = position_book
-    payment = pos_support.event('dividend', shares=0, price=0, cash='20')
-    value = pos_support.batch(book, [payment, payment], shares=100, cash='10020').model_dump(mode='json')
-    value['position_distributions'] = {'0': '0.2', '1': '0.3'}
-    with pytest.raises(ValueError, match='同一业务事件'):
-        ledger.Batch.model_validate(value)

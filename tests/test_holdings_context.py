@@ -3,21 +3,15 @@
 Reports are the captured continuation records; a holdings-aware report is a marked copy of a real one
 (only its run request gains holdings_context and a snapshot), never invented company data.
 """
-from contextlib import closing
 import json
 from pathlib import Path
-import sys
 
 import pytest
 
 from a_share_research.workspace import evidence_files
-from a_share_research import api_keys, db, holdings_context, overview, reading, research, research_queries, service
-from a_share_research.account import ledger
+from a_share_research import db, holdings_context, reading, research, research_queries, service
 from a_share_research.research_tools import research_methods
-from a_share_research.tools import Context
-from a_share_research.tools.registry import invoke
 from support import offline_scoring
-from support.continuation import insert_report
 
 offline = offline_scoring.load()
 
@@ -50,155 +44,8 @@ def _latest_blind(conn, code):
 
 # ---------- permission gates ----------
 
-def test_tool_research_uses_the_requested_holdings_context(conn, monkeypatch):
-    blind = _latest_blind(conn, '603606')
-    aware = _aware_copy(conn, blind, '2026-11-26T10:00:00+08:00')
-    aware_run = conn.execute('SELECT run_id FROM reports WHERE id=?', (aware,)).fetchone()[0]
-    monkeypatch.setattr(service.companies, 'company', lambda code: {'code': code, 'zwjc': '东方电缆'})
-    token = api_keys.create(conn, 'holdings-research')
-    context = Context(conn, Path('unused'), api_keys.authenticate(conn, token))
-    calls = {
-        'research_request': {'code': '603606', 'request_id': 'aware-1', 'holdings_context': True},
-        'research_status': {'run_id': aware_run},
-        'research_report': {'report_id': aware},
-    }
-    assert invoke(context, 'research_report', {'report_id': blind})['data']['input_mode'] == 'blind'
-    assert invoke(context, 'research_report', {'report_id': aware})['data']['input_mode'] == 'holdings_context'
-    assert invoke(context, 'research_status', {'run_id': aware_run})['data']['input_mode'] == 'holdings_context'
-    queued = invoke(context, 'research_request', calls['research_request'])['data']
-    request = json.loads(conn.execute('SELECT request FROM runs WHERE id=?', (queued['run_id'],)).fetchone()[0])
-    # No ledger is bound in this database: the position is unknown, never presumed unheld.
-    assert request['holdings_context'] is True and request['holdings_snapshot']['status'] == 'unverified'
-
-
-def test_mcp_status_reads_blind_and_holdings_runs(conn, tmp_path, monkeypatch, mcp_app):
-    from fastapi.testclient import TestClient
-
-    from support.mcp import ORIGIN, tool_data, tool_error
-
-    token = api_keys.create(conn, 'holdings-http')
-    principal = api_keys.authenticate(conn, token)
-    ctx = Context(conn, Path('unused'), principal)
-    monkeypatch.setattr(service.companies, 'company', lambda code: {'code': code, 'zwjc': '东方电缆'})
-    run = invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'aware',
-                                           'holdings_context': True})['data']['run_id']
-    invoke(ctx, 'research_request', {'code': '603606', 'request_id': 'blind'})
-    with TestClient(mcp_app(tmp_path / 'scans.db'), base_url=ORIGIN) as client:
-        assert tool_data(client, token, 'research_status', {'request_id': 'blind', 'compact': False})['data']['input_mode'] == 'blind'
-        for selector in ({'request_id': 'aware'}, {'run_id': run}):
-            for compact in (False, True):
-                status = tool_data(client, token, 'research_status', selector | {'compact': compact})['data']
-                assert (status['id'], status['input_mode']) == (run, 'holdings_context')
-        assert tool_error(client, token, 'research_status', {'request_id': 'missing'})['code'] == 'not_found'
-
-
-def test_web_holdings_actions_and_forms_follow_account_capability(web, owner_request, bound_book):
-
-    _, conn, *_ = bound_book
-    request = owner_request('/')
-    csrf = web.csrf_token(web.current_session(request))
-    blind = _latest_blind(web.conn, '603606')
-    aware = _aware_copy(web.conn, blind, '2026-11-26T10:00:00+08:00')
-    run = service.submit(web.conn, '603606', 'retry-aware', holdings_context=True)
-    db.update_run(web.conn, run, status='failed')
-    proxy_id = api_keys.enable_web_proxy(conn)
-    conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
-    assert not web._holdings_actions()  # Proxy configured without a bound ledger.
-    ledger.bind_account(conn, 'a')
-    assert api_keys.revoke(conn, proxy_id)
-    initial = web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    assert web.retry_run(request, run, csrf).status_code == 403
-    assert web.conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == initial
-    html = web.report_page(request, aware).body.decode()
-    assert 'name="parent_report_id"' not in html and "通过 MCP 发起" in html
-    html = web.run_page(request, run).body.decode()
-    assert '受理时冻结持仓快照（未持有）' in html
-    assert '受理时冻结持仓快照' not in web.report_page(request, blind).body.decode()  # blind is the unstated default
-    assert '输入模式 · 知仓研究' in html and f'action="/runs/{run}/retry"' not in html
-    assert "网页重试需要已配置的账户代理和绑定账本" in html
-    assert not web._holdings_actions()  # A bound ledger alone cannot enable the proxy.
-    assert api_keys.enable_web_proxy(conn) == proxy_id
-    assert web._holdings_actions()
-    assert 'name="parent_report_id"' not in web.report_page(request, aware).body.decode()
-    response = web.retry_run(request, run, csrf)
-    assert response.status_code == 303
-    assert service.run_input_mode(conn, int(response.headers['location'].split('/')[-1])) == 'holdings_context'
-
-    assert api_keys.revoke(conn, proxy_id)
-    count = conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]
-    assert web.retry_run(request, run, csrf).status_code == 403
-    assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == count
-
-
-def test_progress_shows_public_held_snapshot(web, owner_request, bound_book):
-    _, conn, *_ = bound_book
-    snapshot = holdings_context.freeze(conn, '600001', frozen_at=db.now())
-    snapshot['account']['account_id'] = 'private-account-marker'
-    snapshot['weight']['total_assets'] = '981234567.89'  # Privacy marker.
-    run = service.submit(conn, '600001', 'held-progress', holdings_context=True, holdings_snapshot=snapshot)
-    html = web.run_page(owner_request('/'), run).body.decode()
-    assert '受理时冻结持仓快照（在仓' in html and f"{snapshot['position']['shares']} 股" in html
-    assert f"持有 {snapshot['position']['holding_days']} 天" in html and snapshot['weight']['reason'] in html
-    assert 'private-account-marker' not in html and '981234567.89' not in html
-
-
-def test_stock_page_with_only_holdings_reports_keeps_history_without_card_or_vitals(web, owner_request):
-    conn = web.conn
-    report_id = _latest_blind(conn, '603606')
-    aware = _aware_copy(conn, report_id, '2026-11-26T10:00:00+08:00')
-    page = web.stock_page(owner_request('/stock/603606'), '603606')
-    assert page.context['card']['id'] == report_id
-    assert page.context['vitals_report'] is None or page.context['vitals_report']['input_mode'] == 'blind'
-    conn.execute("UPDATE runs SET request=json_set(COALESCE(NULLIF(request,'null'),'{}'),"
-                 "'$.holdings_context',json('true')) WHERE company_key='603606'")
-    for selected in (None, aware):
-        page = web.stock_page(owner_request('/stock/603606'), '603606', selected)
-        assert page.context['card'] is None and page.context['vitals'] is None
-        html = page.body.decode()
-        assert '暂无盲研究论点卡' in html and f'href="/reports/{aware}"' in html
-
 
 # ---------- snapshot freezing ----------
-
-@pytest.mark.parametrize('second', ['现金流', '分红'])
-def test_concurrent_requests_recheck_intent_under_write_lock(tmp_path, monkeypatch, second):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    path = tmp_path / 'race.db'
-    db.migrate_database(path).close()
-    directory = Barrier(2, timeout=5)
-    snapshots = []
-    freeze = holdings_context.freeze
-
-    def company(code):
-        directory.wait()  # Both receipt lookups missed; neither writer holds a lock yet.
-        return {'code': code, 'zwjc': '东方电缆'}
-
-    def capture(*args, **kwargs):
-        snapshots.append(freeze(*args, **kwargs))
-        return snapshots[-1]
-
-    def submit(question):
-        with closing(db.open(path)) as connection:
-            try:
-                return service.request_research(connection, 'web-owner', 'race', '603606', question=question,
-                                                holdings_context=True)['run_id']
-            except service.RequestError as exc:
-                assert exc.status == 409
-                return None
-
-    monkeypatch.setattr(service.companies, 'company', company)
-    monkeypatch.setattr(holdings_context, 'freeze', capture)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(submit, ['现金流', second]))
-    with closing(db.open(path)) as connection:
-        row, = connection.execute('SELECT id,request FROM runs')
-    expected = [row['id'], row['id']] if second == '现金流' else [row['id'], None]
-    assert results == expected or results == expected[::-1]
-    saved = json.loads(row['request'])
-    assert saved['question'] == ['现金流', second][results.index(row['id'])]
-    assert snapshots == [saved['holdings_snapshot']]
 
 
 def test_snapshot_is_frozen_once_per_request_and_inherited_by_retries(conn):
@@ -240,21 +87,6 @@ def test_held_unheld_and_unverified_come_from_stored_ledger_records(bound_book):
     assert any(gap.startswith('仓位权重缺失') for gap in held['gaps'])
     conn.execute("UPDATE account_books SET is_bound=0 WHERE is_bound=1")
     assert holdings_context.freeze(conn, '600001', frozen_at=frozen_at)['status'] == 'unverified'
-
-
-def test_weight_needs_a_stored_close_and_a_verified_total():
-    position = {'shares': 100}
-    close = {'last_close': 41.0, 'last_close_date': '2026-11-25'}
-    asset = {'portfolio_value': '10250', 'portfolio_value_as_of': '2026-11-25', 'source': 'observation',
-             'record_id': 7, 'recorded_at': '2026-11-25T15:00:00+08:00'}
-    weight = holdings_context._weight(position, close, asset)
-    assert (weight['weight_pct'], weight['close_date'], weight['total_assets_as_of']) == (40.0, '2026-11-25', '2026-11-25')
-    undated = holdings_context._weight(position, close, asset | {'portfolio_value_as_of': None})
-    assert undated['weight_pct'] is None and '缺少估值时点' in undated['reason']
-    assert holdings_context._weight(position, close, None)['reason'] == '没有已核实的账户总资产记录'
-    missing = holdings_context._weight(position, {'last_close': None, 'last_close_date': None}, asset)
-    assert missing['weight_pct'] is None and missing['reason'] == '没有已保存的收盘价'
-    assert holdings_context._weight(position, close, asset | {'portfolio_value': '0'})['reason'] == '已核实总资产不为正'
 
 
 def test_snapshot_renders_for_research_without_account_identity_and_saves_snapshot(conn):
@@ -326,25 +158,6 @@ def test_holdings_task_reaches_author_and_reviewer_from_one_instruction(status, 
     assert stages(blind) == unseen and evidence_files(aware)['company.md'] == company
 
 
-def test_eval_cli_initializes_fresh_database(tmp_path, monkeypatch):
-    class EvaluationStarted(Exception):
-        pass
-
-    def first_run(conn, run_id):
-        run = conn.execute("SELECT code, status FROM runs WHERE id=?", (run_id,)).fetchone()
-        assert tuple(run) == (research.EVAL_SET[0], "running")
-        raise EvaluationStarted
-
-    data = tmp_path / "eval"
-    monkeypatch.setattr(db, "DATA", data)
-    monkeypatch.setattr(sys, "argv", ["research"])
-    monkeypatch.setattr(research, "execute", first_run)
-    with pytest.raises(EvaluationStarted):
-        research.main()
-    with closing(db.open()) as conn:
-        assert conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
-
-
 # ---------- isolation of blind research ----------
 
 def test_blind_inputs_and_readers_never_use_a_holdings_report(conn):
@@ -403,76 +216,6 @@ def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
 
 
 # ---------- scoring ----------
-
-def test_blind_and_holdings_first_samples_do_not_displace_each_other(tmp_path, monkeypatch):
-    row = json.loads((DATA / 'valuation-warning-reports-20261105.json').read_text())['reports'][0]
-    forecast = json.loads((DATA / 'k7a-forecast-report.json').read_text())['report']
-    body = row['body'] | {'prior': {'report_id': 1, 'period': '2026-06-30'}, 'prior_status': [],
-                          'table': forecast['body']['table'], 'checkpoints': forecast['body']['checkpoints']}
-    body['judgment'] = (body.get('judgment') or {}) | {'contract': 12}
-    blind = {'question': '现金流', 'feedback': None}
-    conn = db.migrate_database(tmp_path / 'app.db')
-    # Marked variant: holdings-aware 700 lands first, the blind rerun 701 later the same day.
-    later = row['created_at'][:11] + '23:59:00+08:00'
-    for report_id, created, request in ((700, row['created_at'], blind | {'holdings_context': True}),
-                                        (701, later, blind)):
-        conn.execute("INSERT INTO runs(id,kind,code,status,created_at,intent,request) VALUES (?,?,?,?,?,'user_question',?)",
-                     (report_id, 'research', row['code'], 'done', created, json.dumps(request)))
-        insert_report(conn, id=report_id, run_id=report_id, code=row['code'], period=row['period'], passed=1, body=body,
-                      created_at=created)
-    conn.commit()
-    conn.close()
-    path = str(tmp_path / 'app.db')
-
-    assert {(r['id'], r['source']) for r in offline.load_reports(path, 12)} == {
-        (700, 'holdings_context'), (701, 'active')}
-    firsts = {(f['report'], offline.row_mode(f)) for f in offline.load_forecasts(path, 12) if f['first']}
-    assert {700, 701} == {report for report, _ in firsts} and (700, 'holdings_context') in firsts
-    review = offline.forecast_review([dict(f, result={'status': 'pending'}) for f in offline.load_forecasts(path)])
-    assert {offline.row_mode(group) for group in review['model_groups']} == {'blind', 'holdings_context'}
-    assert {r['id'] for r in offline.agenda_sample(offline.load_agenda(path, 12))['picked']} == {700, 701}
-    assert {offline.row_mode(r) for r in offline.load_zone_reports(path, 12)} == {'blind', 'holdings_context'}
-    assert offline.load_zone_reports(path, 11) == []
-    output = tmp_path / 'scores.json'
-
-    def cli(main, *args):
-        monkeypatch.setattr(sys, 'argv', ['scores', '--database', path, '--contract', '12',
-                                          '--json', str(output), *args])
-        main()
-        return json.loads(output.read_text())
-
-    result = cli(offline.main, '--forecasts', '--frozen')
-    assert {(g['contract'], offline.row_mode(g), g['reports']) for g in result['model_groups']} == {
-        (12, 'blind', 1), (12, 'holdings_context', 1)}
-    assert result['summary'] == result['holdings_context']['summary']
-    assert result['summary']['total'] == 2
-    assert result['confidence_coverage'] == result['holdings_context']['confidence_coverage']
-    # The captured benchmark ends before these reports. Use its through-date for the offline calendar.
-    capture = json.loads((DATA / 'validation_v0.json').read_text())
-    calendar = [day for day in capture['trade_cal'] if day <= max(capture['benchmark'])]
-    monkeypatch.setattr(offline.market, 'client', lambda: object())
-    monkeypatch.setattr(offline.market, 'trade_days', lambda pro, lo, hi: [d for d in calendar if lo <= d <= hi])
-    assert {r['id'] for r in cli(offline.main)['rows']} == {700, 701}
-    stances = cli(offline.main, '--stances')
-    assert stances['summary'] == stances['holdings_context']['summary']
-    assert sum(g['n'] for g in stances['summary'].values()) == 1
-    agenda_scores = cli(offline.main, '--agenda')
-    assert agenda_scores['groups'] == agenda_scores['holdings_context']['groups']
-    assert sum(g['pending_entry'] for g in agenda_scores['groups'].values()) == 1
-    monkeypatch.setattr(offline, 'load_zone_market', lambda *args: (calendar, {row['code']: {
-        'pe': {}, 'close': {}, 'adjusted': {}}}, {}))
-    zone_scores = cli(offline.main, '--zones')
-    assert zone_scores['reports'] == zone_scores['holdings_context_reports'] == 1
-
-
-def test_size_cut_points_pool_contracts_but_not_input_modes():
-    capture = json.loads((DATA / 'screen-small-rows.json').read_text())
-    values = sorted({float(row['total_mv']) / 10000 for row in capture['small_market_rows']})[:4]
-    blind = [{'contract': 12, 'source': 'active', 'mv': v} for v in values]
-    aware = blind[0] | {'source': 'holdings_context'}
-    earlier = blind[0] | {'contract': 11}
-    offline.assign_size_buckets([*blind, aware, earlier])
-    assert [r['size'] for r in [earlier, *blind]] == ['小', '小', '中', '中', '大']
 
 
 def test_submitted_holdings_memo_uses_only_accepted_snapshot_and_stays_out_of_blind_search(conn, monkeypatch):

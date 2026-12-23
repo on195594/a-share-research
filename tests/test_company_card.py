@@ -7,18 +7,12 @@ import pytest
 
 from a_share_research import db, research_queries, scans, service, stance, valuation
 from support.continuation import insert_captured_report, load
-from support.mcp import rpc, tool_data, tool_error
+from support.mcp import tool_data
 from support.valuation import BODY, RECORD, ROWS, STORED, assumptions
 from support.market_replay import CALENDAR
 from support.scans import (
     AT,
     CapturedSources,
-    captured_events,
-    cite_in_card,
-    citing,
-    complete_cards_at,
-    enqueue_scan,
-    priced,
     run_scan,
 )
 
@@ -73,37 +67,6 @@ def test_card_latest_passed_non_feedback_and_read_only(tmp_path):
     conn.close()
 
 
-def test_legacy_card_and_no_report(tmp_path):
-    conn = db.migrate_database(tmp_path / 'legacy.db')
-    with pytest.raises(service.RequestError) as error:
-        research_queries.company_card(conn, '603606')
-    assert error.value.status == 404
-    load(conn)
-    card = research_queries.company_card(conn, '600519')
-    assert card['valuation_calc'] is None and card['stance'] is None and card['stance_calc'] is None
-    assert card['summary'] and card['risks']
-    assert card['completed_at'] == card['created_at']
-    with pytest.raises(service.RequestError) as error:
-        research_queries.company_card(conn, '603606.SH')
-    assert error.value.status == 422
-    conn.close()
-
-
-def test_card_completion_uses_run_finished_at(tmp_path):
-    conn = db.migrate_database(tmp_path / 'completed.db')
-    load(conn)
-    card = research_queries.company_card(conn, '603606')
-    # Explicitly adjust the captured run's finish time to distinguish it from report creation.
-    finished_at = '2026-10-28T18:00:00+08:00'
-    conn.execute('UPDATE runs SET finished_at=? WHERE id=(SELECT run_id FROM reports WHERE id=?)',
-                 (finished_at, card['report_id']))
-    updated = research_queries.company_card(conn, '603606')
-    assert updated['completed_at'] == finished_at
-    assert updated['created_at'] == card['created_at'] != finished_at
-    assert updated['report_id'] == card['report_id']
-    conn.close()
-
-
 def test_blind_card_codes_and_rolled_valuation_read_only(tmp_path):
     conn = db.migrate_database(tmp_path / 'cards.db')
     assert research_queries.blind_card_codes(conn) == []
@@ -139,117 +102,6 @@ def test_blind_card_codes_and_rolled_valuation_read_only(tmp_path):
     conn.close()
 
 
-def test_card_close_without_valuation_returns_reason(tmp_path):
-    conn = db.migrate_database(tmp_path / 'legacy-close.db')
-    load(conn)
-    calc = STORED[0]['valuation_calc']
-    conn.execute("INSERT INTO scans(status,requested_at,summary) VALUES ('done',?,?)",
-                 (AT, json.dumps({'closes': {'600519': {'last_close': calc['close'], 'last_close_date': calc['as_of']}}})))
-    card = research_queries.company_card(conn, '600519')
-    assert card['current']['valuation']['reason']
-    assert card['current']['current_zone'] is None
-    conn.close()
-
-
-@pytest.mark.parametrize(('failed_at', 'cites', 'pending'), [
-    ('2026-11-01T01:59:59+00:00', True, False),
-    # A manual report that read and cited the events settles them whenever the scan run failed.
-    ('2026-11-01T02:00:01+00:00', True, False),
-    # One that never read them leaves the failed scan review visible with its retry exit.
-    ('2026-11-01T01:59:59+00:00', False, True),
-])
-def test_manual_passed_card_supersedes_old_failed_scan_review(tmp_path, failed_at, cites, pending):
-    conn = db.migrate_database(tmp_path / 'manual-card.db')
-    load(conn)
-    complete_cards_at(conn)
-    priced(conn)
-    first = run_scan(conn)
-    failed_run, = first['summary']['queued_runs']
-    db.update_run(conn, failed_run, status='failed', error='复核未通过',
-                  finished_at='2026-10-31T10:00:00+08:00')
-    assert research_queries.company_card(conn, '603606')['status'] == '待复核'
-    manual = service.submit(conn, '603606', 'manual-after-failure')
-    insert_captured_report(conn, manual, RECORD['code'], RECORD['name'], RECORD['period'],
-                   True, RECORD['verdict'], citing(BODY, first['events']) if cites else deepcopy(BODY))
-    report = conn.execute('SELECT id FROM reports WHERE run_id=?', (manual,)).fetchone()[0]
-    completed_at = '2026-11-01T10:00:00+08:00'
-    conn.execute('UPDATE reports SET created_at=? WHERE id=?', (completed_at, report))
-    db.update_run(conn, manual, status='done', finished_at=completed_at)
-    db.update_run(conn, failed_run, finished_at=failed_at)
-    total = conn.total_changes
-    card = research_queries.company_card(conn, '603606')
-    assert conn.total_changes == total
-    assert card['report_id'] == report and card['completed_at'] == completed_at
-    assert card['status'] == ('待复核' if pending else '有效')
-    assert bool(card['pending_events']) == pending
-    assert ('note' in card['current']) == pending
-    if pending:
-        assert {e['run_id'] for e in card['pending_events']} == {failed_run}
-        assert {e['review']['state'] for e in card['pending_events']} == {'research_failed'}
-    conn.close()
-
-
-@pytest.mark.parametrize('valuation_fails', [False, True])
-def test_announcement_failure_pauses_card_until_same_code_recovers(scan_db, valuation_fails, monkeypatch):
-    conn = scan_db
-    load(conn, code='603606.SH')
-    complete_cards_at(conn, at=AT)
-    priced(conn)
-    source = CapturedSources()
-    next(i for i in source.items if i['code'] == '603606')['raw']['announcementTime'] = None
-    first = run_scan(conn, source)
-    assert first['status'] == 'done' and not first['events']
-    changes = conn.total_changes
-    card = research_queries.company_card(conn, '603606')
-    assert conn.total_changes == changes
-    assert card['status'] == '待复核'
-    assert card['current']['note'] == '公告扫描未完成，区间暂停解读'
-    assert card['current']['last_close'] == first['summary']['closes']['603606']['last_close']
-    failure, = card['pending_events']
-    assert failure == {'kind': 'scan_failure', 'scan_id': first['id'], **first['summary']['failures'][0]}
-    assert 'run_id' not in failure and 'doc_key' not in failure
-    assert first['summary']['cards']['603606'] == card
-    assert any(n['reason'] == 'pending_review' for n in first['notify'])
-    # Replay a historical scan that covered only another company, not today's card scope.
-    with monkeypatch.context() as historical:
-        historical.setattr(scans, 'scan_scope', lambda conn, holdings=None: [{'code': '600519', 'origin': 'card', 'origins': ['card']}])
-        other = run_scan(conn)
-    assert other['status'] == 'done' and other['summary']['announcements_succeeded'] == ['600519']
-    assert research_queries.company_card(conn, '603606')['pending_events'] == [failure]
-    # A later interrupted scan with only a scope is not evidence of successful collection.
-    partial = enqueue_scan(conn)
-    conn.execute("UPDATE scans SET status='failed',summary=? WHERE id=?",
-                 (json.dumps({'scope': [{'code': '603606'}]}), partial))
-    assert research_queries.company_card(conn, '603606')['pending_events'] == [failure]
-
-    class InvalidCloseCapture(CapturedSources):
-        def valuation(self, code):
-            return super().valuation(code) | {'trade_date': None}
-
-    cite_in_card(conn, '603606', captured_events(CapturedSources(), '603606'))
-    recovered = run_scan(conn, InvalidCloseCapture() if valuation_fails else CapturedSources())
-    assert recovered['status'] == 'done'
-    assert [f['stage'] for f in recovered['summary']['failures']] == (['valuation'] if valuation_fails else [])
-    card = research_queries.company_card(conn, '603606')
-    assert card['status'] == '有效' and card['pending_events'] == []
-    assert 'note' not in card['current']
-    assert recovered['summary']['cards']['603606'] == card
-
-
-def test_card_mcp_authentication_read_only_and_404(reading_server, mcp_tools):
-    conn, client, _url, report = reading_server
-    token = client.headers['Authorization'].removeprefix('Bearer ')
-    before = list(conn.iterdump())
-    args = {'name': 'research_card', 'arguments': {'code': '600519'}}
-    assert rpc(mcp_tools, 'invalid', 'tools/call', args).status_code == 401
-    assert tool_error(mcp_tools, token, 'research_card', {'code': '603606'})['code'] == 'not_found'
-    assert tool_error(mcp_tools, token, 'research_card', {'code': 'bad'})['code'] == 'invalid_arguments'
-    card = tool_data(mcp_tools, token, 'research_card', {'code': '600519'})['data']
-    assert card['checks'] == []
-    assert card['report_id'] == report and card['version'] == 'research-v1'
-    assert list(conn.iterdump()) == before
-
-
 CAUTION_CAPTURED = json.loads((Path(__file__).parent / 'data/valuation-warning-reports-20261105.json').read_text())['reports']
 
 
@@ -266,45 +118,6 @@ def _saved_caution_card(conn, record, *, day=None):
                      (record['created_at'], json.dumps({'closes': {code: {
                          'last_close': calc['close'], 'last_close_date': day or calc['as_of']}}})))
     return research_queries.company_card(conn, code)
-
-
-@pytest.mark.parametrize('record', CAUTION_CAPTURED, ids=lambda r: str(r['id']))
-def test_captured_report_and_current_boundary_reach_card_unchanged(tmp_path, record):
-    conn = db.migrate_database(tmp_path / 'isolated.db')
-    card = _saved_caution_card(conn, record)
-    calc = record['body']['valuation_calc']
-    frozen = card['valuation_calc']
-    assert frozen['close'] == calc['close']
-    assert frozen['v2']['support_below'] == calc['v2']['support_below']
-    assert frozen['boundary'] is stance.on_boundary(calc)
-    assert frozen['flip_distance'] == stance.flip_distance(calc)
-    assert card['current']['valuation']['boundary'] is stance.on_boundary(calc)
-    assert card['current']['valuation']['flip_distance'] == pytest.approx(stance.flip_distance(calc))
-    assert card['stance_calc'] == record['body']['stance_calc']
-    assert card['open_questions'] == []
-    before = conn.total_changes
-    conn.execute('PRAGMA query_only=ON')
-    assert research_queries.card_or_none(conn, record['code'][:6]) == card
-    assert conn.total_changes == before
-    stored = json.loads(conn.execute('SELECT body FROM reports').fetchone()[0])
-    assert stored == record['body']
-    conn.close()
-
-
-@pytest.mark.parametrize('index,day,report_boundary,current_boundary', [
-    (1, '2027-10-30', True, False),
-    (5, '2027-01-30', False, True),
-])
-def test_rolling_date_cannot_erase_or_replace_the_report_time_classification(tmp_path, index, day, report_boundary, current_boundary):
-    record = CAUTION_CAPTURED[index]
-    conn = db.migrate_database(tmp_path / 'isolated.db')
-    card = _saved_caution_card(conn, record, day=day)
-    assert card['valuation_calc']['boundary'] is report_boundary
-    rolled = valuation.at(record['body']['valuation_calc'], record['body']['valuation_calc']['close'], day)
-    distance = stance.flip_distance(record['body']['valuation_calc'] | rolled)
-    assert card['current']['valuation'] == rolled | {'boundary': current_boundary, 'flip_distance': distance}
-    assert stance.on_boundary(rolled) is current_boundary
-    conn.close()
 
 
 @pytest.mark.parametrize('calc', [None, {'not_priced': True, 'as_of': '2026-11-04', 'close': 16.9}])

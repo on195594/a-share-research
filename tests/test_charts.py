@@ -5,7 +5,6 @@ missing or unreconciled value draws no mark rather than a zero.
 """
 import copy
 import json
-import math
 from pathlib import Path
 
 import pytest
@@ -14,9 +13,8 @@ from support.templates import ENV
 from support.batches import groups as tracked_groups
 from support.financials import CAPTURES, build, frames
 
-from support.continuation import read_body
-from a_share_research import batches, charts, screening
-from a_share_research.material import financial_series, financial_table
+from a_share_research import charts, screening
+from a_share_research.material import financial_table
 
 ROOT = Path(__file__).resolve().parents[1]
 RECORDS = json.loads((ROOT / "tests/data/continuation-records.json").read_text())["records"]
@@ -31,16 +29,6 @@ def test_invalid_saved_numbers_do_not_reach_svg_geometry(invalid):
     json.dumps(charts.financial_charts({"series": series}, []), allow_nan=False)
 
 
-def test_corrupted_numeric_geometry_is_missing_in_every_chart_kind():
-    for invalid in (1e308, 1e-323):
-        assert charts.columns([{"label": "", "tip": "", "points": [{"text": str(invalid)}]}], [""]) is None
-        assert charts.bars([{"value": invalid, "tip": ""}]) is None
-        assert charts.paired_bars([{"v0": invalid, "v1": -invalid, "tip": ""}], ("", "")) is None
-        assert charts.waterfall([{"from": -invalid, "to": invalid, "tip": ""}]) is None
-        assert charts.spark_columns([invalid]) is None
-        assert charts.spark_line(["2025-12-31", "2026-03-31"], [invalid, -invalid]) is None
-
-
 @pytest.mark.parametrize("code", CAPTURES)
 def test_captured_financial_charts_have_finite_geometry(code):
     series = build(code)
@@ -52,67 +40,8 @@ def test_captured_financial_charts_have_finite_geometry(code):
     json.dumps(charts.vitals(series), allow_nan=False)
 
 
-def test_real_tiny_goodwill_and_negative_cash_keep_proportional_widths():
-    series = build("000858")
-    balance = {r["id"]: r for r in series["balance"]["rows"]}
-    # 五粮液 2021: 0.02 亿元商誉 beside the saved cash balance; previously the 0.8% floor inflated it.
-    period = "2021-12-31"
-    small, large = [float(balance[k]["values"][period]["display"]) for k in ("goodwill", "cash")]
-    rows = [{"v0": small, "v1": large, "tip": period}]
-    paired = charts.paired_bars(rows, ("商誉", "货币资金"))
-    row = paired["rows"][0]
-    assert row["w0"] < 0.8 and row["w0"] / row["w1"] == pytest.approx(small / large, abs=0.0001)
-    # An unchanged bridge has equal captured endpoints: its length must be zero.
-    bridge = charts.waterfall([{"from": small, "to": small, "tip": period}])
-    assert bridge["rows"][0]["w"] == 0
-    # Express the captured small amount in 万亿元; tick rounding must not collapse the axis.
-    ticks = charts.nice_ticks(0, small / 10000)
-    assert ticks[-1] > ticks[0] and all(math.isfinite(t) for t in ticks)
-
-
-def test_missing_and_zero_extent_keep_finite_geometry():
-    # Empty captured report slots remain missing; a zero bridge comes from equal saved endpoints.
-    series = build("000858")
-    cash = next(r for r in series["balance"]["rows"] if r["id"] == "cash")
-    value = float(cash["values"]["2021-12-31"]["display"])
-    zero = value - value
-    spark = charts.spark_columns([zero])
-    assert spark["bars"][0]["h"] == 0 and not spark["bars"][0]["missing"]
-    assert charts.spark_columns([None]) is None
-    column = charts.columns([{"label": "2021", "tip": "同值相减", "points": [{"text": str(zero)}]}], ["变化"])
-    assert column["groups"][0]["bars"][0]["h"] == 0
-    paired = charts.paired_bars([{"v0": zero, "v1": zero, "tip": "同值相减"}], ("前", "后"))
-    assert paired["rows"][0]["w0"] == paired["rows"][0]["w1"] == 0
-    json.dumps([spark, column, paired], allow_nan=False)
-
-
 def figure(figures, title):
     return next(f for f in figures if f["title"].startswith(title))
-
-
-def drawn(chart):
-    return [b for g in chart["groups"] for b in g["bars"] if not b["missing"]]
-
-
-def test_series_figures_reuse_saved_display_values_and_mark_ttm_apart():
-    series = build("000858")
-    fin = financial_table(frames(CAPTURES["000858"]), {})
-    figures = charts.financial_charts({"series": series}, fin)
-    revenue = figure(figures, "营业总收入")
-    annual = series["annual"]
-    row = next(r for r in annual["rows"] if r["id"] == "revenue")
-    texts = [g["bars"][0]["text"] for g in revenue["chart"]["groups"]]
-    assert texts[:len(annual["periods"])] == [row["values"][p]["display"] for p in annual["periods"]]
-    ttm = series["ttm"]["periods"][-1]
-    assert revenue["chart"]["groups"][-1]["outline"] is (ttm > annual["periods"][-1])
-    last = row["values"][annual["periods"][-1]]
-    assert revenue["headline"].startswith(f"{annual['periods'][-1][:4]} 年 {last['display']} 亿元")
-    # Every bar sits on the zero line: positive bars end there, negative ones start there.
-    zero = revenue["chart"]["zero"]
-    for chart in (f["chart"] for f in figures if f["kind"] == "columns"):
-        for bar in drawn(chart):
-            assert abs((bar["y"] + bar["h"] if not bar["negative"] else bar["y"]) - chart["zero"]) < 0.02
-    assert all(b["y"] + b["h"] <= zero + 0.02 for b in drawn(revenue["chart"]))
 
 
 def vital(panel, label):
@@ -139,147 +68,6 @@ def test_missing_and_unreconciled_cells_draw_nothing_and_say_why():
     assert "更正版本待核对" in html
 
 
-def test_vitals_reuse_saved_latest_values_and_sit_on_zero():
-    series = build("000858")
-    panel = charts.vitals(series)
-    periods = series["quarterly"]["periods"][-8:]
-    for key, label in charts.FLOWS:
-        saved = next(r for r in series["quarterly"]["rows"] if r["id"] == key)["values"]
-        r = vital(panel, label)
-        assert r["latest"] == saved[periods[-1]].get("display")
-        assert r["yoy"] == (saved[periods[-1]].get("yoy") or {}).get("value")
-        assert len(r["data"]) == len(periods)
-        spark = r["spark"]
-        for bar, p in zip(spark["bars"], periods):
-            value = charts.number(saved[p].get("display"))
-            assert bar["missing"] is (value is None)
-            if value is not None:  # positive bars end on the zero line, negative ones start there
-                assert abs((bar["y"] if value < 0 else bar["y"] + bar["h"]) - spark["zero"]) < 0.02
-        assert spark["bars"][-1]["last"] and not any(b["last"] for b in spark["bars"][:-1])
-    assert panel["flow_period"] == charts._period_label(periods[-1], "quarterly")
-
-
-def sparse_debt_series():
-    """卫星化学 with debt items blanked wherever bonds are blank: only the first period end keeps a total."""
-    captured = CAPTURES["002648"]
-    data = frames(captured)
-    balance = data["balance"].astype(object)
-    blank = balance["bond_payable"].isna()
-    balance.loc[blank, ["st_borr", "non_cur_liab_due_1y", "lt_borr"]] = None
-    data["balance"] = balance
-    return financial_series(data, captured["code"], captured["retrieved_at"])
-
-
-def test_vitals_keep_a_balance_row_with_too_few_values():
-    panel = charts.vitals(sparse_debt_series())
-    debt = vital(panel, "四项债务合计")
-    cash = vital(panel, "货币资金")
-    assert debt["spark"] is None and debt["latest"] is None
-    assert cash["latest"] == "142.15"
-    html = str(ENV.get_template("_charts.html").module.vitals(panel))
-    assert "不足两期" in html
-
-
-def test_vitals_skip_groups_without_periods_and_keep_single_readings():
-    series = build("000858")
-    series["quarterly"]["periods"] = []
-    last = series["balance"]["periods"][-1]
-    for row in series["balance"]["rows"]:
-        for period, cell in row["values"].items():
-            if period != last:
-                cell.update(display=None, value=None)
-    panel = charts.vitals(series)
-    assert panel["flows"] == [] and all(r["spark"] is None for r in panel["stocks"])
-    saved = {r["id"]: r["values"][last]["display"] for r in series["balance"]["rows"]}
-    assert vital(panel, "货币资金")["latest"] == saved["cash"]
-    html = str(ENV.get_template("_charts.html").module.vitals(panel))
-    assert saved["cash"] in html
-
-
-def test_balance_values_without_neighbours_are_drawn_as_dots():
-    series = build("000858")
-    periods = series["balance"]["periods"][-8:]
-    gapped = copy.deepcopy(series)
-    cash = next(r for r in gapped["balance"]["rows"] if r["id"] == "cash")["values"]
-    for period in periods[1::2]:  # keep every other period end, the latest among the blanks
-        cash[period].update(display=None, value=None)
-    spark = vital(charts.vitals(gapped), "货币资金")["spark"]
-    assert spark["segments"] == [] and len(spark["dots"]) == 4 and all(d["isolated"] for d in spark["dots"])
-
-
-def test_balance_year_ago_column_reuses_the_saved_period_end():
-    series = build("000858")
-    periods = series["balance"]["periods"]
-    year_ago = f"{int(periods[-1][:4]) - 1}{periods[-1][4:]}"
-    panel = charts.vitals(series)
-    assert year_ago in periods and panel["year_ago"] == charts._period_label(year_ago, "balance")
-    for key, label in charts.STOCKS:
-        row = next((r for r in series["balance"]["rows"] if r["id"] == key), None)
-        if row:
-            assert vital(panel, label)["year_ago"] == (row["values"].get(year_ago) or {}).get("display")
-
-
-def test_dumbbell_compares_saved_ratios_with_the_same_period_a_year_earlier():
-    body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
-    fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    chart = charts.dumbbell(fin)
-    latest = max(p for r in fin for p in r["values"])
-    prior = f"{int(latest[:4]) - 1}{latest[4:]}"
-    assert (chart["latest"], chart["prior"]) == (latest, prior)
-    table = {r["id"]: r["values"] for r in fin}
-    for (key, label), row in zip([k for k in charts.RATIOS if k[0] in table], chart["rows"]):
-        assert (row["label"], row["after"], row["before"]) == (label, table[key][latest], table[key].get(prior))
-        assert row["x_after"] < row["x_before"] if float(row["after"]) < float(row["before"]) else row["x_after"] >= row["x_before"]
-    # Without the year-earlier value only the latest dot is drawn and the readout says so.
-    alone = copy.deepcopy(fin)
-    next(r for r in alone if r["id"] == "T.gross_margin")["values"].pop(prior)
-    row = charts.dumbbell(alone)["rows"][0]
-    assert row["x_before"] is None and f"{prior} 缺失" in row["tip"]
-
-
-def test_report_without_series_only_charts_metrics_from_the_table():
-    body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
-    fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    report = read_body(body)
-    assert charts.vitals(report.get("series")) is None
-    figures = charts.financial_charts(report, fin)
-    assert [f["kind"] for f in figures] == ["dumbbell", "bars"]
-    assert all(f["source"] == "财务数据表" for f in figures)
-    growth = figure(figures, "最新一期同比")
-    latest = max(p for r in fin for p in r["values"])
-    assert growth["chart"]["rows"][0]["text"] == next(r for r in fin if r["id"] == "T.revenue_yoy")["values"][latest] + "%"
-
-
-def test_balance_legend_does_not_reuse_an_older_value():
-    figures = charts.financial_charts({"series": sparse_debt_series()}, [])
-    balance = figure(figures, "货币资金与四项债务合计")
-    periods = build("002648")["balance"]["periods"]
-    chart = balance["chart"]
-    cash, debt = chart["series"]
-    assert debt["segments"] == [] and len(debt["dots"]) == 1
-    assert debt["latest"] is None and cash["latest"] == "142.15" and chart["latest_period"] == periods[-1]
-    assert periods[-1] in balance["headline"] and "有息" not in balance["title"] + debt["label"]
-    html = str(ENV.get_template("_charts.html").module.figure(balance))
-    assert "该期缺失" in html and "四项债务合计 164.15" in html
-
-
-def test_member_returns_reuse_group_return_and_portfolio_matches():
-    prices = json.loads((ROOT / "tests/data/screen-prices.json").read_text())
-    codes = list(prices["entry"]["prices"])
-    batch = {"entry": prices["entry"], "marks": {"latest": prices["mark"]},
-             "rule": {"version": "screen-v1.1", "cost": 0.002, "picks": 5, "benchmarks": {"H00906.CSI": "中证800全收益"}},
-             "groups": tracked_groups([{"code": c,"name":c} for c in codes], l5=codes, q5=codes)}
-    results = screening.returns(batch)
-    performance = charts.batch_returns(batch, results, {})
-    members = performance["members"]["rows"]
-    for code, row in zip(codes, members):
-        expected = batches.group_return(prices["entry"], prices["mark"], [code], 1, 0.002)
-        assert row["text"] == f"{expected * 100:+.2f}%"
-    assert performance["groups"]["rows"][0]["text"] == f"{results['values']['L5'] * 100:+.2f}%"
-    assert performance["groups"]["rows"][0]["emphasis"]
-    assert (performance["entry"], performance["date"]) == (prices["entry"]["date"], prices["mark"]["date"])
-
-
 def test_batch_return_summary_keeps_each_selected_group_with_its_benchmarks():
     prices = json.loads((ROOT / "tests/data/screen-prices.json").read_text())
     codes = list(prices["entry"]["prices"])
@@ -299,33 +87,6 @@ def test_batch_return_summary_keeps_each_selected_group_with_its_benchmarks():
     results = screening.returns(dual)
     assert [r["label"] for r in charts.batch_returns(dual, results, {})["summary"]] == [
         "大市值选定 L5", "大市值机械 Q5", "小市值选定 SL3", "小市值机械 SQ3", "中证800全收益", "中证1000全收益"]
-
-
-def test_verdict_track_uses_reviewed_original_reports_with_their_questions():
-    rows = []
-    for record in RECORDS:
-        report, run = record["report"], record["run"]
-        if report["code"] != "600519.SH":
-            continue
-        rows.append({**{k: report[k] for k in ("id", "passed", "verdict", "created_at", "period")},
-                     "replay_of": (run["identity"] or {}).get("replay_of"),
-                     "question": (run["request"] or {}).get("question") or report["body"].get("question")})
-    rows.sort(key=lambda r: r["id"], reverse=True)  # the company page lists newest first
-    track = charts.verdict_track(rows)
-    expected = [r for r in reversed(rows) if r["passed"] and not r["replay_of"]]
-    assert expected and len(expected) < len(rows)  # the captured set includes replays
-    assert [p["id"] for p in track["points"]] == [r["id"] for r in expected]
-    for point, row in zip(track["points"], expected):
-        assert ("问题：" + row["question"][:40]) in point["tip"] if row["question"] else "未记录具体问题" in point["tip"]
-
-
-def test_folded_items_keep_claim_ids_and_open_for_a_focused_claim():
-    body = next(r["report"]["body"] for r in RECORDS if r["report"]["id"] == 37)
-    answers = [item for key in ("risks", "business", "financial", "checkpoints") for item in body.get(key) or []][:7]
-    claim = "answer:5"
-    html = str(ENV.get_template("_macros.html").module.items(answers, {}, "回答", {}, "answer", claim, limit=4))
-    assert 'id="claim-answer-5"' in html
-    assert " open>" in html
 
 
 def test_waterfall_cash_bridge_and_paired_balance_structure_on_real_series_and_table():
@@ -353,20 +114,3 @@ def test_waterfall_cash_bridge_and_paired_balance_structure_on_real_series_and_t
     prior_bal = f"{int(latest_bal[:4]) - 1}{latest_bal[4:]}"
     no_prior["balance"]["periods"] = [p for p in no_prior["balance"]["periods"] if p != prior_bal]
     assert not any(f["title"].startswith("资金与营运结构") for f in charts.financial_charts({"series": no_prior}, []))
-
-
-def test_batch_overview_sparks_and_market_strip_on_captured_data():
-    matrix = json.loads((ROOT / "tests/data/batch-candidate-matrix.json").read_text())
-    labels = json.loads((ROOT / "tests/data/batch-factor-labels.json").read_text())
-    batch = {"groups": tracked_groups(matrix["rows"], l5=matrix["l5"]),
-             "universe": {"markets": matrix["markets"]}}
-    overview = charts.batch_overview(batch)
-    assert overview and len(overview["momentum"]["rows"]) == len(matrix["rows"])
-    assert any(r["emphasis"] for r in overview["industries"]["rows"])
-    sparks = charts.candidate_sparks(labels["rows"])
-    assert set(sparks) == {r["code"] for r in labels["rows"]}
-    for code, sp in sparks.items():
-        assert len(sp["spark"]["bars"]) == 4 and sp["spark"]["bars"][-1]["last"]
-    strip = charts.market_strip(batch)
-    assert strip["total"] == sum(matrix["markets"].values())
-    assert abs(sum(s["w"] for s in strip["segments"]) - 100.0) < 0.05

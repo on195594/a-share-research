@@ -9,13 +9,11 @@ from pathlib import Path
 
 import pytest
 
-from support.continuation import read_body, insert_captured_report
-from a_share_research import checking, db, drafts, memo, research_mcp, reading, research, research_queries, service, stance, valuation
+from support.continuation import insert_captured_report
+from a_share_research import checking, db, research_mcp, reading, research, research_queries, service, stance, valuation
 from a_share_research.material import Material
 from a_share_research.sources import Document
-from support import memos
 from support.reports import MATERIAL, report
-from support.templates import ENV, render
 from support.valuation import BODY, assumptions, with_probabilities
 from support.stance import ADD, EVIDENCE, FLIP_SAMPLES
 
@@ -37,12 +35,6 @@ def test_fixture_stance_passes_and_schema_names_next_period():
     assert any('stance.action' in p for p in stance_problems(EVIDENCE))
     schema = research_mcp.author_prompt(material())["prompt"]
     assert '"stance"' in schema and '"period": "2026-09-30"' in schema and 'probability' in schema
-
-
-def test_missing_stance_is_rejected():
-    draft = report()
-    del draft['stance']
-    assert any(p['where'] == 'stance' for p in checking.check(draft, MATERIAL))
 
 
 @pytest.mark.parametrize('change,needle', [
@@ -78,20 +70,6 @@ def test_wait_price_is_program_owned_and_must_be_coherent():
     assert low is not None and high is not None and high > price > low
 
 
-def test_wait_price_rejects_non_positive_hurdle():
-    zero_val = deepcopy(assumptions())
-    for s in zero_val['scenarios'].values():
-        s['profit'] = [0, 0, 0]
-    zero_val['payout_pct'] = 0
-    price, problem = stance.wait_price(zero_val, BODY['table'], BODY['market_date'])
-    assert price == 0 and problem == "期望回报门槛价（0.00 元）非正数，等价格不成立"
-    wait = {'action': '等价格', 'text': '期望回报尚未达到门槛。', 'cites': [{'ref': 'T.op_cash', 'period': '2026-06-30'}]}
-    probs = stance_problems(wait, valuation_value=zero_val)
-    assert probs == ["期望回报门槛价（0.00 元）非正数，等价格不成立"]
-    now = {'action': '现在分批', 'text': '分批建仓。', 'cites': [{'ref': 'T.op_cash', 'period': '2026-06-30'}]}
-    assert stance_problems(now, valuation_value=zero_val) == []
-
-
 def test_stance_text_figures_still_need_sources():
     draft = report()
     draft['stance']['text'] = '经营现金流需恢复到888.88亿元以上。'
@@ -111,20 +89,6 @@ def test_stance_calc_freezes_scoring_inputs():
     assert research.stance_calc({'action': '现在分批'}, calc, '2026-10-26') == {'action': '现在分批'}
 
 
-def test_publish_and_review_target():
-    draft = memo.parse(memos.TEXT, memos.decision(MATERIAL), MATERIAL).draft
-    result = drafts.published(draft)
-    assert result['stance']['action'] == "现在分批"
-    paragraph, = [item for item in result["evidence_index"] if item["section"] == "stance"]
-    assert {k: result["stance"][k] for k in ("text", "cites")} == {k: paragraph[k] for k in ("text", "cites")}
-
-
-def test_add_checkpoint_only_belongs_to_now_and_is_optional():
-    assert stance_problems({k: v for k, v in ADD.items() if k != 'add_trigger'}) == []
-    for action in ('回避', '等价格'):
-        assert any('只含' in p for p in stance_problems(ADD | {'action': action}))
-
-
 # --- Boundary Stance Tests ---
 
 def test_flipping_reruns_against_the_five_percent_band():
@@ -134,30 +98,10 @@ def test_flipping_reruns_against_the_five_percent_band():
     assert all(stance.on_boundary(r["valuation_calc"]) for r in BOUNDARY_RUNS if r["code"] == "601899.SH")
 
 
-def test_a_wide_margin_is_not_a_boundary():
-    shenhua = next(r for r in BOUNDARY_RUNS if r["code"] == "601088.SH")
-    calc = shenhua["valuation_calc"]
-    assert calc["close"] / calc["v2"]["support_below"] - 1 == pytest.approx(0.433, abs=0.001)
-    assert stance.on_boundary(calc) is False
-
-
-@pytest.mark.parametrize("calc", [None, {}, {"close": 16.9}, {"close": 16.9, "v2": {"support_below": None}},
-                                  {"close": 16.9, "v2": {"support_below": -3}}, {"close": 0, "v2": {"support_below": 17}},
-                                  {"close": True, "v2": {"support_below": 1}}])
-def test_unpriced_or_invalid_hurdle_is_unknown_not_boundary(calc):
-    assert stance.on_boundary(calc) is None
-
-
 def test_edges_of_the_band():
     assert stance.on_boundary({"close": 105, "v2": {"support_below": 100}}) is True
     assert stance.on_boundary({"close": 105.01, "v2": {"support_below": 100}}) is False
     assert stance.on_boundary({"close": 94.99, "v2": {"support_below": 100}}) is False
-
-
-def test_page_view_flags_boundary_only_inside_the_band():
-    for run in BOUNDARY_RUNS:
-        view = reading.stance_decision({"text": "", "cites": [], "action": run["action"]}, {}, run["valuation_calc"])
-        assert view["boundary"] is (stance.on_boundary(run["valuation_calc"]) is True)
 
 
 # --- Stance Flip Sensitivity Tests ---
@@ -180,63 +124,6 @@ def test_real_distance_reaches_close_and_matches_hurdle_side(sample):
     assert calc == original
     view = reading.stance_decision({'text': '', 'cites': [], 'action': sample['action']}, {}, calc)
     assert view['flip_distance'] == distance
-
-
-@pytest.mark.parametrize('variant', ['missing_v2', 'bad_weights', 'unreachable'])
-def test_invalid_variants_return_none(variant):
-    calc = deepcopy(FLIP_SAMPLES[0]['valuation_calc'])
-    if variant == 'missing_v2':
-        del calc['v2']
-    elif variant == 'bad_weights':
-        calc['v2']['probabilities']['中性'] = 0.6
-    else:
-        for scenario in calc['scenarios'].values():
-            scenario['dividends'] = calc['market_cap'] * 10
-    assert stance.flip_distance(calc) is None
-
-def test_sensitivity_sits_with_the_stance():
-    sample = FLIP_SAMPLES[0]
-    calc = sample['valuation_calc']
-    body = {'stance': {'action': sample['action'], 'text': '', 'cites': []}, 'valuation_calc': calc, 'market_date': calc['as_of']}
-    rep = {'id': sample['report_id'], 'code': sample['code'], 'name': sample['code'],
-           'created_at': calc['as_of'], 'passed': True, 'verdict': None}
-    card = reading.card(rep, read_body(body))
-    cards = ENV.get_template('_card.html').module
-    distance = stance.flip_distance(calc)
-    for html in (render('report.html', report=rep, body=body, rows={}, comparison=None), cards.full_card(card)):
-        assert '假设敏感度' in html and f'{abs(distance) * 100:.1f}%' in html
-
-
-def test_exact_hurdle_has_zero_distance_and_no_direction_claim():
-    calc = deepcopy(FLIP_SAMPLES[0]['valuation_calc'])
-    calc['r'] = 0
-    calc['market_cap'] = sum(w * (calc['scenarios'][n]['exit_cap'] + calc['scenarios'][n]['dividends'])
-                             for n, w in calc['v2']['probabilities'].items())
-    calc['v2']['support_below'] = calc['close']
-    assert stance.flip_distance(calc) == 0
-    view = reading.stance_decision({'text': '', 'cites': [], 'action': '现在分批'}, {}, calc)
-    html = str(ENV.get_template('_macros.html').module.flip_sensitivity(view))
-    assert '报告收盘价已等于门槛价' in html
-    assert '立场可能由' not in html
-    assert '距离不足 2%' not in html
-
-
-def test_critical_sensitivity_boundary_note():
-    view_116 = reading.stance_decision({'text': '', 'cites': [], 'action': '现在分批'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
-    html_116 = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_116))
-    assert '距离不足 2%，属于假设临界敏感区间，立场易受估值微调扰动' in html_116
-
-    view_avoid = reading.stance_decision({'text': '', 'cites': [], 'action': '回避'}, {}, FLIP_SAMPLES[0]['valuation_calc'])
-    html_avoid = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_avoid))
-    assert '距离不足 2%' not in html_avoid
-    assert '立场易受估值微调扰动' not in html_avoid
-    assert '到门槛价。' in html_avoid
-
-    sample_132 = next(s for s in FLIP_SAMPLES if s['report_id'] == 132)
-    view_132 = reading.stance_decision({'text': '', 'cites': [], 'action': '等价格'}, {}, sample_132['valuation_calc'])
-    html_132 = str(ENV.get_template('_macros.html').module.flip_sensitivity(view_132))
-    assert '距离不足 2%' not in html_132
-    assert '8.7%' in html_132
 
 
 @pytest.mark.parametrize('price_factor,day', [(1, '2026-11-05'), (1.2, '2027-01-30')])

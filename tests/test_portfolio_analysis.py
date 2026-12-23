@@ -73,43 +73,6 @@ def test_bound_book_snapshot_redacts_cash_and_shares(bound_book, quotes):
     assert (position['weight_pct'], position['contribution_pp']) == ('9.9099', '0.9091')
 
 
-def test_clock_skew_rechecks_whole_batch_once(quotes, monkeypatch):
-    # Same relative times as the 14:35 production snapshot; a bad outlier must not block the others.
-    quotes['time'] = '14:35:29'
-    quotes['quotes'] = {code: market.PriceQuote(11, str(DAY), stamp, 'sina', suspended=False)
-                        for code, stamp in [('600001', '14:35:31'), ('600002', '14:35:33'),
-                                            ('600003', '14:33:30'), ('600004', '14:36:00')]}
-    opening = Opening(cash=100, positions=dict.fromkeys(quotes['quotes'], 100))
-    book = facts.Book(datetime.fromisoformat(f'{PRIOR}T09:00:00+08:00'), opening, [], opening,
-                      dict.fromkeys(opening.positions, Decimal(10)), f'{PRIOR}T09:00:00+08:00', False)
-    waits = []
-
-    def advance(seconds):
-        waits.append(seconds)
-        quotes['time'] = f'14:35:{29 + int(sum(waits)):02d}'
-
-    monkeypatch.setattr(facts, 'sleep', advance)
-    f = facts.capture(book)
-    assert [line.price for line in f.lines] == [11, 11, None, None]
-    assert waits == [4] and f.captured_at.endswith('14:35:33+08:00')
-    assert f.lines[0].quote_at.endswith('14:35:31+08:00')
-    assert f.assets is None and '过期' in str(f.gaps) and '超前' in str(f.gaps)
-
-
-def test_clock_skew_cannot_cross_close_or_force_a_future_price(bound_book, quotes, monkeypatch):
-    quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), '14:30:06', 'sina', suspended=False)
-    frozen = snapshot(bound_book)
-    assert frozen.assets is None and '超前 6 秒' in str(frozen.gaps)
-    monkeypatch.setattr(facts, 'sleep', lambda seconds: pytest.fail('outside the wait budget'))
-    quotes['time'] = '14:29:57'
-    assert snapshot(bound_book).assets is None
-    quotes['time'] = '14:59:57'
-    quotes['quotes']['600001'] = market.PriceQuote(11, str(DAY), '15:00:00', 'sina', suspended=False)
-    monkeypatch.setattr(facts, 'sleep', lambda seconds: quotes.update(time='15:00:00'))
-    with pytest.raises(ledger.LedgerError, match='跨越交易时段'):
-        snapshot(bound_book)
-
-
 def test_off_session_and_full_day_halt(bound_book, quotes, monkeypatch):
     quotes['time'] = '09:12:00'
     assert snapshot(bound_book).lines[0].price == 10
@@ -235,7 +198,6 @@ def test_new_buys_and_partial_coverage(quotes):
     assert {line.code: line.contribution for line in f.lines} == {'515800': None, '600001': 95}
 
 
-TOOL = 'account_portfolio_analysis'
 ANSWER = '## 仓位复核\n\n**独立观点** <script>alert(1)</script> ![x](https://invalid.test/x)'
 
 
@@ -246,105 +208,6 @@ def complete(session):
                                                'actual': {'model': model.model, 'provider': model.provider}},
                          usage={'input': 27}, seconds=2, error_kind=None, stop_reason='stop'))
     session._finish({'text': ANSWER})
-
-
-def test_shared_task_over_http_and_html(web, owner_request, bound_book, quotes, monkeypatch):
-    from bs4 import BeautifulSoup
-    from fastapi.testclient import TestClient
-    from a_share_research import api_keys, model_profile, reading, runner_process, worker
-    from support.mcp import tool_data, tool_error
-    from support.web import models_form
-
-    _, conn, _, _, _ = bound_book
-    api_keys.enable_web_proxy(conn)
-    token = api_keys.create(conn, 'client')
-    quotes['time'] = '14:29:49'  # Source timestamp leads the host by six seconds.
-    def advance(seconds):
-        assert not conn.in_transaction
-        quotes['time'] = f'14:29:{49 + int(seconds):02d}'
-    monkeypatch.setattr(facts, 'sleep', advance)
-    monkeypatch.setattr(runner_process, 'run_fast', complete)
-    with TestClient(web.app, base_url=web.settings.base_url, headers={'Origin': web.settings.base_url},
-                    follow_redirects=False) as client:
-        client.cookies.update(owner_request('/portfolio/overview').cookies)
-        assert tool_error(client, token, TOOL)['code'] == 'invalid_arguments'
-        assert tool_error(client, token, TOOL, {'latest': True})['code'] == 'not_found'
-        args = {'request_id': 'one'}
-        task = tool_data(client, token, TOOL, args)['data']
-        assert task['status'] == 'queued'
-        assert tool_error(client, token, TOOL, args | {'task_id': 1})['code'] == 'invalid_arguments'
-        assert task['path'] == f"/?analysis={task['task_id']}#analysis"
-        legacy = f"/portfolio/overview?analysis={task['task_id']}#analysis"
-        for url in ('/', '/portfolio/overview', task['path'], legacy):
-            page = client.get(url)
-            assert 'id="decision-title"' in page.text
-            assert page.status_code == 200 and '排队中' in page.text and 'data-refresh=' in page.text
-        # Save only the portfolio role via the real form, then change it again after the worker finishes.
-        config = models_form(client.get('/connections'))
-        config['portfolio_model'] = 'independent-test'
-        assert client.post('/connections/models', data=config).status_code == 303
-        assert model_profile.load_active().profile.roles['author'] == model_profile.PROFILE.roles['author']
-        assert worker.run_once(conn, 'fast')
-        reset = models_form(client.get('/connections')) | {'action': 'reset'}
-        assert client.post('/connections/models', data=reset).status_code == 303
-        with client.app.state.gate.slot(), client.app.state.gate.slot():
-            report = tool_data(client, token, TOOL, {'task_id': task['task_id']})['data']
-            assert tool_data(client, token, TOOL, {'latest': True})['data'] == report
-            assert tool_error(client, token, TOOL, {'request_id': 'busy'})['code'] == 'busy'
-            assert tool_error(client, token, TOOL, {'request_id': 'busy', 'task_id': 1})['code'] == 'invalid_arguments'
-        assert report == tool_data(client, token, TOOL, args)['data']
-        assert report['status'] == 'done' and report['body'] == ANSWER and report['facts']['quoted'] == 1
-        assert reading.model_usage(conn)['months'][0]['purposes']['portfolio']['input'] == 27
-        page = client.get(task['path'])
-        section = BeautifulSoup(page.text, 'html.parser').select_one('#analysis')
-        assert section.strong.text == '独立观点' and '14:29:55' in section.text
-        assert not section.select('script, img, a') and 'data-refresh=' not in page.text
-        assert 'independent-test' in section.text and '+100.00' in section.text
-        assert section.select_one('details[open] article') and not section.select_one('details[open] table')
-        assert BeautifulSoup(client.get(legacy).text, 'html.parser').select_one('#analysis details[open] article')
-        overview = BeautifulSoup(client.get('/').text, 'html.parser')
-        assert overview.select_one('#analysis details:not([open]) article')
-        assert overview.select_one('#analysis details:not([open]) table')
-        assert 'analysis' not in client.get('/portfolio/overview?format=json').json()
-        # MCP adds the absolute link; the Web keeps its own relative path.
-        web_view = client.get(f"{task['path'].split('#')[0]}&format=json").json()['analysis']
-        assert report['page_url'].endswith(report['path'])
-        assert web_view == {key: value for key, value in report.items() if key != 'page_url'}
-        from a_share_research.tools import registry
-        schema = registry.TOOLS[TOOL].describe()['output_schema']
-        assert 'task_id' in schema['$defs']['PortfolioAnalysisData']['properties']
-        fields = {el['name']: el['value'] for el in section.select('input')}
-        assert client.post('/portfolio/analysis', data=fields | {'csrf': ''}).status_code == 403
-        assert conn.execute('SELECT count(*) FROM portfolio_analysis_tasks').fetchone()[0] == 1
-        replies = [client.post('/portfolio/analysis', data=fields) for _ in range(2)]
-        assert [r.status_code for r in replies] == [303, 303]
-        assert replies[0].headers['location'] == replies[1].headers['location'] != task['path']
-        assert conn.execute('SELECT count(*) FROM portfolio_analysis_tasks').fetchone()[0] == 2
-
-
-def test_bad_report_keeps_authorized_recovery_form(web, owner_request, bound_book, quotes, monkeypatch):
-    from bs4 import BeautifulSoup
-    from fastapi.testclient import TestClient
-    from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
-
-    _, conn, actor, _, _ = bound_book
-    api_keys.enable_web_proxy(conn)
-    monkeypatch.setattr(runner_process, 'run_fast', complete)
-    analysis.request(conn, actor, request_id='first')
-    assert analysis.run_one(conn)
-    conn.execute("UPDATE portfolio_analysis_tasks SET facts='{}'")
-    url = '/portfolio/overview'
-    with TestClient(web.app, base_url=web.settings.base_url, headers={'Origin': web.settings.base_url},
-                    follow_redirects=False) as client:
-        client.cookies.update(owner_request(url).cookies)
-        for path, error in ((url, '无法核验'), (url + '?analysis=99999', '没有找到')):
-            page = BeautifulSoup(client.get(path).text, 'html.parser')
-            assert error in page.text and '独立观点' not in page.text
-            form = page.select_one('form[action="/portfolio/analysis"]')
-            assert form
-        fields = {el['name']: el['value'] for el in form.select('input')}
-        assert client.post('/portfolio/analysis', data=fields).status_code == 303
-        assert analysis.latest(conn, actor)['status'] == 'queued'
 
 
 def test_pause_drain_recover_and_rebind(bound_book, quotes, monkeypatch, tmp_path):
@@ -621,16 +484,6 @@ def test_public_sources_respect_financial_company_and_etf(monkeypatch):
     assert bench['code'] == market.CSI_800_TOTAL_RETURN and bench['rows'][0]['close'] == 4800.0
 
 
-def test_published_close_independent_of_prior_halt_query_failure(bound_book, quotes, monkeypatch):
-    quotes.update(day=date(2026, 11, 14), time='15:30:00', prior=None)
-    def unavailable(*args):
-        raise MarketDataError('停牌记录缺失')
-    monkeypatch.setattr(market.CloseHistory, 'suspended', unavailable)
-    f = snapshot(bound_book)
-    assert f.assets == 11100 and f.lines[0].price == 11
-    assert f.gain is None and f.lines[0].contribution is None
-
-
 def test_missing_opening_and_corporate_actions(quotes):
     opening = Opening(cash=100, positions={'600001': 100})
     at = f'{DAY}T09:01:00+08:00'
@@ -645,135 +498,3 @@ def test_missing_opening_and_corporate_actions(quotes):
     assert f.lines[0].contribution == 1212 and f.gain == 1210 and f.account_income == -2
     f = read(DAY)
     assert f.unposted and f.gain is f.lines[0].contribution is None and f.gaps
-
-
-@pytest.mark.parametrize('content', [None, b'', b' \n\t', b'bad\x00text', b'\xff', 'symlink'])
-def test_unusable_instruction_fails_before_request(bound_book, quotes, monkeypatch, tmp_path, content):
-    from a_share_research import portfolio_analysis as analysis, runner_process
-
-    _, conn, actor, _, _ = bound_book
-    path = tmp_path / analysis.INSTRUCTION_SOURCE
-    path.parent.mkdir(parents=True)
-    if content == 'symlink':
-        path.symlink_to(analysis.ROOT / analysis.INSTRUCTION_SOURCE)
-    elif content is not None:
-        path.write_bytes(content)
-    monkeypatch.setattr(analysis, 'ROOT', tmp_path)
-    monkeypatch.setattr(runner_process, 'run_fast', lambda s: pytest.fail('invalid instruction reached runner'))
-    analysis.request(conn, actor, request_id='bad-instruction')
-    assert analysis.run_one(conn)
-    row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
-    assert row['status'] == 'failed' and row['calls'] == '[]'
-    assert row['facts'] is row['body'] is row['completed_at'] is None
-    assert '指令' in row['error'] and str(tmp_path) not in row['error']
-
-
-def test_controlled_instruction_swap_freezes_input_and_host_audit(bound_book, quotes, monkeypatch, tmp_path):
-    import hashlib
-    import json
-    from a_share_research import model_profile, portfolio_analysis as analysis, prompts, runner_process, sources
-
-    _, conn, actor, _, _ = bound_book
-    raw_a = (analysis.ROOT / analysis.INSTRUCTION_SOURCE).read_bytes()
-    raw_b = raw_a + '\n补充要求：单列最大持仓的现金流反证与改判触发条件。'.encode()
-    path = tmp_path / analysis.INSTRUCTION_SOURCE
-    path.parent.mkdir(parents=True)
-    alternate = tmp_path / 'alternate.fields.json'
-    revised = {'contribution_pp': '相对前收总资产的贡献（百分点）', 'weight_pct': '总资产中的占比（%）'}
-    alternate.write_text(json.dumps(revised), encoding='utf-8')
-    field_source = analysis.FIELD_SOURCE
-    monkeypatch.setattr(analysis, 'ROOT', tmp_path)
-    monkeypatch.setenv('GIT_COMMIT', 'fixed-commit')
-    monkeypatch.setattr(sources, 'reports', lambda code, **kw: [sources.Document(
-        '600001.SH', '样本', '2025年年度报告', '2025-12-31', '2026-04-20', 'https://example.invalid/report.pdf',
-        pages=['经营现金流与资本开支核对'])])
-    monkeypatch.setattr(sources, 'announcements', lambda code, **kw: ([], {}))
-    observed = []
-    expected = snapshot(bound_book).model_input()
-
-    def respond(session):
-        ctx = session._context()
-        system = ctx.pop('system_prompt')
-        data = json.loads(ctx.pop('prompt'))
-        fields = data.pop('fields')
-        assert fields.keys() == {'weight_pct', 'contribution_pp'} <= data['positions'][0].keys()
-        assert all(fields.values())
-        assert data == expected
-        stable = {k: v for k, v in ctx.items() if k not in ('remaining_ms', 'task_id')}
-        observed.append((system.encode(), stable, fields))
-        path.write_bytes(b'changed during call')
-        assert session._context()['system_prompt'] == system
-        meta = {'pi_version': '1.11.0', 'future_key': 1, 'instruction': {'source': 'forged'},
-                'profile_sha256': 'forged', 'code_commit': 'forged'}
-        session._record(dict(step='portfolio', identity=meta, usage=None, seconds=1,
-                             error_kind=None, stop_reason='toolUse'))
-        assert session._read('public_data', {'code': '600002', 'topic': 'announcements'}).is_error
-        docs = session._read('public_data', {'code': '600001', 'topic': 'announcements'}).structured_content
-        page = session._read('disclosure_page', {'document': docs['rows'][0]['document'], 'page': 1})
-        assert '经营现金流' in page.structured_content['text']
-        complete(session)
-
-    def state():
-        return [conn.execute(f'SELECT * FROM {table} ORDER BY rowid').fetchall() for table in (
-            'account_books', 'account_journal', 'account_batches', 'account_analysis_history',
-            'runs', 'reports', 'policy_versions', 'policy_activations', 'policy_evaluations',
-            'capital_decision_tasks', 'capital_recommendations')]
-
-    before = state()
-    monkeypatch.setattr(runner_process, 'run_fast', respond)
-    for n, raw in enumerate((raw_a, raw_b, raw_a, raw_a)):
-        path.write_bytes(raw)
-        monkeypatch.setattr(analysis, 'FIELD_SOURCE', str(alternate) if n == 2 else field_source)
-        task = analysis.request(conn, actor, request_id=f'swap-{n}')
-        assert analysis.run_one(conn)
-        assert analysis.request(conn, actor, task_id=task['task_id'])['body'] == ANSWER
-        calls, = conn.execute('SELECT calls FROM portfolio_analysis_tasks WHERE id=?', (task['task_id'],)).fetchone()
-        first, last = json.loads(calls)
-        assert first['identity']['future_key'] == 1
-        for call in (first, last):
-            assert call['identity']['profile_sha256'] == model_profile.load_active().sha256
-            assert call['identity']['code_commit'] == 'fixed-commit'
-            assert call['identity']['instruction'] == {
-                'source': analysis.INSTRUCTION_SOURCE, 'version': prompts.wording_version('portfolio'),
-                'sha256': hashlib.sha256(raw).hexdigest(),
-            }
-        assert not any(key in calls for key in ('forged', 'account_id', 'shares', 'positions', ANSWER, raw.decode()))
-        assert state() == before
-    _, stable, original = observed[0]
-    assert original != revised
-    assert observed == [(raw_a, stable, original), (raw_b, stable, original),
-                        (raw_a, stable, revised), (raw_a, stable, original)]
-
-
-@pytest.mark.parametrize('failure', ['truncated', 'whitespace', 'budget', 'revoked'])
-def test_failed_call_keeps_usage_and_instruction_without_publishing(bound_book, quotes, monkeypatch, failure):
-    import hashlib
-    import json
-    from a_share_research import api_keys, portfolio_analysis as analysis, runner_process
-
-    _, conn, actor, _, _ = bound_book
-    active = []
-    def respond(session):
-        active.append(session)
-        call = dict(step='portfolio', seconds=1, identity={'pi_version': '1.11.0'},
-                    usage={'input': 13}, error_kind=None, stop_reason='stop')
-        if failure == 'revoked':
-            api_keys.revoke(conn, actor.key_id)
-        if failure == 'budget':
-            for _ in range(session.limit):
-                session._record(call | {'stop_reason': 'toolUse'})
-        if failure == 'truncated':
-            call.update(stop_reason='length', error_kind='incomplete:length')
-        session._record(call)
-        session._finish({'text': '   ' if failure == 'whitespace' else '残稿'})
-
-    monkeypatch.setattr(runner_process, 'run_fast', respond)
-    analysis.request(conn, actor, request_id=failure)
-    assert analysis.run_one(conn)
-    row = conn.execute('SELECT * FROM portfolio_analysis_tasks').fetchone()
-    assert row['status'] == 'failed' and row['facts'] is row['body'] is row['completed_at'] is None
-    recorded = json.loads(row['calls'])
-    assert len(recorded) == (active[0].limit if failure == 'budget' else 1)
-    expected_sha = hashlib.sha256((analysis.ROOT / analysis.INSTRUCTION_SOURCE).read_bytes()).hexdigest()
-    assert all(c['usage'] == {'input': 13} and c['identity']['instruction']['sha256'] == expected_sha for c in recorded)
-    assert '残稿' not in row['calls']

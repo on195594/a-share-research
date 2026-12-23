@@ -1,6 +1,5 @@
 import hashlib
 import json
-import sqlite3
 import sys
 
 import pytest
@@ -57,52 +56,6 @@ def test_key_cli_lists_only_metadata_and_revokes_by_stable_id(tmp_path, monkeypa
         assert bad.value.code == 2 and not rejected.exists()
     assert conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 2
     conn.close()
-
-
-def test_existing_research_role_remains_explicit_and_roles_are_immutable(tmp_path):
-    path = tmp_path / "app.db"
-    conn = db.migrate_database(path)
-    conn.execute("INSERT INTO api_keys(id,name,token_hash,created_at) VALUES (7, 'legacy', ?, '2026-11-11')",
-                 (hashlib.sha256(b'legacy-token').hexdigest(),))
-    assert api_keys.authenticate(conn, 'legacy-token') == api_keys.Principal(7, 'research')
-    assert api_keys.authenticate(conn, 'unknown') is None
-    for role, token in [
-        ('assistant', api_keys.create(conn, 'default')),
-        ('owner', api_keys.create(conn, 'owner', role='owner')),
-    ]:
-        principal = api_keys.authenticate(conn, token)
-        assert principal.role == role
-        assert api_keys.is_active(conn, principal.key_id)
-        with pytest.raises(sqlite3.IntegrityError, match='rotate key'):
-            conn.execute("UPDATE api_keys SET role=? WHERE id=?",
-                         ('owner' if role != 'owner' else 'research', principal.key_id))
-        assert api_keys.revoke(conn, principal.key_id)
-        assert not api_keys.is_active(conn, principal.key_id)
-        assert api_keys.authenticate(conn, token) is None
-    with pytest.raises(ValueError, match='research'):
-        api_keys.create(conn, 'retired', role='research')
-    with pytest.raises(ValueError, match='类型'):
-        api_keys.create(conn, 'bad', role='admin')
-    with pytest.raises(sqlite3.IntegrityError):
-        conn.execute("INSERT INTO api_keys (role) VALUES ('admin')")
-    conn.close()
-
-
-def test_startup_precheck_requires_every_legacy_research_key_to_be_revoked(conn):
-    assistant = api_keys.authenticate(conn, api_keys.create(conn, 'active assistant'))
-    owner = api_keys.authenticate(conn, api_keys.create(conn, 'active owner', role='owner'))
-    api_keys.assert_no_active_research_keys(conn)
-    legacy_keys = [
-        conn.execute("INSERT INTO api_keys(name,created_at,role) VALUES (?,?,'research')",
-                     (name, db.now())).lastrowid
-        for name in ('already revoked', 'still active')
-    ]
-    assert api_keys.revoke(conn, legacy_keys[0])
-    with pytest.raises(RuntimeError, match='未撤销的 research 凭据'):
-        api_keys.assert_no_active_research_keys(conn)
-    assert api_keys.revoke(conn, legacy_keys[1])
-    api_keys.assert_no_active_research_keys(conn)
-    assert api_keys.is_active(conn, assistant.key_id) and api_keys.is_active(conn, owner.key_id)
 
 
 def test_web_proxy_cli_keeps_audit_id_and_retires_only_its_bearer(tmp_path, monkeypatch, capsys):

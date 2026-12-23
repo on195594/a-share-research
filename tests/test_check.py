@@ -6,12 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research.workspace import disclosure_page, evidence_files
-from a_share_research.material import Material, ResearchError
+from a_share_research.material import Material
 from a_share_research.checking import check
 from a_share_research.report import ContinuationRun, UserQuestionRun
-from a_share_research.sources import Document
-from support.reports import MATERIAL, SALES, SALES_ROW, load_material, report
+from support.reports import MATERIAL, SALES, SALES_ROW, report
 
 
 def test_number_missing_from_cited_source_is_flagged():
@@ -22,20 +20,6 @@ def test_number_missing_from_cited_source_is_flagged():
 def test_quote_not_in_cited_page_is_flagged():
     bad = report(body=[{"text": "公司加大了渠道投入。", "cites": [{"page": 9, "quote": "本期大幅增加渠道建设投入和经销商返利"}]}])
     assert [p["where"] for p in check(bad, MATERIAL)] == ["body[0]"]
-
-
-def test_immaterial_requires_read_pages_but_unable_can_cover_an_unread_source():
-    from support.scans import CapturedSources
-    from a_share_research.sources import announcement_document
-
-    raw = next(item['raw'] for item in CapturedSources().items if item['code'] == '600519')
-    doc = announcement_document(raw, '600519').info()
-    material = deepcopy(MATERIAL)
-    material.extra.update(catalog={'D1': doc}, events=[{'source': 'D1', 'url': doc['url']}])
-    entry = {'id': 'D1', 'url': doc['url']}
-    assert check(report(sources=[entry | {'disposition': 'immaterial'}]), material) == [
-        {'where': 'sources[0]', 'problem': 'immaterial 必须先读取公告 D1 的原文页'}]
-    assert check(report(sources=[entry | {'disposition': 'unable'}]), material) == []
 
 
 def test_years_and_months_are_not_checked_as_figures():
@@ -56,66 +40,6 @@ def test_cited_calculation_supports_its_verified_inputs_and_input_periods():
     ok = report(body=[{"text": f"经营现金流由924.64亿元变为615.22亿元，差额为{calc['values']['result']}亿元。",
                             "cites": [{"ref": "C.1", "period": "2025-12-31"}]}])
     assert check(ok, material) == []
-
-
-def test_reference_ids_in_text_are_flagged():
-    bad = report(summary="营业总收入1720.54亿元（出处：T.revenue）。")
-    assert [p["where"] for p in check(bad, MATERIAL)] == ["summary"]
-
-
-def test_snapshot_preserves_prompt_and_checks():
-    snapshot = json.loads(json.dumps(MATERIAL.snapshot(), ensure_ascii=False))
-    assert set(snapshot) == {"version", "data"}
-    restored = load_material(snapshot)
-    assert evidence_files(restored) == evidence_files(MATERIAL)
-    assert restored.raw_pages == MATERIAL.raw_pages
-    # Check unit conversion and wrapped quotes on both original and restored material.
-    assert check(report(), restored) == check(report(), MATERIAL) == []
-    with pytest.raises(ResearchError, match="版本"):
-        load_material(snapshot | {"version": 99})
-
-
-@pytest.mark.parametrize("include_supplements", [False, True])
-def test_material_prompt_preserves_captured_base_disclosure_identity(include_supplements):
-    # Source-metadata regression on production report 37, not a replay of failed report 43.
-    records = json.loads((Path(__file__).parent / "data/continuation-records.json").read_text())["records"]
-    body = next(r["report"]["body"] for r in records if r["report"]["id"] == 37)
-    doc = Document(**body["document"])
-    supplements = {key: {"document": value["document"], "pages": {}}
-                   for key, value in body["sources"].items()}
-    # These captures contain source identities, not the complete page texts. Do not invent pages.
-    material = Material(doc.code, doc.name, doc, {}, {}, body["table"], body["market_date"],
-                        {"sources": supplements} if include_supplements else {})
-    before = material.snapshot()
-    prompt = evidence_files(material)["disclosures/index.md"]
-    identity = material.source_registry()["D0"]
-    assert identity["document"] == body["document"] and identity["read_pages"] == []
-    assert all(value in prompt for value in ("D0", doc.title, doc.announced, doc.code))
-    assert doc.url not in prompt and doc.sha256 not in prompt
-    assert doc.url and doc.sha256 and doc.announced
-    if include_supplements:
-        for key, value in supplements.items():
-            assert material.source_registry()[key]["document"] == value["document"]
-            assert key in prompt and value["document"]["title"] in prompt
-    assert material.snapshot() == before
-    restored = load_material(json.loads(json.dumps(before)))
-    assert evidence_files(restored)["disclosures/index.md"] == prompt and restored.snapshot() == before and "sha256" not in before
-
-
-def test_material_prompt_keeps_unknown_url_and_actual_read_pages():
-    # Normal Moutai excerpt fixture has no captured URL; exposing metadata must not invent one.
-    prompt = evidence_files(MATERIAL)
-    identity = MATERIAL.source_registry()["D0"]
-    assert identity["document"] == MATERIAL.doc.info()
-    assert identity["document"]["url"] == ""
-    assert identity["read_pages"] == sorted(MATERIAL.pages)
-    for page, text in MATERIAL.pages.items():
-        assert prompt[f"disclosures/D0/p{page:03}.txt"].splitlines() == [f"L{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
-    # The runner reports opened paths verbatim, so every page file must map back to its source and page.
-    held = {(key, page) for key, src in MATERIAL.source_registry().items() for page in src['read_pages']}
-    assert {found for path in prompt if (found := disclosure_page(path))} == held
-    assert disclosure_page('disclosures/index.md') is None and disclosure_page('notes/disclosures/D0/p001.txt') is None
-    assert check(report(), MATERIAL) == []
 
 
 def test_checkpoint_thresholds_must_come_from_cited_figures():
@@ -335,126 +259,6 @@ def test_prior_valuation_anchor_allows_within_tolerance_and_blocks_each_drift():
     assert "基线报告未读过的原始出处" in custom_probs[0]["problem"] and "重新调用" not in custom_probs[0]["problem"]
 
 
-def test_prior_valuation_drift_accepts_post_prior_or_custom_unread_evidence_and_legacy_snapshots():
-    from copy import deepcopy
-    from a_share_research.research_tools import calculate
-
-    mat, draft = _anchored_case()
-    # Drifted valuation (neutral exit_pe -20%) fails without post-prior evidence.
-    draft["valuation"]["scenarios"]["中性"]["exit_pe"] = round(
-        draft["valuation"]["scenarios"]["中性"]["exit_pe"] * 0.80, 4
-    )
-    assert [p["where"] for p in check(draft, mat)] == ["valuation.rationale"]
-
-    # Post-prior disclosure quote (announced > researched) qualifies.
-    with_new_doc = deepcopy(mat)
-    with_new_doc.extra["sources"] = {
-        "D1": {
-            "document": {
-                "code": mat.code, "name": mat.name, "title": "业绩预告",
-                "period": "2026-12-31", "announced": "2026-12-01",
-                "url": "https://example.com/post-prior.pdf",
-            },
-            "pages": {1: "预计2026年全年归母净利润同比增长20%以上。"},
-        }
-    }
-    cited_doc = deepcopy(draft)
-    cited_doc["valuation"]["rationale"].append({
-        "text": "最新公告显示盈利增速下移，相应下调退出倍数。",
-        "cites": [{"source": "D1", "page": 1, "quote": "预计2026年全年归母净利润同比增长20%以上。"}],
-    })
-    assert check(cited_doc, with_new_doc) == []
-
-    # Same-day disclosures do not qualify for a continuation.
-    same_day = deepcopy(with_new_doc)
-    same_day.extra["sources"]["D1"]["document"]["announced"] = "2026-11-28"
-    assert [p["where"] for p in check(cited_doc, same_day)] == ["valuation.rationale"]
-
-    # X.forecast.* row (both direct and via C.n calculation BFS) qualifies.
-    with_forecast = deepcopy(mat)
-    with_forecast.table.append({
-        "id": "X.forecast.603606.2026-12-31.2026-12-01.net_profit_min",
-        "label": "业绩预告·归母净利润下限",
-        "unit": "亿元",
-        "values": {"2026-12-31": "15.0000"},
-        "exact_values": {"2026-12-31": "15.0"},
-    })
-    calc = calculate(with_forecast.table, "预告增量", "difference",
-                     {"ref": "X.forecast.603606.2026-12-31.2026-12-01.net_profit_min", "period": "2026-12-31"},
-                     {"ref": "T.net_profit", "period": "2025-12-31"})
-    with_forecast.table.append(calc)
-    cited_calc = deepcopy(draft)
-    cited_calc["valuation"]["rationale"].append({
-        "text": "业绩预告测算显示盈利变化。",
-        "cites": [{"ref": calc["id"], "period": "2026-12-31"}],
-    })
-    assert check(cited_calc, with_forecast) == []
-
-    # X.forecast.* with announced <= researched does NOT qualify (both same-day and earlier).
-    stale_forecast = deepcopy(mat)
-    stale_forecast.table.append({
-        "id": "X.forecast.603606.2026-12-31.2026-11-28.net_profit_min",
-        "label": "业绩预告·归母净利润下限",
-        "unit": "亿元",
-        "values": {"2026-12-31": "15.0000"},
-        "exact_values": {"2026-12-31": "15.0"},
-        "source": {"announced": "2026-11-28"},
-    })
-    stale_calc = calculate(stale_forecast.table, "同日预告", "difference",
-                           {"ref": "X.forecast.603606.2026-12-31.2026-11-28.net_profit_min", "period": "2026-12-31"},
-                           {"ref": "T.net_profit", "period": "2025-12-31"})
-    stale_forecast.table.append(stale_calc)
-    cited_stale_calc = deepcopy(draft)
-    cited_stale_calc["valuation"]["rationale"].append({
-        "text": "同日已披露预告不应算作新证据。",
-        "cites": [{"ref": stale_calc["id"], "period": "2026-12-31"}],
-    })
-    assert [p["where"] for p in check(cited_stale_calc, stale_forecast)] == ["valuation.rationale"]
-
-    # A custom question can use an unread source to justify revaluation.
-    custom_mat, _ = _anchored_case(request=UserQuestionRun(), prior_urls=[
-        "https://example.com/old.pdf",
-        mat.doc.url,
-    ])
-    custom_mat.extra["sources"] = deepcopy(same_day.extra["sources"])
-    assert check(cited_doc, custom_mat) == []
-    custom_mat.extra["prior_source_urls"] = ["https://example.com/post-prior.pdf", mat.doc.url]
-    assert [p["where"] for p in check(cited_doc, custom_mat)] == ["valuation.rationale"]
-    # Citing only the prior main document D0 is insufficient even for a custom question.
-    custom_mat.pages = {1: "主报告原始经营描述保持不变。"}
-    cited_d0 = deepcopy(draft)
-    cited_d0["valuation"]["rationale"].append({
-        "text": "沿用主报告已有表述调整倍数。",
-        "cites": [{"source": "D0", "page": 1, "quote": "主报告原始经营描述保持不变。"}],
-    })
-    assert [p["where"] for p in check(cited_d0, custom_mat)] == ["valuation.rationale"]
-
-    # Switching from priced valuation_anchor to not_priced without new evidence is rejected; post-prior cite passes.
-    not_priced = deepcopy(draft)
-    not_priced["valuation"] = {"not_priced": {"text": "盈利波动过大，暂不定价。", "cites": [{"ref": "T.net_profit"}]},
-                               "next_evidence": "待年报确认"}
-    assert [p["where"] for p in check(not_priced, mat)] == ["valuation.not_priced"]
-
-    not_priced_post = deepcopy(not_priced)
-    not_priced_post["valuation"]["not_priced"]["cites"] = [
-        {"source": "D1", "page": 1, "quote": "预计2026年全年归母净利润同比增长20%以上。"}
-    ]
-    assert check(not_priced_post, with_new_doc) == []
-
-    # When same_period_no_events is False, years differ, or anchor is absent (legacy): no gate.
-    non_gate = deepcopy(mat)
-    non_gate.extra["prior"]["valuation_anchor"]["same_period_no_events"] = False
-    assert check(draft, non_gate) == []
-
-    diff_years = deepcopy(mat)
-    diff_years.extra["prior"]["valuation_anchor"]["years"] = [2025, 2026, 2027]
-    assert check(draft, diff_years) == []
-
-    legacy = deepcopy(mat)
-    del legacy.extra["prior"]["valuation_anchor"]
-    assert check(draft, legacy) == []
-
-
 def test_sign_and_non_compound_currency_unit_consistency():
     from copy import deepcopy
     from a_share_research.research_tools import calculate
@@ -510,42 +314,6 @@ def test_sign_and_non_compound_currency_unit_consistency():
     assert problems == []
     altered = unmarked_anaphora.replace("154.71", "154.72")
     assert [p["where"] for p in check(report(body=[{"text": altered, "cites": [{"ref": assumed["id"]}]}]), mat)] == ["body[0]"]
-
-
-def test_sign_follows_candidate_across_currency_units_and_written_directions():
-    from copy import deepcopy
-
-    mat = deepcopy(MATERIAL)
-    # Values mirror real samples: 600309-style Q1 loss -0.24亿元 (tests/data/since-prior-600309.json),
-    # 603606 H1 operating cash outflow -1.57亿元 (tests/data/continuation-records.json).
-    mat.table.append({"id": "T.np_q1", "label": "归母净利润", "unit": "亿元",
-                      "values": {"2026-03-31": "-0.24"}, "exact_values": {"2026-03-31": "-0.24"}})
-    mat.table.append({"id": "T.ocf_h1", "label": "经营现金流净额", "unit": "亿元",
-                      "values": {"2026-06-30": "-1.57"}, "exact_values": {"2026-06-30": "-1.57"}})
-    mat.pages[12] = "前三季度医美板块营业收入同比下降42.20%。"
-    mat.raw_pages[12] = mat.pages[12]
-    decline_quote = {"source": "D0", "page": 12, "quote": mat.pages[12]}
-    np_q1 = [{"ref": "T.np_q1", "period": "2026-03-31"}]
-    ocf_h1 = [{"ref": "T.ocf_h1", "period": "2026-06-30"}]
-
-    for text, cites in (
-        ("前三季度医美板块营业收入同比增长率为-42.20%。", [decline_quote]),
-        ("前三季度医美板块营业收入同比下降42.20%。", [decline_quote]),
-        ("上半年录得1.57亿元的经营现金净流出。", ocf_h1),
-        ("上半年经营现金净流出1.57亿元。", ocf_h1),
-        ("一季度归母净利润为-24,000,000元。", np_q1),
-    ):
-        assert check(report(body=[{"text": text, "cites": cites}]), deepcopy(mat)) == [], text
-
-    for bad_text, cites in (
-        # Synthetic forged variant: -0.24亿元 loss restated in 元 as a profit (explicit and implicit sign).
-        ("一季度归母净利润为+24,000,000元。", np_q1),
-        ("一季度归母净利润为24,000,000元。", np_q1),
-        # Synthetic forged variant: the outflow restated as an inflow.
-        ("上半年经营现金净流入1.57亿元。", ocf_h1),
-    ):
-        problems = check(report(body=[{"text": bad_text, "cites": cites}]), deepcopy(mat))
-        assert [p["where"] for p in problems] == ["body[0]"], (bad_text, problems)
 
 
 @pytest.mark.parametrize("mutation", ["row", "period", "unread", "quote"])

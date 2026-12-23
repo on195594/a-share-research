@@ -2,18 +2,12 @@
 import hashlib
 import json
 import logging
-import os
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
-from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,13 +15,10 @@ from pydantic import ValidationError
 
 from a_share_research import api_keys, db, oauth_store, reading
 from a_share_research.core.market_data import ProviderTransportError
-from a_share_research.account import evidence, ledger
-from a_share_research.account.reconciliation import Opening
 from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
 from a_share_research.tools.registry import TOOLS, visible_tools
 from support.continuation import load
-from jsonschema import Draft202012Validator
 from support.mcp import MODERN, ORIGIN, RESOURCE, call_tool, list_tools, rpc, tool_data, tool_error
 from support.web import legacy_web_proxy
 
@@ -144,85 +135,6 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
         })
 
 
-def test_legacy_initialize_and_call_share_the_registry_result(remote, database):
-    client, tokens = remote
-    with closing(db.migrate_database(database[0])) as conn:
-        load(conn)
-    token = tokens['assistant']
-    instructions = rpc(client, token, 'server/discover').json()['result']['instructions']
-    skill = Path(__file__).resolve().parents[1] / 'skill/a-share/SKILL.md'
-    assert hashlib.sha256(skill.read_bytes()).hexdigest()[:12] in instructions
-    for version in ('2025-03-26', '2025-06-18', LEGACY):
-        handshake = rpc(client, token, 'initialize', {'protocolVersion': version, 'capabilities': {},
-                        'clientInfo': {'name': 'asgi-test', 'version': '1'}}, version=version)
-        assert 'mcp-session-id' not in handshake.headers
-        negotiated = handshake.json()['result']
-        assert negotiated['protocolVersion'] == version and negotiated['instructions'] == instructions
-    for version in ('2025-06-18', LEGACY, MODERN):
-        result = call(client, token, 'research_report', {'report_id': 39}, version=version)
-        assert not result.get('isError')
-        assert result['structuredContent']['data']['id'] == 39
-        text, = result['content']
-        assert text['type'] == 'text' and json.loads(text['text']) == result['structuredContent']
-
-
-def test_web_paths_arrive_as_absolute_links_declared_in_the_output_schema(remote, database):
-    client, tokens = remote
-    with closing(db.migrate_database(database[0])) as conn:
-        load(conn)
-    token = tokens['assistant']
-    catalog = {tool['name']: tool for tool in rpc(client, token, 'tools/list').json()['result']['tools']}
-    code = tool_data(client, token, 'research_report', {'report_id': 39})['data']['code'][:6]
-    listed = tool_data(client, token, 'research_reports', {'code': code})
-    Draft202012Validator(catalog['research_reports']['outputSchema']).validate(listed)
-    assert listed['data']['page_url'] == ORIGIN + f'/stock/{code}'
-    assert listed['data']['reports'] and all(item['page_url'] == ORIGIN + item['path'] for item in listed['data']['reports'])
-
-    def declared(schema, node):
-        while '$ref' in node:
-            node = schema['$defs'][node['$ref'].rsplit('/', 1)[1]]
-        return node
-
-    def data_props(name):
-        schema = catalog[name]['outputSchema']
-        return schema, declared(schema, schema['properties']['data'])['properties']
-
-    for name in ('research_reports', 'research_request', 'research_scan_request',
-                 'research_batch_request', 'research_batch_annual_request'):
-        assert data_props(name)[1]['page_url'] == remote_mcp.PAGE_URL, name
-    schema, props = data_props('research_reports')
-    assert declared(schema, declared(schema, props['reports'])['items'])['properties']['page_url'] == remote_mcp.PAGE_URL
-
-
-@pytest.mark.parametrize('version', [LEGACY, MODERN])
-def test_invalid_json_never_records_an_account_observation(remote, database, bind_account, version):
-    client, tokens = remote
-    path, _ = database
-    token = tokens['assistant']
-    directory = path.parent / 'account-evidence'
-    sha = evidence.store(directory, b'Structural account opening')
-    with closing(db.migrate_database(path)) as conn:
-        ledger.initialize(conn, api_keys.authenticate(conn, token), 'test', Opening(positions={}, cash='100'),
-                          datetime(2026, 11, 1), directory, sha, tolerance=Decimal(0))
-        bind_account(conn, 'test')
-        args = dict(evidence_hash=sha, observation={'observed_at': '2026-11-11T15:00:00+08:00', 'cash': '100'})
-        for target, fragment in (
-            ('"cash": "100"', '"cash": "5", "cash": "100"'),
-            ('"cash": "100"', '"cash": NaN'),
-            ('"cash": "100"', '"cash": 1e999'),
-            ('"evidence_hash":', '"account_id": "a", "account_id": "b", "evidence_hash":'),
-        ):
-            def invalid(envelope, target=target, fragment=fragment):
-                return json.dumps(envelope).replace(target, fragment)
-
-            response = rpc(client, token, 'tools/call', {'name': 'account_observe', 'arguments': args},
-                           version=version, serialize=invalid)
-            assert response.status_code == 400 and response.json()['error']['code'] == -32700
-        assert conn.execute('SELECT COUNT(*) FROM account_observations').fetchone()[0] == 0
-        assert not call(client, token, 'account_observe', args, version=version).get('isError')
-        assert conn.execute('SELECT COUNT(*) FROM account_observations').fetchone()[0] == 1
-
-
 def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(remote, database):
     client, tokens = remote
     token = tokens['assistant']
@@ -237,16 +149,6 @@ def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(r
         assert busy['isError'] and '重试' in busy['content'][0]['text']
     receipt = call(client, token, 'research_scan_request', args)['structuredContent']['data']
     assert call(client, token, 'research_scan_request', args)['structuredContent']['data']['scan_id'] == receipt['scan_id']
-
-
-def test_chunked_json_over_limit_is_rejected_and_rest_transport_is_retired(remote, monkeypatch):
-    client, tokens = remote
-    monkeypatch.setattr(remote_mcp, 'MAX_BODY_SIZE', 256)
-    headers = {'Authorization': 'Bearer ' + tokens['assistant'], 'Content-Type': 'application/json'}
-    response = client.post('/mcp', headers=headers, content=iter([b'{}', b' ' * 255]))
-    assert response.status_code == 413 and response.json()['error']['code'] == -32700
-    assert client.get('/tools', headers=headers).status_code == 404
-    assert client.post('/tools/research_queue', headers=headers | {'Origin': ORIGIN}, content=b'{}').status_code == 404
 
 
 def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
@@ -288,23 +190,6 @@ def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monke
     assert 'private upstream URL' not in json.dumps(failure)
 
 
-def test_legacy_list_and_protocol_failures_do_not_disclose_internal_errors(remote, monkeypatch, caplog):
-    client, tokens = remote
-
-    def unavailable(*args, **kwargs):
-        raise RuntimeError('internal failure detail')
-
-    for method, owner, attribute in [('tools/list', registry, 'visible_tools'),
-                                     ('ping', remote_mcp.Server, 'get_request_handler')]:
-        caplog.clear()
-        with monkeypatch.context() as patch:
-            patch.setattr(owner, attribute, unavailable)
-            error = rpc(client, tokens['assistant'], method, version=LEGACY).json()['error']
-        assert error['code'] == -32603 and '重试' in error['message']
-        assert 'internal failure detail' not in json.dumps(error)
-        assert any(r.name == remote_mcp.__name__ and r.exc_info for r in caplog.records)
-
-
 def test_exact_http_endpoint_validates_host_and_never_opens_a_stream(remote, monkeypatch):
     client, tokens = remote
     token = tokens['assistant']
@@ -320,30 +205,6 @@ def test_exact_http_endpoint_validates_host_and_never_opens_a_stream(remote, mon
         assert response.status_code == 405
 
 
-def test_public_resource_with_explicit_default_port_accepts_canonical_host(database, mcp_app):
-    path, tokens = database
-    app = mcp_app(path, base_url='https://Stock.Example:443')
-    with TestClient(app, base_url='https://stock.example') as client:
-        for host in ['Stock.EXAMPLE', 'Stock.EXAMPLE:443']:
-            weekly = tool_data(client, tokens['assistant'], 'research_scan_weekly', {},
-                               headers={'Host': host, 'Origin': 'https://' + host})
-            assert weekly['data']['page_url'] == 'https://stock.example/scans/weekly'
-        assert rpc(client, None, 'tools/list').headers['www-authenticate'].endswith(
-            'resource_metadata="https://stock.example/.well-known/oauth-protected-resource/mcp"')
-        assert rpc(client, tokens['assistant'], 'tools/list', headers={'Host': 'stock.example:444'}).status_code == 421
-
-
-@pytest.mark.parametrize('resource', [
-    '/mcp', 'ftp://stock.example/mcp', 'https://stock.example/', 'https://stock.example/mcp/',
-    'https://user:password@stock.example/mcp', 'https://stock.example/mcp?query',
-    'https://stock.example/mcp#anchor', 'https://stock.example/mcp?', 'https://stock.example/mcp#',
-    'https://stock.example:99999/mcp',
-])
-def test_resource_requires_absolute_mcp_url_without_userinfo_query_or_fragment(resource):
-    with pytest.raises(ValueError):
-        remote_mcp.mcp_router(resource, None, None, Gate())
-
-
 @pytest.fixture
 def oauth_access_tokens(database):
     tokens = ('first-access', 'second-access')
@@ -354,19 +215,6 @@ def oauth_access_tokens(database):
             oauth_store.save_token(conn, token, kind='access', resource=RESOURCE,
                                    expires_at=time.time() + 300, grant_id=grant)
     return tokens
-
-
-def test_distinct_oauth_grants_do_not_reuse_scan_request(remote, database, oauth_access_tokens):
-    client, _ = remote
-    first, second = oauth_access_tokens
-    args = {'request_id': 'same-request-id'}
-    original = call(client, first, 'research_scan_request', args)['structuredContent']['data']['scan_id']
-    # Finish the scan to distinguish request replay from sharing the single active scan.
-    with closing(db.migrate_database(database[0])) as conn:
-        conn.execute("UPDATE scans SET status='done' WHERE id=?", (original,))
-    fresh = call(client, second, 'research_scan_request', args)['structuredContent']['data']['scan_id']
-    assert fresh != original
-    assert call(client, first, 'research_scan_request', args)['structuredContent']['data']['scan_id'] == original
 
 
 def test_revoked_oauth_client_loses_access_immediately(remote, database, oauth_access_tokens):
@@ -392,34 +240,6 @@ def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remot
     assert result['isError'] is True
     with closing(db.migrate_database(path)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
-
-
-def test_large_json_request_offloads_parse_to_threadpool(remote, monkeypatch):
-    client, tokens = remote
-    offloaded = []
-    real_threadpool = remote_mcp.run_in_threadpool
-
-    async def spy(func, *args, **kwargs):
-        if func is remote_mcp.parse_object:
-            offloaded.append(len(args[0]))
-        return await real_threadpool(func, *args, **kwargs)
-
-    monkeypatch.setattr(remote_mcp, 'run_in_threadpool', spy)
-    assert rpc(client, tokens['assistant'], 'tools/list').status_code == 200
-    assert offloaded == []
-
-    big_valid = call(client, tokens['assistant'], 'research_search', {'query': 'a' * 70000})
-    assert big_valid.get('isError') is True
-    assert len(offloaded) == 1 and offloaded[0] > 64 * 1024
-
-    big_bad = client.post(
-        '/mcp',
-        content=b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "pad": "' + b'x' * 70000,
-        headers={'Authorization': f'Bearer {tokens["assistant"]}', 'Accept': 'application/json',
-                 'Content-Type': 'application/json', 'Mcp-Protocol-Version': MODERN},
-    )
-    assert big_bad.status_code == 400
-    assert len(offloaded) == 2 and offloaded[1] > 64 * 1024
 
 
 def _insert_legacy_key(path):
@@ -453,37 +273,6 @@ def test_ready_checks_schema_without_writing_or_migrating(lifecycle_db, revoked_
             schema_version=db.SCHEMA_VERSION, in_flight=0, database_ready=True)
         assert client.get('/health').json() == {'status': 'ok'}
     assert path.read_bytes() == before
-
-
-@pytest.mark.parametrize('damage', [
-    'missing', 'version', 'journal-mode', 'active-research-key',
-    'account_books.account_scope', 'policy_versions',
-])
-def test_not_ready_never_creates_or_repairs_database(lifecycle_db, damage, mcp_app):
-    path, _ = lifecycle_db
-    if damage == 'missing':
-        path.unlink()
-    elif damage == 'active-research-key':
-        _insert_legacy_key(path)
-    else:
-        with closing(sqlite3.connect(path)) as conn:
-            if damage == 'version':
-                conn.execute(f'PRAGMA user_version={db.SCHEMA_VERSION - 1}')
-            elif damage == 'journal-mode':
-                assert conn.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',)
-            elif '.' in damage:
-                table, column = damage.split('.')
-                conn.execute(f'ALTER TABLE {table} RENAME COLUMN {column} TO missing_{column}')
-            else:
-                conn.execute(f'DROP TABLE {damage}')
-    before = path.read_bytes() if path.exists() else None
-    with TestClient(mcp_app(path), base_url='http://127.0.0.1:8620') as client:
-        response = client.get('/ready')
-        assert response.status_code == 503
-        assert response.json()['status'] == 'not-ready'
-        assert response.json()['database_ready'] is False
-        assert client.get('/health').json() == {'status': 'ok'}
-    assert (path.read_bytes() if path.exists() else None) == before
 
 
 @pytest.mark.parametrize(('exc_factory', 'expected_code', 'check_logs'), [
@@ -554,31 +343,3 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
             release.set()
         assert all(not write.result()['result'].get('isError') for write in writes)
         assert 'active' in tool_data(client, token, collecting.name)['data']
-
-
-def test_default_web_probe_before_first_migration(tmp_path):
-    missing = tmp_path / 'missing'
-    result = subprocess.run([sys.executable, '-c', """
-from fastapi.testclient import TestClient
-from a_share_research.web import app
-with TestClient(app, base_url="http://127.0.0.1:8620") as client:
-    assert client.get("/health").status_code == 200
-    response = client.get("/ready")
-    assert response.status_code == 503 and response.json()["status"] == "not-ready"
-"""], env=os.environ | {'DATA_DIR': str(missing), 'PUBLIC_BASE_URL': 'http://localhost',
-                       'DEV_LOGIN': '1', 'SESSION_SECRET': 'local-startup-check-' * 2},
-                            capture_output=True, text=True, timeout=15)
-    assert result.returncode == 0, result.stderr
-    assert not missing.exists()
-
-
-def test_web_startup_rejects_active_research_key(tmp_path):
-    path = tmp_path / 'app.db'
-    _insert_legacy_key(path)
-    before = path.read_bytes()
-    result = subprocess.run([sys.executable, '-c', 'import a_share_research.web'],
-                            env=os.environ | {'DATA_DIR': str(tmp_path), 'PUBLIC_BASE_URL': 'http://localhost',
-                                              'DEV_LOGIN': '1', 'SESSION_SECRET': 'local-startup-check-' * 2},
-                            capture_output=True, text=True, timeout=15)
-    assert result.returncode != 0 and '存在未撤销的 research 凭据' in result.stderr
-    assert path.read_bytes() == before

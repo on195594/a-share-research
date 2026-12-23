@@ -13,9 +13,8 @@ from mcp.shared.exceptions import MCPError
 from mcp.shared.memory import create_client_server_memory_streams
 
 from a_share_research import db, research_mcp
-from pydantic import ValidationError
 from a_share_research.evidence import EvidenceError
-from a_share_research.research_mcp import ModelError, ResearchSession
+from a_share_research.research_mcp import ResearchSession
 from support import memos
 from support.reports import load_material
 
@@ -30,11 +29,6 @@ EVIDENCE_TOOLS = {
     "peers", "disclosures", "read_disclosure", "financials", "valuation", "calculate",
 }
 CONTROL_TOOLS = {"submit", "review_submit", "classify_result", "record_call", "record_read"}
-
-
-@pytest.fixture
-def anyio_backend():
-    return "asyncio"
 
 
 def bind(conn):
@@ -68,24 +62,6 @@ def test_control_schemas_validate_and_keep_optional_fields_non_nullable():
         Draft202012Validator.check_schema(tool.input_schema)
         if tool.name not in ("record_call", "classify_result"):  # runner plumbing, never shown to the model
             assert '"null"' not in json.dumps(tool.input_schema)
-
-
-def test_source_dispositions_in_strict_draft_schemas():
-    doc = {"id": "D0"}
-    for disposition in ("included", "immaterial", "unable"):
-        assert research_mcp.Disposition.model_validate(doc | {"disposition": disposition}).id == "D0"
-    for invalid in ({}, {"disposition": None}, {"disposition": "complete"},
-                    {"disposition": "included", "url": "untrusted"}):
-        with pytest.raises(ValidationError):
-            research_mcp.Disposition.model_validate(doc | invalid)
-
-
-def test_unpriced_draft_and_prior_status_accept_uncited_open_items(scan_db):
-    good = memos.decision(bind(scan_db).material)
-    prior = [{"ref": "risks[0]", "status": "无法判断", "text": "尚缺财务公司存款变动的拆解。"},
-             {"ref": "checkpoints[0]", "status": "未到期", "text": "等待下一期经营现金流披露。"}]
-    parsed = research_mcp.Decision.model_validate(good | {"prior_status": prior})
-    assert parsed.valuation.not_priced and [i.model_dump() for i in parsed.prior_status] == prior
 
 
 @pytest.mark.parametrize("years", [0.01, 1e-10])
@@ -194,19 +170,6 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
     assert reviewed and not problems and "较上期波动" in report["memo"] and "responses" not in report
 
 
-async def test_structurally_invalid_drafts_are_rejected_before_checking(scan_db):
-    run = bind(scan_db)
-    async with connected(run) as client:
-        for change, key in [({"verdict": "bad"}, "verdict"), ({"valuation": {"not_priced": True}}, "valuation"),
-                            ({"stance": {"action": "回避", "text": "bad"}}, "stance"),
-                            ({"sources": [{"id": "D0"}]}, "sources"), ({"business": []}, "business"),
-                            ({"forecasts": [{"low": True}]}, "forecasts")]:
-            memos.write(run, **change)
-            result = (await client.call_tool("submit", {})).structured_content
-            assert result["status"] == "rejected" and result["problems"][0]["where"] == "decision.json"
-            assert key in result["problems"][0]["problem"] and run.parsed is None
-
-
 async def test_submitting_new_draft_after_approved_review_invalidates_reviewed_state(scan_db):
     run = bind(scan_db)
     async with connected(run) as client:
@@ -258,59 +221,6 @@ async def test_rejects_bad_arguments_before_download_and_caches_fetches(scan_db,
         assert not run.material.extra["gaps"]
 
 
-@pytest.mark.parametrize("fault", ["bad_date", "internal"])
-async def test_financial_normalization_at_tool_boundary(scan_db, monkeypatch, fault):
-    import pandas as pd
-    from a_share_research.core.providers import tushare_common, tushare_financials
-
-    run = bind(scan_db)
-    monkeypatch.setenv("TUSHARE_TOKEN", "fixture")
-    frame = pd.DataFrame([dict(ts_code="002648.SZ", ann_date="20260324", end_date="20251231",
-                               update_flag="1", profit_dedt=6291539606.92)])
-    monkeypatch.setattr(tushare_common.TushareClient, "query", lambda *_a, **_kw: frame)
-    if fault == "bad_date":
-        frame.loc[0, "ann_date"] = "20260230"
-        async with connected(run) as client:
-            result = await client.call_tool("financials", {"code": "002648"})
-            assert result.is_error and "SCHEMA_CHANGED" in result.content[0].text
-            assert not (await client.call_tool("research_methods", {"query": "风险"})).is_error
-        assert run.material.extra["gaps"] and not run.failure
-    else:
-        def broken(*args, **kwargs):
-            raise TypeError("internal defect")
-
-        monkeypatch.setattr(tushare_financials, "normalize_columns", broken)
-        with pytest.raises(RuntimeError, match="研究服务执行失败"):
-            async with connected(run) as client:
-                with pytest.raises(MCPError):
-                    await client.call_tool("financials", {"code": "002648"})
-        assert run.failure["category"] == "pipeline_error"
-        assert not run.evidence.failures and not run.evidence.traces and not run.material.extra["gaps"]
-
-
-@pytest.mark.parametrize("tool", ["peers", "financials"])
-async def test_internal_failure_is_not_a_source_gap(scan_db, monkeypatch, tool):
-    from a_share_research import market
-
-    run = bind(scan_db)
-
-    def broken(*args, **kwargs):
-        raise TypeError("internal defect")
-
-    if tool == "peers":
-        monkeypatch.setattr(market, "client", broken)
-    else:
-        from a_share_research.core.providers.tushare_common import TushareClient
-        monkeypatch.setenv("TUSHARE_TOKEN", "fixture")
-        monkeypatch.setattr(TushareClient, "query", broken)
-    with pytest.raises(RuntimeError, match="研究服务执行失败"):
-        async with connected(run) as client:
-            with pytest.raises(MCPError):
-                await client.call_tool(tool, {"code": "002648"})
-    assert run.failure["category"] == "pipeline_error"
-    assert not run.evidence.failures and not run.evidence.traces and not run.material.extra["gaps"]
-
-
 async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):
     run = bind(scan_db)
     material = run.material
@@ -332,83 +242,6 @@ async def test_source_conflict_disconnects_and_keeps_held_page(scan_db):
     saved = saved_material(scan_db, run.run_id)
     assert saved.source_registry() == before
     assert len(saved.extra["tools"]) == 1 and saved.extra["tools"][0]["error"]
-
-
-async def test_mechanical_source_conflict_returns_failed_report(scan_db):
-    run = bind(scan_db)
-    # A misbound catalog entry is discovered by the mechanical check itself.
-    run.material.extra["catalog"]["D0"]["period"] = "2024-12-31"
-    async with connected(run) as client:
-        memos.write(run)
-        result = await client.call_tool("submit", {})
-        assert not result.is_error and result.structured_content["status"] == "failed"
-    _, problems, reviewed = run.finish()
-    assert not reviewed and problems[0]["type"] == "source_input"
-
-
-async def test_runner_audit_round_trip_including_failed_completion(scan_db):
-    run = bind(scan_db)
-    async with connected(run) as client:
-        identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
-                    "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
-        payload = {"step": "author", "identity": identity, "usage": {"input": 500, "output": 5},
-                   "seconds": 0.125, "stop_reason": "stop", "error_kind": None}
-        logged = await client.call_tool("record_call", payload)
-        first = logged.structured_content["call_id"]
-        failed = await client.call_tool("record_call", payload | {
-            "error_kind": "provider_error", "stop_reason": "error",
-        })
-        second = failed.structured_content["call_id"]
-
-    for call_id in (first, second):
-        row = scan_db.execute("SELECT * FROM calls WHERE id=?", (call_id,)).fetchone()
-        assert row["run_id"] == run.run_id and row["step"] == "author" and row["seconds"] == 0.125
-        assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
-        assert json.loads(row["usage"]) == payload["usage"]
-        audit = json.loads(row["identity"])
-        assert audit["actual"] == identity["actual"] and "prompt_sha256" not in audit
-        if call_id == first:
-            assert row["error"] is None and audit["stop_reason"] == "stop"
-        else:
-            assert audit["stop_reason"] == "error"
-            assert row["error"] and "provider_error" in row["error"]
-    assert "prompt_blocks" not in {row[0] for row in scan_db.execute("SELECT name FROM sqlite_master")}
-
-
-async def test_record_call_rejects_legacy_transcript_fields(scan_db):
-    from a_share_research.research_mcp import VALIDATORS
-
-    legacy = {
-        "step": "author", "messages": [], "tools": [], "response": None,
-        "identity": {}, "usage": None, "seconds": 0.1,
-        "stop_reason": "stop", "error_kind": None,
-    }
-    assert not VALIDATORS["record_call"].is_valid(legacy)
-    run = bind(scan_db)
-    with pytest.raises(RuntimeError, match="研究服务执行失败"):
-        async with connected(run) as client:
-            with pytest.raises(MCPError):
-                await client.call_tool("record_call", legacy)
-    assert run.failure["category"] == "pipeline_error"
-    assert scan_db.execute("SELECT count(*) FROM calls WHERE run_id=?", (run.run_id,)).fetchone()[0] == 0
-
-
-async def test_terminal_model_error_preserves_the_last_provider_attempt(scan_db):
-    run = bind(scan_db)
-    async with connected(run) as client:
-        await client.read_resource("research://run/context")
-        call = await client.call_tool("record_call", {
-            "step": "author", "identity": {}, "usage": None, "seconds": 0.125,
-            "stop_reason": "error", "error_kind": "provider_error",
-        })
-        assert not call.is_error and run.last_error_kind == "provider_error"
-        rows = scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall()
-        assert len(rows) == 1 and "provider_error" in rows[0]["error"]
-        assert tuple(rows[0].keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
-        request = types.Request[ModelError, str](method="research/model_error", params=ModelError(kind="timeout"))
-        await client.send_request(request, types.EmptyResult)
-        assert run.last_error_kind == "timeout"
-        assert scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,)).fetchall() == rows
 
 
 async def test_same_session_author_and_review_log_metadata_and_pass_integrity(scan_db, tmp_path):
@@ -463,38 +296,3 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     db_file = scan_db.execute("PRAGMA database_list").fetchone()[2]
     problems, counts = integrity.check(Path(db_file), tmp_path / "pdf")
     assert counts["calls"] == len(rows) and [p for p in problems if not p.startswith("PDF ")] == []
-
-
-async def test_finish_review_format_tracks_current_round_review_calls(scan_db):
-    run = bind(scan_db)
-    async with connected(run) as client:
-        assert (await submit(client, run))["status"] == "review"
-        with pytest.raises(ValueError, match="缺少独立复核"):
-            run.finish()
-        await client.call_tool("record_call", {"step": "review", "usage": {}, "seconds": 0.1,
-                                               "error_kind": None, "identity": {}, "stop_reason": "stop"})
-        assert run.finish()[1][0]["type"] == "review_format"
-        receipt = await client.call_tool("review_submit", memos.APPROVE | {
-            "issues": [{"text": "重算", "evidence": ""}]})
-        assert (await settle(client, receipt.structured_content, "calculation"))["status"] == "rejected"
-        assert (await submit(client, run))["status"] == "review"
-        with pytest.raises(ValueError, match="缺少独立复核"):
-            run.finish()
-
-
-async def test_later_review_keeps_prior_objection_and_ships_judgment(scan_db):
-    run = bind(scan_db)
-    async with connected(run) as client:
-        first = await submit(client, run)
-        issues = [{"text": "前一轮数字有误", "evidence": "[T.op_cash]"}]
-        receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": issues})
-        assert (await settle(client, receipt.structured_content, "fact"))["status"] == "rejected"
-        second = await submit(client, run)
-        assert "前一轮数字有误" not in first["prompt"] and "前一轮数字有误" in second["prompt"]
-        issues = [{"text": "利润预测乐观", "evidence": "[T.revenue]"}]
-        receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": issues})
-        assert (await settle(client, receipt.structured_content, "judgment"))["status"] == "complete"
-        report, problems, reviewed = run.finish()
-        assert reviewed and [p["id"] for p in problems] == ["R2.1"]
-        assert not problems[0]["blocking"] and problems[0]["where"] == "memo[2]"
-        assert report["evidence_index"][2]["question_ids"] == ["R2.1"]

@@ -67,16 +67,3 @@ def snapshot(positions=(), *, day=date(2026, 11, 2), research=None, policy=None,
     kwargs = dict(ledger_cash=100000, account_scope='real', risk_policy=limits, quotes=quotes,
                   now=datetime.fromisoformat(f'{day}T15:10:00+08:00'), research_result=research)
     return monitor_engine.evaluate_monitor(positions, **(kwargs | options))
-
-
-def validate_research(payload, holdings, day, boards=()):
-    """Validate a mutated projection through the production MonitorSnapshot boundary."""
-    from a_share_research.policy.models import MonitorSnapshot
-    order = [row['code'] for row in payload['research']['holdings']]
-    assert set(order) == set(holdings)
-    original = snapshot([stock(code, shares=1) for code in order], day=day, policy={'untradable_boards': list(boards)})
-    value = original.model_dump() | payload
-    # The monitor orders holdings by code; standalone summarize preserves its explicit input order.
-    rows = {row['code']: row for row in value['holdings']}
-    value['holdings'] = [rows[c] for c in order]
-    MonitorSnapshot.model_validate(value)

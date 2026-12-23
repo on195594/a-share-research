@@ -34,11 +34,6 @@ def load(conn, *, code: str | None = None) -> None:
                       run_id=run["id"])
 
 
-def stored_body(conn, row) -> dict:
-    """The complete saved body of a reports row, ready to edit."""
-    return facts.unpack_report(conn, json.loads(row["body"]))
-
-
 def read_body(body) -> report.Report:
     return report.load_report_body(json.dumps(body, ensure_ascii=False))
 

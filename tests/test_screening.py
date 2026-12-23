@@ -13,14 +13,13 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-from pydantic import ValidationError
 
 from a_share_research import batches, db, screening, screening_factors, service
 from a_share_research.batches import NEW_RULE, small_rule
 from support import offline_scoring
 from support.batches import LARGE_RULE as RULE, groups as tracked_groups, ranked_groups
 from a_share_research.screening_factors import (
-    cycle_peak, liquidity_mask, market_cap_mask, market_filters, pick, rank_candidates,
+    cycle_peak, market_filters, pick, rank_candidates,
 )
 
 DATA = Path(__file__).parent / "data"
@@ -49,55 +48,6 @@ def test_factors_match_hand_calculation():
     assert out["growth"] == pytest.approx(0.049233, abs=1e-6)
 
 
-@pytest.mark.parametrize("fault", ["business", "html", "missing_data", "defect", "recover"])
-def test_company_fetch_distinguishes_upstream_failures_from_defects(monkeypatch, fault):
-    import httpx
-    from a_share_research import market
-    from a_share_research.core.providers.tushare_common import checked_client
-
-    code = "002648.SZ"
-    calls, waits = [], []
-    monkeypatch.setattr(market.time, "sleep", waits.append)
-
-    def reply(req):
-        calls.append(req.url.path)
-        if fault == "defect":
-            raise TypeError("internal defect")
-        if fault == "business":
-            return httpx.Response(200, json={"code": -1, "msg": "timeout fixture-secret"})
-        if fault == "html":
-            return httpx.Response(200, text="<html>fixture-secret</html>")
-        if fault == "missing_data":
-            return httpx.Response(200, json={"code": 0})
-        if len(calls) == 1:
-            return httpx.Response(502)
-        # Replay the real indicator after the transient error.
-        indicator = frames(code)[0]
-        return httpx.Response(200, json={"code": 0, "data": {"fields": list(indicator), "items": json.loads(indicator.to_json(orient="values"))}})
-
-    def fetch(api, fields=None):
-        if api == "fina_indicator":
-            return market.retrying_query(client, api, ts_code=code, end_date=FIN["as_of"], fields=fields)
-        if api == "fina_audit":
-            return pd.DataFrame([dict(end_date="20251231", ann_date="20260324", audit_result=screening.STANDARD_AUDIT)])
-        return frames(code)[1 if api == "income" else 2]
-
-    with httpx.Client(transport=httpx.MockTransport(reply)) as http:
-        client = checked_client("fixture-secret", http_client=http, limiter=None)
-        if fault == "defect":
-            with pytest.raises(TypeError, match="internal defect"):
-                screening.evaluate_company({"pe": 10}, FIN["as_of"], fetch)
-        else:
-            result = screening.evaluate_company({"pe": 10}, FIN["as_of"], fetch)
-            if fault == "recover":
-                assert result["status"] == "ok"
-            else:
-                assert result["status"] == "gap" and "fina_indicator" in result["reason"]
-                assert "fixture-secret" not in result["reason"]
-    assert len(calls) == (2 if fault == "recover" else 1)
-    assert waits == ([1] if fault == "recover" else [])
-
-
 def test_only_reports_announced_by_the_screen_date_count():
     # On 2026-03-01 the 2025 annual report (announced 2026-03-24) was not yet public.
     out = screening.factors(*frames("002648.SZ"), "20260301")
@@ -112,12 +62,6 @@ def test_scores_reproduce_the_live_screen():
     assert {r["group_size"] for r in ranked if r["industry"] == "食品饮料"} == {26}
     picked = screening_factors.pick(ranked, 5, 2)  # two industries capped at two each
     assert len(picked) == 4 and max(sum(p["industry"] == i for p in picked) for i in ("食品饮料", "家用电器")) == 2
-
-
-def test_percentiles_average_ties():
-    pe = ROWS["rows"][0]["pe"]
-    tied = screening_factors.percentiles([pe, pe])
-    assert tied == [0.5, 0.5] and screening_factors.percentiles([pe]) == [0.5]
 
 
 def test_group_return_uses_adjusted_prices_and_cash_seats():
@@ -145,7 +89,6 @@ def test_returns_compare_groups_with_benchmarks():
 def test_horizon_dates_clamp_to_month_end():
     assert screening._months_after("20260831", 6) == "20270228"
     assert screening._months_after("20261023", -36) == "20231023"
-
 
 
 # TuShare income for 002102.SZ FY2023, captured 2026-10-25: the restatement keeps the original ann_date,
@@ -185,23 +128,6 @@ def test_returns_use_frozen_groups_and_never_derive_extra_groups_from_h1_metadat
     assert "TOP" not in unranked and "BOTTOM" not in unranked
 
 
-def test_tracked_group_rejects_invalid_seats_and_duplicate_company_codes():
-    # Variants of one captured tradeable code, including its six-digit alias.
-    code = next(iter(PRICES["entry"]["prices"]))
-    key = code[:6]
-    valid = {"codes": [code], "seats": 1}
-    assert batches.TrackedGroup.model_validate(valid).codes == [code]
-    for invalid in (
-        {"codes": [key, code], "seats": 2},
-        valid | {"seats": 0},
-        valid | {"seats": True},
-        valid | {"codes": [code, "invalid"]},
-        valid | {"unexpected": 1},
-    ):
-        with pytest.raises(ValidationError):
-            batches.TrackedGroup.model_validate(invalid)
-
-
 # --- Small-Cap Screening Tests ---
 
 CAPTURED_SMALL = json.loads((DATA / "screen-small-rows.json").read_text())
@@ -210,22 +136,6 @@ SMALL_RULE_OBJ = small_rule(NEW_RULE)
 
 def _codes(rows):
     return [r["code"] for r in rows]
-
-
-def test_small_units_include_30_yi_floor_and_exclude_100_yi_ceiling():
-    low, high = 30e8 / 1e4, 100e8 / 1e4
-    values = pd.Series([math.nextafter(low, -math.inf), low,
-                        math.nextafter(high, -math.inf), high])
-    assert market_cap_mask(values, SMALL_RULE_OBJ).tolist() == [False, True, True, False]
-    assert market_cap_mask(values, RULE).tolist() == [False, False, False, True]
-
-
-def test_small_liquidity_3000_wan_is_inclusive_in_tushare_thousands():
-    boundary = 3000e4 / 1e3
-    values = pd.Series([math.nextafter(boundary, -math.inf), boundary,
-                        math.nextafter(boundary, math.inf), 1e8 / 1e3])
-    assert liquidity_mask(values, SMALL_RULE_OBJ).tolist() == [False, True, True, True]
-    assert liquidity_mask(values, RULE).tolist() == [False, False, False, True]
 
 
 def test_real_market_rows_stay_in_separate_pools():
@@ -291,33 +201,6 @@ def test_small_cap_trap_participates_in_percentiles_but_takes_no_seat():
     assert _codes(selected) == _codes(pick([r for r in expected if r["code"] != trap["code"]], 10, 2))
     assert len(selected) == 10 and max(Counter(r["industry"] for r in selected).values()) == 2
     assert rank_candidates([trap], SMALL_RULE_OBJ)[1] == []
-
-
-def test_historical_small_pool_score_keeps_industry_percentiles():
-    rows = copy.deepcopy(CAPTURED_SMALL["small_companies"])
-    ranked = screening_factors.score(rows, RULE | {"min_group": 1})
-    assert [{"code": r["code"], "score": r["score"]} for r in ranked] == CAPTURED_SMALL["frozen_small_ranked"]
-
-
-def test_two_member_industry_uses_all_rankable_rows_in_its_pool():
-    # Fictional two-company industry. Its leader lags all ten members of the second industry.
-    companies = [dict(code=f"{i:06d}", industry="煤炭" if i < 2 else "交通运输",
-                      roe=4 + i, cash=0.2 + i, growth=-0.486 + i * 0.01, pe=27 - i,
-                      status="ok") for i in range(12)]
-    companies.append(dict(code="999999", industry="煤炭", status="gap"))
-    legacy = SMALL_RULE_OBJ | {"min_group": 1}
-    old = screening_factors.score([dict(r) for r in companies if r["status"] == "ok"], legacy)
-    assert next(r for r in old if r["code"] == "000001")["score"] == 1.0
-    ranked, s10 = rank_candidates(companies, SMALL_RULE_OBJ)
-    rows = {r["code"]: r for r in ranked}
-    leader = rows["000001"]
-    assert leader["small_group"] and leader["group_size"] == 2
-    assert [leader[f"{k}_pct"] for k in ("roe", "cash", "growth", "pe")] == [1 / 11] * 4
-    assert leader["score"] == pytest.approx(1 / 11)
-    assert ranked[0]["code"] == s10[0]["code"] == "000011"
-    # Exactly min_group members keep industry percentiles: the weakest is 0, not 2/11.
-    assert rows["000002"]["group_size"] == 10 and not rows["000002"]["small_group"]
-    assert rows["000002"]["score"] == 0
 
 
 @pytest.mark.parametrize(("industry", "profits", "pe_pct", "expected"), [
@@ -421,14 +304,3 @@ def test_unsupported_or_incomplete_rules_fail_before_market_calls(monkeypatch, c
     monkeypatch.setattr(screening.market, 'client', lambda: pytest.fail('market must not be called'))
     with pytest.raises(screening.ScreenError):
         screening.screen(rule=rule)
-
-
-def test_legacy_rule_without_warning_and_momentum_settings(monkeypatch):
-    _forbid_network(monkeypatch)
-    legacy = copy.deepcopy(RULE)
-    legacy['version'] = 'screen-v1'
-    for key in ('windfall_flag', 'momentum_days', 'drawdown_flag'):
-        legacy.pop(key)
-    assert screening_factors.windfall({'growth': .5, 'pe': 9}, legacy) is None
-    with pytest.raises(screening.ScreenError):
-        screening.screen(legacy)

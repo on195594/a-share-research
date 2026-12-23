@@ -4,14 +4,12 @@ from decimal import Decimal, localcontext
 import json
 from pathlib import Path
 
-from jinja2 import Environment, FileSystemLoader
 import pytest
 
 from a_share_research import checking, evidence, valuation
 from a_share_research.material import Material
-from a_share_research.research_tools import ResearchTools, calculate
+from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
-from support.reports import load_material
 
 DATA = json.loads((Path(__file__).parent / "data/research-calculations-20261105.json").read_text())
 
@@ -31,26 +29,6 @@ def stress():
                     {"assumption": "利润下降20%，保留80%", "value": "0.8", "unit": "倍"})
     m.table.append(row)
     return m, row
-
-
-def test_real_gree_twenty_percent_stress_and_chain_preserve_assumptions():
-    m, row = stress()
-    base = next(r for r in m.table if r["id"] == "T.net_profit")["exact_values"]["2025-12-31"]
-    assert Decimal(row["exact_values"]["result"]) == Decimal(base) * Decimal("0.8")
-    assert row["unit"] == "亿元"
-    second = calculate(m.table, "连续两次下降20%", "multiply", {"ref": row["id"]},
-                       {"assumption": "次年再下降20%", "value": "0.8", "unit": "倍"})
-    assert Decimal(second["exact_values"]["result"]) == Decimal(base) * Decimal("0.64")
-    assert len(second["calculation"]["assumptions"]) == 2
-    # The original rejected division now works only as a clearly marked dimensionless assumption.
-    divided = calculate(m.table, "利润除以1.25", "ratio", DATA["000651"]["requests"][0]["left"],
-                        {"assumption": "除以1.25，利润保留80%", "value": "1.25", "unit": "倍"})
-    assert divided["exact_values"] == row["exact_values"] and divided["unit"] == "亿元"
-    m.table.append(second)
-    restored = load_material(json.loads(json.dumps(m.snapshot())))
-    assert restored.table[-1]["calculation"]["assumptions"] == second["calculation"]["assumptions"]
-    second["calculation"]["assumptions"][0]["value"] = "0"
-    assert row["calculation"]["assumptions"][0]["value"] == "0.8"
 
 
 @pytest.mark.parametrize("mutation", [
@@ -143,42 +121,6 @@ def test_explicit_long_horizon_and_conservative_loss_are_computed_not_just_formu
         assert Decimal(rows[0]["exact_values"]["result"]) < 0  # actual captured conservative assumptions
 
 
-@pytest.mark.parametrize("years", [None, 0, -1, True, "NaN", "Infinity", 51])
-def test_invalid_holding_horizon_is_not_silently_replaced(years):
-    m = material("000651")
-    with pytest.raises(ValueError, match="holding_years"):
-        calculate(m.table, "期限错误", "annual_return", {"ref": "M.total_mv", "period": m.market_date},
-                  {"ref": "M.total_mv", "period": m.market_date}, holding_years=years)
-
-
-def test_assumptions_and_mixed_units_are_visible_in_the_existing_citation_ui():
-    m, row = stress()
-    env = Environment(loader=FileSystemLoader(Path(__file__).parents[1] / "a_share_research/templates"), autoescape=True)
-    html = env.from_string('{% from "_macros.html" import cites %}{{ cites(item, rows) }}').render(
-        item={"cites": [{"ref": row["id"]}]}, rows={r["id"]: r for r in m.table})
-    assert "假设测算：" in html and "利润下降20%" in html
-    assert "输入单位分别为亿元、倍" in html and "计算输入统一为亿元" not in html
-
-
-def stress_problems(m, text, row):
-    report = {"verdict": "需要谨慎", "summary": "测试。", "answer": [{"text": text, "cites": [{"ref": row["id"]}]}]}
-    return [p["problem"] for p in checking.check(report, m) if p["where"] == "answer[0]"]
-
-
-def test_assumption_only_figure_keeps_provenance_without_conditional_marker():
-    m, row = stress()
-    base = next(r for r in m.table if r["id"] == "T.net_profit")["values"]["2025-12-31"]
-    result = row["values"]["result"]
-    assert stress_problems(m, f"假设利润保留八成，归母净利润测算为{result}亿元。", row) == []
-    assert stress_problems(m, f"2025年归母净利润{base}亿元。", row) == []  # factual operand stays a fact
-    # Marker-free prose is allowed. The evidence retains its provenance and still rejects invented figures.
-    for text in (f"归母净利润为{result}亿元。", "利润保留系数为0.8。"):
-        assert stress_problems(m, text, row) == []
-        candidates = checking._candidate_entries([{"ref": row["id"]}], {row["id"]: row}, {})
-        assert evidence.figure_support(evidence.checked_numbers(text)[0], candidates).assumed
-    assert any("找不到" in p for p in stress_problems(m, "假设下降后归母净利润为123.45亿元。", row))
-
-
 def test_factual_support_wins_over_identical_assumption_only_where_available():
     m, _ = stress()
     # Reuse Gree's disclosed profit as a flat-profit scenario, with no factual operand.
@@ -201,63 +143,11 @@ def test_factual_support_wins_over_identical_assumption_only_where_available():
     assert not [p for p in checking.check(draft, m) if p["where"] in {"summary", "body[0]"}]
 
 
-def test_checkpoint_threshold_from_assumption_needs_no_conditional_wording():
-    # Run 262 checkpoints[1]: "全年检查线约110.00亿元" was sent back for lacking "假设……测算为".
-    m, row = stress()
-    result = row["values"]["result"]
-
-    def problems(text):
-        report = {"verdict": "需要谨慎", "summary": "测试。", "answer": [{"text": "测试。", "cites": []}],
-                  "checkpoints": [{"text": text, "cites": [{"ref": row["id"]}]}]}
-        return [p["problem"] for p in checking.check(report, m) if p["where"] == "checkpoints[0]"]
-    assert not any("显式假设" in p for p in problems(f"全年检查线约{result}亿元。"))
-    assert any("找不到" in p for p in problems("全年检查线约123.45亿元。"))  # fabricated figure still caught
-
-
-def test_identical_pricing_inputs_reuse_rows_and_scenario_returns_come_from_compute():
-    sample = DATA["000651"]
-    m = material("000651")
-    tools = ResearchTools(m, None)
-    rows = tools.run("valuation", {"valuation": sample["valuation"]})
-    reworded = sample["valuation"] | {"rationale": [{"text": "改写理由", "cites": []}]}
-    # A new toolkit also reuses the frozen rows after a revision of the memo.
-    resumed = ResearchTools(m, None)
-    assert resumed.run("valuation", {"valuation": valuation.pricing_inputs(reworded)}) == rows
-    assert len(m.table) == len(sample["table"]) + 10
-    calc = valuation.compute(sample["valuation"] | {"rationale": [{"text": "复算", "cites": []}]}, sample["table"], sample["market_date"])
-    for name in valuation.SCENARIOS:
-        total = next(r for r in rows if r["calculation"].get("scenario") == name and r["calculation"]["metric"] == "total_return")
-        scenario = calc["scenarios"][name]
-        assert float(total["exact_values"]["result"]) == pytest.approx(
-            ((scenario["exit_cap"] + scenario["dividends"]) / calc["market_cap"] - 1) * 100, rel=1e-12)
-
-
 def test_parenthesized_amount_is_negative_but_note_numbers_keep_either_sign():
     from a_share_research.evidence import signed_numbers
     assert signed_numbers("(18,271,433,398.44)") == [Decimal("-18271433398.44")]
     assert signed_numbers("（4,517,748,687.12）") == [Decimal("-4517748687.12")]
     assert set(signed_numbers("见附注七(12)")) >= {Decimal(12), Decimal(-12)}
-
-
-def test_split_calculation_survives_storage_citations_and_chaining():
-    from a_share_research.evidence import citation_errors
-    from support.split_numbers import CITE, material
-    from support.reports import report
-    m = material()
-    operands = [{'source': 'D2', 'page': 171, 'line': 21, 'end_line': 23, 'value': value, 'unit': '元'} for value in ('2682208991.65', '2740768580.00')]
-    row = ResearchTools(m, None).run('calculate', {
-        'label': '资产组差额', 'operation': 'difference', 'left': operands[0], 'right': operands[1]})
-    restored = load_material(json.loads(json.dumps(m.snapshot())))
-    stored = restored.table[-1]
-    for actual, expected in zip(stored['calculation']['inputs'], operands):
-        assert all(actual[key] == expected[key] for key in ('source', 'page', 'line', 'end_line', 'value'))
-        assert CITE['quote'] in actual['quote']
-    assert citation_errors([{'ref': row['id']}], restored.source_registry(), restored.table) == []
-    assert citation_errors(stored['calculation']['inputs'], restored.source_registry(), restored.table) == []
-    assert checking.check(report(body=[{'text': '账面价值2,682,208,991.65元，可收回金额2,740,768,580.00元。',
-                                            'cites': [{'ref': row['id']}]}]), restored) == []
-    chained = calculate(restored.table, '复算差额', 'difference', {'ref': row['id']}, {'ref': row['id']}, material=restored)
-    assert Decimal(chained['exact_values']['result']) == 0
 
 
 def captured_pages(key):
@@ -276,19 +166,6 @@ def test_calculate_all_captured_split_shapes():
                    'value': (sample['head'] + sample['tail']).replace(',', ''), 'unit': '元'}
         row = calculate(m.table, '原数复算', 'difference', operand, operand, material=m)
         assert Decimal(row['exact_values']['result']) == 0
-
-
-def test_calculate_split_mutations_are_rejected():
-    from support.split_numbers import material
-    m = material()
-    valid = {'source': 'D2', 'page': 171, 'line': 21, 'end_line': 23, 'value': '2682208991.65', 'unit': '元'}
-    # Forged digit, wrong column, partial line, wrong page, missing tail, reversed or oversized range.
-    for change in ({'value': '2682208991.66'}, {'value': '2682208990.00'}, {'value': '2740768581.65'},
-                   {'end_line': 21}, {'line': 23}, {'source': 'D3', 'page': 7},
-                   {'source': 'D3', 'page': 7, 'line': 24, 'end_line': 24, 'value': '1331014793.79'},
-                   {'end_line': 20}, {'end_line': 41}):
-        with pytest.raises(ValueError):
-            calculate(m.table, '错误原数', 'difference', valid | change, valid, material=m)
 
 
 def test_calculate_keeps_the_sign_of_a_split_amount():

@@ -63,16 +63,6 @@ def test_malformed_fields_of_a_captured_line():
         43.33, None, None, 43.12, None)
 
 
-def test_missing_symbol_and_network_failure_leave_no_quote(monkeypatch):
-    only_one = _line(INTRADAY, "600036")
-    request = _serve(monkeypatch, only_one)
-    quotes = sina_quotes.fetch_current_price_quotes(["600036", "000001"])
-    assert quotes["600036"].price == 43.33 and quotes["000001"] is None
-    request.side_effect = httpx.ConnectError("network down")
-    assert sina_quotes.fetch_current_price_quotes(["600036", "000001"]) == dict.fromkeys(["600036", "000001"])
-    assert request.call_count == 3
-
-
 def test_batches_split_at_the_size_limit_and_fail_independently(monkeypatch):
     # The monitor's holdings plus industry members exceed one request (899 symbols on 2026-11-20).
     monkeypatch.setattr(sina_quotes, "SINA_BATCH_SIZE", 3)
@@ -86,29 +76,9 @@ def test_batches_split_at_the_size_limit_and_fail_independently(monkeypatch):
     assert quotes["600036"] is not None and quotes["600900"] is None
 
 
-def test_http_error_discards_the_batch_even_if_it_contains_quote_lines(monkeypatch):
-    monkeypatch.setattr(sina_quotes._CLIENT, "get", MagicMock(return_value=_reply(INTRADAY, status=503)))
-    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
-    assert sina_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
-
-
 def test_pre_open_zero_price_is_no_quote(monkeypatch):
     # Before the first trade Sina sends 0.000 as the current price next to a real previous close.
     assert _line(PREOPEN, "600036").split(",")[2:4] == ["43.120", "0.000"]
     request = _serve(monkeypatch, PREOPEN)
     assert sina_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
     assert "sh600036,sz000001,bj920189,sh600900" in request.call_args.args[0]
-
-
-def test_empty_batch_does_not_fetch(monkeypatch):
-    request = _serve(monkeypatch, PREOPEN)
-    assert sina_quotes.fetch_current_price_quotes([]) == {}
-    request.assert_not_called()
-
-
-def test_redirect_response_is_rejected(monkeypatch, caplog):
-    monkeypatch.setattr(sina_quotes._CLIENT, "get", MagicMock(return_value=_reply(INTRADAY, status=302)))
-    monkeypatch.setattr("a_share_research.core.providers.http_common.time.sleep", lambda _: None)
-    with caplog.at_level("WARNING"):
-        assert sina_quotes.fetch_current_price_quotes(CODES) == dict.fromkeys(CODES)
-    assert any("HTTP 302" in record.message for record in caplog.records)

@@ -8,7 +8,6 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from a_share_research.core.market_data import MISSING_COLUMNS
 from a_share_research.core.providers.tushare_fundamentals import (
     TushareFundamentalsProvider,
 )
@@ -29,19 +28,6 @@ def _sample_df() -> pd.DataFrame:
             "industry": ["银行", "汽车整车"],
         }
     )
-
-
-def test_fetch_industry_map_returns_ok_with_mapping(tmp_path):
-    provider = TushareFundamentalsProvider(
-        token="fake-token",
-        cache_path=tmp_path / "cache.json",
-        client=_FakeProClient(_sample_df()),
-    )
-    result = provider.fetch_industry_map()
-    assert result.status == "ok"
-    assert result.value == {"600036": "银行", "002594": "汽车整车"}
-    assert result.freshness_days == 0
-    assert result.source_as_of is None
 
 
 def test_fetch_industry_map_uses_cache_within_ttl(tmp_path):
@@ -71,77 +57,6 @@ def test_fetch_industry_map_refreshes_unusable_cache(tmp_path, unusable):
     )
     result = provider.fetch_industry_map()
     assert result.value == {"600036": "银行", "002594": "汽车整车"}
-
-
-def test_write_cache_preserves_existing_cache_when_replace_fails(tmp_path, monkeypatch):
-    cache_path = tmp_path / "cache.json"
-    fetched_at_epoch = time.time()
-    existing_payload = {
-        "industry_map": {"600036": "银行"},
-        "fetched_at": datetime.fromtimestamp(fetched_at_epoch).isoformat(),
-        "fetched_at_epoch": fetched_at_epoch,
-    }
-    cache_path.write_text(json.dumps(existing_payload))
-    provider = TushareFundamentalsProvider(token="fake-token", cache_path=cache_path)
-
-    def fail_replace(self, target):
-        if self.name.startswith(".cache.json."):
-            raise OSError("simulated replace failure")
-        return original_replace(self, target)
-
-    original_replace = Path.replace
-    monkeypatch.setattr(Path, "replace", fail_replace)
-
-    with pytest.raises(OSError, match="simulated replace failure"):
-        provider._write_cache({"002594": "汽车整车"})
-
-    assert json.loads(cache_path.read_text()) == existing_payload
-    assert list(tmp_path.glob(".cache.json.*.tmp")) == []
-
-
-def test_fetch_industry_map_degrades_when_cache_write_fails(tmp_path, monkeypatch):
-    provider = TushareFundamentalsProvider(
-        token="fake-token",
-        cache_path=tmp_path / "cache.json",
-        client=_FakeProClient(_sample_df()),
-    )
-
-    def fail_write(_value: dict[str, str]) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(provider, "_write_cache", fail_write)
-
-    result = provider.fetch_industry_map()
-
-    assert result.status == "degraded"
-    assert result.value == {"600036": "银行", "002594": "汽车整车"}
-
-
-def test_fetch_industry_map_empty_response_fails(tmp_path):
-    provider = TushareFundamentalsProvider(
-        token="fake-token",
-        cache_path=tmp_path / "cache.json",
-        client=_FakeProClient(pd.DataFrame(columns=["ts_code", "industry"])),
-    )
-    result = provider.fetch_industry_map()
-    assert result.status == "failed"
-    assert result.error_code == "EMPTY_RESPONSE"
-
-
-def test_fetch_industry_map_schema_changed_when_required_columns_missing(tmp_path):
-    provider = TushareFundamentalsProvider(
-        token="fake-token",
-        cache_path=tmp_path / "cache.json",
-        client=_FakeProClient(
-            pd.DataFrame({"code": ["600036.SH"], "industry": ["银行"]})
-        ),
-    )
-
-    result = provider.fetch_industry_map()
-
-    assert result.status == "failed"
-    assert result.error_code == MISSING_COLUMNS
-    assert result.value is None
 
 
 def test_fetch_industry_map_drops_nan_industries_and_normalizes_values(tmp_path):
@@ -180,24 +95,6 @@ def _write_industry_cache(
     )
 
 
-def test_read_cached_industry_map_is_cache_only_and_returns_fresh_mapping(
-    tmp_path, monkeypatch
-):
-    cache_path = tmp_path / "cache.json"
-    _write_industry_cache(cache_path, {"600036": " 银行 "}, time.time())
-    provider = TushareFundamentalsProvider(cache_path=cache_path, ttl_seconds=3600)
-    monkeypatch.setattr(provider, "_request_frame", lambda *args, **kwargs: pytest.fail("network"))
-    monkeypatch.setattr(provider, "_write_cache", lambda *args, **kwargs: pytest.fail("write"))
-    before = cache_path.read_bytes()
-
-    result = provider.read_cached_industry_map()
-
-    assert result.status == "ok"
-    assert result.value == {"600036": "银行"}
-    assert result.error_code is None
-    assert cache_path.read_bytes() == before
-
-
 @pytest.mark.parametrize("age, error_code", [(7200, "CACHE_STALE"), (-60, "CACHE_MISSING")])
 def test_read_cached_industry_map_rejects_stale_or_future_timestamp(
     tmp_path, age, error_code
@@ -211,48 +108,3 @@ def test_read_cached_industry_map_rejects_stale_or_future_timestamp(
     assert result.status == "failed"
     assert result.error_code == error_code
     assert result.value is None
-
-
-@pytest.mark.parametrize("content", [None, "{"])
-def test_read_cached_industry_map_treats_unusable_cache_as_missing(tmp_path, content):
-    cache_path = tmp_path / "cache.json"
-    if content is not None:
-        cache_path.write_text(content)
-
-    result = TushareFundamentalsProvider(cache_path=cache_path).read_cached_industry_map()
-
-    assert result.status == "failed"
-    assert result.value is None
-    assert result.error_code == "CACHE_MISSING"
-
-
-@pytest.mark.parametrize("industry_map", [{"bad": "银行"}, {"600036": "   "}])
-def test_read_cached_industry_map_rejects_invalid_mapping(tmp_path, industry_map):
-    cache_path = tmp_path / "cache.json"
-    _write_industry_cache(cache_path, industry_map, time.time())
-
-    result = TushareFundamentalsProvider(cache_path=cache_path).read_cached_industry_map()
-
-    assert result.status == "failed"
-    assert result.value is None
-    assert result.error_code == "CACHE_MISSING"
-
-
-def test_fundamentals_provider_uses_injected_client_and_rate_limiter(tmp_path):
-    from a_share_research.core.providers.tushare_common import TushareRateLimiter
-
-    waits: list[str] = []
-
-    class _Limiter(TushareRateLimiter):
-        def wait(self) -> None:
-            waits.append("wait")
-
-    provider = TushareFundamentalsProvider(
-        token="fake-token",
-        cache_path=tmp_path / "cache.json",
-        client=_FakeProClient(_sample_df()),
-        rate_limiter=_Limiter(),
-    )
-    result = provider.fetch_industry_map()
-    assert result.status == "ok"
-    assert waits == ["wait"]

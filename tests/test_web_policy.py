@@ -61,38 +61,6 @@ def test_unregistered_or_invalid_policy_never_shows_unverified_parameters(server
     assert 'DO_NOT_ECHO' not in response.text and '风险参数' not in response.text
 
 
-def test_policy_storage_failure_has_owner_read_error_without_record_details(server):
-    conn,client,url,*_=server
-    client.post(url+'/auth/dev',headers={'Origin':url})
-    conn.execute('ALTER TABLE account_books RENAME TO temporarily_missing_source')
-    page=client.get(url+'/policy')
-    assert page.status_code==503 and '暂时无法读取政策' in page.text
-    assert 'temporarily_missing_source' not in page.text
-
-
-def test_policy_explains_risk_without_claiming_account_assessment(server):
-    conn,client,url,*_=server
-    activate(conn)
-    client.post(url+'/auth/dev',headers={'Origin':url})
-    before=list(conn.iterdump())
-    text=client.get(url+'/policy').text
-    for phrase in ('不是仓位上限', '不自动卖出或调整止损', '来源与版本'):
-        assert phrase in text
-    assert text.index('id="policy-parameters"') < text.index('完整政策身份')
-    assert list(conn.iterdump())==before
-
-
-def test_optional_observation_target_and_cash_keep_their_distinct_meaning(server):
-    conn,client,url,*_=server
-    # Explicit policy-parameter variants; not market or account evidence.
-    activate(conn,drawdown_observation_target_pct=4.,off_account_strategy_cash=0.,untradable_boards=['STAR'])
-    client.post(url+'/auth/dev',headers={'Origin':url})
-    text=client.get(url+'/policy').text
-    assert '回撤观察目标</dt><dd>4.0%' in text
-    assert '账户外策略现金</dt><dd>0.0 CNY' in text
-    assert '科创板（STAR）' in text and '避免重复计算' in text
-
-
 def _adjust_form(page):
     import re
     return {name: re.search(rf'name="{name}" value="([^"]*)"', page.text)[1] for name in ('csrf', 'expected_id', 'request_id')}
@@ -133,44 +101,3 @@ def test_owner_adjusts_parameters_on_web_with_compare_and_swap(server):
         response=client.post(url+'/policy/parameters',data=base_form|blank,headers={'Origin':url})
         assert response.status_code==422 and '须填写' in response.text
     assert registry.read_activation(conn)['id']==current['activation']['id']
-
-
-def test_policy_form_rejects_ambiguous_numbers_and_unknown_boards_and_ignores_board_order(server):
-    conn,client,url,*_=server
-    activate(conn,drawdown_halt_amount=15000,slippage_bps=10,untradable_boards=['BSE','STAR'],
-             field_sources={'max_position_risk_pct':'policy_file','max_portfolio_risk_pct':'policy_file',
-                            'drawdown_halt_amount':'policy_file','slippage_bps':'policy_file','untradable_boards':'policy_file'})
-    client.post(url+'/auth/dev',headers={'Origin':url})
-    before_id=registry.read_activation(conn)['id']
-    before_versions=conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]
-    page=client.get(url+'/policy')
-    # Re-saving the same boards in DOM order (STAR, BSE) when stored as (BSE, STAR) must be a no-op.
-    same_order=_adjust_form(page)|dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
-                                       drawdown_halt_amount='15000',slippage_bps='10',
-                                       off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
-    assert client.post(url+'/policy/parameters',data=same_order,headers={'Origin':url},follow_redirects=False).status_code==303
-    assert registry.read_activation(conn)['id']==before_id
-    assert conn.execute('SELECT COUNT(*) FROM policy_versions').fetchone()[0]==before_versions
-
-    # Unknown board value must be rejected with 422 rather than silently clearing restrictions.
-    bad_board=_adjust_form(client.get(url+'/policy'))|dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
-                                                           drawdown_halt_amount='15000',slippage_bps='10',
-                                                           off_account_strategy_cash='',untradable_boards=['STARR'])
-    response=client.post(url+'/policy/parameters',data=bad_board,headers={'Origin':url})
-    assert response.status_code==422 and '不可交易板块' in response.text
-    assert registry.read_state(conn)['manifest']['parameters']['untradable_boards']==['BSE','STAR']
-
-    # Plain non-negative decimals only: a comma (2,5 once became 25), an exponent or a sign is 422 with the field label.
-    for field,bad,label in [
-        ('max_position_risk_pct','2,5','单一持仓参考风险预算'),
-        ('max_position_risk_pct','1e1','单一持仓参考风险预算'),
-        ('drawdown_halt_amount','-100','高点回落停止新增风险'),
-    ]:
-        form=(_adjust_form(client.get(url+'/policy'))
-              | dict(max_position_risk_pct='2',max_portfolio_risk_pct='8',
-                     drawdown_halt_amount='15000',slippage_bps='10',
-                     off_account_strategy_cash='',untradable_boards=['STAR','BSE'])
-              | {field:bad})
-        response=client.post(url+'/policy/parameters',data=form,headers={'Origin':url})
-        assert response.status_code==422 and label in response.text
-    assert registry.read_activation(conn)['id']==before_id

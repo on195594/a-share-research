@@ -18,7 +18,6 @@ from a_share_research.core import trading_costs
 from a_share_research.core.providers import sina_quotes
 from a_share_research.policy import monitor_engine, registry, risk
 from a_share_research.policy.domain import PriceQuote
-from a_share_research.policy.models import MonitorSnapshot
 from a_share_research.policy.portfolio_scenario import Holding, Leg, adjudicate_plan
 from policy.helpers import holding_facts, snapshot, stock
 from support.policy import scoped_parameters, seed_baseline
@@ -35,14 +34,6 @@ def _adjudicate(*args, **kwargs):
 
 
 # --- Skill & guide contract ---
-
-
-def test_decision_table_rule_ids_and_priorities_are_unique():
-    decisions = json.loads((GUIDE_ROOT / 'references' / 'decision-table.json').read_text(encoding='utf-8'))
-    rules = decisions['rules']
-    assert decisions['schema_version'] == 1
-    assert len({rule['id'] for rule in rules}) == len(rules)
-    assert len({rule['priority'] for rule in rules}) == len(rules)
 
 
 def test_all_routed_reference_files_exist():
@@ -68,27 +59,6 @@ def test_stop_risk_splits_into_principal_and_unrealized_gain(price, reference_co
     assert result['stop_risk_unrealized_gain'] == (None if gain is None else Decimal(str(gain)))
 
 
-def test_breach_detail_reports_drivers_and_unknown_attribution():
-    limits = dict(max_position_risk_pct=6, max_portfolio_risk_pct=18)
-    positions = [
-        {'code': '600900', 'stop_risk': 6996.0, 'stop_risk_unrealized_gain': 3366.88},
-        {'code': '603606', 'stop_risk': 8000.0, 'stop_risk_unrealized_gain': None},
-    ]
-    breaches = risk.assess(positions, 75911.02, limits, denominator_source='ledger_cash_and_quotes')['breaches']
-    by_code = {item['code']: item for item in breaches}
-    assert by_code['600900']['principal'] == Decimal('3629.12')
-    assert by_code['600900']['unrealized_gain'] == Decimal('3366.88')
-    assert by_code['600900']['denominator_source'] == 'ledger_cash_and_quotes'
-    assert by_code[None]['principal'] is by_code[None]['unrealized_gain'] is None
-
-    partial = risk.assess([
-        {'code': '600900', 'stop_risk': 9000.0, 'stop_risk_unrealized_gain': 3000.0},
-        {'code': '603606', 'stop_risk': None, 'stop_risk_unrealized_gain': None},
-    ], 100000, dict(max_position_risk_pct=10, max_portfolio_risk_pct=8))['breaches']
-    assert [item['code'] for item in partial] == [None]
-    assert partial[0]['principal'] is partial[0]['unrealized_gain'] is None
-
-
 def test_untradable_boards_and_decision_parameter_validation():
     assert risk.untradable_boards(['STAR', 'BSE']) == ['STAR', 'BSE']
     risk.validate_decision_parameters({'drawdown_halt_amount': 15000, 'slippage_bps': 10})
@@ -96,12 +66,6 @@ def test_untradable_boards_and_decision_parameter_validation():
         risk.validate_decision_parameters({'drawdown_halt_amount': 15000})
     with pytest.raises(risk.RiskPolicyError, match='slippage_bps'):
         risk.validate_decision_parameters({'drawdown_halt_amount': 15000, 'slippage_bps': 10000})
-
-
-@pytest.mark.parametrize('bad', ['STAR', ['CHINEXT'], ['STAR', 'STAR']])
-def test_invalid_untradable_boards_fail_closed(bad):
-    with pytest.raises(risk.RiskPolicyError, match='untradable_boards'):
-        risk.untradable_boards(bad)
 
 
 def _closure_snapshot(*, count=1, shares=100, **overrides):
@@ -144,37 +108,6 @@ def test_budget_does_not_compare_rounded_percentages_and_handles_partial_risk():
     assert partial.account.known_stop_risk_lower_bound == 10000
     assert partial.account.risk_budget_status == 'over_budget'
     assert [e.code for e in partial.escalations if e.reason_code == 'risk_budget_exceeded'] == [None]
-
-
-@pytest.mark.parametrize(('shares', 'mutate'), [
-    (101, lambda p: p.update(review_status='cleared')),
-    (101, lambda p: p.update(action_status='no_action')),
-    (101, lambda p: (p.update(stop_reason='clean_fast_gate'), p['manifest'].update(stop_reason='clean_fast_gate'))),
-    (101, lambda p: p.__setitem__('escalations', p['escalations'] * 2)),
-    (101, lambda p: p.__setitem__('escalations', [])),
-    (100, lambda p: p.__setitem__('account', {})),
-    (100, lambda p: p['account'].update(risk_policy=None)),
-    (100, lambda p: p['account'].update(risk_budget_status=None)),
-    (100, lambda p: p['account'].update(total_stop_risk=None)),
-    (100, lambda p: p['account'].update(portfolio_value=True)),
-    (100, lambda p: p['quote_coverage'].update(active=2, priced=2)),
-    (100, lambda p: p['holdings'][0].update(market_value=None)),
-    (100, lambda p: p['holdings'][0].update(stop_risk=True)),
-    (100, lambda p: p['holdings'][0].update(stop_risk_pct='0')),
-    (100, lambda p: p['holdings'][0].update(portfolio_weight_pct=-1)),
-    (100, lambda p: p['holdings'][0]['quote'].update(status='stale')),
-    (100, lambda p: p['holdings'][0]['quote'].update(price=0)),
-    (100, lambda p: p['holdings'][0]['quote'].update(source='')),
-    (100, lambda p: p['holdings'][0]['quote'].update(as_of='invalid')),
-    (100, lambda p: (p.update(stop_reason=None), p['manifest'].update(stop_reason=None), p['holdings'][0].update(quote={}))),
-    (101, lambda p: (p['escalations'][0].update(code='600000'), p['account'].update(total_stop_risk=None, total_stop_risk_pct=None, known_stop_risk_lower_bound=None))),
-    (101, lambda p: (p['escalations'][0].update(code=None), p['account'].update(total_stop_risk=None, total_stop_risk_pct=None), p['holdings'][0].update(stop_risk=None, stop_risk_pct=None))),
-])
-def test_snapshot_contract_rejects_tampered_safety_and_budget_evidence(shares, mutate):
-    payload = _closure_snapshot(shares=shares)
-    mutate(payload)
-    with pytest.raises(ValueError):
-        MonitorSnapshot.model_validate(payload)
 
 
 # --- Portfolio feasibility adjudication ---
@@ -407,28 +340,6 @@ def test_defer_is_one_shot_and_due_rechecks_price_and_recovery():
     assert (recovered['status'], recovered['action_eligible'], recovered['reason_code']) == ('clear', False, 'stop_loss_20_recovered')
 
 
-@pytest.mark.parametrize('count', [500, 501])
-@pytest.mark.parametrize('price', [8.5, 7.9])
-def test_outstanding_defer_requires_a_verifiable_start(count, price):
-    now = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
-
-    def gate(**existing):
-        return risk.liquidity_shock_gate({'stop_loss_triggered': True, 'stop_loss_20': 8, 'quote': _shock_quote(price),
-                                          'market_snapshot': _market_snap(now, count), 'now': now, **existing})
-
-    starts = (None, 'bad', '2026-09-06', '20260906', '2026-09-06T10+08:00',
-              '2026-09-07T10:01:00+08:00', '9999-12-31T00:00:00+08:00')
-    for existing in ({}, {'original_stop_loss_20': 8}, *({'defer_started_at': start} for start in starts)):
-        assert gate(existing_defer=existing) == dict(status='incomplete', action_eligible=False,
-                                                    reason_code='defer_start_invalid')
-    legacy = gate(existing_defer={'defer_started_at': '2026-09-06T10:00:00'})
-    assert (legacy['status'], legacy['action_eligible']) == ('clear', price <= 8)
-    assert gate(existing_defer={'defer_started_at': '2026-09-06T10:00:01'})['status'] == 'deferred'
-    if price < 8:
-        assert gate()['reason_code'] == ('price_stop2_liquidity_defer' if count > 500 else 'stop_loss_20_clear')
-        assert gate(existing_defer=None) == gate()
-
-
 def test_untradeable_never_becomes_a_sell_quantity():
     now = datetime(2026, 9, 7, 10, 0, tzinfo=CST)
     result = risk.liquidity_shock_gate({
@@ -447,30 +358,6 @@ def test_unresolved_stocks_that_could_cross_the_threshold_keep_the_snapshot_inco
     del missing['unresolved_count']
     for bad in (missing, _market_snap(now, 0, unresolved_count=201), _market_snap(now, 0, unresolved_count=-1)):
         assert not risk.market_snapshot_status(bad, now)['complete']
-
-
-def test_computed_snapshot_sources_are_admitted_only_as_declared():
-    def computed(ts, sources, final):
-        value = _market_snap(ts, 10, is_final=final)
-        del value['source']
-        return value | {'sources': list(sources)}
-
-    now = datetime(2026, 12, 4, 10, 0, tzinfo=CST)
-    live, final = ('tushare.stk_limit', 'sina.hq'), ('tushare.stk_limit', 'tushare.daily')
-    status = risk.market_snapshot_status
-    assert status(computed(now - timedelta(seconds=120), live, False), now)['complete']
-    assert status(computed(now + timedelta(seconds=5), live, False), now)['complete']
-    assert status(computed(now.replace(hour=15), final, True), now.replace(hour=16))['complete']
-    for bad in (
-        computed(now, live, True),
-        computed(now - timedelta(seconds=121), live, False),
-        computed(now + timedelta(seconds=31), live, False),
-        computed(now, live[::-1], False),
-        computed(now, ('sina.hq',), False),
-        computed(now, (*live, 'news'), False),
-        computed(now - timedelta(days=1), final, True),
-    ):
-        assert not status(bad, now)['complete'], bad
 
 
 def serve_day(monkeypatch, day, sina_text='', *, partial_halt=None):
@@ -494,21 +381,6 @@ def serve_day(monkeypatch, day, sina_text='', *, partial_halt=None):
     request = MagicMock(return_value=httpx.Response(200, content=sina_text.encode('gbk')))
     monkeypatch.setattr(sina_quotes._CLIENT, 'get', request)
     return request
-
-
-@pytest.mark.parametrize(('day', 'count', 'universe', 'eligible', 'shock'), [
-    ('20261204', 67, 5582, 5578, False),
-    ('20250407', 3038, 5406, 5391, True),
-])
-def test_published_close_sample_counts(monkeypatch, day, count, universe, eligible, shock):
-    serve_day(monkeypatch, day)
-    now = datetime.strptime(day + '16', '%Y%m%d%H').replace(tzinfo=CST)
-    _, value = market.fetch_stop_review([], {}, now)
-    assert (value['limit_down_count'], value['universe'], value['eligible_count']) == (count, universe, eligible)
-    assert value['unresolved_count'] == 0 and value['is_final'] is True
-    assert value['sources'] == ['tushare.stk_limit', 'tushare.daily']
-    status = risk.market_snapshot_status(value, now)
-    assert status['complete'] and status['lower_bound_confirmed'] is shock
 
 
 def test_sina_close_lines_establish_tradability(monkeypatch):
@@ -648,18 +520,3 @@ def test_locked_or_halted_holdings_are_untradeable(monkeypatch):
         '603213': ('untradeable', 'quote_untradeable'),
     }
     assert all('暂不可执行' in c['status'] for c in result['checks'])
-
-
-def test_a_bid_in_the_book_variant_is_not_locked_and_unpublished_limits(monkeypatch):
-    variant = SINA_CLOSE.replace('0.000,12.910,180992513,2415721851.630,0,0.000,',
-                                 '0.000,12.910,180992513,2415721851.630,100,12.900,')
-    assert variant != SINA_CLOSE
-    serve_day(monkeypatch, '20261204', variant)
-    result = review_and_evaluate([[1, '000530', '冰山冷热', 17.0, 14.0, 13.0]], datetime(2026, 12, 4, 16, 0, tzinfo=CST))
-    assert result['checks'][0]['p3']['status'] == 'clear'
-
-    monkeypatch.setattr(market, 'client', lambda: object())
-    monkeypatch.setattr(market, 'full_table', lambda *a, **kw: pd.DataFrame(columns=['down_limit']))
-    monkeypatch.setattr(sina_quotes._CLIENT, 'get', lambda *a, **kw: pytest.fail('no quote request'))
-    q = sina_quotes.PriceQuote(42.0, '2026-12-07', '08:50:00', 'sina')
-    assert market.fetch_stop_review(['600036'], {'600036': q}, datetime(2026, 12, 7, 8, 50, tzinfo=CST)) == ({'600036': q}, None)

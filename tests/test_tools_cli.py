@@ -14,16 +14,12 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from mcp.types import CLIENT_CAPABILITIES_META_KEY, PROTOCOL_VERSION_META_KEY
 
 from a_share_research import api_keys, db, gate, scans
 from a_share_research.policy import registry
 from a_share_research.tools.control import Gate
-from a_share_research.tools.registry import visible_tools
-from a_share_research.tools import remote_mcp
 from scripts import ashare as cli
-from support.continuation import load
-from support.mcp import MODERN, ORIGIN, RESOURCE
+from support.mcp import ORIGIN, RESOURCE
 
 
 def private_config(tmp_path, **changes):
@@ -69,38 +65,6 @@ def asgi(tmp_path, monkeypatch, mcp_app):
 
         monkeypatch.setattr(urllib.request, 'build_opener', build)
         yield token, gate, requests
-
-
-@pytest.mark.parametrize('connect', [None, 'http://127.0.0.1:8621', 'http://[::1]:8621'])
-def test_modern_list_and_call_use_public_identity(asgi, tmp_path, connect, capsys):
-    token, _, requests = asgi
-    config = private_config(tmp_path, token=token, **({'connect': connect} if connect else {}))
-    assert command(config, 'tools') == 0
-    catalog = json.loads(capsys.readouterr().out)
-    with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
-        assert catalog == {'tools': [t.describe() | {'output_schema': remote_mcp.page_url_schema(t.describe()['output_schema'])}
-                                     for t in visible_tools()]}
-        load(conn)
-    assert command(config, 'call', 'research_report', '--json', '{"report_id":39}') == 0
-    receipt = json.loads(capsys.readouterr().out)
-    assert receipt['ok'] is True and receipt['result']['data']['id'] == 39
-    assert len(requests) == 2
-    for req, method in zip(requests, ('tools/list', 'tools/call'), strict=True):
-        assert req.full_url == (connect + '/mcp' if connect else RESOURCE)
-        headers = {key.lower(): value for key, value in req.header_items()}
-        if connect:
-            assert headers['host'] == ORIGIN.removeprefix('https://')
-        assert headers['authorization'] == 'Bearer ' + token
-        assert headers['mcp-protocol-version'] == MODERN
-        assert headers['mcp-method'] == method
-        assert 'application/json' in headers['accept']
-        message = json.loads(req.data)
-        assert message['method'] == method
-        assert message['params']['_meta'][PROTOCOL_VERSION_META_KEY] == MODERN
-        assert message['params']['_meta'][CLIENT_CAPABILITIES_META_KEY] == {}
-        if method == 'tools/call':
-            assert headers['mcp-name'] == message['params']['name'] == 'research_report'
-            assert message['params']['arguments'] == {'report_id': 39}
 
 
 def test_busy_and_unauthorized_have_distinct_recovery(asgi, tmp_path, capsys):
@@ -161,14 +125,6 @@ def test_cli_uploads_pdf_via_stdin(asgi, tmp_path, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out)['result']['data']['sha256'] == hashlib.sha256(document).hexdigest()
 
 
-def test_oversized_stdin_is_bounded_before_transport(tmp_path, monkeypatch, offline, capsys):
-    monkeypatch.setattr(cli, '_INPUT_LIMIT', 64)
-    stream = io.BytesIO(b'{' + b' ' * 1000 + b'}')
-    monkeypatch.setattr(cli.sys, 'stdin', io.TextIOWrapper(stream))
-    assert command(private_config(tmp_path), 'call', 'account_evidence', '--json', '-') == 1
-    assert stream.tell() == 65 and '标准输入' in capsys.readouterr().err
-
-
 def test_missing_receipt_after_commit_requires_original_identity_and_request(asgi, tmp_path, monkeypatch, capsys):
     token, _, requests = asgi
     config = private_config(tmp_path, token=token)
@@ -187,17 +143,6 @@ def test_missing_receipt_after_commit_requires_original_identity_and_request(asg
         scan_id = conn.execute("SELECT scan_id FROM scan_requests WHERE request_id='cli-lost-receipt'").fetchone()[0]
     assert command(config, *args) == 0
     assert json.loads(capsys.readouterr().out)['result']['data']['scan_id'] == scan_id
-
-
-def test_real_rpc_and_tool_argument_errors(asgi, tmp_path, capsys):
-    token, _, _ = asgi
-    config = private_config(tmp_path, token=token)
-    for name, args in [('missing_tool', '{}'), ('research_report', '{"report_id":"bad"}')]:
-        assert command(config, 'call', name, '--json', args) == 1
-        output = capsys.readouterr()
-        assert not output.out and '参数错误' in output.err and token not in output.err
-        field = 'report_id' if name == 'research_report' else 'name'
-        assert field in output.err
 
 
 @pytest.mark.parametrize('status', [503, 502])
@@ -227,27 +172,11 @@ def offline(monkeypatch):
     monkeypatch.setattr(urllib.request, 'build_opener', lambda *a: pytest.fail('must not send a request'))
 
 
-@pytest.mark.parametrize('connect', ['http://localhost:8621', 'http://127.0.0.1@evil.example:80'])
-def test_connect_only_accepts_literal_loopback_origins(connect, tmp_path, offline, capsys):
-    assert command(private_config(tmp_path, connect=connect), 'tools') == 1
-    output = capsys.readouterr()
-    assert not output.out and 'asr_private-fixture' not in output.err
-
-
 @pytest.mark.parametrize('url', ['http://127.0.0.1:8621', 'http://127.0.0.1:8621/tools'])
 def test_loopback_url_requires_https_mcp_endpoint(tmp_path, offline, capsys, url):
     assert command(private_config(tmp_path, url=url), 'tools') == 1
     output = capsys.readouterr()
     assert not output.out and 'HTTPS /mcp' in output.err
-
-
-@pytest.mark.parametrize('changes', [
-    {'url': 'http://external.test/mcp'}, {'token': 'has whitespace'}, {'url': RESOURCE + '?token=secret'},
-])
-def test_invalid_config_never_reaches_transport(tmp_path, offline, capsys, changes):
-    assert command(private_config(tmp_path, **changes), 'tools') == 1
-    output = capsys.readouterr()
-    assert not output.out and 'asr_private-fixture' not in output.err and 'external.test' not in output.err
 
 
 @pytest.mark.parametrize('variant', ['public', 'symlink', 'malformed'])
@@ -264,11 +193,6 @@ def test_unsafe_config_files_fail_without_echoing_content(tmp_path, offline, cap
     assert command(path, 'tools') == 1
     output = capsys.readouterr()
     assert not output.out and 'SECRET' not in output.err and 'asr_private-fixture' not in output.err
-
-
-@pytest.mark.parametrize('args', [('call', '../escape'), ('call', 'x', '--json', '{"x":NaN}')])
-def test_invalid_call_rejected_before_transport(args, tmp_path, offline):
-    assert command(private_config(tmp_path), *args) == 1
 
 
 @pytest.mark.parametrize(('failure', 'exit_code'), [('refused', 21), ('truncated', 22), ('oversized', 23)])

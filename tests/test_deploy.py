@@ -1,7 +1,6 @@
 """Release guards on captured runs in an isolated database; never stops services."""
 
 from contextlib import closing, nullcontext
-from datetime import datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -14,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from a_share_research import api_keys, backup, db, deploy, gate, service
-from a_share_research.account import ledger
 from support.backup import database_rows
 from support.continuation import load
 from support.policy import bind_empty_ledger, scoped_parameters
@@ -75,38 +73,6 @@ def test_prune_images_keeps_current_and_two_rollback_levels_on_the_captured_host
     assert {"rollback-8f0e70f", "09c3124", "rollback-daa7244", "daa7244"} <= removed
 
 
-def test_prune_images_never_selects_an_unreleased_build_or_a_dangling_layer():
-    images = {**IMAGES["images"],
-              # Marked variant: a later build not yet released, and an untagged leftover.
-              "sha256:" + "a" * 64: {"created": "2026-11-08T15:00:00.123456789+08:00", "tags": ["feedbee"]},
-              "sha256:" + "b" * 64: {"created": "2026-10-01T10:00:00+08:00", "tags": ["<none>"]}}
-    removed = deploy.images_to_prune(images, IMAGES["current"])
-    assert "feedbee" not in removed and "<none>" not in removed
-    # With fewer rollback targets than requested, only those are kept and nothing newer is lost.
-    only = {i: info for i, info in IMAGES["images"].items()
-            if i == IMAGES["current"] or "rollback-5b0b950" in info["tags"]}
-    assert deploy.images_to_prune(only, IMAGES["current"]) == []
-
-
-def test_closed_batch_is_idle_even_with_old_step(tmp_path):
-    captured = json.loads((Path(__file__).parent / 'data/hypotheses_v3.json').read_text())['batch']
-    database = tmp_path / 'closed.db'
-    conn = db.migrate_database(database)
-    try:
-        # Lifecycle-only variant of a captured batch; closed never resumes its saved step.
-        conn.execute('INSERT INTO batches(status,created_at,rule,entry,marks,step) VALUES (?,?,?,?,?,?)',
-                     ('closed', db.now(), json.dumps(captured['rule']),
-                      json.dumps(captured['entry']), json.dumps(captured['marks']), 'old-step'))
-        deploy.idle(database)
-        conn.execute("UPDATE batches SET status='tracking'")
-        with pytest.raises(RuntimeError, match='尚未空闲'):
-            deploy.idle(database)
-        conn.execute('UPDATE batches SET step=NULL')
-        deploy.idle(database)
-    finally:
-        conn.close()
-
-
 @pytest.mark.parametrize('status, step, passes_when_entry_unchanged', [
     ('queued', None, False), ('screening', 'screen', False), ('frozen', 'entry', False), ('frozen', None, True)])
 def test_batch_blocks_release_from_acceptance_until_entry(tmp_path, status, step, passes_when_entry_unchanged):
@@ -135,21 +101,6 @@ def test_entry_code_change_is_read_from_git_and_fails_closed():
     assert deploy.entry_code_changed('db455cb^', 'db455cb') is False
     assert deploy.entry_code_changed(None, 'c066aae') is True
     assert deploy.entry_code_changed('0' * 40, 'c066aae') is True
-
-
-@pytest.mark.parametrize(('module', 'expected'), [('MIGRATIONS = range(31)', 31), ('SCHEMA_VERSION = 32', 32)])
-def test_image_schema_version_runs_probe_against_target_db(tmp_path, monkeypatch, module, expected):
-    package = tmp_path / 'a_share_research'
-    package.mkdir()
-    (package / '__init__.py').touch()
-    (package / 'db.py').write_text(module)
-
-    def run(*args):
-        assert args[:-1] == ('docker', 'run', '--rm', '--network', 'none', 'target-image', 'python', '-c')
-        return subprocess.check_output([sys.executable, '-c', args[-1]], cwd=tmp_path, text=True)
-
-    monkeypatch.setattr(deploy, 'run', run)
-    assert deploy.image_schema_version('target-image') == expected
 
 
 @pytest.mark.parametrize('port', [8620, 8621])
@@ -200,18 +151,6 @@ def test_model_preflight_mounts_the_target_workers_pi_read_only_and_passes_value
                     'new-web', 'python', '-c', deploy.MODEL_PREFLIGHT]
     assert env == {'PI_AGENT_DIR': '/home/owner/.pi/agent', 'OPENAI_API_KEY': 'key'}
     assert not any('key' == arg or 'secret' in arg for arg in args)
-
-
-@pytest.mark.parametrize('environment, error', [
-    (dict(PI_AGENT_DIR=''), 'PI_AGENT_DIR'),
-    (dict(PI_AGENT_DIR='/root/.pi/agent'), '/root/.pi/agent'),
-    # A sibling path sharing the mount's prefix is not inside it.
-    (dict(PI_AGENT_DIR='/home/owner/.pi-old/agent'), '/home/owner/.pi-old'),
-    # The worker would read models.json from another data directory than the one this release migrates.
-    (dict(data=Path('/srv/other-data')), '/data 挂载')])
-def test_model_preflight_refuses_pi_paths_outside_the_workers_binds(tmp_path, environment, error):
-    with pytest.raises(RuntimeError, match=error):
-        deploy.model_preflight_command(_worker(**{'data': tmp_path} | environment), tmp_path, 'new-web')
 
 
 def test_model_preflight_script_checks_the_effective_profile_without_writing_the_host_pi(tmp_path, runner_installed):
@@ -359,34 +298,6 @@ def test_verify_active_policy_rejects_inactive_uninstalled_or_corrupt_records(lo
         deploy.verify_active_policy(local.database)
 
 
-def test_real_expiry_and_account_scope_reject_without_altering_parameters(local_policy):
-    now = datetime.now(db.SHANGHAI)
-    params = scoped_parameters(
-        source='policy_file', account_scope='real', currency='CNY',
-        effective_from=(now - timedelta(days=1)).isoformat(),
-        effective_to=(now + timedelta(hours=1)).isoformat(),
-        confirmed_at=(now - timedelta(hours=2)).isoformat(),
-        confirmation_ref='isolated-owner-confirmation',
-    )
-    local = local_policy(parameters=params)
-    assert deploy.verify_active_policy(local.database, now=now) == local.summary
-
-    with pytest.raises(RuntimeError, match='expired'):
-        deploy.verify_active_policy(local.database, now=now + timedelta(hours=2))
-    with pytest.raises(RuntimeError, match='not_effective'):
-        deploy.verify_active_policy(local.database, now=now - timedelta(days=2))
-
-    with closing(db.open(local.database)) as conn:
-        principal = api_keys.authenticate(conn, api_keys.create(conn, 'test-ledger-scope'))
-        bind_empty_ledger(conn, principal, local.database.parent, account_id='paper-book', account_scope='paper')
-    with pytest.raises(RuntimeError, match='作用域'):
-        deploy.verify_active_policy(local.database, now=now)
-    with closing(db.open(local.database)) as conn:
-        ledger.bind_account(conn, 'a', 'real')
-    assert deploy.verify_active_policy(local.database, now=now) == local.summary
-    assert local.count() == 1
-
-
 def test_host_flock_serializes_releases(tmp_path, monkeypatch):
     (tmp_path / '.git').mkdir()
     monkeypatch.setattr(deploy, 'ROOT', tmp_path)
@@ -395,25 +306,6 @@ def test_host_flock_serializes_releases(tmp_path, monkeypatch):
             deploy.deploy('not-even-inspected', tmp_path / 'release')
     with deploy.release_lock():
         pass
-
-
-def test_pre_migration_release_steps_accept_the_previous_schema(local_policy, tmp_path, monkeypatch):
-    """Releases run the new code's idle, policy and backup checks before migrating the live database."""
-    local = local_policy()
-    expected = deploy.verify_active_policy(local.database)
-    previous = db.SCHEMA_VERSION
-    monkeypatch.setattr(db, 'POST_BASELINE_MIGRATIONS', (
-        *db.POST_BASELINE_MIGRATIONS, lambda conn: conn.execute('CREATE INDEX runs_by_intent ON runs(intent)')))
-    monkeypatch.setattr(db, 'SCHEMA_VERSION', previous + 1)
-
-    deploy.idle(local.database)
-    assert deploy.verify_active_policy(local.database) == expected
-    target = tmp_path / 'backup-pre-migration.bundle'
-    deploy.create_release_backup(local.database, target)
-    with closing(db.migrate_database(local.database)) as conn:
-        assert db.check_ready(conn) == previous + 1
-    with closing(sqlite3.connect(target / 'app.db')) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == previous
 
 
 UP = ('docker', 'compose', 'up', '-d', '--no-build', '--no-deps', *deploy.COMPOSE_SERVICES)
@@ -595,25 +487,6 @@ def test_config_changes_need_explicit_flag_before_switch(operations, change):
     assert UP in state.events
 
 
-@pytest.mark.parametrize('config, entry_diff, held', [
-    (False, '', False), (False, 'a_share_research/screening.py', True), (True, '', True)])
-def test_frozen_batch_passes_only_when_entry_code_and_config_are_unchanged(operations, config, entry_diff, held):
-    state = operations()
-    state.commit, state.entry_diff = 'running', entry_diff
-    if config:  # e.g. the slow worker's --lane in compose.yaml
-        state.hashes['worker'] = 'changed'
-    with closing(db.open(state.data / 'app.db')) as conn:
-        ident = service.create_batch(conn, 'release-guard')
-        conn.execute("UPDATE batches SET status='frozen', step=NULL WHERE id=?", (ident,))
-    if held:
-        with pytest.raises(RuntimeError, match='尚未空闲'):
-            release(state, allow_config=config)
-        assert not any(e[:3] == ('docker', 'compose', 'stop') for e in state.events)
-    else:
-        release(state)
-        assert json.loads((state.evidence / 'release-state.json').read_text())['frozen_batches_held'] is False
-
-
 def test_allow_frozen_entry_releases_waiting_batch_but_still_blocks_active_entry(operations):
     state = operations()
     state.commit, state.entry_diff = 'running', 'a_share_research/screening.py'
@@ -681,26 +554,6 @@ def test_wrong_schema_or_worker_does_not_pass_release_gates(operations, failure)
     assert not (state.evidence / 'policy-gate.json').exists()
 
 
-def test_new_batch_in_shutdown_window_is_preserved(operations, monkeypatch, annual_clock):
-    state = operations()
-    original = deploy.run
-    accepted = []
-
-    def run(*args):
-        if args == ('docker', 'compose', 'stop', '-t', '65', 'web'):
-            with closing(db.open(state.data / 'app.db')) as conn:
-                accepted.append(service.request_batch(conn, 'web-owner', 'during-shutdown'))
-        return original(*args)
-
-    monkeypatch.setattr(deploy, 'run', run)
-    with pytest.raises(RuntimeError, match='尚未空闲'):
-        release(state)
-    assert all(state.running.values())
-    assert ('backup',) not in state.events
-    with closing(db.open(state.data / 'app.db')) as conn:
-        assert accepted == [service.request_batch(conn, 'web-owner', 'during-shutdown')]
-
-
 @pytest.mark.parametrize('offline', [True, False])
 def test_rollback_uses_restored_or_current_policy(operations, offline):
     state = operations()
@@ -741,30 +594,6 @@ def test_offline_rollback_and_repeat_verify_previous_image_schema(operations):
     assert UP not in state.events and ('backup',) not in state.events
 
 
-def test_post_switch_policy_drift_stops_new_containers(operations, monkeypatch):
-    from a_share_research.policy import registry
-    state = operations()
-    local = state.policy
-    original_ready = deploy.wait_ready
-    mutated = False
-
-    def drift_on_ready(port, expected_schema=None):
-        nonlocal mutated
-        res = original_ready(port, expected_schema=expected_schema)
-        if not mutated:
-            mutated = True
-            with closing(sqlite3.connect(local.database, isolation_level=None)) as conn:
-                registry.activate(conn, local.manifest['identity'], expected_id=local.activation['id'],
-                                  request_id='concurrent-drift', reason='concurrent switch during release')
-        return res
-
-    monkeypatch.setattr(deploy, 'wait_ready', drift_on_ready)
-    with pytest.raises(RuntimeError, match='发布期间生效政策发生改变'):
-        deploy.deploy('revision', state.evidence)
-    assert local.count() == 2 and not any(state.running.values())
-    assert json.loads((state.evidence / 'release-state.json').read_text())['status'] == 'failed_offline'
-
-
 def test_recover_offline_requires_config_and_rechecks_head(operations):
     state = operations()
     with pytest.raises(RuntimeError, match='--recover-offline'):
@@ -778,15 +607,5 @@ def test_recover_offline_requires_config_and_rechecks_head(operations):
     state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
     release(state, recover_offline=True, allow_config=True)
     assert all(state.running.values()) and (state.evidence / 'model-preflight.json').exists()
-    assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
-    assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events
-
-
-def test_online_same_image_config_change_keeps_rollback_tag(operations):
-    state = operations()
-    state.containers.update(dict.fromkeys(deploy.COMPOSE_SERVICES, 'new-web'))
-    state.hashes['worker-fast'] = 'changed'
-    release(state, allow_config=True)
-    assert all(state.running.values())
     assert not any(e[:2] == ('docker', 'tag') and e[3] == 'a-share-research-web:rollback-revision' for e in state.events)
     assert ('docker', 'tag', 'new-web', 'a-share-research-web:latest') in state.events

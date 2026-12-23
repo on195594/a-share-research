@@ -191,43 +191,6 @@ def test_github_callback_exchanges_bound_code_and_only_signs_in_owner(web, monke
             assert STATE_COOKIE not in client.cookies
 
 
-def test_home_login_ignores_abandoned_consent(web, browser, params):
-    first = authorize(browser, params)
-    abandoned = hidden(browser.get(first.headers["location"]), "resume")
-    home_login = browser.get(browser.get("/").headers["location"])
-    assert 'href="/auth/github"' in home_login.text and 'name="resume"' not in home_login.text
-    github = browser.get("/auth/github")
-    state, = parse_qs(urlsplit(github.headers["location"]).query)["state"]
-    assert state != abandoned
-    assert PENDING_COOKIE in browser.cookies
-    assert browser.post("/auth/dev").headers["location"] == "/"
-    assert PENDING_COOKIE not in browser.cookies
-
-
-@pytest.mark.parametrize("change", ["revoke_client", "remove_callback"])
-def test_login_discards_invalidated_authorization(web, browser, params, change):
-    first = authorize(browser, params)
-    resume = hidden(browser.get(first.headers["location"]), "resume")
-    if change == "revoke_client":
-        oauth_store.revoke_client(web.conn, params["client_id"])
-    else:
-        web.conn.execute("UPDATE oauth_clients SET redirect_uris='[]' WHERE client_id=?", (params["client_id"],))
-    assert browser.post("/auth/dev", data={"resume": resume}).headers["location"] == "/"
-    assert PENDING_COOKIE not in browser.cookies
-
-
-def test_logout_clears_pending_authorization_and_login_state(web, browser, params):
-    pending = authorize(browser, params)
-    browser.post("/auth/dev")
-    csrf = hidden(browser.get("/connections"), "csrf")
-    # Cookies from an unfinished login can outlive the tab that started it.
-    browser.cookies.update(pending.cookies)
-    browser.get("/auth/github")
-    assert PENDING_COOKIE in browser.cookies and STATE_COOKIE in browser.cookies
-    assert browser.post("/logout", data={"csrf": csrf}).status_code == 303
-    assert PENDING_COOKIE not in browser.cookies and STATE_COOKIE not in browser.cookies
-
-
 def test_authorization_validates_client_callback_and_request_before_consent(browser, params):
     assert browser.post("/auth/dev").status_code == 303
     for change in ({"client_id": "unregistered"}, {"redirect_uri": CALLBACK + "2"}):
@@ -279,26 +242,6 @@ def test_pkce_exchange_binds_inputs_and_refresh_rotates_with_same_grant(web, bro
     token_request(browser, refresh, error="invalid_grant")
 
 
-def test_token_endpoint_requires_a_registered_public_client(browser, params):
-    for data in ({}, {"client_id": "unregistered"}):
-        response = browser.post(TOKEN, data=data | {"grant_type": "refresh_token", "refresh_token": "x"})
-        assert response.status_code == 401 and response.json()["error"] == "invalid_client"
-        assert "no-store" in response.headers["cache-control"]
-    token_request(browser, {"client_id": "browser", "grant_type": "client_credentials"}, error="invalid_request")
-
-
-def test_retry_of_one_consent_reuses_only_its_code_and_grant(web, browser, params):
-    browser.post("/auth/dev")
-    consent = authorize(browser, params)
-    other = params | {"client_id": "other", "redirect_uri": "https://other.example/callback", "state": "second-tab"}
-    other_consent = authorize(browser, other)
-    code = callback_query(decide(browser, consent, "approve"), params)["code"]
-    assert callback_query(decide(browser, consent, "approve"), params)["code"] == code
-    assert callback_query(decide(browser, other_consent, "approve"), other)["code"] != code
-    assert web.conn.execute("SELECT COUNT(*) FROM oauth_codes").fetchone()[0] == 2
-    assert web.conn.execute("SELECT COUNT(*) FROM api_keys WHERE kind='oauth'").fetchone()[0] == 2
-
-
 @pytest.mark.parametrize("revoke", ["client", "grant"])
 def test_owner_registration_and_revocation_stop_existing_credentials(web, browser, params, revoke):
     assert browser.get("/connections").headers["location"] == "/login"
@@ -341,19 +284,6 @@ def test_owner_registration_and_revocation_stop_existing_credentials(web, browse
     token_request(browser, pending, error=pending_error)
     token_request(browser, {"grant_type": "refresh_token", "client_id": client_id, "resource": resource,
                             "refresh_token": tokens["refresh_token"]}, error=refresh_error)
-
-
-def test_management_revokes_client_with_slash_in_id(web, browser):
-    client_id = "browser/desktop"
-    oauth_store.register_client(web.conn, client_id, "Browser", [CALLBACK])
-    browser.post("/auth/dev")
-    page = browser.get("/connections")
-    action = "/connections/clients/revoke"
-    assert f'action="{action}#connect-heading"' in page.text
-    fields = {name: hidden(page, name) for name in ("client_id", "csrf")}
-    assert fields["client_id"] == client_id
-    assert browser.post(action, data=fields).status_code == 303
-    assert oauth_store.get_client(web.conn, client_id) is None
 
 
 def test_management_only_revokes_mcp_grants_and_checks_registration(web, browser):

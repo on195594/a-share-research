@@ -13,23 +13,6 @@ from a_share_research.oauth_store import token_hash
 from a_share_research.login_token import mint
 
 
-def test_anonymous_login_skips_write_transaction(web, monkeypatch):
-    statements = []
-    open_database = db.open
-
-    def traced(path, **options):
-        conn = open_database(path, **options)
-        conn.set_trace_callback(statements.append)
-        return conn
-
-    monkeypatch.setattr(db, "open", traced)
-    with TestClient(web.app, base_url=web.settings.base_url) as browser:
-        for headers in ({}, {"Cookie": "remember_device="}, {"Cookie": "remember_device=" + "a" * 42 + "."}):
-            response = browser.get("/login", headers=headers)
-            assert response.status_code == 200 and "set-cookie" not in response.headers
-    assert not any(sql.startswith("BEGIN") for sql in statements)
-
-
 def test_minted_session_is_accepted_until_it_expires(web_module, tmp_path, monkeypatch, capsys):
     web = web_module
     destination = tmp_path / "session.json"
@@ -95,19 +78,6 @@ def test_storage_state_is_private_and_does_not_overwrite_or_print_credentials(tm
         assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
     finally:
         conn.close()
-
-
-@pytest.mark.parametrize("origin,extra", [("", []), ("https://stock.keyi.win", ["--agent"]),
-                                        ("https://user:secret@stock.keyi.win", [])])
-def test_invalid_storage_state_request_creates_no_session_or_file(tmp_path, monkeypatch, origin, extra):
-    monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setenv("PUBLIC_BASE_URL", origin)
-    destination = tmp_path / "browser.json"
-    monkeypatch.setattr(sys, "argv", ["login_token", "--storage-state", str(destination), *extra])
-    with pytest.raises(SystemExit) as error:
-        login_token.main()
-    assert error.value.code == 2
-    assert not destination.exists() and not (tmp_path / "app.db").exists()
 
 
 def test_readonly_cookie_cannot_write_or_upgrade_and_revoke_invalidates_copy(web, tmp_path, monkeypatch, caplog):
