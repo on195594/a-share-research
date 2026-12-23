@@ -438,7 +438,7 @@ def prepare_session(
 ) -> tuple[capital_snapshot.FrozenSnapshot, dict[str, Any], dict[str, Any], dict[str, dict[str, Any] | None]]:
     """Freeze the account, then list what is known. What to read next is the decision author's choice."""
     codes = research_queries.blind_card_codes(conn)
-    snapshot = capital_snapshot.freeze(conn, candidate_codes=tuple(codes))
+    snapshot = capital_snapshot.freeze(conn, candidate_codes=(*codes, BENCHMARK))
     with db.transaction(conn, immediate=False):
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
         evidence_as_of = datetime.fromisoformat(db.now())
@@ -462,7 +462,8 @@ def prepare_session(
         companies, cards, report_ids = _companies(
             conn, snapshot, parameters, [code for code in codes if code not in held], history=history)
         snapshot = replace(
-            snapshot, candidate_closes={code: snapshot.candidate_closes[code] for code in cards},
+            snapshot, candidate_closes={code: close for code, close in snapshot.candidate_closes.items()
+                                        if code in cards or code == BENCHMARK},
             evidence_refs=snapshot.evidence_refs | dict(report_ids=held_report_ids, candidate_report_ids=report_ids))
         current = _rule_adjudication(snapshot, parameters, _adjudicate(snapshot, parameters, []))
         account = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
@@ -470,6 +471,8 @@ def prepare_session(
         material: dict[str, Any] = dict(
             close_day=close_day, account=account, holding_names=snapshot.holding_names, holding_cards=held,
             companies=companies,
+            # Buyable like any company, so idle cash can follow the yardstick instead of sitting out.
+            benchmark=dict(code=BENCHMARK, close=float(closes[BENCHMARK]) if BENCHMARK in closes else None),
             policy_constraints=_policy_constraints(
                 parameters, halted=risk.drawdown_halted(snapshot.pool_drawdown, parameters)),
             position_references=dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),

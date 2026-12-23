@@ -486,7 +486,7 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
             raise ProposalError(f'{code_path} 须为本次材料中的候选或持仓代码')
         if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
             raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
-        if leg.side == 'buy' and leg.code not in held:
+        if leg.side == 'buy' and leg.code not in held and leg.code != domain.BENCHMARK:
             path = f'{path_prefix}[{j}].framework'
             if frameworks is not None:
                 expected = frameworks.get(leg.code)

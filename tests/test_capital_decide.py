@@ -263,7 +263,8 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     # One card, never double checked: under the old gate this company could not be bought at all.
     assert companies['002946']['hurdle_prices'] == [hurdle] and companies['002946']['framework']
     assert len(companies['601899']['hurdle_prices']) == 2
-    assert snapshot.candidate_closes.keys() == companies.keys() == cards.keys()
+    assert companies.keys() == cards.keys()
+    assert snapshot.candidate_closes.keys() == companies.keys() | {'515800'}
 
     small, oversized = buy(100), buy(90000)
     for proposal in (small, oversized):
@@ -279,6 +280,19 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     blind_ids = {row[0] for row in conn.execute(
         f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}")}
     assert set(record['snapshot']['evidence_refs']['candidate_report_ids']) <= blind_ids
+
+
+def test_idle_cash_may_go_to_the_benchmark_before_any_is_held(account, monkeypatch):
+    ctx, _ = account
+    proposal = buy(500, '2026-12-04')
+    proposal['changes'][0]['legs'][0]['code'] = '515800'
+    scripted(monkeypatch, [proposal])
+    service.request_capital_decision(ctx.connection, ctx.principal)
+    capital_decide.run_one(ctx.connection)
+    task = ctx.connection.execute('SELECT * FROM capital_decision_tasks').fetchone()
+    assert (task['status'], task['error']) == ('done', None)
+    leg, = capital_recommendations.get(ctx.connection, task['recommendation_id'])['ruling']['legs']
+    assert (leg['code'], leg['executed_shares'], leg['status']) == ('515800', 500, 'executable')
 
 
 def test_author_reads_the_frozen_report_and_only_companies_in_the_material(ready_account, monkeypatch):
@@ -762,7 +776,7 @@ def funded_account(tmp_path, bind_account, monkeypatch):
         }
         industries = MarketDataResult({'601899': '铜', **(extra_industries or {})}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quotes[code] for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None: ({code: quotes.get(code) for code in codes}, industries))
         return Context(conn, tmp_path / 'app.db', assistant), conn
 
     conns = []

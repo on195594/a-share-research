@@ -92,7 +92,7 @@ def account(tmp_path, bind_account, monkeypatch):
                                       ('600996', 12), ('600997', 10), ('600998', 10)]}
         quotes['600992'] = None
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None, **options: ({code: quotes[code] for code in codes}, None))
+                            lambda codes, industry_cache, quote_day=None, **options: ({code: quotes.get(code) for code in codes}, None))
         monkeypatch.setattr(market, 'last_close', lambda code, current, quote_day=None, **options: PriceQuote(
             11, '2026-11-30', '15:00:00', 'daily', suspended=True))
         monkeypatch.setattr(db, 'now', lambda: AS_OF.isoformat())

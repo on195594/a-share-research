@@ -98,8 +98,9 @@ class CapitalSession:
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
         self.frameworks = {c['code']: c['framework'] for c in material['companies']}
         self.snapshot, self.parameters, self.cards = snapshot, parameters, cards
-        self.candidate_codes = {c['code'] for c in material['companies']}
-        self.evidence = portfolio_evidence.Evidence(self.candidate_codes | snapshot.holdings.keys(), snapshot.as_of)
+        companies = {c['code'] for c in material['companies']}
+        self.candidate_codes = companies | snapshot.candidate_closes.keys()
+        self.evidence = portfolio_evidence.Evidence(companies | snapshot.holdings.keys(), snapshot.as_of)
         self.active_profile = active_profile
         self.role = active_profile.profile.role_for[STAGE]
         self.system_prompt = render_capital_system_prompt()
