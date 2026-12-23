@@ -66,10 +66,10 @@ def test_framework_picks_ratio_and_one_failure_stays_local(monkeypatch):
     stocks = [holding('000963', 'A通用'), holding('600000', 'B银行'), holding('600570', 'F科技'),
               holding('601899', 'C资源'), holding('601012', 'F科技'), facts(code='601138')]
     # A stop-only industry keeps A's valuation exits.
-    found = service._percentiles(stocks, {'601012': '化学制药', '600570': '软件服务'}, END)
+    found = service._percentiles(stocks, {'601012': '电气设备', '600570': '软件服务'}, END)
     release.set()
     assert sorted(asked) == [('000963', 'pe_ttm', 5), ('600000', 'pb', 10), ('600570', 'ps_ttm', 5),
-                             ('601012', 'ps_ttm', 5)]
+                             ('601012', 'pe_ttm', 5)]
     assert {code: (item.status, item.reason) for code, item in found.items()} == {
         '000963': ('ready', None), '601012': ('ready', None),
         '600000': ('unavailable', '估值历史读取超时'), '600570': ('unavailable', '估值历史读取失败')}
