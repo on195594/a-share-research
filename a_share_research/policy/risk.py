@@ -205,7 +205,7 @@ def stop_risk_per_share(price: Decimal, stop: Decimal) -> Decimal:
 
 def calculate_position_risk(shares: int | None, current_price: Decimal | None,
                             stop_loss_20: Decimal | None, portfolio_value: Decimal | None,
-                            reference_cost: Decimal | None = None, *, benchmark: bool = False) -> dict:
+                            reference_cost: Decimal | None = None) -> dict:
     price = money(current_price) if positive_number(current_price) and valid_shares(shares) else None
     stop = money(stop_loss_20) if positive_number(stop_loss_20) else None
     denominator = money(portfolio_value) if positive_number(portfolio_value) else None
@@ -213,8 +213,6 @@ def calculate_position_risk(shares: int | None, current_price: Decimal | None,
     risk = stop_risk_per_share(price, stop) * shares if price is not None and stop is not None else None
     gain = (stop_risk_per_share(price, max(money(reference_cost), stop)) * shares
             if risk is not None and positive_number(reference_cost) else None)
-    if benchmark and value is not None:
-        risk = gain = Decimal(0)
     return {
         "market_value": value,
         "portfolio_weight_pct": value / denominator * 100 if value is not None and denominator else None,

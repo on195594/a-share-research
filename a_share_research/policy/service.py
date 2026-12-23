@@ -231,13 +231,13 @@ def _existing(conn, principal, request_id, request):
                        (principal.key_id, request_id)).fetchone()
     if row is None:
         return None
-    saved = registry._checked_evaluation(conn, row)
+    saved = registry._evaluation(row)
     if saved['capture_context']['request'] != request:
         raise registry.PolicyError('request_id 已用于不同的评估请求')
     return saved
 
 
-def _save(conn, principal, request_id, request, manifest, source, mode, bundle, result, *, parent=None):
+def _save(conn, principal, request_id, request, manifest, source, mode, bundle, result):
     stamp = db.now()
     context = dict(request=request, source=source, mode=mode, code_commit=os.environ.get('GIT_COMMIT') or None)
     cursor = conn.execute('''
@@ -245,8 +245,7 @@ def _save(conn, principal, request_id, request, manifest, source, mode, bundle, 
         VALUES(?,?,?,?,?,?,?,?) RETURNING *
     ''', (manifest['identity'], request['expected_activation_id'], stamp, principal.key_id, request_id,
           gate.canonical(bundle), gate.canonical(result.model_dump(mode='json')), gate.canonical(context)))
-    # _existing authorized this write transaction; the parent was read under the same lock.
-    return registry._checked_evaluation(conn, cursor.fetchone(), parent=parent)
+    return registry._evaluation(cursor.fetchone())
 
 
 def _request(action, expected_activation_id, **fields):
@@ -359,7 +358,7 @@ def _derived(conn, principal, request_id, expected_id, parent_id, proposal):
                 result = ScenarioResult(status='ready', scenario=compare(snapshot, **proposal.model_dump()))
         except (ValueError, OverflowError) as exc:
             result = (PositionResult if position else ScenarioResult)(status='unavailable', error=str(exc))
-        return _save(conn, principal, request_id, request, manifest, source, f'derived_{action}', bundle, result, parent=parent)
+        return _save(conn, principal, request_id, request, manifest, source, f'derived_{action}', bundle, result)
 
 
 def position_size(conn, principal, database, request_id, expected_activation_id, monitor_evaluation_id, proposal):

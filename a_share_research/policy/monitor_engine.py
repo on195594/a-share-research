@@ -337,38 +337,6 @@ def _denominator(cycles, quotes, cash, now, session, parameters, account_scope):
                                off_account_strategy_cash=off_account)
 
 
-def read_snapshot(raw, inputs):
-    """Check a persisted result against the session and valuation inputs frozen with it."""
-    frozen = Capture.model_validate(inputs)
-    now, day = _shanghai(frozen.now), frozen.quote_day
-    snapshot = models.MonitorSnapshot.model_validate(raw)
-    if datetime.fromisoformat(snapshot.as_of) != now or day > now.date():
-        raise ValueError('评估时间与冻结输入不符')
-    if day != now.date() and snapshot.action_status != 'review_candidate':
-        raise ValueError('跨日监控只能形成复核候选')
-    for row, facts in zip(snapshot.holdings, _stock_cycles(frozen.cycles), strict=True):
-        cycle = facts.cycle
-        if (row.cycle_id, row.code, row.shares) != (cycle.cycle_id, cycle.code, cycle.shares):
-            raise ValueError('监控持仓与冻结周期不符')
-        basis = cycle_risk_basis(facts)
-        if (row.reference_cost, row.stop_loss_15, row.stop_loss_20) != (
-                basis.reference_cost, basis.stop_loss_15, basis.stop_loss_20):
-            raise ValueError('监控参考成本或止损线与冻结周期不符')
-        expected = _quote_view(frozen.quotes.get(row.code), row.code, day.isoformat(), now.date().isoformat(), [], [])
-        if row.quote.model_dump() != expected:
-            raise ValueError('监控行情与冻结报价不符')
-    quotes = frozen.quotes if frozen.valuation_quotes is None else frozen.valuation_quotes
-    params = _denominator(frozen.cycles, quotes, frozen.ledger_cash, now, day.isoformat(),
-                          frozen.risk_policy, frozen.account_scope)
-    account = snapshot.account
-    if account.risk_policy != risk.snapshot_parameters(frozen.risk_policy):
-        raise ValueError('监控风险参数与冻结输入不符')
-    if (account.ledger_cash != frozen.ledger_cash or account.portfolio_value != params.portfolio_value
-            or any(getattr(account, k) != v for k, v in params.denominator_evidence().items())):
-        raise ValueError('监控分母与冻结的现金、持仓或估值行情不符')
-    return snapshot
-
-
 def _concentration(rows, industries, denominator, limit):
     groups = {}
     for row in rows:

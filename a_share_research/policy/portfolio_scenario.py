@@ -6,7 +6,6 @@ from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-import re
 from typing import Any, Literal, TypedDict
 
 from a_share_research.account.reconciliation import money
@@ -222,49 +221,31 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
 
 
 def compare(snapshot: MonitorSnapshot, sales: dict[str, int], *, fees: Decimal, cash: Decimal | None = None) -> dict:
-    if not sales or any(not re.fullmatch(r"[0-9]{6}", code) or not risk.valid_shares(n)
-                        for code, n in sales.items()):
-        raise ValueError("须明确指定代码和正整数卖出股数")
-    if not risk.finite_number(fees) or fees < 0:
-        raise ValueError("费用须为显式、有限、非负数")
-    if cash is not None and (not risk.finite_number(cash) or cash < 0):
-        raise ValueError("同一快照时点的现金须为有限非负数")
     account = snapshot.account
     total = account.portfolio_value
-    if (total is None or not risk.positive_number(total) or account.denominator_status != "explicit"
-            or account.denominator_requires_review is not False
-            or not snapshot.quote_coverage.complete or snapshot.valuation_status != "exact"):
+    if total is None or account.denominator_requires_review or snapshot.valuation_status != "exact":
         raise ValueError("缺少已确认分母或完整估值，不能形成组合情景")
-    fees = money(fees)
-    cash = money(cash) if cash is not None else None
     if fees >= total:
         raise ValueError("费用必须小于组合总资产")
-    policy = account.risk_policy  # Already checked by the monitor contract.
+    policy = account.risk_policy
     holdings = snapshot.holdings
-    codes = [h.code for h in holdings]
-    if len(codes) != len(set(codes)) or not set(sales) <= set(codes):
-        raise ValueError("持仓代码重复或指定股票不在快照中")
+    if not set(sales) <= {h.code for h in holdings}:
+        raise ValueError("指定股票不在快照中")
     before, after, trades = [], [], []
     gross = Decimal(0)
     for holding in holdings:
         code, shares, quote = holding.code, holding.shares, holding.quote
         price, stop = quote.price, holding.stop_loss_20
-        if (shares is None or not risk.valid_shares(shares) or quote.status not in {"fresh", "prior_close"}
-                or not quote.as_of or not quote.source
-                or price is None or not risk.positive_number(price)
-                or (code != domain.BENCHMARK and not risk.positive_number(stop))):
+        if shares is None or price is None or stop is None:
             raise ValueError(f"{code} 缺少快照当时的完整报价、股数或止损线")
         sold = sales.get(code, 0)
         if sold > shares:
             raise ValueError(f"{code} 指定卖出数量超过持仓；不代表已验证可卖数量")
         reference = holding.reference_cost
-        benchmark = code == domain.BENCHMARK
-        original = risk.calculate_position_risk(shares, price, stop, total, reference, benchmark=benchmark)
-        remaining = risk.calculate_position_risk(shares - sold, price, stop, total - fees, reference, benchmark=benchmark)
+        original = risk.calculate_position_risk(shares, price, stop, total, reference)
+        remaining = risk.calculate_position_risk(shares - sold, price, stop, total - fees, reference)
         if shares == sold:
             remaining = {key: Decimal(0) for key in original}
-        if any(original[key] is None for key in ("market_value", "stop_risk", "stop_risk_pct")):
-            raise ValueError(f"{code} 风险计算溢出或缺失")
         before.append({"code": code, "shares": shares, **original})
         after.append({"code": code, "shares": shares - sold, **remaining})
         if sold:
@@ -284,13 +265,6 @@ def compare(snapshot: MonitorSnapshot, sales: dict[str, int], *, fees: Decimal, 
                                      denominator_source="static_snapshot")}
 
     baseline = totals(before, total)
-    for key in ("stock_market_value", "total_stop_risk", "total_stop_risk_pct"):
-        if getattr(account, key) is None:
-            continue
-        observed, calculated = money(getattr(account, key)), baseline[key]
-        tolerance = max(Decimal("1e-8"), Decimal("1e-9") * max(abs(observed), abs(calculated)))
-        if abs(observed - calculated) > tolerance:
-            raise ValueError(f"快照汇总 {key} 与明细冲突；先核对，不能用情景覆盖")
     if cash is not None and cash + sum(item["market_value"] for item in before) > total + Decimal("0.01"):
         raise ValueError("现金与股票市值超过组合分母；检查同一时点和账户范围")
     result = {"version": "portfolio-scenario-v1", "kind": "static_sell_comparison",

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import math
-from pathlib import PurePosixPath
 
 from a_share_research import gate
 
@@ -40,14 +39,6 @@ def _copy(value: dict) -> dict:
         return json.loads(gate.canonical(value).encode('utf-8'))
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise IdentityError('政策身份包含无效 JSON 内容') from exc
-
-
-def _path(value: object) -> str:
-    if (type(value) is not str or not value or '\\' in value
-            or PurePosixPath(value).is_absolute() or value != PurePosixPath(value).as_posix()
-            or any(part in ('', '.', '..') for part in value.split('/'))):
-        raise IdentityError('政策文件路径须为规范的相对路径')
-    return value
 
 
 def installed(manifest: dict) -> bool:

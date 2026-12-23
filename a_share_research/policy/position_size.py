@@ -8,11 +8,10 @@ from the proposed buy price, the same rule the ledger applies to a recorded buy.
 from __future__ import annotations
 
 from decimal import Decimal
-import re
 
 from a_share_research.account.reconciliation import money
 from a_share_research.core import boards
-from a_share_research.policy import domain, risk
+from a_share_research.policy import domain
 from a_share_research.policy.models import MonitorSnapshot
 
 TRANCHES = (("1/3", 1), ("2/3", 2), ("1", 3))
@@ -25,26 +24,15 @@ def tranches(code: str, shares: int) -> list[dict]:
 
 
 def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str, *, cash: Decimal | None = None) -> dict:
-    if not re.fullmatch(r"[0-9]{6}", code):
-        raise ValueError("代码须为六位数字")
-    if not risk.positive_number(price):
-        raise ValueError("拟买入价须为正数")
-    if cash is not None and (not risk.finite_number(cash) or cash < 0):
-        raise ValueError("可动用资金须为有限非负数")
     if code == domain.BENCHMARK:
         raise ValueError("515800 为准现金基准仓，无个股止损线，无法按止损风险定仓")
-    price = money(price)
-    cash = money(cash) if cash is not None else None
     account = snapshot.account
     total = account.portfolio_value
-    if (not risk.positive_number(total) or account.denominator_status != "explicit"
-            or account.denominator_requires_review is not False):
+    if total is None or account.denominator_requires_review:
         raise ValueError("缺少已确认的组合总资产分母，不能按风险预算定仓")
     if account.total_stop_risk is None:
         raise ValueError("快照组合止损风险不完整，无法确定剩余组合预算")
-    label = domain.FRAMEWORK_ALIASES.get(framework)
-    if label is None:
-        raise ValueError("框架须为 A/B/C/D/E/F 之一")
+    label = domain.FRAMEWORK_ALIASES[framework]
     stop = domain.stop_price(price, domain.get_stop_loss_pct(label)[1])
     per_share = price - stop
     if per_share <= 0:

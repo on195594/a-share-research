@@ -191,43 +191,14 @@ def adjust(conn, changes: dict, *, expected_id, request_id, activated_by='web:ow
         return _activate_in_tx(conn, target['identity'], expected_id=expected_id, request_id=request_id,
                                reason=reason, activated_by=activated_by, stamp=stamp), diff
 
+
 def load_guides() -> dict[str, str]:
-    """Load policy guides directly from disk while rejecting symlinks and path traversal."""
+    """Load policy guides directly from disk, so the installed files are the only source."""
     base = ROOT / identity.GUIDE
-    if not base.exists() or base.is_symlink() or not base.is_dir():
-        raise PolicyError('无法读取政策指南目录', 503)
-    resolved_base = base.resolve()
-    guides: dict[str, str] = {}
-
-    def unreadable(error):
-        raise error
-
     try:
-        for current_dir, dirs, names in base.walk(on_error=unreadable):
-            dirs[:] = [d for d in dirs if d != '__pycache__' and not d.startswith('.')]
-            for d in dirs:
-                if (current_dir / d).is_symlink():
-                    raise PolicyError('政策指南不能包含符号链接', 503)
-            for item in names:
-                if item.startswith('.') or item.endswith(('.pyc', '.pyo')):
-                    continue
-                path = current_dir / item
-                if path.is_symlink():
-                    raise PolicyError('政策指南不能包含符号链接', 503)
-                if path.suffix not in ('.md', '.json'):
-                    continue
-                for component in (path, *path.parents):
-                    if component.is_symlink():
-                        raise PolicyError('政策指南不能包含符号链接', 503)
-                    if component == base:
-                        break
-                if not path.resolve().is_relative_to(resolved_base):
-                    raise PolicyError('政策指南路径越界', 503)
-                relative = identity._path(path.relative_to(base).as_posix())
-                guides[relative] = path.read_bytes().decode('utf-8')
-    except PolicyError:
-        raise
-    except (OSError, UnicodeError, ValueError) as exc:
+        guides = {path.relative_to(base).as_posix(): path.read_text(encoding='utf-8')
+                  for path in sorted(base.rglob('*')) if path.suffix in ('.md', '.json')}
+    except (OSError, UnicodeError) as exc:
         raise PolicyError('无法读取政策指南', 503) from exc
     if not guides:
         raise PolicyError('政策指南缺失', 503)
@@ -236,21 +207,11 @@ def load_guides() -> dict[str, str]:
 
 def installed_document_hashes() -> dict[str, str]:
     """Fingerprint the installed rules independently of the registered parameter identity."""
-    path = ROOT / identity.RULES
     try:
-        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(ROOT):
-            raise PolicyError('无法读取已安装的政策规则', 503)
-        docs = {identity.RULES: path.read_bytes().decode('utf-8')}
-        docs.update({identity.GUIDE + name: body for name, body in load_guides().items()})
-        for name, body in docs.items():
-            if not body.strip():
-                raise PolicyError('已安装的政策规则或指南为空', 503)
-            if name.endswith('.json'):
-                gate.loads_strict(body)
-    except PolicyError:
-        raise
-    except (OSError, ValueError) as exc:
-        raise PolicyError('已安装的政策规则或指南无效', 503) from exc
+        docs = {identity.RULES: (ROOT / identity.RULES).read_text(encoding='utf-8')}
+    except (OSError, UnicodeError) as exc:
+        raise PolicyError('无法读取已安装的政策规则', 503) from exc
+    docs.update({identity.GUIDE + name: body for name, body in load_guides().items()})
     return {name: hashlib.sha256(content.encode('utf-8')).hexdigest() for name, content in docs.items()}
 
 
@@ -265,9 +226,8 @@ def guide(conn, principal, name):
     if name is None:
         return dict(identity=manifest['identity'], code_commit=commit, paths=sorted(guides))
     try:
-        identity._path(name)
         content = guides[name]
-    except (identity.IdentityError, KeyError):
+    except KeyError:
         raise PolicyError('该政策没有此指南，请先发现可用路径', 404) from None
     return dict(identity=manifest['identity'], code_commit=commit, path=name, content=content)
 
@@ -284,49 +244,14 @@ def _evaluation(row):
             result[field] = gate.loads_strict(result[field])
             if not isinstance(result[field], dict):
                 raise ValueError('评估记录须为 JSON 对象')
-        context = result['capture_context']
-        action = context['request']['action']
-        modes = {'policy.monitor': 'service_monitor_capture', 'policy.daily_brief': 'service_daily_brief_capture',
-                 'policy.stop_alert': 'service_stop_alert_capture', 'policy.holdings_check': 'service_holdings_check_capture',
-                 'policy.position_size': 'derived_position_size', 'policy.portfolio_scenario': 'derived_portfolio_scenario'}
-        if (context['mode'] != modes[action] or not isinstance(context['source'], dict)
-                or context['request']['expected_activation_id'] != result['activation_id']):
-            raise ValueError('评估来源或激活指针不一致')
-        result['mode'] = context['mode']
+        action = result['capture_context']['request']['action']
+        result['mode'] = result['capture_context']['mode']
         if action in ('policy.monitor', 'policy.daily_brief'):
             raw = result['result'] if action == 'policy.monitor' else result['result']['snapshot']
-            from a_share_research.policy.monitor_engine import read_snapshot
-            result.snapshot = read_snapshot(raw, result['input'])
+            result.snapshot = models.MonitorSnapshot.model_validate(raw)
         return result
     except (ValueError, KeyError, TypeError) as exc:
         raise PolicyError('评估记录或采集来源损坏') from exc
-
-
-def _checked_evaluation(conn, row, *, parent=None):
-    receipt = _evaluation(row)
-    if receipt['mode'] in ('derived_position_size', 'derived_portfolio_scenario'):
-        try:
-            context, bundle = receipt['capture_context'], receipt['input']
-            reference = bundle['monitor_evaluation']
-            parent_id = reference['id']
-            if type(parent_id) is not int or not 0 < parent_id < receipt['id']:
-                raise ValueError('父评估编号无效')
-            if parent is None:
-                parent_row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (parent_id,)).fetchone()
-                if parent_row is None:
-                    raise ValueError('父评估不存在')
-                parent = _evaluation(parent_row)
-            if (parent['mode'] != 'service_monitor_capture' or parent['identity'] != receipt['identity']
-                    or parent['activation_id'] != receipt['activation_id']
-                    or parent['capture_context']['source'] != context['source']
-                    or parent['input']['risk_policy'] != bundle['risk_policy']
-                    or reference != dict(id=parent['id'])
-                    or context['request']['monitor_evaluation_id'] != parent_id
-                    or context['request']['proposal'] != bundle['proposal']):
-                raise ValueError('父评估或提案不匹配')
-        except (ValueError, KeyError, TypeError) as exc:
-            raise PolicyError('派生评估与父监控记录不一致') from exc
-    return receipt
 
 
 def evaluation(conn, principal, evaluation_id):
@@ -334,7 +259,7 @@ def evaluation(conn, principal, evaluation_id):
     row = conn.execute('SELECT * FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone()
     if row is None:
         raise PolicyError('评估记录不存在', 404)
-    return _checked_evaluation(conn, row)
+    return _evaluation(row)
 
 
 def inspect(conn):
@@ -353,7 +278,7 @@ def inspect(conn):
             problems.append(f"政策切换 {activation['id']}：{exc}")
     for row in conn.execute('SELECT * FROM policy_evaluations ORDER BY id'):
         try:
-            receipt = _checked_evaluation(conn, row)
+            receipt = _evaluation(row)
             version = read_version(conn, receipt['identity'])
             linked = conn.execute('SELECT identity FROM policy_activations WHERE id=?',
                                   (receipt['activation_id'],)).fetchone()

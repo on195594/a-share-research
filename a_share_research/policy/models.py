@@ -1,16 +1,13 @@
 """Typed monitoring results and owner-facing labels for the active policy."""
-from collections import Counter
 from collections.abc import Iterable
 from datetime import date as CalendarDate, datetime, timedelta
 from decimal import Decimal
-import json
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import Field, StrictBool, StrictInt, field_validator, model_validator
 
 from a_share_research.account.reconciliation import Code, Money, Value
-from a_share_research.core.market_data import SHANGHAI_TZ
-from a_share_research.policy import domain, research_cards, risk
+from a_share_research.policy import domain, risk
 
 
 GapField = Literal[
@@ -64,14 +61,6 @@ class DataGap(Value):
     action_code: GapActionCode = 'reconcile_holding'
     reason: str | None = None
     condition_id: StrictInt | None = None
-
-    @model_validator(mode='after')
-    def action_context(self):
-        if (self.action_code in ('repair_l3_contract', 'repair_l3_review_date')) != (self.condition_id is not None):
-            raise ValueError('L3 条件修订必须指明条件编号')
-        if (self.action_code in ('complete_p3_review', 'restore_industry_context')) != bool(self.reason):
-            raise ValueError('P3 与行业资料复核必须指明原因')
-        return self
 
     @property
     def dedup_key(self):
@@ -167,17 +156,6 @@ class L3Escalation(_Signal):
     evidence_cadence: str | None = None
     key_fields = ('condition_id', 'contract')
 
-    @model_validator(mode='after')
-    def condition_evidence(self):
-        if self.candidate == 'trade' and (self.reason_code != 'l3_candidate' or self.condition_id is None):
-            raise ValueError('L3 交易候选必须对应已触发的条件')
-        if self.contract is not None:
-            if self.reason_code != 'l3_candidate' or self.condition_id is not None:
-                raise ValueError('论点核实提示不能指定单条 L3 条件')
-        elif self.condition_id is None:
-            raise ValueError('L3 条件提示缺少条件编号')
-        return self
-
     def render_zh(self) -> str:
         if self.contract:
             return f'L3 持仓论点待核实：{_L3_CONTRACTS[self.contract]}'
@@ -242,12 +220,6 @@ class DenominatorMissingEscalation(_Signal):
     portfolio_value_missing: StrictBool = False
     account_scope_missing: StrictBool = False
 
-    @model_validator(mode='after')
-    def missing_input(self):
-        if not (self.portfolio_value_missing or self.account_scope_missing):
-            raise ValueError('须注明缺失组合总资产或账户范围')
-        return self
-
     def render_zh(self) -> str:
         reasons = []
         if self.portfolio_value_missing:
@@ -279,12 +251,6 @@ class QuoteCoverage(Value):
     active: Annotated[StrictInt, Field(ge=0)]
     complete: StrictBool
 
-    @model_validator(mode='after')
-    def counts(self):
-        if self.priced > self.active or self.complete != (self.priced == self.active):
-            raise ValueError('行情覆盖数与完整状态不一致')
-        return self
-
 
 class MonitorQuote(Value):
     status: Literal['fresh', 'prior_close', 'stale', 'unavailable', 'conflicted']
@@ -299,16 +265,6 @@ class MonitorQuote(Value):
     industry_source: str | None = None
     industry_as_of: str | None = None
     relative_change_pct: Money | None = None
-
-
-    @model_validator(mode='after')
-    def quote_timestamp(self):
-        stamp = f'{self.quote_date}T{self.quote_time}' if self.quote_date and self.quote_time else None
-        if self.as_of != stamp:
-            raise ValueError('行情时点与日期、时间不符')
-        if stamp:
-            datetime.fromisoformat(stamp)
-        return self
 
 
 class MonitorHoldingRow(Value):
@@ -366,13 +322,10 @@ class MonitorAccountSummary(Value):
     denominator_requires_review: StrictBool = False
     denominator_components: dict[str, Money] | None = None
 
-
     @field_validator('risk_policy')
     @classmethod
-    def registered_policy(cls, values):
-        parameters = risk.snapshot_parameters(values)
-        risk.validate_parameters(parameters)
-        return parameters
+    def exact_policy(cls, values):
+        return risk.snapshot_parameters(values)
 
 
 def trade_candidate(status, same_day, escalations):
@@ -399,136 +352,12 @@ class MonitorSnapshot(Value):
     review_prompts: list[dict] = Field(default_factory=list)
     manifest: dict = Field(default_factory=dict)
 
-    @model_validator(mode='after')
-    def consistent_assessment(self):
-        stamp = datetime.fromisoformat(self.as_of)
-        if stamp.utcoffset() is None:
+    @field_validator('as_of')
+    @classmethod
+    def zoned(cls, value):
+        if datetime.fromisoformat(value).utcoffset() is None:
             raise ValueError('监控快照须有时区')
-        stamp = stamp.astimezone(SHANGHAI_TZ)
-        priced = sum(row.quote.status in ('fresh', 'prior_close') for row in self.holdings)
-        if (self.quote_coverage.priced, self.quote_coverage.active) != (priced, len(self.holdings)):
-            raise ValueError('行情覆盖范围与持仓报价不一致')
-        for row in self.holdings:
-            quote = row.quote
-            usable = quote.status in ('fresh', 'prior_close')
-            if usable != (quote.price is not None) or usable and not (
-                quote.price > 0 and quote.source and quote.as_of and quote.quote_date and quote.quote_time
-            ):
-                raise ValueError('有效行情必须具备现价、来源及时间')
-        if self.account.account_scope and self.account.risk_policy.get('account_scope') not in (None, self.account.account_scope):
-            raise ValueError('账户与风险政策作用域不一致')
-        if risk.policy_window_status(self.account.risk_policy, stamp):
-            raise ValueError('评估时点不在政策生效期间')
-        self._verify_risk()
-        self._verify_research(stamp.date())
-        same_day = all(h.quote.status == 'fresh' and h.quote.quote_date == stamp.date().isoformat()
-                       for h in self.holdings)
-        trade = trade_candidate(self.data_status, same_day, self.escalations)
-        if (self.action_status == 'trade_candidate') != trade or self.requires_user_confirmation != trade:
-            raise ValueError('交易候选及确认要求与当日行情或信号不一致')
-        if (self.review_status == 'cleared' or self.action_status == 'no_action' or self.stop_reason) and not (
-            self.stop_reason == 'clean_fast_gate' and self.review_status == 'cleared' and self.action_status == 'no_action'
-            and self.data_status == 'complete' and self.valuation_status == 'exact'
-            and self.account.risk_budget_status == 'within_budget' and self.account.portfolio_value is not None
-            and same_day and self.quote_coverage.complete and not self.escalations and not self.data_gaps
-            and all(h.quote.status == 'fresh' and h.quote.price is not None and h.quote.price > 0
-                    and h.shares is not None and h.shares > 0 and h.framework and h.framework_confident
-                    and h.stop_loss_15 is not None and h.quote.price > h.stop_loss_15
-                    and h.stop_loss_20 is not None and h.quote.price > h.stop_loss_20
-                    and h.stop_risk is not None and h.l3.get('contract') == 'versioned'
-                    and h.l3.get('conditions') and all(c.get('status') == 'not_triggered' and not c.get('review_due')
-                                                       for c in h.l3['conditions']) for h in self.holdings)
-        ):
-            raise ValueError('完整通过监控须有齐备的行情、风险与复核依据')
-        if self.review_status == 'blocked' and self.action_status == 'trade_candidate':
-            raise ValueError('复核受阻不能形成交易候选')
-        if self.data_status in ('stale', 'unavailable', 'conflicted') and self.review_status != 'blocked':
-            raise ValueError('行情过期、缺失或冲突必须阻断复核')
-        if self.data_status == 'complete' and self.data_gaps:
-            raise ValueError('资料存在缺口不能标记完整')
-        return self
-
-    def _verify_risk(self):
-        account = self.account
-        portfolio = account.portfolio_value
-        if (portfolio is not None) != (account.denominator_status == 'explicit') or (
-            portfolio is not None and portfolio <= 0
-        ):
-            raise ValueError('分母状态与组合总资产不一致')
-        if not account.denominator_requires_review and not (
-            account.account_scope and account.portfolio_value_as_of and portfolio is not None
-        ):
-            raise ValueError('已核实分母须有账户范围、金额与估值时点')
-        denominator = portfolio if (account.account_scope and
-                                    account.risk_policy.get('source') != 'not_applied_account_scope_required') else None
-        parts = account.denominator_components
-        if portfolio is not None and (not parts or parts.keys() != {'account_value', 'off_account_strategy_cash'}
-                                      or sum(parts.values(), Decimal(0)) != portfolio):
-            raise ValueError('组合总资产与分母分项不一致')
-        counts = Counter(row.code for row in self.holdings)
-        evidence = []
-        for row in self.holdings:
-            fields = risk.calculate_position_risk(row.shares if counts[row.code] == 1 else None, row.quote.price,
-                                                  row.stop_loss_20, denominator, row.reference_cost)
-            if any(value != getattr(row, name) for name, value in fields.items()):
-                raise ValueError('持仓估值或止损风险与持股、行情及止损线不一致')
-            evidence.append(dict(code=row.code, **fields))
-        values = [h.market_value for h in self.holdings if h.market_value is not None]
-        valuation = ('exact' if len(values) == len(self.holdings) else
-                     'priced_positions_lower_bound' if values else 'unavailable')
-        stock = sum(values, Decimal(0)) if values else None
-        weight = stock / denominator * 100 if stock is not None and denominator is not None else None
-        if (self.valuation_status, account.stock_market_value, account.stock_weight_pct) != (valuation, stock, weight):
-            raise ValueError('账户估值与已定价持仓不一致')
-        if account.ledger_cash is not None and not account.benchmark_sleeve_shares and len(values) == len(self.holdings):
-            if parts is not None and parts['account_value'] != account.ledger_cash + sum(values, Decimal(0)):
-                raise ValueError('账本现金和持仓市值与账户估值不一致')
-        budget = risk.assess(evidence, denominator, account.risk_policy, account_scope=account.account_scope,
-                             denominator_source=account.portfolio_value_source or 'ledger')
-        expected = {b['code']: b for b in budget.pop('breaches')}
-        actual = [e for e in self.escalations if isinstance(e, RiskBudgetEscalation)]
-        if len(actual) != len(expected) or {e.code for e in actual} != expected.keys():
-            raise ValueError('风险超限提示与已定价持仓不一致')
-        for signal in actual:
-            breach = expected[signal.code]
-            if signal.candidate != 'review' or any(
-                getattr(signal, k) != breach[k] for k in ('amount', 'principal', 'unrealized_gain', 'ratio_pct',
-                                                          'limit_pct', 'denominator', 'account_scope')
-            ):
-                raise ValueError('风险超限归因与止损预算不一致')
-        if any(getattr(account, name) != value for name, value in budget.items()):
-            raise ValueError('组合风险汇总与持仓止损风险不一致')
-
-    def _verify_research(self, day):
-        thesis = [e for e in self.escalations if isinstance(e, ThesisReviewEscalation)]
-        if not self.research:
-            if self.review_prompts or thesis:
-                raise ValueError('研究提示缺少来源卡')
-            return
-        try:
-            status = self.research['status']
-            if status not in ('ok', 'not_configured', 'unavailable', 'skipped'):
-                raise ValueError('未知研究资料状态')
-            cards = [row['card'] for group in ('holdings', 'candidates')
-                     for row in self.research[group] if row['card'] is not None]
-            if cards and status != 'ok' or len({card['code'] for card in cards}) != len(cards):
-                raise ValueError('研究卡范围或状态不一致')
-            raw = dict(status=status, cards=cards, missing=[dict(code=c) for c in self.research['missing']])
-            if status == 'unavailable':
-                raw['reason'] = self.research['reason']
-            computed, prompts, signals = research_cards.summarize(
-                raw, [h.code for h in self.holdings], day, self.account.risk_policy.get('untradable_boards'))
-        except (AttributeError, IndexError, KeyError, TypeError):
-            raise ValueError('研究提示缺少可核实的研究卡证据') from None
-        # JSON distinguishes booleans from numeric evidence (Python's True == 1).
-        keys = ('holdings', 'candidates', 'opportunity_costs')
-        actual = ([self.research.get(k) for k in keys], self.review_prompts)
-        expected = ([computed[k] for k in keys], prompts)
-        if (json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True)
-                or {e.code: e for e in thesis} != {
-                    x['code']: ThesisReviewEscalation.model_validate(x) for x in signals
-                } or len(thesis) != len(signals)):
-            raise ValueError('研究提示、动作条件与来源卡不一致')
+        return value
 
 
 StopLevel = Literal['near', 'stop1', 'stop2']
