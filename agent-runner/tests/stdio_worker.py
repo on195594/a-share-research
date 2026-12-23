@@ -76,8 +76,8 @@ async def main():
                                 total_assets=Decimal("240000"), candidate_closes={}, pool_high_water=Decimal("240000"),
                                 pool_drawdown=Decimal("0"), identity="stdio-test", activation_id=1, evidence_refs={},
                                 holdings={"600519": PricedHolding(100, 100, Decimal("1200"), "A通用", close=close)})
-            material = {"candidates": [], "snapshot": {"candidate_closes": {}}}
-            session = CapitalSession(conn, task, snapshot, {}, material, active_profile=model_profile.load_active())
+            material = {"companies": []}
+            session = CapitalSession(conn, task, snapshot, {}, material, cards={}, active_profile=model_profile.load_active())
 
         async with stdio_server() as streams:
             await session.serve(*streams)

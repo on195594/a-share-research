@@ -106,13 +106,16 @@ def ready_account(account, monkeypatch):
     return account
 
 
-def scripted(monkeypatch, proposals, *, attempts=4):
+def limit_attempts(monkeypatch, attempts):
+    active = model_profile.load_active()
+    limits = active.profile.limits.model_copy(update={'capital_decision_attempts': attempts})
+    frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
+    monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
+
+
+def scripted(monkeypatch, proposals, *, attempts=6):
     feedback = []
-    if attempts != 4:
-        active = model_profile.load_active()
-        limits = active.profile.limits.model_copy(update={'capital_decision_attempts': attempts})
-        frozen = active._replace(profile=active.profile.model_copy(update={'limits': limits}))
-        monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
+    limit_attempts(monkeypatch, attempts)
 
     async def compare(session):
         async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
@@ -120,7 +123,8 @@ def scripted(monkeypatch, proposals, *, attempts=4):
             async with ClientSession(*client_io) as client:
                 await client.initialize()
                 declared = {t.name: t.input_schema for t in (await client.list_tools()).tools}
-                assert declared.keys() == {'submit_proposal', 'evaluate_legs', 'record_call'}
+                assert declared.keys() == {'research_report', 'public_data', 'disclosure_page',
+                                           'evaluate_legs', 'submit_proposal', 'record_call'}
                 held = sorted(session.snapshot.holdings)
                 assert declared['submit_proposal'] == capital_decide.proposal_schema(held, session.snapshot.review_ids)
                 assert declared['submit_proposal']['properties']['holdings']['required'] == held
@@ -176,11 +180,11 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     assert replay == first | dict(status='done', recommendation_id=1)
     assert_idle_fast_path(ctx.connection, monkeypatch)
     calls_json, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    first_call = json.loads(calls_json)[0]
+    first_call, = json.loads(calls_json)
     assert 'research' not in first_call['tools'][0]['parameters']['properties']
     material = json.loads(first_call['messages'][1]['content'])
     assert not {'research_questions', 'research_blocked'} & material.keys()
-    assert next(c for c in material['candidates'] if c['code'] == '600991')['card']['gaps'] == CARD_GAPS
+    assert {c['code'] for c in material['companies']} == {'600991', '600993'}
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record is not None and record['proposal'] == KEEP and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:real:2026-11-27'
@@ -206,7 +210,7 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     ctx, _ = ready_account
     first = invoke(ctx, 'capital_decision_request', {})['data']
     proposals = [initial, *([initial] * 2 if last_status == 'rejected' else []), corrected]
-    replies = scripted(monkeypatch, proposals)
+    replies = scripted(monkeypatch, proposals, attempts=4)
     assert worker.run_once(ctx.connection, 'fast')
     assert len(replies) == len(proposals) and replies[0].is_error and not replies[-1].is_error
     feedback = replies[0].structured_content
@@ -227,7 +231,10 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
         assert leg['reason_code'] == 'insufficient_cash' and leg['executed_shares'] == 0
         assert final['ruling']['cash_after'] == 15000
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
-    assert json.loads(calls)[1]['messages'][-1]['content'] == feedback
+    calls = json.loads(calls)
+    # The newest call carries the whole conversation; earlier ones keep only their own answer and cost.
+    assert [('messages' in call, 'tools' in call) for call in calls] == [(False, False)] * (len(calls) - 1) + [(True, True)]
+    assert calls[-1]['messages'][3]['content'] == feedback and calls[0]['response'] == initial
 
 
 def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
@@ -243,149 +250,52 @@ def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
         research_queries.enqueue_blind_run(conn, 'retired', code=code, run_request=UserQuestionRun(question=CARD_GAPS[0]))
 
 
-def test_model_ranks_ready_and_watch_separately_and_does_not_promote_a_veto():
-    # Dec 9 BYD and 申通, plus structural variants for the ready/veto paths.
-    closes = {'002594': '71.56', '002468': '14.83', '601899': '25', '600519': '1539.8'}
-    card = dict(stance_action='等价格')
-    def sample(code, threshold, *, ready=False, action='等价格'):
-        return dict(code=code, name=code, card=card, thresholds=[threshold, threshold], ready=ready,
-                    confirmation='已独立二检' if ready or action == '回避' else '缺独立二检',
-                    period_cards=[card, dict(stance_action=action)])
-    items = [sample('002468', 14.15699), sample('600519', 1600, action='回避'),
-             sample('002594', 70.40852), sample('601899', 26, ready=True)]
-    data = dict(candidates=items, snapshot=dict(candidate_closes=closes))
-    ranked = capital_material.for_model(data)['candidates']
-    assert [r['code'] for r in ranked] == ['601899', '002594', '002468', '600519']
-    assert ranked[1]['ready'] is False and 'card' not in ranked[1]
-    assert items[0]['code'] == '002468'  # leave the host snapshot intact
-
-
-def test_failed_retry_and_empty_candidate_evidence_isolation(ready_account, monkeypatch):
+def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_account, monkeypatch):
+    """Two agreeing cards and the buy threshold are evidence, not permission; the ruling still binds."""
     ctx, _ = ready_account
     conn = ctx.connection
-    db_path = conn.execute('PRAGMA database_list').fetchone()[2]
-    orig_fetch = market.fetch_monitor_price_quotes
-    price_override: dict[str, float] = {}
-    quote_day_now = CLOSE.date().isoformat()
-
-    def dynamic_prices(codes, industry_cache, quote_day=None):
-        quotes, industries = orig_fetch(codes, industry_cache, quote_day)
-        for c, q in list(quotes.items()):
-            px = price_override.get(c, q.price)
-            quotes[c] = replace(q, price=px, quote_date=quote_day_now)
-        return quotes, industries
-
-    monkeypatch.setattr(market, 'fetch_monitor_price_quotes', dynamic_prices)
-    monkeypatch.setattr(
-        market.CloseHistory,
-        'trading_days',
-        lambda self, start, end: {d for d in (CLOSE.date(), MONDAY.date()) if start <= d <= end},
-    )
-
-    # Attempt 1 sees 601899 as a near-miss watch candidate, but fails before freezing.
-    publish_sample(conn, SAMPLES[2])
-    task_info = invoke(ctx, 'capital_decision_request', {})['data']
-    scripted(monkeypatch, [buy(10000)])
-    assert worker.run_once(conn, 'fast')
-    assert conn.execute('SELECT status FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()[0] == 'failed'
-    stale_calls, = conn.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (task_info['task_id'],)).fetchone()
-    assert len(json.loads(stale_calls)) == 1
-
-    # Before retry, 601899 rises well past the 10% watch band -> retry sees 0 visible candidates and freezes [].
-    price_override['601899'] = 200.0
-    assert invoke(ctx, 'capital_decision_request', {})['data']['task_id'] == task_info['task_id']
-    replies = scripted(monkeypatch, [KEEP])
-    assert worker.run_once(conn, 'fast') and not replies[0].is_error
-    frozen = capital_recommendations.get(conn, 1)
-    assert frozen['snapshot']['candidate_evidence'] == []
-    # New format empty list means zero visible candidates at decision time (NOT missing), ignoring attempt 1's calls!
-    assert capital_scoring.opportunity_samples(db_path) == ([], [])
-
-    # When 002946 is confirmed ready and actually bought on another close, executed buy is excluded from opportunities.
-    quote_day_now = MONDAY.date().isoformat()
-    monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
-    publish_sample(conn, SAMPLES[1])
-    publish_sample(conn, SAMPLES[3], request=BlindSecondCheckRun())
-    price_override['002946'] = 16.0
-    invoke(ctx, 'capital_decision_request', {})
-    buy_milk = dict(decision='change', holdings={}, changes=[dict(
-        legs=[dict(side='buy', code='002946', shares=100)],
-        funding_source='账户现金', destination='买入新乳业', reason_vs_keep='独立二检且价格达门槛',
-        invalidating_evidence='毛利率下滑', valid_until='2026-12-10')])
-    cited = buy_milk | dict(changes=[buy_milk['changes'][0] | dict(evidence_ids=['E1'])])
-    replies = scripted(monkeypatch, [buy_milk, cited])
-    assert worker.run_once(conn, 'fast')
-    assert replies[0].is_error and '换案' in replies[0].structured_content['error']
-    assert not replies[1].is_error
-    bought_rec = capital_recommendations.get(conn, 2)
-    assert bought_rec['snapshot']['citable_evidence'][0]['code'] == '002946'
-    assert bought_rec['snapshot']['candidate_evidence'] == [dict(
-        code='002946', name='新乳业', ready=True,
-        thresholds=[SAMPLES[3]['body']['stance_calc']['price'], SAMPLES[1]['body']['valuation_calc']['v2']['support_below']],
-        stance_actions=[SAMPLES[3]['body']['stance_calc']['action'], SAMPLES[1]['body']['stance_calc']['action']],
-        confirmation='已独立二检',
-        trial='executable', blocker_code=None,
-    )]
-    assert capital_scoring.opportunity_samples(db_path) == ([], [])
-
-
-def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_account, monkeypatch):
-    ctx, _ = ready_account
-    conn = ctx.connection
-    zijin, milk, zijin_repeat, milk_repeat = SAMPLES[:4]
+    milk, milk_repeat = SAMPLES[1], SAMPLES[3]
     publish_sample(conn, milk)
     publish_sample(conn, milk_repeat, request=UserQuestionRun(holdings_context=True))
+    snapshot, _, material, cards = capital_material.prepare_session(conn)
+    companies = {c['code']: c for c in material['companies']}
+    hurdle = milk['body']['valuation_calc']['v2']['support_below']
+    # One card, never double checked: under the old gate this company could not be bought at all.
+    assert companies['002946']['hurdle_prices'] == [hurdle] and companies['002946']['framework']
+    assert len(companies['601899']['hurdle_prices']) == 2
+    assert snapshot.candidate_closes.keys() == companies.keys() == cards.keys()
 
-    def candidate(code):
-        snapshot, _, material, _ = capital_material.prepare_session(conn)
-        item = next(c for c in material['candidates'] if c['code'] == code)
-        assert (code in snapshot.ready_codes) == item['ready']
-        return item
-
-    z_prices = [r['body']['valuation_calc']['v2']['support_below'] for r in (zijin_repeat, zijin)]
-    m_price = milk['body']['valuation_calc']['v2']['support_below']
-    confirmed = candidate('601899')
-    assert confirmed['thresholds'] == z_prices and confirmed['ready']
-    first = candidate('002946')
-    assert first['thresholds'] == [m_price] and not first['ready']
-    publish_sample(conn, milk_repeat, request=BlindSecondCheckRun())
-    second = candidate('002946')
-    assert second['thresholds'] == [milk_repeat['body']['stance_calc']['price'], m_price]
-    assert not second['ready']  # The captured 16.90 close is between the two thresholds.
-
-    invalid = buy(100)
-    leg, = invalid['changes'][0]['legs']
-    leg.update(code='002946')
-    alternative = KEEP | dict(alternatives=[dict(legs=[leg], verdict='门槛分歧')])
+    small, oversized = buy(100), buy(90000)
+    for proposal in (small, oversized):
+        proposal['changes'][0]['legs'][0]['code'] = '002946'
     invoke(ctx, 'capital_decision_request', {})
-    replies = scripted(monkeypatch, [invalid, alternative, buy(100)])
+    replies = scripted(monkeypatch, [oversized, small])
     assert worker.run_once(conn, 'fast')
-    for reply, path in zip(replies[:2], ('changes', 'alternatives'), strict=True):
-        assert reply.is_error and f'{path}[0].legs[0].code' in reply.structured_content['error']
-        assert 'ready=true' in reply.structured_content['error']
-    assert not replies[-1].is_error
-    record = capital_recommendations.get(conn, replies[-1].structured_content['recommendation_id'])
-    refs = record['snapshot']['evidence_refs']['candidate_report_ids']
-    blind_ids = [row[0] for row in conn.execute(
-        f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}")]
-    assert sorted(refs) == sorted(blind_ids)
+    assert replies[0].is_error and replies[0].structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
+    record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
+    leg, = record['ruling']['legs']
+    assert (leg['code'], leg['status'], leg['executed_shares']) == ('002946', 'executable', 100)
+    # Only blind research reaches the decision, including through the frozen references.
+    blind_ids = {row[0] for row in conn.execute(
+        f"SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id WHERE {research_queries.BLIND_FORMAL_REPORT}")}
+    assert set(record['snapshot']['evidence_refs']['candidate_report_ids']) <= blind_ids
 
-    # Minimal variants of the same captured report isolate the veto and a new reporting period.
-    publish_sample(conn, zijin | {'body': zijin['body'] | {'stance_calc': {'action': '回避'}}})
-    publish_sample(conn, SAMPLES[4], request=BlindSecondCheckRun())
-    _, _, mat_vetoed, _ = capital_material.prepare_session(conn)
-    vetoed = next(c for c in capital_material.for_model(mat_vetoed)['candidates'] if c['code'] == '601899')
-    assert not vetoed['ready'] and vetoed['confirmation'] == '已独立二检' and vetoed['stance_actions'] == [SAMPLES[4]['body']['stance_calc']['action'], '回避']
-    # A same-period report without a stance (pre-contract shape) neither counts as a run nor blocks readiness.
-    publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'stance_calc': None}})
-    publish_sample(conn, zijin | {'period': '2026-12-31'})
-    current = candidate('601899')
-    assert not current['ready'] and current['thresholds'] == z_prices[-1:]
-    publish_sample(conn, zijin_repeat | {'period': '2026-12-31'}, request=BlindSecondCheckRun())
-    assert candidate('601899')['ready']
-    # A priced first card cannot substitute for missing pricing on another run in the same period.
-    publish_sample(conn, zijin | {'period': '2026-12-31', 'body': zijin['body'] | {'valuation_calc': None}})
-    assert not candidate('601899')['ready']
+
+def test_author_reads_the_frozen_report_and_only_companies_in_the_material(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    snapshot, parameters, material, cards = capital_material.prepare_session(conn)
+    task = dict(id=1, request_id='r', created_by=1, close_day=material['close_day'], ledger_version=0)
+    session = capital_decide.CapitalSession(conn, task, snapshot, parameters, material, cards=cards,
+                                            active_profile=model_profile.load_active())
+    listed = next(c for c in material['companies'] if c['code'] == '601899')
+    publish_sample(conn, SAMPLES[0])  # Published after the freeze.
+    read = session._research_report({'code': '601899'}).structured_content
+    assert read['report_id'] == listed['report_id'] and read['summary'] == SAMPLES[2]['body']['summary']
+    assert read['valuation_calc'] == SAMPLES[2]['body']['valuation_calc'] and read['risks']
+    for reply in (session._research_report({'code': '600519'}), session._research_report({}),
+                  session.evidence.read('public_data', {'topic': 'prices', 'code': '600519'})):
+        assert reply.is_error
 
 
 @pytest.mark.parametrize('variant, confirmed', [
@@ -394,7 +304,7 @@ def test_only_latest_period_blind_cards_qualify_and_all_thresholds_bind(ready_ac
     ('with_prior', False), ('with_parent', False), ('holdings_request', False),
     ('no_material_snapshot', True), ('later_ordinary', False),
 ])
-def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, variant, confirmed):
+def test_zijin_confirmation_is_shared_by_library_and_second_checks(ready_account, variant, confirmed):
     """Exercise constructed independence evidence, not the historical Zijin runs' provenance."""
     (ctx, _) = ready_account
     conn = ctx.connection
@@ -408,19 +318,14 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         library = candidates.library(conn)
         assert not library['gaps'], library['gaps']
         row, = (x for x in library['rows'] if x['code'] == code)
-        snapshot, _, material, _ = capital_material.prepare_session(conn)
-        item, = (x for x in material['candidates'] if x['code'] == code)
-        assert row['ready'] is item['ready'] is confirmed
-        assert (code in snapshot.ready_codes) is confirmed
-        assert item['confirmation'] == expected_status
-        assert len(item['thresholds']) == 2 and min(item['thresholds']) >= close
+        assert row['ready'] is confirmed
         # Event discovery and company profile both read the same ready_set confirmation.
         latest_card = research_queries.card_or_none(conn, code)
         assert latest_card is not None
         period_ev = ready_set.period_evidence(conn, latest_card, CLOSE.date())
         assert period_ev.status == expected_status
         assert period_ev.needs_check(close) is (not confirmed)
-        assert period_ev.cards == item['period_cards']
+        assert len(period_ev.cards) == 2 and min(c['threshold'] for c in period_ev.cards) >= close
         stock_reports = reading.stock_reports(conn, code)
         head = next(r for r in stock_reports if r['input_mode'] == 'blind' and not r['replay_of'] and not r['feedback_text'])
         head_record = reading.report(conn, head['id'])
@@ -431,10 +336,10 @@ def test_zijin_confirmation_is_shared_by_library_and_capital(ready_account, vari
         if head['intent'] == 'blind_second_check':
             assert (change is not None) is confirmed
             if confirmed:
-                assert change['independent'] is True and change['id'] == item['period_cards'][1]['report_id']
+                assert change['independent'] is True and change['id'] == period_ev.cards[1]['report_id']
         else:
             assert change is None
-        return item['period_cards']
+        return period_ev.cards
 
     second, first = check(True)
     assert 'material_sha256' not in second and 'material_sha256' not in first
@@ -499,10 +404,8 @@ def test_material_event_missed_by_older_card_blocks_pair_until_rechecks_cover_it
     def check_state() -> tuple[str, bool, list[dict]]:
         library = candidates.library(conn)
         row, = (x for x in library['rows'] if x['code'] == code)
-        snapshot, _, material, _ = capital_material.prepare_session(conn)
-        item, = (x for x in material['candidates'] if x['code'] == code)
-        assert row['ready'] is item['ready'] is (code in snapshot.ready_codes)
-        return item['confirmation'], row['ready'], item['period_cards']
+        found = ready_set.period_evidence(conn, research_queries.card_or_none(conn, code), CLOSE.date())
+        return found.status, row['ready'], found.cards
 
     confirmation, ready, (second, first) = check_state()
     assert (confirmation, ready) == ('已独立二检', True)
@@ -687,7 +590,7 @@ def test_first_stop_without_monitor_requires_response_before_freeze(account, mon
     assert worker.run_once(conn, 'fast')
     assert [r.is_error for r in replies] == [True, True, True, False]
     assert 'R1' in replies[0].structured_content['error'] and 'R2' in replies[2].structured_content['error']
-    call = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()[0])[0]
+    call = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()[0])[-1]
     schema = call['tools'][0]['parameters']
     assert 'review_responses' in schema['required']
     field = schema['properties']['review_responses']
@@ -698,7 +601,7 @@ def test_first_stop_without_monitor_requires_response_before_freeze(account, mon
     snapshot = saved['snapshot']
     assert not snapshot['evidence_refs']['monitor_evaluation_ids']
     assert snapshot['holdings']['600990']['stop_loss_15'] == '10.200'
-    assert snapshot['review_items'] == material['snapshot']['review_items']
+    assert snapshot['review_items'] == material['account']['review_items']
     item, = snapshot['review_items']
     assert (item['id'], item['code'], item['reason_code']) == ('R1', '600990', 'price_stop_1')
     assert item['dedup_key'] == ['600990', 'price_stop_1'] and '跌破第一档止损' in item['text']
@@ -901,12 +804,10 @@ def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sel
     assert not replies[1].is_error
 
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    material = json.loads(json.loads(calls)[-1]['messages'][1]['content'])
     assert material['policy_constraints']['drawdown_halted'] is True
-    assert material['comparisons']['buy_policy_status']['reason_code'] == 'drawdown_halt'
-    assert material['comparisons']['cash_buys'] == [] and material['comparisons']['sell_then_buy'] == []
-    cand = next(c for c in material['candidates'] if c['code'] == '601899')
-    assert cand['card']['expected_return'] > 0.1
+    cand = next(c for c in material['companies'] if c['code'] == '601899')
+    assert cand['expected_return'] > 0.1
 
     record = capital_recommendations.get(conn, replies[1].structured_content['recommendation_id'])
     assert record['proposal']['decision'] == 'keep'
@@ -937,9 +838,8 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(funded_acc
     assert not replies[0].is_error
 
     calls, = conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()
-    material = json.loads(json.loads(calls)[0]['messages'][1]['content'])
+    material = json.loads(json.loads(calls)[-1]['messages'][1]['content'])
     assert material['policy_constraints']['drawdown_halted'] is False
-    assert material['comparisons']['sell_then_buy']
 
     record = capital_recommendations.get(conn, replies[0].structured_content['recommendation_id'])
     assert [leg['status'] for leg in record['ruling']['legs']] == ['executable', 'executable']
@@ -968,6 +868,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
     conn = ctx.connection
     publish_sample(conn, SAMPLES[1])
     invoke(ctx, 'capital_decision_request', {})
+    limit_attempts(monkeypatch, 4)
 
     async def exercise(session):
         async with create_client_server_memory_streams() as (client_io, server_io), anyio.create_task_group() as group:
@@ -998,7 +899,6 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100}]}, '候选或持仓代码'),
                     ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': None}]}, 'legs.0.framework'),
                     ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'legs.0.framework'),
-                    ({'legs': [{'side': 'buy', 'code': '002946', 'shares': 100}]}, 'ready=true'),
                     ({'legs': [{'side': 'buy', 'code': '600992', 'shares': 100}]}, '行业未确认'),
                     ({'legs': [{'side': 'hold', 'code': '600990', 'shares': 100}]}, 'legs.0.side'),
                     ({'legs': [{'side': 'sell', 'code': '600990', 'shares': -100}]}, 'legs.0.shares'),
@@ -1007,7 +907,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                     assert err.is_error and snippet in err.structured_content['error']
                 assert session.attempt == 1
 
-                for _ in range(capital_decide.MAX_EVALUATIONS - 10):
+                for _ in range(capital_decide.MAX_EVALUATIONS - 9):
                     ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
                     assert not ok.is_error
                 capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
@@ -1053,7 +953,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
     with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
         capital_recommendations.validate_legs(
             capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
-            held={'600990'}, candidate_codes={'601899', '600992'}, ready_codes={'601899'}, addable_codes=set(),
+            held={'600990'}, candidate_codes={'601899', '600992'},
             frameworks={'601899': 'C资源', '600992': None},
         )
 

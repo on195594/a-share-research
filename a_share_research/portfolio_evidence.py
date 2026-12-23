@@ -1,4 +1,5 @@
-"""Public sources for a single portfolio prompt; no database or arbitrary URL/file access."""
+"""Public sources for one fast task about a fixed set of companies; no database or arbitrary URL/file access."""
+from collections.abc import Collection
 from dataclasses import replace
 from datetime import datetime, timedelta
 import re
@@ -44,9 +45,9 @@ PAGE = types.Tool(
 
 
 class Evidence:
-    def __init__(self, facts):
-        self.codes = {line.code for line in facts.lines if line.shares}
-        captured = datetime.fromisoformat(facts.captured_at).astimezone(db.SHANGHAI)
+    def __init__(self, codes: Collection[str], captured_at: datetime):
+        self.codes = frozenset(codes)
+        captured = captured_at.astimezone(db.SHANGHAI)
         self.captured_day = captured.date()
         self.end = latest_close_day(captured)
         self.documents: list[sources.Document] = []
@@ -57,7 +58,10 @@ class Evidence:
         try:
             if name == PAGE.name:
                 parsed = DisclosurePageArgs.model_validate(args)
-                return receipt(self._page(parsed) | {'retrieved_at': db.now()})
+                try:
+                    return receipt(self._page(parsed) | {'retrieved_at': db.now()})
+                except (sources.SourceError, ProviderTransportError):
+                    return receipt({'error': '该披露原文暂不可用'}, error=True)
             if name != PUBLIC.name:
                 return receipt({'error': '未知取证工具'}, error=True)
             parsed = PublicDataArgs.model_validate(args)
@@ -66,13 +70,13 @@ class Evidence:
 
         if parsed.topic == 'benchmark':
             if parsed.query is not None or (parsed.code is not None and parsed.code not in self.codes):
-                reason = '仅限本轮实际持仓' if parsed.code is not None and parsed.code not in self.codes else '参数不符合本轮工具格式'
+                reason = '仅限本轮材料中的公司' if parsed.code is not None and parsed.code not in self.codes else '参数不符合本轮工具格式'
                 return receipt({'error': reason}, error=True)
         else:
             if parsed.code is None or (parsed.query is not None and parsed.topic != 'announcements'):
                 return receipt({'error': '参数不符合本轮工具格式'}, error=True)
             if parsed.code not in self.codes:
-                return receipt({'error': '仅限本轮实际持仓'}, error=True)
+                return receipt({'error': '仅限本轮材料中的公司'}, error=True)
 
         query = (parsed.query or '').strip()
         key = (parsed.topic, None if parsed.topic == 'benchmark' else parsed.code, query)

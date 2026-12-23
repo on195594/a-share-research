@@ -45,7 +45,7 @@ def account(tmp_path):
             as_of=datetime.fromisoformat('2026-11-27T15:00:00+08:00'), account_scope='fixture-pool',
             cash=Decimal('5000'), total_assets=Decimal('13000'),
             holdings={'600981': ledger.PricedHolding(400, 300, Decimal('18'), 'A', Decimal('20'))},
-            candidate_closes={'000982': Decimal('10.25')}, ready_codes=('000982',), addable_codes=('600981',),
+            candidate_closes={'000982': Decimal('10.25')},
             pool_high_water=Decimal('13150'), pool_drawdown=Decimal('150'),
             identity=manifest['identity'], activation_id=active['id'],
             evidence_refs={'report_ids': [11], 'monitor_evaluation_ids': [23]},
@@ -82,7 +82,7 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
         holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
-        candidate_closes={'000982': '10.25'}, ready_codes=['000982'], addable_codes=['600981'], pool_high_water='13150', pool_drawdown='150',
+        candidate_closes={'000982': '10.25'}, pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert 'content_hash' not in first
     assert (first['request_id'], first['account_scope'], first['close_day'], first['ledger_version'], first['created_by']) == (
@@ -142,26 +142,6 @@ def test_prevalidated_proposal_cannot_gain_research_at_freeze(account):
                     proposal=proposal | dict(research=[]), parsed=parsed, ruling=ruling(snapshot, proposal),
                     candidate_codes=snapshot.candidate_closes, close_day='2026-11-27')
     assert _latest(conn, snapshot.account_scope) is None
-
-
-def test_evidence_compares_executed_shares_and_accepts_portfolio_review(account):
-    conn, creator, snapshot = account
-    prior = ledger.PreviousDecision(1, '2026-11-26', 'change', {'600981': -300}, True, '2026-11-26', True)
-    evidence = ledger.DecisionEvidence('R1', None, '组合止损参考风险超过上限', True)
-    snapshot = replace(snapshot, previous_decision=prior, citable_evidence=(evidence,))
-    proposal = rotation()
-    change, = proposal['changes']
-    change['legs'] = [dict(side='sell', code='600981', shares=n) for n in (300, 100)]
-    # Only the first leg can execute, so the prior 300-share sale needs no new evidence.
-    args = dict(created_by=creator, snapshot=snapshot, proposal=proposal, candidate_codes=(), close_day='2026-11-27')
-    ledger.save(conn, request_id='same', ruling=ruling(snapshot, proposal), **args)
-    change['legs'] = [dict(side='sell', code='600981', shares=100)]
-    cards = {'600981': dict(expected_return=0.05, conservative_return=-0.14, horizon_years=3)}
-    result = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards=cards)
-    with pytest.raises(ledger.ProposalError, match='代价超过误差.*换案'):
-        ledger.save(conn, request_id='changed', ruling=result, **args)
-    change['evidence_ids'] = ['R1']
-    ledger.save(conn, request_id='changed', ruling=result, **args)
 
 
 def test_new_positions_keep_the_material_framework(account):
@@ -403,46 +383,18 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
 
 
-def test_candidate_evidence_freezing_and_invariant_validation(account):
-    conn, creator, snapshot = account
-    keep = dict(decision='keep', holdings={'600981': dict(reason='等待')}, changes=[], keep_reason='等待订单')
-    keep_ruling = ruling(snapshot, keep)
-
-    # Extra far-away closes in candidate_closes are allowed while candidate_evidence covers only visible subset.
+def test_double_card_era_candidate_evidence_is_still_checked_when_read():
     ready_item = ledger.CandidateEvidence(
         code='000982', name='丙公司', ready=True, thresholds=[11.0, 11.5],
         stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial='executable', blocker_code=None,
     )
-    extra_close_snap = replace(
-        snapshot,
-        candidate_closes={'000982': Decimal('10.25'), '600999': Decimal('50.00')},
-        ready_codes=('000982',),
-        candidate_evidence=(ready_item,),
-    )
-    saved = ledger.save(conn, request_id='cand-ev-valid', created_by=creator, snapshot=extra_close_snap,
-                        proposal=keep, ruling=keep_ruling, candidate_codes=extra_close_snap.candidate_closes,
-                        close_day='2026-11-27')
-    assert saved['snapshot']['candidate_evidence'] == [ready_item.model_dump()]
-
-    # Explicit empty tuple serializes [] (distinct from None which omits the key).
-    empty_snap = replace(snapshot, ready_codes=(), candidate_evidence=())
-    saved_empty = ledger.save(conn, request_id='cand-ev-empty', created_by=creator, snapshot=empty_snap,
-                              proposal=keep, ruling=keep_ruling, candidate_codes=empty_snap.candidate_closes,
-                              close_day='2026-11-28')
-    assert saved_empty['snapshot']['candidate_evidence'] == []
-
-    # Invalid structured candidate evidence payloads rejected on validate / save.
+    # Closes beyond the visible subset are allowed, and an explicit empty list differs from a missing one.
+    base_frozen = dict(holdings={'600981': {}}, candidate_closes={'000982': '10.25', '600999': '50'},
+                       ready_codes=['000982'], ruling_legs=[])
+    assert ledger.validate_candidate_evidence([ready_item.model_dump()], **base_frozen) == [ready_item]
+    assert ledger.validate_candidate_evidence([], **(base_frozen | dict(ready_codes=[]))) == []
     with pytest.raises(ValueError, match='ready_codes'):
-        ledger.save(conn, request_id='cand-ev-mismatch', created_by=creator,
-                    snapshot=replace(snapshot, ready_codes=('000982',), candidate_evidence=()),
-                    proposal=keep, ruling=keep_ruling, candidate_codes=snapshot.candidate_closes,
-                    close_day='2026-11-29')
-    base_frozen = dict(
-        holdings=saved['snapshot']['holdings'],
-        candidate_closes={'000982': '10.25'},
-        ready_codes=['000982'],
-        ruling_legs=[],
-    )
+        ledger.validate_candidate_evidence([], **base_frozen)
     valid_raw = ready_item.model_dump()
     for invalid_raw in (
         None,
@@ -572,7 +524,7 @@ def test_historical_recommendation_exceeding_current_limits_is_read_only(account
         alternatives=[alt] * (ledger.MAX_ALTERNATIVES + 1),
     )
     frozen_snap = ledger.SNAPSHOT.dump_python(snapshot, mode='json', exclude={
-        'posted_batch_id', 'candidate_evidence', 'review_items', 'citable_evidence', 'previous_decision'})
+        'posted_batch_id', 'review_items'})
     alt_ruled = capital_material.rule(snapshot, PARAMETERS, [Leg('sell', '600981', 100)], cards={})
     historical_ruling = dict(
         legs=[], reductions={}, cash_after=float(snapshot.cash),

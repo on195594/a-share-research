@@ -19,7 +19,6 @@ from a_share_research.policy import domain
 from a_share_research.policy.portfolio_scenario import Holding
 
 MAX_ALTERNATIVES = 4
-KEEP_REASON_CHARS = 200
 
 
 @dataclass(frozen=True)
@@ -36,27 +35,6 @@ class ReviewItem:
     reason_code: str
     text: str
     dedup_key: tuple[str | int | None, ...]
-    citable: bool
-
-
-@dataclass(frozen=True)
-class DecisionEvidence:
-    id: str
-    code: str | None
-    text: str
-    is_new: bool
-
-
-@dataclass(frozen=True)
-class PreviousDecision:
-    recommendation_id: int
-    close_day: str
-    decision: str
-    net_shares: dict[str, int]
-    same_ledger: bool | None
-    since_close_day: str  # Evidence counts as new from the day this unchanged plan was first proposed.
-    evidence_checked: bool  # False when the plan predates the evidence rule, so repeating it must make the case.
-    execution: Annotated[dict | None, Field(exclude_if=lambda v: v is None)] = None
 
 
 Text = Annotated[str, Field(pattern=r'\S')]
@@ -71,6 +49,7 @@ class Fields(BaseModel, strict=True, extra='forbid'):
 
 
 class CandidateEvidence(Fields):
+    """What decisions froze while two agreeing cards were still required to open a position; only read back."""
     code: Code
     name: Text
     ready: bool
@@ -117,13 +96,8 @@ class Snapshot:
     identity: str
     activation_id: int
     evidence_refs: dict[str, list[int]]
-    ready_codes: tuple[str, ...] = ()
-    addable_codes: tuple[str, ...] = ()  # Held codes at or below their blind card's buy threshold.
     posted_batch_id: int | None = None
-    candidate_evidence: tuple[CandidateEvidence, ...] | None = None
     review_items: tuple[ReviewItem, ...] | None = None
-    citable_evidence: tuple[DecisionEvidence, ...] | None = None
-    previous_decision: PreviousDecision | None = None
 
     @property
     def review_ids(self) -> tuple[str, ...]:
@@ -152,7 +126,6 @@ class Change[T: RequestedLeg](Fields):
     funding_source: Text
     destination: Text
     reason_vs_keep: Text
-    evidence_ids: list[Text] = Field(default_factory=list)
     invalidating_evidence: Text
     valid_until: str = Field(pattern=r'^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
 
@@ -462,21 +435,6 @@ def previous_recommendation(
     )
 
 
-def plan_baseline(conn: sqlite3.Connection, scope: str, snapshot: Snapshot, found: dict[str, Any],
-                  *, account_id: str | None) -> dict[str, Any]:
-    """The first of the consecutive recommendations that proposed the same net shares on the same ledger.
-
-    Comparing only with the latest one would hide changes that build up over several days of keeping.
-    """
-    while found['same_book'] and found['ledger_status'] == 'no_postings':
-        older = previous_recommendation(conn, scope, snapshot, before_close_day=found['close_day'], account_id=account_id)
-        if (older is None or not older['same_book'] or older['ledger_status'] != 'no_postings'
-                or stock_trades(older['net_shares']) != stock_trades(found['net_shares'])):
-            break
-        found = older
-    return found
-
-
 def previous_change(
     conn: sqlite3.Connection,
     scope: str | None,
@@ -518,17 +476,14 @@ class ProposalError(ValueError):
 
 
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
-                  ready_codes: Collection[str], addable_codes: Collection[str],
                   frameworks: Mapping[str, str | None] | None = None,
                   path_prefix: str = 'legs') -> None:
-    """Validate candidate membership, readiness, held-position adds and opening frameworks for each leg."""
+    """Check that each leg names a researched or held company and opens under the framework of its industry."""
     allowed = set(held) | set(candidate_codes)
     for j, leg in enumerate(legs):
         code_path = f'{path_prefix}[{j}].code'
         if leg.code not in allowed:
             raise ProposalError(f'{code_path} 须为本次材料中的候选或持仓代码')
-        if leg.side == 'buy' and leg.code in held and leg.code != domain.BENCHMARK and leg.code not in addable_codes:
-            raise ProposalError(f'{code_path} {leg.code} 收盘价高于有效盲研卡买入门槛或卡片未生效，不可加仓')
         if leg.framework is not None and leg.framework not in domain.FRAMEWORK_ALIASES:
             raise ProposalError(f'{path_prefix}[{j}].framework 须为有效框架（A/B/C/D/E/F 或全称）')
         if leg.side == 'buy' and leg.code not in held:
@@ -536,13 +491,11 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
             if frameworks is not None:
                 expected = frameworks.get(leg.code)
                 if expected is None:
-                    raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料 opening 未给出框架，暂不新开仓')
+                    raise ProposalError(f'{code_path} {leg.code} 的行业未确认，材料未给出框架，暂不新开仓')
                 if domain.FRAMEWORK_ALIASES.get(leg.framework or '') != expected:
-                    raise ProposalError(f'{path} 须为 {expected}，即材料中该候选 opening 按行业给出的框架')
+                    raise ProposalError(f'{path} 须为 {expected}，即材料中该公司按行业给出的框架')
             elif leg.framework is None:
                 raise ProposalError(f'{path} 是新开仓必填字段')
-            if leg.code not in ready_codes:
-                raise ProposalError(f'{code_path} {leg.code} 尚未就绪（非 ready=true），不可开仓')
 
 
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
@@ -563,66 +516,15 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     if parsed.decision == 'keep':
         if parsed.keep_reason is None:
             raise ProposalError('proposal.keep_reason 须说明维持理由')
-        if len(parsed.keep_reason) > KEEP_REASON_CHARS:
-            raise ProposalError(f'proposal.keep_reason 共 {len(parsed.keep_reason)} 字，须不超过 {KEEP_REASON_CHARS} 字')
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
-        validate_legs(change.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
-                      addable_codes=snapshot.addable_codes, frameworks=frameworks,
+        validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.changes[{i}].legs')
     for i, alternative in enumerate(parsed.alternatives):
-        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, ready_codes=snapshot.ready_codes,
-                      addable_codes=snapshot.addable_codes, frameworks=frameworks,
+        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.alternatives[{i}].legs')
     return parsed
-
-
-def switch_basis(prior: Mapping[str, int], net: Mapping[str, int],
-                 new_evidence: Mapping[str, str | None]) -> tuple[list[str], list[str]]:
-    """Match newly cited evidence IDs to changed stock quantities; None covers the portfolio."""
-    changed = sorted(code for code in net.keys() | prior.keys() if net.get(code) != prior.get(code))
-    relevant = [key for key, code in new_evidence.items() if code is None or code in changed]
-    return changed, relevant
-
-
-def evidence_requirements(snapshot: Snapshot, ruling: dict) -> list[dict[str, Any]]:
-    """Which citations a plan with these legs must carry, and which evidence IDs would satisfy each."""
-    available = snapshot.citable_evidence or ()
-    net = stock_trades(net_trades(ruling['legs']))
-    previous = snapshot.previous_decision if snapshot.previous_decision and snapshot.previous_decision.same_ledger else None
-    prior = stock_trades(previous.net_shares) if previous else {}
-    standing = previous is not None and previous.evidence_checked and net == prior
-    required = []
-    if ruling.get('comparison', {}).get('proposed', {}).get('tradeoff') == '代价超过误差' and net and not standing:
-        subjects = sorted({code for code, shares in net.items() if shares < 0} or net.keys())
-        required.append(dict(reason='cost_exceeds_error', codes=subjects, new_only=False,
-                             satisfied_by=[item.id for item in available if item.code is None or item.code in subjects]))
-    if previous:
-        changed, relevant = switch_basis(prior, net, {item.id: item.code for item in available if item.is_new})
-        if changed:
-            required.append(dict(reason='plan_changed_same_ledger', codes=changed, new_only=True, satisfied_by=relevant))
-    return required
-
-
-def _validate_decision_evidence(snapshot: Snapshot, proposal: Proposal, ruling: dict) -> None:
-    if proposal.decision == 'keep':
-        return
-    available = {item.id for item in snapshot.citable_evidence or ()}
-    cited = set()
-    for i, change in enumerate(proposal.changes):
-        if missing := set(change.evidence_ids) - available:
-            raise ProposalError(f'proposal.changes[{i}].evidence_ids 中 {sorted(missing)} 不在 snapshot.citable_evidence 内')
-        cited.update(change.evidence_ids)
-
-    problems = []
-    for need in evidence_requirements(snapshot, ruling):
-        if cited.isdisjoint(need['satisfied_by']):
-            problems.append(f"代价超过误差，须引用所卖标的 {need['codes']} 或组合级依据"
-                            if need['reason'] == 'cost_exceeds_error' else
-                            f"账本未变，换案须引用净股数变化标的 {need['codes']} 或组合级的新依据（is_new=true）")
-    if problems:
-        raise ProposalError('proposal.changes[].evidence_ids ' + '；'.join(problems))
 
 
 def _actions_from_net(snapshot: Snapshot, net: Mapping[str, int]) -> dict[str, str]:
@@ -722,7 +624,7 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
     """Freeze the requested and executable directions and economic origin after adjudication."""
     if 'origin' in ruling:
         raise ValueError('ruling.origin 由宿主派生，不得外部传入')
-    optional = ('posted_batch_id', 'candidate_evidence', 'review_items', 'citable_evidence', 'previous_decision')
+    optional = ('posted_batch_id', 'review_items')
     exclude = {key for key in optional if getattr(snapshot, key) is None}
     frozen = SNAPSHOT.dump_python(snapshot, mode='json', exclude=exclude)
     with nullcontext() if conn.in_transaction else db.transaction(conn):
@@ -737,15 +639,6 @@ def save(conn: sqlite3.Connection, *, request_id: str, created_by: int,
             if [(i, leg.code, leg.side, leg.shares) for i, leg in enumerate(requested)] != [
                     (leg['index'], leg['code'], leg['side'], leg['requested_shares']) for leg in ruled]:
                 raise ValueError('裁决腿与已校验提案不一致')
-            _validate_decision_evidence(snapshot, parsed, ruling)
-            if snapshot.candidate_evidence is not None:
-                validate_candidate_evidence(
-                    frozen['candidate_evidence'],
-                    holdings=frozen['holdings'],
-                    candidate_closes=frozen['candidate_closes'],
-                    ready_codes=frozen['ready_codes'],
-                    ruling_legs=ruling['legs'],
-                )
             include_origin = parsed.decision == 'change'
         else:
             stored_ruling = json.loads(row['ruling'])

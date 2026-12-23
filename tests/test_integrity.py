@@ -160,7 +160,7 @@ def decision_inputs(conn):
     snapshot = cap_rec.Snapshot(
         as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='structural-scope',
         cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
-        candidate_closes={'601899': Decimal('18.20')}, ready_codes=('601899',),
+        candidate_closes={'601899': Decimal('18.20')},
         pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
         identity=manifest['identity'], activation_id=active['id'],
         evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})
@@ -177,12 +177,17 @@ def decision_store(backup_source):
         code='601899', name='紫金矿业', ready=True, thresholds=[25.0, 26.0],
         stance_actions=['等价格', '等价格'], confirmation='已独立二检', trial='executable',
     )
-    snapshot = replace(snapshot, candidate_evidence=(ev,))
     request_id = cap_rec.task_key('structural-scope', '2026-11-12')
     saved = cap_rec.save(conn, request_id=request_id, created_by=principal.key_id, snapshot=snapshot,
                          proposal=dict(decision='keep', holdings={}, changes=[], keep_reason='现金等待'),
                          ruling=dict(legs=[], reductions={}, cash_after=10000.0, total_stop_risk_pct=0.0),
                          candidate_codes=snapshot.candidate_closes, close_day='2026-11-12')
+    # Give the record the fields decisions froze while two agreeing cards were required to buy.
+    trigger, = conn.execute("SELECT sql FROM sqlite_master WHERE name='capital_recommendations_no_update'").fetchone()
+    conn.execute('DROP TRIGGER capital_recommendations_no_update')
+    conn.execute('''UPDATE capital_recommendations SET snapshot = json_set(snapshot, '$.ready_codes', json('["601899"]'),
+                    '$.candidate_evidence', json(?)) WHERE id=?''', (json.dumps([ev.model_dump()]), saved['id']))
+    conn.execute(trigger)
     conn.execute("INSERT INTO capital_decision_tasks(request_id,scope,close_day,created_by,created_at,status,recommendation_id,calls)"
                  " VALUES(?,'structural-scope','2026-11-12',?,?,'done',?,'[]')", (request_id, principal.key_id, db.now(), saved['id']))
     conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',

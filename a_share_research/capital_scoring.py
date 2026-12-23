@@ -265,6 +265,6 @@ def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
                             completed=completed, source="未建议开仓", reason=reason,
                             close=close, thresholds=list(item.thresholds), confirmation=item.confirmation))
                 continue
-            # Decisions frozen before candidate evidence (before 12-15) have no samples.
+            # Only decisions made under the two-card opening gate froze why a candidate was held back.
             missing.append(key)
     return list(first.values()), missing

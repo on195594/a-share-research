@@ -1,12 +1,11 @@
 {
-  "holding.reason": "持有、减仓或退出的依据，或指名缺哪项证据",
+  "holding.reason": "持有、减仓或退出的依据，注明来自哪份报告、公告或数据",
   "change.funding_source": "资金来源",
   "change.destination": "资金去向",
-  "change.reason_vs_keep": "说明目标仓位为何优于维持、所引证据支持或反对哪个方向，以及这次变动为何值得付费",
-  "change.evidence_ids": "evaluate_legs 返回的 evidence_required 各项 satisfied_by 中的编号",
+  "change.reason_vs_keep": "为何优于维持、关键依据及来源、为何值得付费",
   "change.invalidating_evidence": "一条可观察的推翻证据",
   "change.valid_until": "方案有效期",
   "alternative.verdict": "一句未采纳的原因，不复述金额",
   "proposal.review_responses": "逐项复查结论（维持、减仓或退出）及依据，与交易腿一致",
-  "proposal.keep_reason": "维持时须填写，限 {{ keep_reason_chars }} 字以内：先讲为何不买、最值得等的一家及阻碍和下一步（无对象略）"
+  "proposal.keep_reason": "维持时须填写：为何现在不动，以及最值得等的机会和它缺什么（没有就略）"
 }

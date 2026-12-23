@@ -2,7 +2,7 @@
 import logging
 import time
 from collections.abc import Iterable
-from dataclasses import replace
+from functools import partial
 
 from jsonschema import Draft202012Validator
 from mcp import types
@@ -10,7 +10,7 @@ from pydantic import Field, ValidationError
 
 from a_share_research import (
     capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
-    runner_process,
+    portfolio_evidence, report, research_queries, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
@@ -36,9 +36,9 @@ _PROPOSAL_WORDING = tool_wording("capital/tools/proposal.fields.json", {
     "proposal": (ProposalInput, ("review_responses", "keep_reason")),
     "holding": (capital_recommendations.HoldingDecision, ("reason",)),
     "change": (capital_recommendations.Change[capital_recommendations.RequestedLeg], (
-        "funding_source", "destination", "reason_vs_keep", "evidence_ids", "invalidating_evidence", "valid_until")),
+        "funding_source", "destination", "reason_vs_keep", "invalidating_evidence", "valid_until")),
     "alternative": (capital_recommendations.Alternative[capital_recommendations.RequestedLeg], ("verdict",)),
-}, templates={"proposal.keep_reason": {"keep_reason_chars": capital_recommendations.KEEP_REASON_CHARS}})
+})
 _PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
 
 
@@ -46,7 +46,15 @@ class EvaluateLegsInput(capital_recommendations.Fields):
     legs: list[capital_recommendations.RequestedLeg] = Field(min_length=1)
 
 
-_DESCRIPTIONS = load_texts("capital/tools/descriptions.json", "evaluate_legs", "submit_proposal")
+class ResearchReportInput(capital_recommendations.Fields):
+    code: capital_recommendations.Code
+
+
+_DESCRIPTIONS = load_texts("capital/tools/descriptions.json", "research_report", "evaluate_legs", "submit_proposal")
+REPORT_FIELDS = ('verdict', 'summary', 'memo', 'answer', 'business', 'financial', 'risks', 'valuation', 'valuation_calc',
+                 'stance', 'stance_calc', 'judgment', 'checkpoints', 'open_questions', 'gaps')
+RESEARCH_REPORT = types.Tool(name='research_report', description=_DESCRIPTIONS['research_report'],
+                             input_schema=strict_tool_schema(ResearchReportInput))
 EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
@@ -84,26 +92,21 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
 
 class CapitalSession:
     def __init__(self, conn, task, snapshot, parameters, material, *,
-                 active_profile: model_profile.ActiveProfile,
-                 previous_plan: capital_material.PriorPlanContext | None = None):
+                 cards: dict[str, dict | None], active_profile: model_profile.ActiveProfile):
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
-        self.frameworks = {c['code']: c['opening']['framework'] for c in material['candidates'] if 'opening' in c}
-        model_material = capital_material.for_model(material)
-        self._candidate_evidence = capital_material.candidate_evidence(
-            material, (c['code'] for c in model_material['candidates']))
-        self._previous_plan = previous_plan
-        self.snapshot, self.parameters = snapshot, parameters
-        self.candidate_codes = {c['code'] for c in material['candidates']}
-        self.cards = material.get('holding_cards', {}) | {c['code']: c.get('card') for c in material['candidates']}
+        self.frameworks = {c['code']: c['framework'] for c in material['companies']}
+        self.snapshot, self.parameters, self.cards = snapshot, parameters, cards
+        self.candidate_codes = {c['code'] for c in material['companies']}
+        self.evidence = portfolio_evidence.Evidence(self.candidate_codes | snapshot.holdings.keys(), snapshot.as_of)
         self.active_profile = active_profile
         self.role = active_profile.profile.role_for[STAGE]
         self.system_prompt = render_capital_system_prompt()
         self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         limits = active_profile.profile.limits
         self.limit = limits.capital_decision_attempts
-        self.material = model_material | {'model_calls_limit': self.limit}
+        self.material = material | {'model_calls_limit': self.limit}
         self.deadline = time.monotonic() + limits.run_seconds
         self.attempt = 0
         self.evaluations = 0
@@ -124,7 +127,9 @@ class CapitalSession:
         if self.finished or self.attempt >= self.limit:
             raise ValueError('资金决定调用已达上限或已冻结')
         recorded = call | {'identity': call['identity'] | self.audit}
-        self.conn.execute("UPDATE capital_decision_tasks SET calls=json_insert(calls,'$[#]',json(?)) WHERE id=?",
+        # Each request resends the whole conversation, so only the newest call keeps it.
+        self.conn.execute("""UPDATE capital_decision_tasks SET calls=json_insert(
+                             json_remove(calls,'$[#-1].messages','$[#-1].tools'),'$[#]',json(?)) WHERE id=?""",
                           (gate.canonical(recorded), self.task_id))
         self.attempt += 1
         self.last_error_kind = call['error_kind']
@@ -138,13 +143,23 @@ class CapitalSession:
 
     def _rule(self, proposals):
         legs = [Leg(**leg.model_dump()) for leg in proposals]
-        return capital_material.rule(
-            self.snapshot,
-            self.parameters,
-            legs,
-            cards=self.cards,
-            previous=self._previous_plan,
-        )
+        return capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+
+    def _research_report(self, arguments):
+        """The report this session froze, not one published since."""
+        try:
+            code = ResearchReportInput.model_validate(arguments).code
+        except ValidationError as exc:
+            return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
+        card = self.cards.get(code)
+        if card is None:
+            return receipt({'error': f'{code} 在本次材料中没有研究报告'}, error=True)
+        stored, period, created = self.conn.execute(
+            f"SELECT {research_queries.report_fields_sql(REPORT_FIELDS)}, coalesce(r.coverage, r.period), r.created_at"
+            " FROM reports r WHERE r.id=?", (card['report_id'],)).fetchone()
+        body = report.load_report_body(stored, fields=REPORT_FIELDS)['stored']
+        return receipt(dict(code=code, report_id=card['report_id'], covers_period=period, created_at=created)
+                       | {key: body[key] for key in REPORT_FIELDS if body.get(key) is not None})
 
     def _evaluate_legs(self, arguments):
         if self.finished or not self.attempt:
@@ -159,13 +174,9 @@ class CapitalSession:
             legs = [capital_recommendations.ProposedLeg(**self._bind_leg(leg.model_dump())) for leg in requested.legs]
             capital_recommendations.validate_legs(
                 legs, held=self.snapshot.holdings.keys(),
-                candidate_codes=self.candidate_codes, ready_codes=self.snapshot.ready_codes,
-                addable_codes=self.snapshot.addable_codes, frameworks=self.frameworks,
-                path_prefix='legs',
+                candidate_codes=self.candidate_codes, frameworks=self.frameworks, path_prefix='legs',
             )
-            ruling = self._rule(legs)
-            required = capital_recommendations.evidence_requirements(self.snapshot, ruling)
-            return receipt(ruling | {'evidence_required': required})
+            return receipt(self._rule(legs))
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:
@@ -198,7 +209,7 @@ class CapitalSession:
                                       for value in alternatives]
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
-        snapshot = replace(self.snapshot, candidate_evidence=self._candidate_evidence)
+        snapshot = self.snapshot
         with db.transaction(self.conn):
             if not self.conn.execute("SELECT 1 FROM capital_decision_tasks WHERE id=? AND status='running'",
                                      (self.task_id,)).fetchone():
@@ -222,7 +233,10 @@ class CapitalSession:
         schema = proposal_schema(self.snapshot.holdings, self.snapshot.review_ids)
         submit = types.Tool(name='submit_proposal', input_schema=schema, description=_DESCRIPTIONS['submit_proposal'])
         await fast_mcp.serve(self, read_stream, write_stream,
-                             visible=[(EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
+                             visible=[(RESEARCH_REPORT, self._research_report),
+                                      *((t, partial(self.evidence.read, t.name))
+                                        for t in (portfolio_evidence.PUBLIC, portfolio_evidence.PAGE)),
+                                      (EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
                              internal=[(AUDIT, self._record)])
 
 
@@ -250,11 +264,11 @@ def run_one(conn) -> bool:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
             raise ValueError(f'模型配置无效：{exc}') from exc
-        snapshot, parameters, material, previous_plan = capital_material.prepare_session(conn)
+        snapshot, parameters, material, cards = capital_material.prepare_session(conn)
         if snapshot.account_scope != scope or material['close_day'] != resolved_close_day:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material,
-                                 active_profile=active_profile, previous_plan=previous_plan)
+                                 cards=cards, active_profile=active_profile)
         runner_process.run_fast(session)
         if not session.finished:
             raise ValueError(session.problem)

@@ -54,7 +54,7 @@ def scores_harness(bound_book):
 
         def save(self, close_day: str, legs: list[dict], *, scope: str = 'real', cash: str = '10000',
                  total_assets: str = '10000', held: dict[str, int] | None = None,
-                 candidate_closes: dict[str, Decimal] | None = None, ready_codes: tuple[str, ...] = ('600002',),
+                 candidate_closes: dict[str, Decimal] | None = None,
                  origin_host: bool = False, reductions: dict | None = None, valid_until: str = '2026-12-31',
                  executed_override: list[int] | None = None, difference: str | None = None,
                  mark_date: str | None = None, adopt_assets: str | None = None, hold_assets: str | None = None,
@@ -76,7 +76,6 @@ def scores_harness(bound_book):
                 total_assets=Decimal(total_assets),
                 holdings=holdings,
                 candidate_closes=cand_map,
-                ready_codes=ready_codes,
                 pool_high_water=Decimal(total_assets),
                 pool_drawdown=Decimal('0'),
                 identity=self.manifest['identity'],
@@ -469,8 +468,8 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         return capture
 
     monkeypatch.setattr(policy_service, '_collect', collect)
-    item = cap_rec.ReviewItem('R1', '600001', stop, '冻结时止损说明的文字不同', ('600001', stop), True)
-    unmatched = cap_rec.ReviewItem('R2', '600001', 'daily_drop', '冻结时跌幅提醒', ('600001', 'daily_drop'), False)
+    item = cap_rec.ReviewItem('R1', '600001', stop, '冻结时止损说明的文字不同', ('600001', stop))
+    unmatched = cap_rec.ReviewItem('R2', '600001', 'daily_drop', '冻结时跌幅提醒', ('600001', 'daily_drop'))
     response = '核对了持仓风险，维持仓位。订单仍在增长'
     review_items = (unmatched,) if scenario == 'after_decision' else (item, unmatched)
     responses = {'R2': '已核对当日跌幅'} | ({'R1': response} if item in review_items else {})
@@ -478,7 +477,7 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         as_of=now.replace(hour=15, minute=0), account_scope='real', cash=Decimal('10000'),
         total_assets=Decimal('10000') + price * 100, pool_high_water=Decimal('11000'), pool_drawdown=Decimal('0'),
         holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', price)},
-        candidate_closes={}, ready_codes=(), addable_codes=('600001',), identity=active['identity'], activation_id=active['id'],
+        candidate_closes={}, identity=active['identity'], activation_id=active['id'],
         evidence_refs={'report_ids': []}, review_items=review_items,
     )
     holdings = {'600001': dict(reason='等待下次复核')}
@@ -657,7 +656,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
                  valid_until: str, difference: str | None = None):
         h.save(close_day, legs, total_assets=total_assets, held={'600001': holding_shares},
                candidate_closes={'600002': Decimal('20'), '600003': Decimal('15')},
-               ready_codes=('600002', '600003'), valid_until=valid_until,
+               valid_until=valid_until,
                difference=difference, mark_date='2026-11-20' if difference and close_day == '2026-11-17' else '2026-11-12',
                sim_legs=[dict(index=0, side='buy', code='600002', shares=200, status='filled')])
 
@@ -752,7 +751,7 @@ def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(se
     before = overview.capital_scores(conn, 'real')
     page = client.get(path)
     assert page.status_code == 200 and 'Accept' in page.headers['vary'] and '排队中' not in page.text
-    assert all(text in page.text for text in ('部分执行 100/200 股', '-15.30', '示例', '当时没有记录引用的依据',
+    assert all(text in page.text for text in ('部分执行 100/200 股', '-15.30', '示例',
                                                 f'/reports/{original}', f'/reports/{later}', 'https://example.org/d'))
     data = client.get(path, headers=headers).json()
     assert 'task' not in data and data['recommendation']['id'] == saved['id']

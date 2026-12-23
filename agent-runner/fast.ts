@@ -27,7 +27,7 @@ export async function runFast(client: McpClient, resolve: (role: string, purpose
   if (!validated.ok) throw new RunnerError(1, "Invalid fast task or frozen profile mismatch");
   const task = validated.value;
   const notice = bindNotices(wording, {
-    last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], closed: [],
+    last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], wrapUpSubmit: ["calls?"], closed: [],
   });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
   const role = await resolve(task.role, task.step);
@@ -97,9 +97,9 @@ export async function runFast(client: McpClient, resolve: (role: string, purpose
         const prefix = callsLeft === 1 ? notice("last") : "";
         const action = submit ? notice("submit", { submit }) : notice("finish");
         agent.steer({ role: "user", content: prefix + action, timestamp: Date.now() });
-      } else if (!submit && !reminded && callsLeft === 2) {
+      } else if (!reminded && callsLeft === (submit ? 3 : 2)) {
         reminded = true;
-        agent.steer({ role: "user", content: notice("wrapUp", { calls: callsLeft }), timestamp: Date.now() });
+        agent.steer({ role: "user", content: notice(submit ? "wrapUpSubmit" : "wrapUp", { calls: callsLeft }), timestamp: Date.now() });
       }
       if (submit) return { action: "continue" };
     },

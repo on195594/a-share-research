@@ -400,4 +400,4 @@ def test_research_library_never_marks_ready_from_older_cards_behind_a_pre_stance
         'closes': {'601899': dict(last_close=repeat['body']['valuation_calc']['close'], last_close_date=repeat['body']['market_date'])}})))
     page = BeautifulSoup(client.get('/research-library').text, 'html.parser')
     row = page.select_one('main tbody a[href="/stock/601899"]').find_parent('tr')
-    assert '开仓就绪' not in row.text and f'/reports/{latest_id}' in str(row)
+    assert '两研到价' not in row.text and f'/reports/{latest_id}' in str(row)

@@ -39,7 +39,7 @@ const config = { provider: "openai", model: "gpt-4o", reasoning: "medium", max_t
 const capitalConfig = { ...config, model: "gpt-4.1", reasoning: "low" };
 const limits = {
   model_calls: 30, run_seconds: 600, model_call_seconds: 10,
-  capital_decision_attempts: 4, portfolio_analysis_calls: 6, portfolio_run_seconds: 300,
+  capital_decision_attempts: 6, portfolio_analysis_calls: 6, portfolio_run_seconds: 300,
 };
 await writeFile(profilePath, JSON.stringify({
   roles: { author: config, reviewer: { ...config, model: "gpt-4o-mini" },
@@ -881,7 +881,7 @@ function capitalWorker(turns: Turn[], {
 }
 
 test("capital corrections keep the frozen materials and expose evaluate_legs and submit_proposal", async () => {
-  const w = capitalWorker([["submit_proposal"], ["submit_proposal"]], { rejectFirstSubmit: true });
+  const w = capitalWorker([["submit_proposal"], ["submit_proposal"]], { rejectFirstSubmit: true, context: { ...task, max_attempts: 6 } });
   await w.run();
   const declarations = ["evaluate_legs", "submit_proposal"].map(name => ({
     name, description: name, parameters: { type: "object" as const, properties: {}, additionalProperties: false },
@@ -895,6 +895,15 @@ test("capital corrections keep the frozen materials and expose evaluate_legs and
   assert.deepEqual(w.requests[1].messages.slice(0, 2), w.requests[0].messages);
   assert.equal(w.requests[1].messages.at(-1)!.role, "toolResult");
   assert.deepEqual(w.audits.map(a => a.step), ["capital_decide", "capital_decide"]);
+});
+
+test("a task that must submit is told once to stop gathering evidence while it can still correct a rejection", async () => {
+  const w = capitalWorker([["evaluate_legs"], ["evaluate_legs"], ["evaluate_legs"], ["submit_proposal"]],
+    { context: { ...task, max_attempts: 5 } });
+  await w.run();
+  const reminders = w.requests.map(r => r.messages.filter(m => m.role === "user").length - 1);
+  assert.deepEqual(reminders, [0, 0, 1, 1]);
+  assert.match(JSON.stringify(w.requests[2].messages.at(-1)), /剩余模型调用仅 3 次/);
 });
 
 test("capital supports multi-turn evaluate_legs, error recovery, and seals on accepted submit_proposal", async () => {
@@ -1394,7 +1403,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.deepEqual(requests[0].tools, ["submit_labels"]);
           assert.deepEqual(strictOf(getCurrentTools(requests[0].messages)), { submit_labels: true });
         } else {
-          assert.deepEqual(names.sort(), ["evaluate_legs", "record_call", "submit_proposal"]);
+          assert.deepEqual(names.sort(), ["disclosure_page", "evaluate_legs", "public_data", "record_call", "research_report", "submit_proposal"]);
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "messages", "response", "seconds", "step", "stop_reason", "tools", "usage"]);
@@ -1404,7 +1413,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           await assert.rejects(runFast(client, role => resolveRole(runtime, capitalProfile, role), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);
           const tools = getCurrentTools(requests[0].messages);
-          assert.deepEqual(strictOf(tools), { evaluate_legs: true, submit_proposal: true });
+          assert.deepEqual(strictOf(tools), { disclosure_page: true, evaluate_legs: true, public_data: true, research_report: true, submit_proposal: true });
           const wireTools = convertResponsesTools(tools, { supportsStrictMode: true });
           for (const tool of wireTools) {
             assert.ok(tool.type === "function");

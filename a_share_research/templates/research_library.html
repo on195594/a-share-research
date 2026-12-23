@@ -62,7 +62,7 @@
       <th scope="row">
         {{ company(c) }}
         {% if c.held and recent %}<span class="library-status">持仓</span>{% endif %}
-        {% if c.ready %}<span class="library-status pos">开仓就绪</span>{% elif c.blocker %}<span class="library-status flag">{{ c.blocker }}</span>{% endif %}
+        {% if c.ready %}<span class="library-status pos">两研到价</span>{% elif c.blocker %}<span class="library-status flag">{{ c.blocker }}</span>{% endif %}
       </th>
       <td class="report-cell">{{ report_link(c.report, year=year) }}
         {% if c.report and c.report.coverage != coverage %}<small>财务至 {{ c.report.coverage or '未记录' }}</small>{% endif %}</td>
@@ -165,7 +165,7 @@
 {% if rows and not gaps %}
 {% set ready = rows|selectattr('ready')|list %}
 <div class="library-lede">
-  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家开仓就绪</span> {% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有开仓就绪的公司{% endif %}</strong></p>
+  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家两研到价</span> {% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有两次研究都到价的公司{% endif %}</strong></p>
   {% if waiting %}<p>接近门槛的{{ '另外' if ready }} {{ waiting|sum(attribute=1) }} 家{% for reason, n in waiting %}<span>{{ n }} 家{{ reason }}</span>{% endfor %}</p>{% endif %}
 </div>
 {% endif %}
@@ -207,7 +207,7 @@
   {% endfor %}
   {% endif %}
 </table>
-<p class="small muted table-note">{% if not recent %}组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“开仓就绪”。</p>
+<p class="small muted table-note">{% if not recent %}组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“两研到价”。</p>
 {% else %}
 <p class="notice">还没有可查的研究记录。</p>
 {% endif %}

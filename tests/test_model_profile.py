@@ -1,6 +1,7 @@
 """Runtime DATA_DIR/models.json override, snapshot freezing, error classification and runner parity."""
 
 import hashlib
+from datetime import datetime
 import json
 import subprocess
 from copy import deepcopy
@@ -150,9 +151,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
         override.write_text("{broken json", encoding="utf-8")
         # Even if prepare_session() takes longer than run_seconds, the runner deadline starts when prepare_session() finishes.
         clock[0] += active.profile.limits.run_seconds + 600.0
-        return SimpleNamespace(account_scope="scope"), {}, {
-            "close_day": "2026-12-01", "snapshot": {"candidate_closes": {}}, "candidates": [],
-        }, None
+        snapshot = SimpleNamespace(account_scope="scope", holdings={}, as_of=datetime.fromisoformat("2026-12-01T17:00:00+08:00"))
+        return snapshot, {}, {"close_day": "2026-12-01", "companies": []}, {}
 
     seen_capital = []
 

@@ -111,7 +111,7 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
         shares = int(event['shares'])
         price = Decimal(str(event['price']))
         trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
-                           code=event['code'], price=price, remaining_shares=shares, matched_rec_ids=set()))
+                           code=event['code'], price=price, shares=shares, remaining_shares=shares, matched_rec_ids=set()))
 
     # Repeats share one quantity, not the time between expired and renewed instructions.
     root_index: dict[tuple, dict] = {}
@@ -146,25 +146,31 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
     return Matches(None if trades else '首份改变建议后缺少已入账成交记录', trades, dict(by_root))
 
 
-def previous_execution(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot,
-                       close_day: str, previous: dict) -> dict | None:
-    """History for judging a new target, not permission to replay yesterday's orders."""
-    if not previous['legs']:
-        return None
-    records = [rec for _, rec in changes(conn, snapshot.account_scope, before_close_day=close_day)]
-    prior = records[-1]
-    if prior['id'] != previous['recommendation_id']:
-        raise ValueError('成交匹配与前案编号不一致')
-    matches = match(conn, snapshot.account_scope, records,
-                    as_of=snapshot.as_of, posted_batch_id=snapshot.posted_batch_id)
-    targets = {code: prior['holdings'].get(code, {}).get('shares', 0) + delta
-               for code, delta in previous['net_shares'].items()}
-    reasons = previous['record']['proposal']['changes']
-    rationale = [dict(codes=sorted({leg.code for leg in previous['legs'] if leg.change == i}),
-                      reason_vs_keep=reasons[i]['reason_vs_keep'], invalidating_evidence=reasons[i]['invalidating_evidence'])
-                 for i in sorted({leg.change for leg in previous['legs']})]
-    fills = [dict(code=leg['code'], side=leg['side'], planned_shares=leg['shares'],
-                  matched_shares=None if matches.missing_reason else leg['shares'] - leg['remaining_shares'])
-             for leg in matches.legs.get(prior['root_id'], ())]
-    return matches.summary(prior) | dict(repeat_of=prior['repeat_of'], legs=fills, target_shares=targets,
-                                         original_reasons=rationale)
+RECENT_DECISIONS = 6
+
+
+def recent(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot, *, before_close_day: str) -> dict:
+    """What was advised lately, why, and what the owner actually traded. Memory for the author, not standing orders."""
+    records = [rec for _, rec in changes(conn, snapshot.account_scope, before_close_day=before_close_day)]
+    matches = match(conn, snapshot.account_scope, records, as_of=snapshot.as_of, posted_batch_id=snapshot.posted_batch_id)
+    executions = {rec['id']: matches.summary(rec) for rec in records}
+    decisions: list[dict] = []
+    for row in conn.execute(f"""
+        SELECT r.id, r.close_day, r.proposal, r.ruling -> '$.legs' AS legs FROM capital_recommendations r
+        WHERE r.account_scope=? AND r.close_day<? AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+        ORDER BY r.close_day DESC LIMIT ?
+    """, (snapshot.account_scope, before_close_day, RECENT_DECISIONS)):
+        proposal = json.loads(row['proposal'])
+        decision = dict(close_day=row['close_day'], decision=proposal['decision'])
+        if proposal['decision'] == 'keep':
+            decisions.append(decision | dict(reason=proposal.get('keep_reason')))
+            continue
+        decisions.append(decision | dict(
+            net_shares=capital_recommendations.net_trades(json.loads(row['legs'])),
+            reasons=[{key: change[key] for key in ('reason_vs_keep', 'invalidating_evidence', 'valid_until')}
+                     for change in proposal['changes']],
+            execution=executions[row['id']]))
+    since = min((d['close_day'] for d in decisions), default=before_close_day)
+    trades = [dict(date=t['date'], side=t['side'], code=t['code'], shares=t['shares'], price=float(t['price']))
+              for t in matches.trades if t['date'] >= since]
+    return dict(decisions=decisions, owner_trades=trades)

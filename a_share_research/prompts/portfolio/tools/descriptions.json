@@ -1,4 +1,4 @@
 {
-  "public_data": "读取持仓公开资料。prices 为不复权日线，benchmark 为中证800全收益（可省略 code），industry 为申万二级行业对照，financials 为普通公司财务报表、日估值及五年分位（非普通企业另附可得日估值），announcements 返回近550天定期报告与近180天临时公告目录（传 query 按关键词检索近550天公告）。",
+  "public_data": "读取材料中公司的公开资料。prices 为不复权日线，benchmark 为中证800全收益（可省略 code），industry 为申万二级行业对照，financials 为普通公司财务报表、日估值及五年分位（非普通企业另附可得日估值），announcements 返回近550天定期报告与近180天临时公告目录（传 query 按关键词检索近550天公告）。",
   "disclosure_page": "从本轮 announcements 返回的 document 编号读取原文（页码从1起）。可传 query 按空格分隔多关键词同页匹配，或从 page 起连续读 count 页。"
 }

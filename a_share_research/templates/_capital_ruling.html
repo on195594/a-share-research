@@ -67,8 +67,7 @@
   {% endfor %}
   </details>
   {% endif %}
-  {% if change.evidence_ids and change.evidence|length < change.evidence_ids|length %}<p class="small muted">引用的部分依据缺少原文。</p>
-  {% elif historical and not change.evidence_ids %}<p class="small muted">当时没有记录引用的依据。</p>{% endif %}
+  {% if change.evidence_ids and change.evidence|length < change.evidence_ids|length %}<p class="small muted">引用的部分依据缺少原文。</p>{% endif %}
   <dl class="change-reasons">
     <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
     <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>

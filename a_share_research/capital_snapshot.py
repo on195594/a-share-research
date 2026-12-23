@@ -39,10 +39,7 @@ def _review_items(holdings: dict[str, PricedHolding], monitor: models.MonitorSna
                        if not isinstance(e, models.PriceStopEscalation) and e.reason_code != 'l3_watch')
     items = []
     for i, signal in enumerate(signals, 1):
-        citable = signal.reason_code in {
-            'price_stop_1', 'price_stop_2', 'risk_budget_exceeded', 'research_thesis_review', 'alert_review_due',
-        } or (signal.reason_code == 'l3_candidate' and signal.condition_id is not None)
-        items.append(ReviewItem(f'R{i}', signal.code, signal.reason_code, signal.render_zh(), signal.dedup_key, citable))
+        items.append(ReviewItem(f'R{i}', signal.code, signal.reason_code, signal.render_zh(), signal.dedup_key))
     return tuple(items)
 
 

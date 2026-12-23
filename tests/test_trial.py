@@ -54,11 +54,11 @@ def test_capital_trial_repeats_a_decided_close_without_seeing_that_decision(tria
     assert first['status'] == 'done', first['error']
     shown = []
     respond = runner_process.run_fast
-    monkeypatch.setattr(runner_process, 'run_fast', lambda s: (shown.append(s._previous_plan), respond(s)))
+    monkeypatch.setattr(runner_process, 'run_fast', lambda s: (shown.append(s.material['history']['decisions']), respond(s)))
     second = trial._capital(conn, None)
     assert second['status'] == 'done' and second['result']['proposal']['decision'] == 'keep'
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
-    assert shown == [None]
+    assert shown == [[]]
     with pytest.raises(db.sqlite3.IntegrityError, match='append-only'):
         conn.execute('DELETE FROM capital_recommendations')
 

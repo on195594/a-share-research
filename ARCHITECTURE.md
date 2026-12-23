@@ -20,9 +20,7 @@ Web / 外部 MCP / 定时任务
 | 监控是否当前有效 | [account_view.is_current_monitor](a_share_research/policy/account_view.py) | 历史回执 |
 | 公司质量与价格立场 | [研究](docs/research.md#估值与立场)、[stance](a_share_research/stance.py) | 持仓成本、事后收益 |
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py) | 没有提示不等于禁止开仓 |
-| 能否开新仓 | [ready_set](a_share_research/ready_set.py) 的[同期双卡](docs/judgment-validation.md#同期盲研与开仓就绪) | 公司分档、排序、近价、检查点 |
-| 能否加仓 | [capital_material](a_share_research/capital_material.py) 查当前有效盲研单卡 | 同上 |
-| 为什么调仓 | [模型提案](a_share_research/capital_decide.py) | — |
+| 买什么、卖什么、留多少现金 | [模型提案](a_share_research/capital_decide.py) | 门槛价、公司分档、排序、[双卡互证](docs/judgment-validation.md#近价与独立二检) |
 | 能执行多少 | [政策裁决](a_share_research/policy/portfolio_scenario.py) | 申请量 |
 | 成效 | [实盘净值](a_share_research/account/nav.py)与[建议增值](docs/judgment-validation.md#资金建议记分与成交匹配)，分开看 | 两者相加；把未匹配当成放弃 |
 
@@ -48,10 +46,10 @@ Web / 外部 MCP / 定时任务
 
 ## 资金决定回路
 
-- 每个资金范围、每个收盘日一项任务。失败重试原任务，完成后只有新入账或冲销才追加。只读已发布研究，不派研。
+- 每个资金范围、每个收盘日一项任务。失败重试原任务，完成后只有新入账或冲销才追加。不派研。
+- **材料是起点，不是许可。** 模型看到全部已研究公司，自选标的，自己读研究全文、公开数据和披露原文，可以不同意研究的估值与立场。门槛价、双卡互证和前案都是证据，宿主不据此拦截；取证只限材料内的公司。
 - 试算、主案和备选走同一个裁决，按当时持仓逐笔判断，不假定前一笔已获准。行业框架未确认不开仓。
-- **维持始终可选。** 主案代价超过误差时须引用冻结依据（原样延续已核验的前案除外）；账本未变却改变前案的可执行净股数，须引用宿主标定的新依据。重复的事实不算新依据，避免同一件事反复推翻决定。
-- 小额偏好和证据方向由模型权衡，不设成下单下限。
+- **维持始终可选。** 近期建议、理由和实际成交作为历史给模型看，换不换案由它判断并写明理由。频繁换案靠事后复盘发现，不再加举证门禁。
 - 监控只认最新一份，失效时不回捞更早的，仍按账本算风险。同一政策重新激活也使旧回执失效，仅推进分红核查不影响。
 - 看现在，按最新账本和政策判断建议是否仍适用，最新任务失败不抹掉上次建议；看当时，按编号取原件；看结果，按原建议推进模拟。三者不混用。
 

@@ -435,15 +435,12 @@ def test_fast_mcp_rejects_foreign_tools_and_forged_audit(bound_book, quotes):
 
 
 def test_public_sources_respect_financial_company_and_etf(monkeypatch):
-    from types import SimpleNamespace
     import pandas as pd
     from a_share_research import portfolio_evidence, sources
     from a_share_research.core.market_data import MarketDataResult
     from support.financials import CAPTURES, frames
 
     codes = ['000858', '515800', '600000', '161005', '113050']
-    snapshot = SimpleNamespace(lines=[SimpleNamespace(code=c, shares=100) for c in codes],
-                               captured_at='2026-11-11T14:30:00+08:00')
 
     def statements(code, **_):
         assert code != '515800'
@@ -452,7 +449,7 @@ def test_public_sources_respect_financial_company_and_etf(monkeypatch):
         return data
 
     monkeypatch.setattr(sources, 'financials', statements)
-    ev = portfolio_evidence.Evidence(snapshot)
+    ev = portfolio_evidence.Evidence(codes, datetime.fromisoformat('2026-11-11T14:30:00+08:00'))
     def read(code):
         return ev.read('public_data', {'code': code, 'topic': 'financials'}).structured_content
     assert read('000858')['rows'][0]['values']
@@ -475,7 +472,7 @@ def test_public_sources_respect_financial_company_and_etf(monkeypatch):
         pd.DataFrame({'ts_code': [f'{code}.SH'], 'trade_date': ['2026-11-10'], 'pe_ttm': [12.5]}),
     ))
     monkeypatch.setattr(sources, 'dividends', lambda code: pd.DataFrame())
-    ev_with_val = portfolio_evidence.Evidence(snapshot)
+    ev_with_val = portfolio_evidence.Evidence(codes, datetime.fromisoformat('2026-11-11T14:30:00+08:00'))
     fin_000858 = ev_with_val.read('public_data', {'code': '000858', 'topic': 'financials'}).structured_content
     assert any(r['id'] == 'M.pe_ttm' for r in fin_000858['rows'])
     fin_600000 = ev_with_val.read('public_data', {'code': '600000', 'topic': 'financials'}).structured_content

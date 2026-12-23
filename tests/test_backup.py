@@ -214,7 +214,7 @@ def test_verify_checks_domain_integrity_even_when_database_file_hash_is_recomput
     snapshot = cap_rec.Snapshot(
         as_of=datetime.fromisoformat('2026-11-12T15:00:00+08:00'), account_scope='backup-domain-scope',
         cash=Decimal('10000'), total_assets=Decimal('10000'), holdings={},
-        candidate_closes={'601899': Decimal('18.20')}, ready_codes=('601899',),
+        candidate_closes={'601899': Decimal('18.20')},
         pool_high_water=Decimal('10000'), pool_drawdown=Decimal('0'),
         identity=manifest['identity'], activation_id=active['id'],
         evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []})

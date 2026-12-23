@@ -20,7 +20,7 @@
     "model_calls": 40,
     "run_seconds": 1800,
     "model_call_seconds": 600,
-    "capital_decision_attempts": 4,
+    "capital_decision_attempts": 20,
     "portfolio_analysis_calls": 6,
     "portfolio_run_seconds": 300
   },
@@ -28,7 +28,7 @@
     "model_calls": "The research loop allows 40 total model calls across author and review turns as a runaway guard.",
     "run_seconds": "The research deadline starts before gather and bounds the whole author and review lifecycle.",
     "model_call_seconds": "A single model request may take up to 600 seconds.",
-    "capital_decision_attempts": "Allow evaluate_legs turns and corrections for field errors or infeasible legs within four model calls before freezing the final validated proposal with its ruling.",
+    "capital_decision_attempts": "The author chooses which reports and disclosures to read before proposing; twenty model calls are a runaway guard, not a target.",
     "portfolio_analysis_calls": "Allow on-demand public evidence reads and retries within six model calls for an independent portfolio review.",
     "portfolio_run_seconds": "Bound each fast-lane independent portfolio review to 300 seconds so the shared worker stays responsive."
   }

@@ -3,6 +3,7 @@ import json
 import logging
 import time
 from contextlib import nullcontext
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 
@@ -125,7 +126,8 @@ class AnalysisSession:
         self.audit = active.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
         self.prompt = gate.canonical(facts.model_input() | {'fields': fields})
-        self.evidence = portfolio_evidence.Evidence(facts)
+        self.evidence = portfolio_evidence.Evidence(
+            {line.code for line in facts.lines if line.shares}, datetime.fromisoformat(facts.captured_at))
         self.reads = 0
         self.deadline = time.monotonic() + active.profile.limits.portfolio_run_seconds
         self.limit = active.profile.limits.portfolio_analysis_calls

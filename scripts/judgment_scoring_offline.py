@@ -436,7 +436,7 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
 
 
 def capital_review(database: str) -> dict:
-    """Read frozen inputs only. A complete answer or a valid citation is not a quality verdict."""
+    """Read frozen inputs only. A complete answer is not a quality verdict."""
     rows, legacy = [], []
     with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
         conn.row_factory = sqlite3.Row
@@ -453,7 +453,7 @@ def capital_review(database: str) -> dict:
         """, (book[0],)):
             snapshot, proposal, ruling = (json.loads(row[key]) for key in ("snapshot", "proposal", "ruling"))
             ref = dict(id=row["id"], close_day=row["close_day"], path=f"/capital/{row['id']}")
-            if "review_items" not in snapshot or "citable_evidence" not in snapshot:
+            if "review_items" not in snapshot:
                 legacy.append(ref)
                 continue
             responses = proposal.get("review_responses", {})
@@ -461,24 +461,10 @@ def capital_review(database: str) -> dict:
             issues = []
             if set(responses) != {item["id"] for item in reviews} or not all(v.strip() for v in responses.values()):
                 issues.append("复查项与回应不完整或不对应")
-            evidence = {item["id"]: item for item in snapshot["citable_evidence"]}
-            ids = dict.fromkeys(key for change in proposal["changes"] for key in change.get("evidence_ids", []))
-            if ids.keys() - evidence.keys():
-                issues.append("引用的冻结依据缺失")
             net = capital.stock_trades(capital.net_trades(ruling["legs"]))
-            previous = snapshot.get("previous_decision")
-            switch = None
-            if previous and previous["same_ledger"] and proposal["decision"] == "change":
-                changed, relevant = capital.switch_basis(
-                    capital.stock_trades(previous["net_shares"]), net,
-                    {key: evidence[key]["code"] for key in ids if key in evidence and evidence[key]["is_new"]})
-                if changed:
-                    switch = dict(codes=changed, new_evidence_ids=relevant)
-                    if not relevant:
-                        issues.append("同账本换案缺少相关新依据")
             rows.append(ref | dict(decision=proposal["decision"], keep_reason=proposal.get("keep_reason"),
-                                   reviews=reviews, net_shares=net, previous=previous, switch=switch,
-                                   changes=proposal["changes"], evidence=list(evidence.values()), issues=issues,
+                                   reviews=reviews, net_shares=net,
+                                   changes=proposal["changes"], issues=issues,
                                    alternatives=[a["verdict"] for a in proposal.get("alternatives", [])],
                                    rulings=[{k: leg[k] for k in ("code", "side", "requested_shares", "executed_shares",
                                                                 "status", "reason_code", "detail") if k in leg}
@@ -1714,14 +1700,12 @@ def run(args) -> None:
         result = capital_review(args.database)
         log.info("收盘验收：可核对 %d 份，缺历史材料 %d 份，失败或在途 %d 项。%s",
                  len(result["rows"]), len(result["missing_decisions"]), len(result["unfinished_tasks"]),
-                 "逐份核对回应和换案理由，不代表投资效果。" if result["rows"] else "尚无新版样本，待验证。")
+                 "逐份核对回应和理由，不代表投资效果。" if result["rows"] else "尚无新版样本，待验证。")
         for task in result["unfinished_tasks"]:
             log.info("%s 资金任务 #%s：%s", task["close_day"], task["id"], task["status"])
         for row in result["rows"]:
-            comparable = row["previous"] and row["previous"]["same_ledger"]
-            switch = ("是" if row["switch"] else "否") if comparable else "不可比"
-            log.info("%s %s：%s，复查 %d 项，同账本换案 %s，%s", row["close_day"], row["path"], row["decision"],
-                     len(row["reviews"]), switch, "；".join(row["issues"]) or "待人工复核")
+            log.info("%s %s：%s，复查 %d 项，%s", row["close_day"], row["path"], row["decision"],
+                     len(row["reviews"]), "；".join(row["issues"]) or "待人工复核")
         if args.json:
             fs_atomic.write_bytes_atomic(Path(args.json), json.dumps(result, ensure_ascii=False, indent=1).encode())
         return
