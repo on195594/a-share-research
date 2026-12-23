@@ -7,12 +7,11 @@ import { SessionManager, VERSION } from "@earendil-works/pi-coding-agent";
 import { RunnerError, sha256 } from "./profile.ts";
 import type { ResolvedRole } from "./runtime.ts";
 
-type ErrorKind = "timeout" | "provider_error" | "pi_runtime" | "incomplete:length" | "incomplete"
-  | "empty_output" | "invalid_output";
-
-export const ERROR_KINDS: ReadonlySet<string> = new Set<ErrorKind>([
+const KINDS = [
   "timeout", "provider_error", "pi_runtime", "incomplete:length", "incomplete", "empty_output", "invalid_output",
-]);
+] as const;
+type ErrorKind = typeof KINDS[number];
+export const ERROR_KINDS: ReadonlySet<string> = new Set(KINDS);
 
 function failure(message: AssistantMessage, role: ResolvedRole): ErrorKind | null {
   const stop = message.stopReason;
@@ -123,7 +122,7 @@ export function auditedStream(request: Invocation,
     const kind: ErrorKind | null = options.signal?.aborted ? "timeout" : meta.error_kind;
     if (!accepted || kind) {
       const resolved = kind ?? "invalid_output";
-      if (resolved === "incomplete:length" || resolved !== meta.error_kind) await onTerminalError?.(resolved);
+      if (resolved !== meta.error_kind) await onTerminalError?.(resolved);
       throw new RunnerError(3, resolved);
     }
     output.push({ type: "start", partial: accepted });

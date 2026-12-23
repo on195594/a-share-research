@@ -782,7 +782,7 @@ test("pi native truncation recovery retries truncated tool batches within budget
   const textOnly = worker([{ truncated: "unfinished text" }], () => done, { budget: 2, memory: true });
   await assert.rejects(textOnly.run, incomplete);
   assert.equal(textOnly.requests.length, 1);
-  assert.deepEqual(textOnly.modelErrors, [{ kind: incomplete.message }]);
+  assert.deepEqual(textOnly.modelErrors, []);
   assert.equal(textOnly.audits[0].error_kind, "incomplete:length");
   assert.equal("response" in textOnly.audits[0], false);
 
