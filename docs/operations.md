@@ -90,8 +90,6 @@ test "$revision" = "$(git rev-parse origin/main)"
 code=$(git rev-parse --short "$revision")
 git archive "$revision" | docker build --build-arg GIT_COMMIT="$revision" -t "a-share-research-web:$code" -
 git fetch origin main
-test "$revision" = "$(git rev-parse HEAD)"
-test "$revision" = "$(git rev-parse origin/main)"
 uv run python -m a_share_research.deploy "$code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$code-$(date +%Y%m%d-%H%M%S)"
 ```

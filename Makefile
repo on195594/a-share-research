@@ -2,7 +2,7 @@
 .ONESHELL:
 .SHELLFLAGS := -ec
 .NOTPARALLEL:
-.PHONY: check static lint audit test research policy release-check
+.PHONY: check static lint test research policy release-check
 run = nice -n 15 uv run --offline --no-sync
 pytest = $(run) pytest -x -q -rs
 ruff = nice -n 15 uvx ruff@0.11.0 check
@@ -15,9 +15,6 @@ static: lint
 
 lint:
 	$(ruff) --extend-select B,C4,RET,UP --extend-ignore B007,B023,B905,C408,RET503,RET504,UP035,UP038 a_share_research
-
-audit:
-	$(ruff) --select BLE,B,SIM,C4,RET,UP --statistics --exit-zero a_share_research
 
 TESTS ?= tests/
 goals := $(or $(MAKECMDGOALS),check)
