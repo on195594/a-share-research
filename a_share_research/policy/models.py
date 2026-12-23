@@ -530,10 +530,19 @@ def thesis_alert_codes(escalations: Iterable[Escalation]) -> set[str]:
     return {e.code for e in escalations if e.reason_code == 'l3_candidate' and e.contract in ('legacy', 'none')}
 
 
+def _asks_for_thesis(gap: DataGap) -> bool:
+    return gap.field == 'l3' and gap.action_code == 'supply_active_thesis'
+
+
+def thesis_listed_codes(policy: MonitorSnapshot) -> set[str]:
+    """Holdings whose missing thesis already has a line among the pending items."""
+    return thesis_alert_codes(reminded_escalations(policy)) | {g.code for g in policy.data_gaps if _asks_for_thesis(g)}
+
+
 def drop_echoed_thesis_gaps(escalations: Iterable[Escalation], gaps: Iterable[DataGap]) -> list[DataGap]:
     """A missing thesis is one thing to fix: the alert speaks for the matching data gap."""
     flagged = thesis_alert_codes(escalations)
-    return [g for g in gaps if not (g.code in flagged and g.field == 'l3' and g.action_code == 'supply_active_thesis')]
+    return [g for g in gaps if not (g.code in flagged and _asks_for_thesis(g))]
 
 
 def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],

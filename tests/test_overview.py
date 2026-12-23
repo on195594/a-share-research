@@ -457,6 +457,39 @@ def test_a_missing_thesis_is_listed_once_while_real_alerts_stay(ledger_monitor, 
     assert '本次持仓周期缺少在仓论点' in overview.company_overview(conn, '600001')['gaps']
 
 
+def test_a_silenced_thesis_alert_leaves_one_line_for_the_missing_thesis(ledger_monitor, monkeypatch):
+    (_, conn, *_), _, _, _ = ledger_monitor
+    save_monitor(ledger_monitor)
+    monkeypatch.setattr(overview.models, '_l3_unverified_quiet', lambda *args: True)
+    view = overview.home_overview(conn)
+    lines = [row['text'] for group in ('urgent', 'review') for row in view['attention'][group]]
+    lines += [gap for company in view['holdings'] for gap in company['gaps']]
+    assert sum('论点' in text for text in lines) == 1, lines
+
+
+@pytest.mark.parametrize(('thresholds', 'completed_at', 'notes'), [
+    ((234.0, 189.0), '2026-12-23T00:25:00+08:00', '两次研究未都到价，研究在决定之后出现'),
+    ((234.0, 210.0), '2026-12-19T01:31:00+08:00', ''),
+])
+def test_home_research_reminder_says_when_the_company_is_not_ready(monkeypatch, thresholds, completed_at, notes):
+    from types import SimpleNamespace
+
+    cards = [dict(stance_action='现在分批', threshold=t) for t in thresholds]
+    monkeypatch.setattr(overview.research_queries, 'card_or_none',
+                        lambda *args, **kwargs: dict(status='有效', completed_at=completed_at))
+    monkeypatch.setattr(overview.research_queries, 'ScanHistory',
+                        lambda conn: SimpleNamespace(close=lambda code: {'last_close': 207.76}))
+    monkeypatch.setattr(overview.ready_set, 'period_evidence',
+                        lambda *args: overview.ready_set.PeriodEvidence(cards, '已独立二检'))
+    saved = SimpleNamespace(snapshot=SimpleNamespace(
+        research={}, holdings=[], review_prompts=[dict(kind='research_opportunity', code='300750')]))
+    decided = research_queries.aware_shanghai('2026-12-22T22:37:00+08:00')
+    line, = overview._research_prompts(None, saved, decided)
+    assert line == dict(who='300750', text='进入测算支持区', notes=notes)
+    # A stale or missing evaluation has nothing to remind about.
+    assert overview._research_prompts(None, None, decided) == []
+
+
 @pytest.mark.parametrize(('scenario', 'conflict'), [
     ('matched', None),
     ('after_decision', None),

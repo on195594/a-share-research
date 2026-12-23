@@ -8,7 +8,7 @@ import json
 import sqlite3
 
 from a_share_research import (
-    capital_execution, capital_recommendations, db, holdings_context, reading, report, research_queries, stance,
+    capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import ledger
@@ -688,8 +688,12 @@ _PROMPT_LABELS = {'research_opportunity': '进入测算支持区', 'opportunity_
                   'valuation_stretched': '持仓估值偏高'}
 
 
-def _research_prompts(saved):
-    """One short line per research-driven reminder; the evaluation page keeps the full wording."""
+def _research_prompts(conn, saved, decision_at):
+    """One short line per research-driven reminder; the evaluation page keeps the full wording.
+
+    A buy reminder rests on the latest card alone, so it says when the research library would not call the
+    company ready, and when that card is newer than the decision shown beside it.
+    """
     if saved is None:
         return []
     snapshot = saved.snapshot
@@ -699,7 +703,19 @@ def _research_prompts(saved):
     for prompt in snapshot.review_prompts:
         if label := _PROMPT_LABELS.get(prompt['kind']):
             labels.setdefault(prompt['code'], []).append(label)
-    return [dict(who=names.get(code, code), text='、'.join(found)) for code, found in labels.items()]
+    history, day = research_queries.ScanHistory(conn), date.fromisoformat(db.now()[:10])
+    lines = []
+    for code, found in labels.items():
+        notes = []
+        if set(found) & {_PROMPT_LABELS['research_opportunity'], _PROMPT_LABELS['opportunity_cost']}:
+            card = research_queries.card_or_none(conn, code, history=history)
+            evidence = ready_set.period_evidence(conn, card, day)
+            if not (card and card['status'] == '有效' and evidence.is_ready(history.close(code)['last_close'])):
+                notes.append('两次研究未都到价')
+            if card and decision_at and research_queries.aware_shanghai(card['completed_at']) > decision_at:
+                notes.append('研究在决定之后出现')
+        lines.append(dict(who=names.get(code, code), text='、'.join(found), notes='，'.join(notes)))
+    return lines
 
 
 def _decision_attention(saved, reviewed, decision_at):
@@ -776,11 +792,11 @@ def home_overview(conn: sqlite3.Connection) -> dict:
             view['task'] = capital['task']
         saved = state.saved if state.monitor_current else None
         if saved is not None:
-            flagged = models.thesis_alert_codes(saved.snapshot.escalations)
+            flagged = models.thesis_listed_codes(saved.snapshot)
             for company in view['holdings'] or []:
                 if company['code'] in flagged:
                     company['gaps'] = [g for g in company['gaps'] if g != _NO_THESIS]
-        if prompts := _research_prompts(saved):
+        if prompts := _research_prompts(conn, saved, decision_at):
             view['research_prompts'] = dict(items=prompts, path=view['policy']['path'])
         if decision_at is None:
             return view | {'attention': attention(saved)}
