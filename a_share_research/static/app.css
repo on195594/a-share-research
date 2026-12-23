@@ -634,8 +634,7 @@ form.inline { display: inline; margin: 0; }
 .book details .plan-row { color: var(--muted); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
-  .plan-head { display: none; }
-  .plan-head + ul { border-top: 0; }
+  .plan-head .plan-legs { display: none; }
   .plan-row { grid-template-columns: auto 1fr auto; grid-template-areas: "date status amount" "legs legs legs" "terms terms terms"; padding-bottom: 10px; }
   .plan-date { grid-area: date; }
   .plan-status { grid-area: status; }

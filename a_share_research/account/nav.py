@@ -204,6 +204,7 @@ def daily(conn, principal, account_id: str, *, today: date,
     trading_days = fetch_trading_days(first_day, today) if first_day <= today else set()
     stamps = _closing_stamps(opened_at, trading_days)
     last_close = stamps[-1][0]
+    closes_due = [day for day, _ in stamps]
     index = fetch_index(stamps[0][0], last_close)
     gaps = []
     missing_index = next((day for day, _ in stamps if day not in index), None)
@@ -247,6 +248,7 @@ def daily(conn, principal, account_id: str, *, today: date,
             raise ledger.LedgerError(f'{exc}；可查区间为 {rows[0]["date"]} 至 {as_of}', 422) from None
     return dict(account_id=account_id, method=METHOD, benchmark=CSI_800_TOTAL_RETURN, basis=BASIS,
                 opened_at=opened_at.isoformat(), as_of=as_of.isoformat(), periods=periods, gaps=gaps,
+                closes_behind=sum(day > as_of for day in closes_due),
                 days=[dict(date=row['date'].isoformat(), total_assets=_text(row['total_assets'], '0.01'),
                            flow=_text(row['flow'], '0.01'), nav=_text(row['nav'], '1e-6'),
                            benchmark=str(row['benchmark'])) for row in rows])

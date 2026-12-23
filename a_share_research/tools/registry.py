@@ -304,6 +304,7 @@ class AccountNavData(TypedDict):
     as_of: str
     periods: list[dict]
     gaps: list[str]
+    closes_behind: int
     days: list[NavDay]
 
 

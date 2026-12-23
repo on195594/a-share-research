@@ -44,7 +44,8 @@
     </dl>
     <p class="small">{{ view.as_of }} 收盘 · 单位净值 <span class="num">{{ view.days[-1].nav|decimal_format('.4f') }}</span><br>总资产 <span class="num">{{ view.days[-1].total_assets|decimal_format(',.2f') }}</span> 元</p>
     <p class="small muted">基准为中证 800 全收益</p>
-    {% for gap in view.gaps %}<p class="small muted">{{ gap }}</p>{% endfor %}
+    {# The latest close is routinely unpublished for a while; older missing closes mean stale figures. #}
+    {% for gap in view.gaps %}<p class="{{ 'notice caution' if view.closes_behind > 1 else 'small muted' }}">{{ gap }}</p>{% endfor %}
   </div>
   {% if trend %}
   <figure class="figure" data-chart>

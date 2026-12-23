@@ -336,9 +336,14 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             nav_market['index'].pop(date(2026, 11, 13))
             limited = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
             assert len(limited.select('[aria-label="逐日净值"] tbody tr')) == 1
-            # An unpublished close is routine, so it is stated beside the figures without a warning.
-            assert '收盘值缺失' in limited.select_one('.nav-performance').get_text()
-            assert not limited.select('.notice.caution') and not limited.select('figure[data-chart]')
+            # A hole in history leaves the figures far behind, so it is a warning.
+            assert '收盘值缺失' in limited.select_one('.notice.caution').get_text()
+            assert not limited.select('figure[data-chart]')
+            nav_market['index'][date(2026, 11, 13)] = INDEX[date(2026, 11, 13)]
+            nav_market['index'].pop(max(INDEX))
+            recent = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
+            assert '收盘值缺失' in recent.select_one('.nav-performance').get_text()
+            assert not recent.select('.notice.caution')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url) as anonymous:
             assert (await anonymous.get('/account/nav')).headers['location'] == '/login'
 
