@@ -26,6 +26,14 @@ from fastapi.templating import Jinja2Templates
 from a_share_research import report as report_body
 from a_share_research import charts, db, facts, batches, companies as company_data, service, reading
 from a_share_research import api_keys, oauth, oauth_store, template_filters
+# Policy views pull in pandas and most of the package: load them at startup, not inside the first page request.
+from a_share_research import candidates, model_profile, overview, portfolio_analysis, research_queries, scans
+from a_share_research.account import LedgerError, ledger
+from a_share_research.account.nav import cumulative_returns
+from a_share_research.policy import registry as policies
+from a_share_research.policy.presentation import owner_view
+from a_share_research.research_tools import method_cards, method_cards_dir
+from a_share_research.tools.registry import TOOLS, authorize_tool
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research import web_account, web_auth
@@ -142,7 +150,6 @@ def not_found(request: Request, session: str | None, text: str = "这个页面�
 
 
 def _models_path(request: Request) -> Path:
-    from a_share_research import model_profile
     instance = request.scope.get("app")
     database = getattr(instance.state, "database", None) if instance is not None else None
     return Path(database).parent / "models.json" if database is not None else model_profile.override_path()
@@ -153,7 +160,6 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
     settings = _page_settings(request)
     device = auth.active_device(request)
     device_until = datetime.fromtimestamp(device["expires_at"], db.SHANGHAI).strftime("%Y-%m-%d %H:%M") if device else ""
-    from a_share_research import model_profile
     defaults = model_profile.PROFILE
     revision = None
     try:
@@ -189,20 +195,18 @@ def connections(request: Request):
 
 def _model_edits(form, current) -> bytes | None:
     """Merge only submitted purposes. A revoke button always edits just its named purpose."""
-    from a_share_research import model_profile as mp
-
-    roles = {role: current.roles[role] for role in mp.ROLES}
+    roles = {role: current.roles[role] for role in model_profile.ROLES}
     label = current.roles.get("announcement_label")
     classifiers = dict(current.classifiers)
     revoke = form.get("revoke")
     if revoke:
         if revoke in roles:
-            roles[revoke] = mp.PROFILE.roles[revoke]
+            roles[revoke] = model_profile.PROFILE.roles[revoke]
         elif revoke == "announcement_label":
             label = None
         elif revoke in {f"classifier:{key}" for key in classifiers}:
             purpose = revoke.split(":")[1]
-            classifiers[purpose] = mp.PROFILE.classifiers[purpose]
+            classifiers[purpose] = model_profile.PROFILE.classifiers[purpose]
         else:
             raise ValueError("未知撤销目标")
     else:
@@ -214,28 +218,27 @@ def _model_edits(form, current) -> bytes | None:
             return cls.model_validate(values)
 
         submitted = set(form) - {"csrf", "models_revision", "action", "purpose"}
-        allowed = {f"{role}_{key}" for role in (*roles, "announcement_label") for key in mp.Model.model_fields}
-        allowed.update(f"classifier_{p}_{key}" for p in classifiers for key in mp.ClassifierModel.model_fields)
+        allowed = {f"{role}_{key}" for role in (*roles, "announcement_label") for key in model_profile.Model.model_fields}
+        allowed.update(f"classifier_{p}_{key}" for p in classifiers for key in model_profile.ClassifierModel.model_fields)
         if not submitted or submitted - allowed - {"announcement_label_mode"}:
             raise ValueError("请只提交对应模型类型支持的字段")
         for role in roles:
             if any(k.startswith(role + "_") for k in submitted):
-                roles[role] = read(role, mp.Model)
+                roles[role] = read(role, model_profile.Model)
         for purpose in classifiers:
             prefix = f"classifier_{purpose}"
             if any(k.startswith(prefix + "_") for k in submitted):
-                classifiers[purpose] = read(prefix, mp.ClassifierModel)
+                classifiers[purpose] = read(prefix, model_profile.ClassifierModel)
         if any(k.startswith("announcement_label_") for k in submitted):
             mode = form.get("announcement_label_mode", "custom")
             if mode not in ("follow", "custom"):
                 raise ValueError("未知公告标注选模方式")
-            label = read("announcement_label", mp.Model) if mode == "custom" else None
-    return mp.encode_override(roles=roles, announcement_label=label, classifiers=classifiers)
+            label = read("announcement_label", model_profile.Model) if mode == "custom" else None
+    return model_profile.encode_override(roles=roles, announcement_label=label, classifiers=classifiers)
 
 
 @pages.post("/connections/models")
 async def save_models(request: Request):
-    from a_share_research import model_profile
     form = await request.form()
     session = current_session(request)
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
@@ -314,19 +317,10 @@ def _owner_read(request, template, read, *args, extra=None, json_extra=None):
     return response
 
 
-def _overview():
-    # Load policy-backed views only when a page needs them.
-    from a_share_research import overview
-    return overview
-
-
 @pages.get("/portfolio/overview")
 @pages.get("/")
 def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
     def report(conn):
-        from a_share_research import portfolio_analysis
-        from a_share_research.account import LedgerError
-
         if not (actor := web_account.principal(conn)):
             return {}
         try:
@@ -348,8 +342,6 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
             return {}
         data = report(conn)
         return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
-
-    overview = _overview()
 
     def dashboard(conn, _view):
         return dict(**report(conn), active=reading.active_runs(conn))
@@ -379,7 +371,7 @@ def model_usage(request: Request):
 @pages.get("/stock/{code}/overview")
 def company_overview(request: Request, code: str):
     if _prefers_json(request):
-        response = _owner_read(request, None, _overview().company_overview, code)
+        response = _owner_read(request, None, overview.company_overview, code)
     else:
         if not (session := current_session(request)):
             return login_required()
@@ -395,12 +387,11 @@ def company_overview(request: Request, code: str):
 
 @pages.get("/policy/evaluations/{evaluation_id}")
 def monitor_detail(request: Request, evaluation_id: int):
-    return _owner_read(request, "monitor_detail.html", _overview().monitor_detail, evaluation_id)
+    return _owner_read(request, "monitor_detail.html", overview.monitor_detail, evaluation_id)
 
 
 @pages.get("/account/receipts/{receipt_id}")
 def receipt_detail(request: Request, receipt_id: int):
-    overview = _overview()
     return _owner_read(request, "receipt_detail.html", overview.receipt_detail, receipt_id,
                        extra=lambda conn, view: {"names": overview.code_names(
                            conn, view["account_id"], view["before"]["positions"].keys() | view["after"]["positions"].keys())})
@@ -408,12 +399,10 @@ def receipt_detail(request: Request, receipt_id: int):
 
 @pages.get("/capital/{recommendation_id}")
 def capital_detail(request: Request, recommendation_id: int):
-    return _owner_read(request, "capital.html", _overview().capital_detail, recommendation_id)
+    return _owner_read(request, "capital.html", overview.capital_detail, recommendation_id)
 
 
 def _nav_chart(days: list[dict]) -> dict | None:
-    from a_share_research.account.nav import cumulative_returns
-
     if len(days) < 2:
         return None
     periods = cumulative_returns(days)
@@ -437,8 +426,6 @@ async def account_nav(request: Request):
             context["view"] = await web_account.invoke(request, "account_nav", {})
         except ToolError as exc:
             context["error"] = str(exc)
-    overview = _overview()
-    from a_share_research.account import ledger
     with db.transaction(conn, immediate=False):
         scope = overview.bound_scope(conn)
         scores = overview.capital_scores(conn, scope, nav_view=context["view"])
@@ -451,7 +438,6 @@ async def account_nav(request: Request):
 
 def _policy_page(request: Request, session: str, status: int = 200, **extra):
     conn = _page_conn(request)
-    from a_share_research.policy.presentation import owner_view
     try:
         view=owner_view(conn)
     except sqlite3.Error:
@@ -481,21 +467,20 @@ def _form_number(text: str, label: str):
 
 @pages.post("/policy/parameters")
 async def adjust_policy(request: Request):
-    from a_share_research.policy import registry
     form = await request.form()
     session = current_session(request)
     if error := owner_form_error(request, session, str(form.get("csrf", ""))):
         return error
     try:
-        changes = {field: _form_number(str(form.get(field, "")), label) for field, label in registry.ADJUSTABLE.items()
+        changes = {field: _form_number(str(form.get(field, "")), label) for field, label in policies.ADJUSTABLE.items()
                    if field != "untradable_boards"}
         changes["untradable_boards"] = [str(value) for value in form.getlist("untradable_boards")]
         expected_id = int(str(form.get("expected_id", "")))
         request_id = str(form.get("request_id", ""))
         conn = _page_conn(request)
-        registry.adjust(conn, changes, expected_id=expected_id, request_id=request_id)
+        policies.adjust(conn, changes, expected_id=expected_id, request_id=request_id)
     except ValueError as exc:
-        status = exc.status if isinstance(exc, registry.PolicyError) else 422
+        status = exc.status if isinstance(exc, policies.PolicyError) else 422
         return _policy_page(request, session, status, adjust_error=str(exc))
     return RedirectResponse("/policy#policy-parameters", status_code=303)
 
@@ -510,7 +495,6 @@ def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, l
 def _research_page(request, session, request_id, *, q, page=1, recent=False, status=200, submission=None):
     conn = _page_conn(request)
     if not q or submission:
-        from a_share_research import candidates
         if submission and submission.get("recent"):
             submission = submission | {"independent_rerun": candidates.rerun_is_independent(conn, submission["recent"]["code"])}
         return render(request, "research_library.html", session, status, q=q, recent=recent,
@@ -668,7 +652,6 @@ def report_page(request: Request, report_id: int):
         judgment["decision_change"] = reading.decision_change(conn, head, judgment, comparison)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
-    from a_share_research import candidates
     independent_rerun = (candidates.rerun_is_independent(conn, row["code"])
                          if run["kind"] == "research" and not run["replay_of"] and row["passed"] else False)
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
@@ -691,13 +674,11 @@ def report_page(request: Request, report_id: int):
 
 @pages.get('/scans/weekly')
 def weekly_scan_detail(request: Request):
-    from a_share_research import scans
     return _owner_read(request, None, scans.weekly)
 
 
 @pages.get('/scans/{scan_id}')
 def scan_detail(request: Request, scan_id: int):
-    from a_share_research import scans
     return _owner_read(request, None, scans.view, scan_id)
 
 
@@ -710,12 +691,11 @@ def stock_page(request: Request, code: str):
         code = stock_codes.normalize_key(code)
     except ValueError:
         return not_found(request, session, "公司代码不存在。")
-    from a_share_research import research_queries
     with db.transaction(conn, immediate=False):
         reports = reading.stock_reports(conn, code)
         scan_history = research_queries.ScanHistory(conn)
-        overview = _overview().company_overview(conn, code, history=scan_history)
-        if not reports and not (overview["held"] or overview["announcements"]):
+        company = overview.company_overview(conn, code, history=scan_history)
+        if not reports and not (company["held"] or company["announcements"]):
             return message(request, session, "还没有研究过这家公司", code, 404)
         blind = [r for r in reports if r["input_mode"] == "blind"]
         ordered = sorted(blind, key=lambda r: (bool(r["replay_of"]), bool(r["feedback_text"])))
@@ -736,10 +716,9 @@ def stock_page(request: Request, code: str):
                 "coverage": head["coverage"],
                 "created_at": head["created_at"]}
             card['decision_change'] = reading.decision_change(conn, head, card, reading.comparison(conn, full(head['id'])[0]))
-        from a_share_research import candidates
         independent_rerun = candidates.rerun_is_independent(conn, code)
     return render(request, "stock.html", session, reports=reports, code=code, request_id=uuid.uuid4().hex, card=card,
-                  company_overview=overview, independent_rerun=independent_rerun,
+                  company_overview=company, independent_rerun=independent_rerun,
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
                   track=charts.verdict_track(blind))
@@ -749,7 +728,6 @@ def stock_page(request: Request, code: str):
 def method_page(request: Request, slug: str):
     if not (session := current_session(request)):
         return login_required()
-    from a_share_research.research_tools import method_cards, method_cards_dir
 
     card = next((item for item in method_cards(method_cards_dir()) if item["card"] == slug), None)
     if card is None:
@@ -840,8 +818,6 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
 
     @contextmanager
     def context(principal: api_keys.Principal, name=None, arguments=None):
-        from a_share_research.tools.registry import TOOLS, authorize_tool
-
         tool = TOOLS.get(name)
         try:
             with gate.acquire(limited=False):
