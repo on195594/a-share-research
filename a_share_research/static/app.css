@@ -601,32 +601,45 @@ form.inline { display: inline; margin: 0; }
   .nav-performance { padding: 14px 12px; }
   .lead, .nav-performance .lead { font-size: var(--text-heading); }
 }
-.plans { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; }
+.plans { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; overflow: hidden; }
 .plans ul { margin: 0; padding: 0; list-style: none; }
 .plans li { margin: 0; }
-:is(.period-table, .lead, .plans) .nowrap { white-space: nowrap; }
+:is(.period-table, .lead) .nowrap { white-space: nowrap; }
 .plans-older { margin: 0; }
-.plans li + li, .plan-head + ul, .plans-older, .plans-older > ul { border-top: 1px solid var(--line); }
-.plan-row { display: grid; grid-template-columns: 7rem minmax(0, 1fr) 9rem 12rem; gap: 2px 16px; align-items: center; padding: 4px 14px; }
-.plan-head { padding-block: 8px; background: var(--band); color: var(--muted); font-size: var(--text-sm); font-weight: 650; }
-.plan-date a { display: inline-flex; min-height: 44px; align-items: center; }
-.plan-amount { text-align: right; }
-.plan-note { display: block; }
-.plan-terms { grid-column: 2 / -1; text-align: right; }
-.book details { border-top: 1px dashed var(--line); }
+.plans > ul > li + li, .plans-older, .plans-older > ul, .plans > ul + .plan-head { border-top: 1px solid var(--line); }
+.plan-row, .plan-head { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr) 5rem minmax(0, 24rem); column-gap: 16px; align-items: center; padding-inline: 14px; }
+.plan-head { min-height: 40px; background: var(--band); }
+.plan-head h3 { grid-column: 1 / 4; margin: 0; font-size: var(--text-sm); }
+.plan-head h3:only-child { grid-column: 1 / -1; }
+.plan-axis { width: 100%; height: 40px; }
+.plans .chart text { font-size: var(--text-compact); }
+.lead + .plans, .lead + .notice + .plans { margin-top: 12px; }
+.plan-date { display: inline-flex; min-height: 44px; align-items: center; }
+.plans .plan-legs { padding-block: 8px; }
+.plan-status { font-size: var(--text-sm); }
+/* The zero line fills the row so it reads as one axis down the block. */
+.plan-chart { position: relative; align-self: stretch; min-height: 44px; }
+.plan-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* Solid is done, hollow is advice left undone. */
+.plan-chart .bar { fill: var(--surface); stroke: var(--chart-1); stroke-width: 1.5; }
+.plan-chart .bar.executed { fill: var(--chart-1); }
+.plan-chart .bar.partial { fill: var(--chart-1-dim); }
+.plan-note { grid-column: 2 / -1; margin: 0 0 8px; }
+.plan-sum { grid-column: 3 / -1; text-align: right; }
+.plans details { border-top: 1px dashed var(--line); }
 .plans summary { min-height: 44px; padding: 10px 14px; color: var(--muted); font-size: var(--text-sm); }
-.book details .plan-row { color: var(--muted); }
-/* The owner's own trades sit between decisions; a lighter, smaller line keeps the two kinds apart. */
-.own .plan-row { min-height: 40px; background: var(--bg); font-size: var(--text-sm); }
+.own { font-size: var(--text-sm); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
-  .plan-head .plan-legs { display: none; }
-  .plan-row { grid-template-columns: auto 1fr auto; grid-template-areas: "date status amount" "legs legs legs" "terms terms terms"; padding-bottom: 8px; }
-  .plan-date { grid-area: date; }
-  .plan-status { grid-area: status; }
-  .plan-amount { grid-area: amount; }
-  .plan-legs { grid-area: legs; }
-  .plan-terms { grid-area: terms; }
+  .plan-row { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .plans .plan-legs { grid-column: 1 / -1; grid-row: 2; padding-block: 0 4px; }
+  .plan-status { grid-column: 3; }
+  .plan-chart { grid-column: 1 / -1; }
+  .plan-note { grid-column: 1 / -1; }
+  .plan-head { grid-template-columns: minmax(0, 1fr); }
+  .plan-head h3 { grid-column: 1; padding-top: 10px; }
+  .plan-head h3:only-child { padding-bottom: 10px; }
+  .plan-axis { height: 28px; }
 }
 /* Each cell leads with a percentage that compares down the column; its amount follows in grey. */
 .holdings-table { border-top: 1px solid var(--line); }

@@ -640,20 +640,27 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     nav_html = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
     soup = BeautifulSoup(nav_html, 'html.parser')
     lead = soup.select_one('.lead').get_text(strip=True)
-    assert lead == 'AI 建议 2 组，照做更好的2组照做平均比维持多赚1.50%（占组合资产） ·满 3 个月+0.50%'
+    assert lead == '照做 AI 建议比不动平均多赚1.50%2 次里 2 次照做更好 ·满 3 个月平均+0.50%·截至2026-11-20'
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '部分执行 100/300 股' in section_text
-    assert '4 次改变建议中，已执行 2 次、部分执行 1 次、未执行 1 次。另有 1 笔成交不在建议内，共 3,000 元' in section_text
     # The repeat folds under the change that is summed, and its real execution stays named on the fold.
     assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
-    # The owner's own trade reads in date order between the decisions around it.
+    # AI advice, the host's reductions and trades nobody advised read as separate lists.
     plans = soup.select('#score-rows > li')
-    assert plans[0].get_text(' ', strip=True) == '2026-11-19 买入 600003 300 股 自行成交 成交 3,000 元'
-    plans = plans[1:]
     assert [[row.a.get_text() for row in plan.select('.plan-row')] for plan in plans] == [
-        [partial['close_day']], [first['close_day'], repeat['close_day']], [missed['close_day']]]
-    assert plans[1].summary.get_text(' ', strip=True) == '账户没变时又建议 1 次 · 已执行 1'
-    assert [bool(plan.details) for plan in plans] == [False, True, False]
+        [partial['close_day']], [first['close_day'], repeat['close_day']]]
+    assert plans[1].summary.get_text(' ', strip=True) == '持仓没变，之后又提 1 次：做了 1 次'
+    host, own = soup.select('.plans > ul:not(#score-rows)')
+    assert [row.a.get_text() for row in host.select('.plan-row')] == [missed['close_day']]
+    assert own.get_text(' ', strip=True) == '2026-11-19 买入 600003 300 股 3,000 元'
+    # A partly followed plan names what was left undone, and only that.
+    assert [leg.get_text(' ', strip=True) for leg in plans[0].select('.plan-legs li')] == [
+        '卖出 600001 100 股', '买入 600002 200 股 没做']
+    assert [row.select_one('.plan-status').get_text() for row in soup.select('.plan-row') if row.a] == [
+        '做了部分', '做了', '做了', '没做']
+    # Bars share one zero and one scale: +1.67% against +1.00%.
+    bars = [row.select_one('rect.bar') for row in soup.select('.plan-row') if row.a]
+    assert len({bar['x'] for bar in bars}) == 1
+    assert float(bars[0]['width'][:-1]) / float(bars[1]['width'][:-1]) == pytest.approx(5 / 3, abs=1e-3)
     assert '执行与模拟口径差' not in section_text
 
     # When followed without unmatched trades or pending legs, nav.html renders execution basis gap.
@@ -677,16 +684,28 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     }
     followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
     followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '不在建议内' not in followed_text and '执行与模拟口径差 · +350.00 元' in followed_text
-    # Horizon results show only once some change has reached one; until then one sentence says so.
-    assert '满 3 个月 +50' in followed_text and '还没有建议满' not in followed_text
-    young = followed_scores | {'rows': [row | {'simulation': row['simulation'] and row['simulation'] | {'checkpoints': {}}}
-                                        for row in followed_scores['rows']]}
+    assert '建议之外' not in followed_text and '执行与模拟口径差 · +350.00 元' in followed_text
+    # Horizon results show only once some change has reached one; until then the headline says how young they are.
+    assert '满 3 个月 +0.50%' in followed_text and '最早一次才过' not in followed_text
+    young = followed_scores | {'rows': [row | {'simulation': row['simulation'] and row['simulation'] | {'checkpoints': {}, 'first_fill': '2026-11-16'},
+                                               'term_shares': {}} for row in followed_scores['rows']],
+                               'weighted_mean_pct': {'ai': {'latest': Decimal('1.5')}}}
     young_html = render_template('nav.html', view=None, scores=young, error=None, start='', end='', session=None)
     young_text = BeautifulSoup(young_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert 'plan-terms' not in young_html and '还没有建议满 3 个月' in young_text
+    assert '满 3 个月' not in young_text and '最早一次才过 4 天' in young_text
     for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
         assert gap_name in followed_text
+
+
+def test_review_bars_put_a_worse_result_left_of_zero_and_draw_nothing_without_one():
+    from a_share_research import charts
+
+    zero, (gain, loss, tiny, missing) = charts.signed_bars([3.0, -1.0, -0.0001, None])
+    assert missing is None and gain['x'] == zero and not gain['below']
+    assert loss['below'] and tiny['below'] and loss['x'] + loss['w'] == pytest.approx(zero)
+    assert gain['w'] == pytest.approx(3 * loss['w'], abs=1e-2) and tiny['w'] > 0
+    assert loss['x'] >= 18 and gain['x'] + gain['w'] <= 80.01
+    assert charts.signed_bars([None])[1] == [None]
 
 
 def test_new_volume_cannot_inherit_an_earlier_fill_or_spend_one_trade_twice(scores_harness):

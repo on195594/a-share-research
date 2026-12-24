@@ -1,6 +1,5 @@
 {% extends "base.html" %}
 {% from "_capital_ruling.html" import leg_shares %}
-{% from "_capital_score.html" import execution, execution_labels, horizons %}
 {% from "_charts.html" import line_plot %}
 {% block title %}复盘 · 我的组合{% endblock %}
 {% block body_attrs %} class="page-medium"{% endblock %}
@@ -8,37 +7,53 @@
   {%- set points = p.excess_percentage_points|float -%}
   num{{ ' pos' if points > 0 else (' flag' if points < 0 else '') }}
 {%- endmacro %}
-{% macro trade_list(legs) %}{% for leg in legs %}<span class="nowrap">{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}</span>{% if not loop.last %}；{% endif %}{% endfor %}{% endmacro %}
-{% macro plan_row(row, shared_date, activity) %}
+{% set done_labels = {'executed': '做了', 'partial': '做了部分', 'unexecuted': '没做', 'pending': '待执行', 'no_trade': '无可执行', 'unknown': '未知'} %}
+{% macro trade(leg) %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}{% endmacro %}
+{% macro advice_row(row, zero, shared_date) %}
+{% set status = row.execution.status %}
+{% set mark = row.simulation.mark if row.simulation else none %}
 <div class="plan-row">
-  <span class="plan-date"><a class="date" href="/capital/{{ row.id }}">{{ row.close_day }}</a></span>
-  <span class="plan-legs">{{ trade_list(row.legs) }}
-    {% if row.origin == 'host' or row.repeat_of %}<span class="small muted plan-note">{% if row.origin == 'host' %}规则减仓{% endif %}{% if row.origin == 'host' and row.repeat_of %} · {% endif %}{% if row.repeat_of %}重复 <span class="date">{{ row.repeat_of }}</span>{% endif %}</span>{% endif %}</span>
-  <span class="plan-status{{ ' muted' if row.execution.status == 'unexecuted' }}">{{ execution(row.execution, explain=not activity.latest_trade_date) }}</span>
-  <span class="plan-amount num"><span class="visually-hidden">照做比维持多</span> {% if row.simulation and row.simulation.mark %}{{ row.simulation.mark.difference|decimal_format('+,.0f') }}{% if row.share is not none %} <span class="small muted">{{ row.share|decimal_format('+.2f') }}%</span>{% endif %}
-    {% if row.simulation.mark.date != shared_date %}<span class="small muted plan-note date">{{ row.simulation.mark.date }}</span>{% endif %}{% else %}暂无模拟结果{% endif %}
-    {# A fully filled simulation is the normal case and goes unsaid. #}
-    {% if not row.status or '未' in row.status or '待' in row.status or '无' in row.status %}<span class="small muted plan-note">模拟成交 · {{ row.status or '缺少记录' }}</span>{% endif %}</span>
-  {% set reached = row.simulation.checkpoints if row.simulation and row.simulation.checkpoints else {} %}
-  {% if reached or row.error %}<span class="plan-terms small">{% for key, label in horizons if key in reached %}<span class="nowrap">满 {{ label }} <span class="num">{{ reached[key].difference|decimal_format('+,.0f') }}</span></span>{% if not loop.last %} · {% endif %}{% endfor %}
-    {% if row.error %}<span class="plan-note">模拟推进失败 · {{ row.error }}</span>{% endif %}</span>{% endif %}
+  <a class="plan-date date" href="/capital/{{ row.id }}">{{ row.close_day }}</a>
+  <ul class="plan-legs">{% for leg in row.legs %}<li>{{ trade(leg) }}
+    {%- if status == 'partial' and leg.status != 'rejected' %}{% for fill in row.fills if fill.code == leg.code and fill.side == leg.side and fill.filled < fill.shares %} <span class="small muted">{% if fill.filled %}只做 <span class="num">{{ fill.filled }}</span> 股{% else %}没做{% endif %}</span>{% endfor %}{% endif %}</li>{% endfor %}</ul>
+  <span class="plan-status{{ ' muted' if status == 'unexecuted' }}">{{ done_labels[status] }}</span>
+  <div class="plan-chart">
+    <svg class="chart" role="img" aria-label="{% if row.share is none %}暂无结果{% else %}照做比不动{{ '多' if row.share >= 0 else '少' }} {{ row.share|abs|decimal_format('.2f') }}%{% endif %}">
+      <line class="grid zero" x1="{{ zero }}%" x2="{{ zero }}%" y1="0" y2="100%"/>
+      {% if row.bar %}{% set bar = row.bar %}
+      <rect class="bar {{ status }}" x="{{ bar.x }}%" y="50%" width="{{ bar.w }}%" height="14" rx="2" transform="translate(0 -7)"/>
+      <text class="value" x="{{ bar.x if bar.below else bar.x + bar.w }}%" y="50%" dx="{{ -6 if bar.below else 6 }}" dy="4" text-anchor="{{ 'end' if bar.below else 'start' }}">{{ row.share|decimal_format('+.2f') }}%</text>
+      <title>照做 {{ mark.adopt_assets|decimal_format(',.0f') }} 元，不动 {{ mark.hold_assets|decimal_format(',.0f') }} 元</title>
+      {% else %}<text x="{{ zero }}%" y="50%" dx="6" dy="4">暂无结果</text>{% endif %}
+    </svg>
+  </div>
+  {% set notes = [] %}
+  {% if row.repeat_of %}{% set _ = notes.append('与 ' ~ row.repeat_of ~ ' 相同') %}{% endif %}
+  {% for key, value in row.term_shares|dictsort if key in ('3m', '6m', '12m') %}{% set _ = notes.append('满 ' ~ key[:-1] ~ ' 个月 ' ~ value|decimal_format('+.2f') ~ '%') %}{% endfor %}
+  {% if mark and mark.date != shared_date %}{% set _ = notes.append('结果截至 ' ~ mark.date) %}{% endif %}
+  {# A fully filled simulation is the normal case and goes unsaid. #}
+  {% if not row.status or '未' in row.status or '待' in row.status or '无' in row.status %}{% set _ = notes.append('模拟成交 ' ~ (row.status or '缺少记录')) %}{% endif %}
+  {% if row.error %}{% set _ = notes.append('模拟推进失败 ' ~ row.error) %}{% endif %}
+  {% if notes %}<p class="plan-note small muted">{{ notes|join(' · ') }}</p>{% endif %}
 </div>
 {% endmacro %}
-{% macro timeline(entries, shared_date, activity) %}
+{% macro advice(entries, zero, shared_date) %}
 {% for entry in entries %}
-<li class="{{ entry.kind }}">
-  {% if entry.kind == 'own' %}
-  <div class="plan-row"><span class="plan-date date">{{ entry.date }}</span><span class="plan-legs">{{ trade_list(entry.trades) }}</span>
-    <span class="plan-status">自行成交</span><span class="plan-amount small muted">成交 <span class="num">{{ entry.amount|decimal_format(',.0f') }}</span> 元</span></div>
-  {% else %}
-  {{ plan_row(entry.first, shared_date, activity) }}
+<li>
+  {{ advice_row(entry.first, zero, shared_date) }}
   {% if entry.later %}
-  <details><summary>账户没变时又建议 {{ entry.later|length }} 次 · {% for status, label in execution_labels.items() if status in entry.outcomes %}{{ label }} {{ entry.outcomes[status] }}{% if not loop.last %}、{% endif %}{% endfor %}</summary>
-    {% for row in entry.later %}{{ plan_row(row, shared_date, activity) }}{% endfor %}
+  <details><summary>持仓没变，之后又提 {{ entry.later|length }} 次：{% for status, label in done_labels.items() if status in entry.outcomes %}{{ label }} {{ entry.outcomes[status] }} 次{% if not loop.last %}，{% endif %}{% endfor %}</summary>
+    {% for row in entry.later %}{{ advice_row(row, zero, shared_date) }}{% endfor %}
   </details>
   {% endif %}
-  {% endif %}
 </li>
+{% endfor %}
+{% endmacro %}
+{% macro own_trades(entries) %}
+{% for entry in entries %}
+<li><div class="plan-row"><span class="plan-date date">{{ entry.date }}</span>
+  <ul class="plan-legs">{% for leg in entry.trades %}<li>{{ trade(leg) }}</li>{% endfor %}</ul>
+  <span class="plan-sum num">{{ entry.amount|decimal_format(',.0f') }} 元</span></div></li>
 {% endfor %}
 {% endmacro %}
 {% block main %}
@@ -119,29 +134,30 @@
 {% endif %}
 <section class="policy-section" aria-labelledby="score-title">
   <h2 id="score-title" tabindex="-1">建议</h2>
-  {% if scores.rows %}
   {% set activity = scores.owner_activity %}
-  {% set own = activity.unmatched_trades %}
-  {% set review = scores|review_timeline %}
-  {% for origin, label in [('ai', 'AI 建议'), ('host', '规则减仓')] if origin in review.tallies %}
-  {% set tally = review.tallies[origin] %}
-  {% set means = (scores.weighted_mean_pct or {}).get(origin, {}) %}
-  <p class="{{ 'lead' if loop.first else 'small' }}">{{ label }} {{ tally.total }} 组，照做更好的 <strong class="num">{{ tally.better }}</strong> 组
-    {%- if 'latest' in means %}<span class="lead-note">{{ '，' if not loop.first }}照做平均比维持{{ '多赚' if means.latest >= 0 else '少赚' }} <span class="num">{{ means.latest|abs|decimal_format('.2f') }}%</span>（占组合资产）
-      {%- for key, hlabel in horizons if key in means %} · <span class="nowrap">满 {{ hlabel }} <span class="num">{{ means[key]|decimal_format('+.2f') }}%</span></span>{% endfor %}</span>{% endif %}</p>
-  {% endfor %}
-  {% if activity.missing_reason %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>
-  {% else %}<p class="small">{{ scores.rows|length }} 次改变建议中，{% for status, label in execution_labels.items() if scores.execution_counts.get(status) %}{{ label }} {{ scores.execution_counts[status] }} 次{{ '、' if not loop.last }}{% endfor %}。{% if own.count %}另有 {{ own.count }} 笔成交不在建议内，共 <span class="num">{{ own.total_amount|decimal_format(',.0f') }}</span> 元。{% endif %}</p>{% endif %}
-  {# Say what every row would repeat once: the valuation date, and horizons none has reached. #}
-  {% set simulations = scores.rows|map(attribute='simulation')|select|list %}
-  {% set shared_date = simulations|map(attribute='mark', default=none)|select|map(attribute='date')|max|default(none) %}
-  {% set has_terms = simulations|map(attribute='checkpoints', default=none)|select|list %}
-  <p class="small muted">差额是照做比维持原组合多出的扣费后资产，负数表示维持更好。{% if shared_date %}估值日 <span class="date">{{ shared_date }}</span>。{% endif %}{% if not has_terms %}还没有建议满 3 个月，结果仍会变。{% endif %}各组时间重叠，金额不能相加。</p>
-  <div class="plans" role="region" aria-label="建议与自行成交">
-    <div class="plan-row plan-head" aria-hidden="true"><span class="plan-date">日期</span><span class="plan-legs">买卖</span><span class="plan-status">实盘</span><span class="plan-amount">至今差额（元）</span></div>
-    <ul id="score-rows">{{ timeline(review.entries[:12], shared_date, activity) }}</ul>
-    {% if review.entries|length > 12 %}
-    <details class="plans-older"><summary>更早的 {{ review.entries|length - 12 }} 条</summary><ul>{{ timeline(review.entries[12:], shared_date, activity) }}</ul></details>
+  {% set review = scores|advice_review %}
+  {% set ai = review.blocks.ai %}
+  {% set means = (scores.weighted_mean_pct or {}).get('ai', {}) %}
+  {% set shared_date = scores.rows|map(attribute='simulation')|select|map(attribute='mark', default=none)|select|map(attribute='date')|max|default(none) %}
+  {% if 'latest' in means %}
+  <p class="lead">照做 AI 建议比不动平均{{ '多赚' if means.latest >= 0 else '少赚' }} <strong class="num {{ 'pos' if means.latest >= 0 else 'flag' }}">{{ means.latest|abs|decimal_format('.2f') }}%</strong>
+    <span class="lead-note">{{ ai.total }} 次里 {{ ai.better }} 次照做更好
+      {%- for key in ('3m', '6m', '12m') if key in means %} · <span class="nowrap">满 {{ key[:-1] }} 个月平均 <span class="num">{{ means[key]|decimal_format('+.2f') }}%</span></span>{% else %}，最早一次才过 {{ ai.days }} 天{% endfor %}{% if not view or view.as_of != shared_date %} · <span class="nowrap">截至 <span class="date">{{ shared_date }}</span></span>{% endif %}</span></p>
+  {% endif %}
+  {% if activity.missing_reason and scores.rows %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>{% endif %}
+  {% if scores.rows or review.own %}
+  <div class="plans">
+    {% for origin, label in [('ai', 'AI 建议'), ('host', '规则减仓')] if review.blocks[origin].entries %}
+    {% set entries = review.blocks[origin].entries %}
+    <div class="plan-head"><h3>{{ label }}</h3>
+      <svg class="chart plan-axis" aria-hidden="true"><text x="{{ review.zero }}%" y="50%" dx="-8" dy="4" text-anchor="end">不动更好</text><text x="{{ review.zero }}%" y="50%" dx="8" dy="4">照做更好</text></svg></div>
+    <ul{% if origin == 'ai' %} id="score-rows"{% endif %}>{{ advice(entries[:12], review.zero, shared_date) }}</ul>
+    {% if entries|length > 12 %}<details class="plans-older"><summary>更早的 {{ entries|length - 12 }} 次</summary><ul>{{ advice(entries[12:], review.zero, shared_date) }}</ul></details>{% endif %}
+    {% endfor %}
+    {% if review.own %}
+    <div class="plan-head"><h3>建议之外，你自己的成交</h3></div>
+    <ul class="own">{{ own_trades(review.own[:8]) }}</ul>
+    {% if review.own|length > 8 %}<details class="plans-older"><summary>更早的 {{ review.own|length - 8 }} 天</summary><ul class="own">{{ own_trades(review.own[8:]) }}</ul></details>{% endif %}
     {% endif %}
   </div>
   {% if activity.execution_basis_gap %}
@@ -152,13 +168,6 @@
   </details>
   {% endif %}
   {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
-<details class="block">
-  <summary>计算口径</summary>
-  {% if view %}<p class="small muted">{{ view.basis }}。</p>{% endif %}
-  <p class="small muted">账户的持股和现金没有变化时，先后几次建议归为一组，只用第一次计算这组的结果。平均值为各组差额合计除以对应的组合资产合计。</p>
-  <p class="small muted">同一收盘日取最后一份决定。按建议顺序匹配有效期内已入账成交。逐腿方向、标的、原持股和裁决股数均相同才沿用首次匹配。重复建议计入次数，不重复分配股数，两次有效期之间的成交不计入该建议。未执行指有效期已过且没有匹配到成交，自行成交指没有匹配到任何建议的股数。</p>
-  <p class="small muted">规则减仓由风险规则触发，与 AI 建议分开统计。各期限从首次模拟成交起算，6 个月为主期限。</p>
-</details>
 </section>
 </div>
 {% endblock %}

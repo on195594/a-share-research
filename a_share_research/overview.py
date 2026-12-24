@@ -325,11 +325,15 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     for item, rec in zip(rows, records, strict=True):
         execution = matches.summary(rec)
         item['execution'] = execution | dict(repeat_of=rec['repeat_of'])
+        item['fills'] = matches.fills(rec)
         outcome = execution['status']
         execution_counts[outcome] += 1
         simulation = item['simulation']
         base_assets = Decimal(rec['total_assets'] or 0)
-        item['share'] = Decimal(simulation['mark']['difference']) / base_assets * 100 if simulation and base_assets > 0 else None
+        valued = simulation if simulation and base_assets > 0 else None
+        item['share'] = Decimal(valued['mark']['difference']) / base_assets * 100 if valued else None
+        item['term_shares'] = {horizon: Decimal(mark['difference']) / base_assets * 100
+                               for horizon, mark in valued['checkpoints'].items()} if valued else {}
         if not item['counted']:
             continue
         origin = item['origin']

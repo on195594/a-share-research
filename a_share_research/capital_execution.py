@@ -76,6 +76,15 @@ class Matches:
             status = 'pending' if any(leg['pending'] for leg in legs) else 'unexecuted'
         return dict(status=status, matched_shares=matched, total_shares=total)
 
+    def fills(self, record: dict) -> list[dict]:
+        """How much of each advised trade the owner made, one line per side and stock."""
+        lines: dict[tuple, dict] = {}
+        for leg in self.legs.get(record['root_id'], ()) if record['executable_legs'] else ():
+            line = lines.setdefault((leg['side'], leg['code']), dict(side=leg['side'], code=leg['code'], shares=0, filled=0))
+            line['shares'] += leg['shares']
+            line['filled'] += leg['shares'] - leg['remaining_shares']
+        return list(lines.values())
+
 
 def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dict], *,
           as_of: datetime | None = None, posted_batch_id: int | None = None) -> Matches:

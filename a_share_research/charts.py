@@ -159,6 +159,19 @@ def bars(rows: list[dict], start: float = 34.0, end: float = 84.0) -> dict | Non
             "data": [r["tip"] for r in rows]}
 
 
+def signed_bars(values: list[float | None], start: float = 18.0, end: float = 80.0) -> tuple[float, list[dict | None]]:
+    """One bar per separate row on a shared scale. The margins hold each label outside its bar at a 300px width."""
+    values = [_plot_value(v) if v is not None else None for v in values]
+    known = [v for v in values if v is not None]
+    lo, hi = min(known + [0.0]), max(known + [0.0])
+    scale = (end - start) / ((hi - lo) or 1.0)
+    zero = round(start - lo * scale, 3)
+    # A result too small to draw still shows which side it fell on.
+    widths = [None if v is None else max(round(abs(v) * scale, 3), 0.6 if v else 0.0) for v in values]
+    return zero, [None if w is None else {"x": round(zero - w, 3) if v < 0 else zero, "w": w, "below": v < 0}
+                  for v, w in zip(values, widths)]
+
+
 def waterfall(items: list[dict], start: float = 47.0, end: float = 82.0) -> dict | None:
     """Horizontal waterfall / bridge chart on one axis (e.g. profit -> operating cash -> capex -> FCF)."""
     items = [r | {k: _plot_value(r[k]) if r.get(k) is not None else None for k in ("from", "to")} for r in items]
