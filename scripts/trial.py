@@ -23,18 +23,25 @@ TRIALS = Path("~/.local/share/a-share-research-evaluations").expanduser()
 CAPABILITIES = ("research", "capital", "portfolio", "announcement")
 
 
-def prepare(database: Path, data: Path, models: Path | None) -> None:
+def prepare(capability: str, database: Path, data: Path, models: Path | None) -> None:
     """Bind this process to a new copy. db.DATA is read at import, so nothing may import the package earlier."""
     os.environ.update(DATA_DIR=str(data), EVAL_REPORT_DIR=str(data.parent / "eval"), REPORT_RC_DAILY_BUDGET="0")
     if not os.environ.get("GIT_COMMIT"):
         os.environ["GIT_COMMIT"] = subprocess.run(
             ["git", "-C", str(ROOT), "describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"],
             check=True, capture_output=True, text=True).stdout.strip()
-    from a_share_research import backup, db
+    from a_share_research import backup, db, industry
 
     if db.DATA != data:
         raise RuntimeError("DATA_DIR 已被提前读取，无法确认隔离，停止试跑")
     backup.create(database, data)
+    industry_map, copied = (industry.industry_cache_path(folder) for folder in (database.parent, data))
+    if industry_map.exists():
+        copied.parent.mkdir(parents=True)
+        shutil.copyfile(industry_map, copied)
+    elif capability == "capital":
+        # Every company would lack a framework, so the trial could never open a position.
+        raise RuntimeError(f"缺少行业映射 {industry_map}，备份不含此文件，请从线上数据目录复制")
     models = models or database.with_name("models.json")
     if models.exists():
         shutil.copyfile(models, data / "models.json")
@@ -160,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"模型配置不存在：{args.models}")
     os.umask(0o077)
     output = (args.output or TRIALS / f"trial-{args.capability}-{datetime.now():%Y%m%d-%H%M%S}").resolve()
-    prepare(args.database.resolve(), output / "data", args.models)
+    prepare(args.capability, args.database.resolve(), output / "data", args.models)
     summary = run(args.capability, args.code, args.question)
     text = json.dumps(summary, ensure_ascii=False, indent=2, default=str)
     (output / "trial.json").write_text(text + "\n", encoding="utf-8")

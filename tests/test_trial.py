@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from a_share_research import announcement_labels, api_keys, capital_scoring, companies, db, runner_process, worker
+from a_share_research.industry import industry_cache_path
 from test_capital_decide import KEEP, account, scripted  # noqa: F401
 
 
@@ -23,11 +24,11 @@ def test_trial_reads_the_source_and_works_in_a_new_copy(trial, backup_source, tm
         monkeypatch.setenv(name, 'before')
     data = tmp_path / 'trial/data'
     with pytest.raises(RuntimeError, match='隔离'):
-        trial.prepare(source, data, None)
+        trial.prepare('announcement', source, data, None)
     assert not data.exists()
 
     monkeypatch.setattr(db, 'DATA', data)
-    trial.prepare(source, data, None)
+    trial.prepare('announcement', source, data, None)
     assert (data / 'models.json').read_text() == '{"live": 1}'
     with db.migrate_database(data / 'app.db') as conn:
         conn.execute("UPDATE runs SET status='queued'")
@@ -43,6 +44,21 @@ def test_trial_reads_the_source_and_works_in_a_new_copy(trial, backup_source, tm
     with db.open(source, read_only=True) as conn:
         assert not conn.execute("SELECT 1 FROM runs WHERE status IN ('queued','failed')").fetchone()
         assert not conn.execute('SELECT 1 FROM scan_events').fetchone()
+
+
+def test_capital_trial_needs_the_industry_map_that_lets_it_open_a_position(trial, backup_source, tmp_path, monkeypatch):
+    source = tmp_path / 'source/app.db'
+    for name in ('DATA_DIR', 'EVAL_REPORT_DIR', 'REPORT_RC_DAILY_BUDGET', 'GIT_COMMIT'):
+        monkeypatch.setenv(name, 'before')
+    monkeypatch.setattr(db, 'DATA', tmp_path / 'without')
+    with pytest.raises(RuntimeError, match='行业映射'):
+        trial.prepare('capital', source, tmp_path / 'without', None)
+    live = industry_cache_path(source.parent)
+    live.parent.mkdir(parents=True)
+    live.write_text('{"map": 1}')
+    monkeypatch.setattr(db, 'DATA', tmp_path / 'with')
+    trial.prepare('capital', source, tmp_path / 'with', None)
+    assert industry_cache_path(tmp_path / 'with').read_text() == '{"map": 1}'
 
 
 def test_capital_trial_repeats_a_decided_close_without_seeing_that_decision(trial, account, monkeypatch):  # noqa: F811
