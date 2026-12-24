@@ -1,4 +1,5 @@
 """Display formats for owner-facing HTML."""
+from collections import Counter
 import re
 from decimal import Decimal
 from markdown_it import MarkdownIt
@@ -50,6 +51,31 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
 
 # Account gaps name a cycle by its ledger id for agents; the owner knows it as a company.
 _CYCLE_GAP = re.compile(r'(\d{6}) 周期 \S+ (.+)')
+
+
+def review_timeline(scores: dict) -> dict:
+    """Decisions and the owner's own trades in one order, newest first, with how the valued groups turned out."""
+    groups: dict[int, list[dict]] = {}
+    for row in scores['rows']:
+        groups.setdefault(row['group'], []).append(row)
+    entries, tallies = [], {}
+    for rows in groups.values():
+        # Rows arrive newest first, so the change that opened the group is the last one.
+        *later, first = rows
+        entries.append(dict(kind='book', date=first['close_day'], first=first, later=later,
+                            outcomes=Counter(row['execution']['status'] for row in later)))
+        if first['counted']:
+            tally = tallies.setdefault(first['origin'], dict(total=0, better=0))
+            tally['total'] += 1
+            tally['better'] += Decimal(first['simulation']['mark']['difference']) > 0
+    own: dict[str, list[dict]] = {}
+    for trade in scores['owner_activity']['unmatched_trades']['items']:
+        own.setdefault(trade['date'], []).append(trade)
+    entries += [dict(kind='own', date=day, trades=trades, amount=sum(t['amount'] for t in trades))
+                for day, trades in own.items()]
+    # A decision is made after that day's close, so it sits above the trades of the same day.
+    entries.sort(key=lambda entry: (entry['date'], entry['kind'] == 'book'), reverse=True)
+    return dict(entries=entries, tallies=tallies)
 
 
 def pending_groups(view: dict) -> list[dict]:
@@ -200,4 +226,4 @@ def analysis_markdown(body: str) -> Markup:
 FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, plain_text=plain_text, excerpt=excerpt, monitor_page=monitor_page, receipt_status=models.receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
-               monitor_lines=monitor_lines, pending_groups=pending_groups)
+               monitor_lines=monitor_lines, pending_groups=pending_groups, review_timeline=review_timeline)

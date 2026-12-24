@@ -209,7 +209,7 @@ def daily(conn, principal, account_id: str, *, today: date,
     gaps = []
     missing_index = next((day for day, _ in stamps if day not in index), None)
     if missing_index is not None:
-        message = f'{CSI_800_TOTAL_RETURN} 的 {missing_index} 收盘值缺失'
+        message = f'中证 800 全收益 {missing_index} 的收盘值缺失'
         stamps = [(day, stamp) for day, stamp in stamps if day < missing_index]
         if not stamps:
             raise ledger.LedgerError(f'{message}，尚无法计算净值', 422)

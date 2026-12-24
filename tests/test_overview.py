@@ -639,23 +639,22 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     # Nav page rendering for weighted mean, owner activity suppression, and execution basis gap when followed.
     nav_html = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
     soup = BeautifulSoup(nav_html, 'html.parser')
-    totals = {card.dt.get_text(strip=True): [dd.get_text(strip=True) for dd in card.find_all('dd')]
-              for card in soup.find(attrs={'aria-label': '建议增值合计'}).find_all('div')}
-    assert totals['AI 自主 · 至今'] == ['+600.00', '单条加权均值 +1.50%', '3 个月 +50.00（+0.50%）']
+    lead = soup.select_one('.lead').get_text(strip=True)
+    assert lead == 'AI 建议 2 组，照做更好的2组照做平均比维持多赚1.50%（占组合资产） ·满 3 个月+0.50%'
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '部分执行 100/300 股' in section_text
-    filters = soup.find(attrs={'aria-label': '按实盘执行状态筛选明细'})
-    assert filters.get_text(' ', strip=True) == '全部 4 已执行 2 部分执行 1 未执行 1'
+    assert '4 次改变建议中，已执行 2 次、部分执行 1 次、未执行 1 次。另有 1 笔成交不在建议内，共 3,000 元' in section_text
     # The repeat folds under the change that is summed, and its real execution stays named on the fold.
     assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
-    plans = soup.select('#score-rows > .book')
+    # The owner's own trade reads in date order between the decisions around it.
+    plans = soup.select('#score-rows > li')
+    assert plans[0].get_text(' ', strip=True) == '2026-11-19 买入 600003 300 股 自行成交 成交 3,000 元'
+    plans = plans[1:]
     assert [[row.a.get_text() for row in plan.select('.plan-row')] for plan in plans] == [
         [partial['close_day']], [first['close_day'], repeat['close_day']], [missed['close_day']]]
-    assert plans[1].summary.get_text(' ', strip=True) == '同账面另 1 条，不计入合计 · 已执行 1'
+    assert plans[1].summary.get_text(' ', strip=True) == '账户没变时又建议 1 次 · 已执行 1'
     assert [bool(plan.details) for plan in plans] == [False, True, False]
-    assert '账本未匹配建议成交 1 笔（合计 3,000.00 元）' in section_text
-    assert '已过期未匹配执行腿 2 笔' in section_text
-    assert '暂不归因为结构性口径差' in section_text and '已知结构性口径差异' not in section_text
+    assert '执行与模拟口径差' not in section_text
 
     # When followed without unmatched trades or pending legs, nav.html renders execution basis gap.
     followed_scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view) | {
@@ -678,14 +677,14 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     }
     followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
     followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '账本未匹配建议成交 0 笔' in followed_text and '执行与模拟口径差' in followed_text
-    # The horizon column only exists once some change has reached a horizon; until then one sentence says so.
-    assert '模拟期限差额' in followed_text
+    assert '不在建议内' not in followed_text and '执行与模拟口径差 · +350.00 元' in followed_text
+    # Horizon results show only once some change has reached one; until then one sentence says so.
+    assert '满 3 个月 +50' in followed_text and '还没有建议满' not in followed_text
     young = followed_scores | {'rows': [row | {'simulation': row['simulation'] and row['simulation'] | {'checkpoints': {}}}
                                         for row in followed_scores['rows']]}
     young_html = render_template('nav.html', view=None, scores=young, error=None, start='', end='', session=None)
     young_text = BeautifulSoup(young_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '模拟期限差额' not in young_text and '期限差额均未到期' in young_text
+    assert 'plan-terms' not in young_html and '还没有建议满 3 个月' in young_text
     for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
         assert gap_name in followed_text
 

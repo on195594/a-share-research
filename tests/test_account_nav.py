@@ -191,7 +191,7 @@ def test_missing_benchmark_close_is_visible_and_cuts_the_series(book, missing, c
     index = {d: v for d, v in INDEX.items() if d != date(2026, 11, missing)}
     result = daily(book, index=index)
     assert result['as_of'] == cutoff and result['days'][-1]['date'] == cutoff
-    assert result['gaps'] == [f'H00906.CSI 的 2026-11-{missing} 收盘值缺失，净值最晚截至此前一个交易日']
+    assert result['gaps'] == [f'中证 800 全收益 2026-11-{missing} 的收盘值缺失，净值最晚截至此前一个交易日']
     assert result['periods'][0]['end'] == cutoff
 
 
@@ -312,7 +312,7 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url,
                                      cookies=owner_request('/account/nav').cookies) as browser:
             page = (await browser.get('/account/nav')).text
-            assert '开户以来' in page and '2026-11-12 至' in page and '逐日净值' in page
+            assert '开户以来' in page and '2026-11-12 起' in page and '逐日净值' in page
             html = BeautifulSoup(page, 'html.parser')
             assert html.select_one('a[href="/account/nav"][aria-current="page"]').get_text(strip=True) == '复盘'
             tips = [slot['data-tip'] for slot in html.select('figure[data-chart] [data-tip]')]
@@ -322,14 +322,15 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             assert tips[-1].startswith('2026-11-23') and '账户 -1.50' in tips[-1] and '基准 -3.45' in tips[-1]
             newest = html.select_one('[aria-label="逐日净值"] tbody tr')
             assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
+            assert html.select_one('.nav-performance .lead').get_text(' ', strip=True) == '跑赢基准 1.95 个百分点'
             # A young account's month window is the whole span, so it is not repeated.
-            assert not html.select('.nav-recent')
+            assert len(html.select('.period-table tbody tr')) == 1
             custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
-            selected = BeautifulSoup(custom, 'html.parser').select_one('form[action="/account/nav"]').find_parent('details')
-            assert selected.has_attr('open')
+            custom = BeautifulSoup(custom, 'html.parser')
+            assert custom.select_one('form[action="/account/nav"]').find_parent('details').has_attr('open')
             # The selected closes are 17,980 to 17,750 and 6370.8859 to 6272.6511.
-            assert [c.get_text(' ', strip=True) for c in selected.select('tbody tr > *')] == [
-                '指定区间 2026-11-17 至 2026-11-20', '-1.28%', '-1.54%', '+0.26']
+            assert [c.get_text(' ', strip=True) for c in custom.select('.period-table tbody tr')[-1].find_all(['th', 'td'])] == [
+                '指定区间 2026-11-17 起 至 2026-11-20', '-1.28%', '-1.54%', '+0.26']
             failed = (await browser.get('/account/nav', params={'end': '2026-11-01'})).text
             assert '可查区间为 2026-11-12' in failed and 'name="end" type="date" value="2026-11-01"' in failed
             assert not BeautifulSoup(failed, 'html.parser').select('figure[data-chart]')
