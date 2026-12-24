@@ -5,7 +5,7 @@
 | 规则 | 归属 | 依据 |
 |---|---|---|
 | 休市计价、风险分母、超限归因 | [monitor_engine.py](monitor_engine.py)、[risk.py](risk.py) | `2026-08-09-audit-remediation`、`2026-08-09-investment-framework-repair`、`2026-09-17-a-stock-risk-closure-and-performance-validation`、`2026-10-22-risk-denominator-and-breach-attribution`；2026-12-06 决定 |
-| L3、监控状态与 P3 休克门 | 同上，[决策表](guide/a-stock-monitor/references/decision-table.json)、[日常监控与 L3](guide/a-stock-monitor/references/daily-monitoring-and-l3.md) | `2026-08-27-l3-materiality-and-thesis-versioning-repair`、`2026-09-07-investment-framework-and-risk-control-enhancement`、`2026-09-08-a-stock-monitoring-efficiency-and-safety-governance` |
+| L3、监控状态与 P3 休克门 | 同上，[动作优先级](guide/a-stock-monitor/SKILL.md#动作优先级)、[日常监控与 L3](guide/a-stock-monitor/references/daily-monitoring-and-l3.md) | `2026-08-27-l3-materiality-and-thesis-versioning-repair`、`2026-09-07-investment-framework-and-risk-control-enhancement`、`2026-09-08-a-stock-monitoring-efficiency-and-safety-governance` |
 | 框架路由、止损宽度与估值退出 | [framework_catalog.py](framework_catalog.py)、[估值与复查](guide/a-stock-monitor/references/valuation-and-annual-review.md) | `2026-09-01-a-stock-skill-contract-reconciliation-and-slimming`、`2026-09-09-research-decision-availability-and-qa-integrity-repair`；2026-12-05/06 决定 |
 | 行业与外需集中、治理红线 | 行业由 monitor_engine.py 计算，其余由 Agent 按[组合风险](guide/a-stock-monitor/references/portfolio-risk.md)核查 | 2026-11-15、12-05/06 决定 |
 | 论点卡提醒、机会成本与定仓 | [research_cards.py](research_cards.py)、[position_size.py](position_size.py) | `2026-11-01-research-card-review-prompts`、`2026-11-02-opportunity-cost-digest`、`2026-11-04-proactive-decision`、`2026-11-04-reference-evidence` |

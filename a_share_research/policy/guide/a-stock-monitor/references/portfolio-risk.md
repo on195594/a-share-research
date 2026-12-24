@@ -3,7 +3,7 @@
 ## 一、风险预算与卖出试算
 
 - **超预算**（`risk_budget_exceeded`，`code=null` 为组合级）：冻结新增风险，用快照的 `principal`、`unrealized_gain` 与 `denominator_components` 归因，已跌破第二档的单列“已破线”。合计缺失时引用 `known_stop_risk_lower_bound`。调哪只、调多少由所有者决定。
-- **分母**：股票市值 + 策略可动用现金（含 `off_account_strategy_cash`）。`denominator_requires_review=true` 时先复核，再考虑新增风险。
+- **分母**：`denominator_requires_review=true` 时先复核，再考虑新增风险。
 - **卖出试算**：用户给定股票、股数和含税费用后，基于完整监控评估调 `policy_portfolio_scenario`。缺参数一次问全，账实冲突先对账。写明快照时点，保留原有缺口与 L3 状态。
 - **停牌或交易状态未确认**（`suspended` 为 `true` 或 `null`，或 `quote.status` 异常）：只可估值，不能买卖或筹资。缺报价不等于停牌，没有可信估值时先补行情，不推算可交易股数。
 
@@ -19,10 +19,10 @@
 定仓与买入：
 
 - **股数**：`policy_position_size` 返回 `max_shares` 与三档累计 `tranches`。“现在分批”立场带 `add_trigger` 时，本次上限是首批 `tranches[0]`，目标期披露达标且有更新的有效研究后才加后续批次。
-- **基准仓 `515800`**：按[准现金](../../../RULES.md)管理。买个股先用账内现金，不足部分按最少可卖整手卖出基准仓补足。
+- **基准仓 `515800`** 是准现金：买个股先用账内现金，不足部分按最少可卖整手卖出基准仓补足。
 - **不可交易板块**（`untradable_boards`）：保留研究，不进机会提示、换仓候选和定仓。
 - **治理红线**：官方公告或监管文书证实控股股东或关联方非经营性占款、违规担保时，停止新增，存量列红色复核，官方确认清偿解除后恢复。新闻线索标“待核实”。
-- **缺框架**（`DataGap(field="framework")`）：核对持仓周期并向所有者确认框架，初始化基线后再刷新监控。
+- **缺框架**（`DataGap(field="framework")`）：核对持仓周期并向所有者确认框架，经 `account_cycle_analysis_initialize` 建立基线后再刷新监控。
 
 ## 三、组合复盘
 
@@ -37,6 +37,7 @@
 - **三种成本分开用**：券商截图成本核对截图盈亏，交易现金流成本算真实回报，`reference_cost` 算止损与 Tier 目标价（对账完成前只展示来源）。
 - **资产观察**（`account_observe`）：先存原图，再填 `observed_at` 与截图明确标出的带时区 `portfolio_value_as_of`。
 - **成交入账**（`account_submit`）：
+  - 已发生的真实成交经确认后照实入账，再刷新风险状态。
   - 先对照 `account_state`、`account_positions`、`account_events`，`occurred_at` 带时区，可附决策 `report_id`。
   - 现金分红记 `dividend`，送转记 `adjustment`。除权时在 `batch.position_distributions` 按事件下标填一次每股除权现金，含送转时挂在 `adjustment` 上，程序据此调整 `reference_cost`。
   - 更正用作废加替代流水，以 `posted` 回执为准。

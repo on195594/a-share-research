@@ -1,15 +1,12 @@
 # 日常监控、止损与 L3
 
-动作优先级以快照与[决策表](decision-table.json)为准。框架判断读 `valuation_framework`，`framework` 只决定止损宽度。
+框架判断读 `valuation_framework`，`framework` 只决定止损宽度。
 
-## 一、异动与报告核对
+## 一、异动与研究报告
 
 - **异动归因**：单日跌幅 ≥3% 或跑输行业 ≥2 个百分点时，查最新公告、减持进展和同日板块，归为**已公告利空**、**行业同步**或**暂无公开原因**（给出次日开盘前复核点，缺板块对比注明次日补查）。归因只用于解释，已触发的规则照常执行。
 - **论点卡待复核**（`research_thesis_review`）：从 `pending_events` 列出待核事件，按 `report_id` 用 `research_report` 核对原证据，核对前不引用该卡的估值区间。独立触发的止损照常。
-- **读报告**：先读摘要，核对原文页或财务表时用 `compact=false`。
-  - 分开看报告形成日的边界（`valuation_calc.boundary`）和最新收盘的边界（`current.valuation.boundary`）。
-  - 时效看 `evidence.market_date`、`coverage.announcement_searches` 和财报期；续研看 `continuation`；未通过的报告看 `diagnostics` 与 `next_step`。
-  - 保留 `open_questions`、报告编号、页码和期间。
+- **读报告**：先读摘要，核对原文页或财务表时用 `compact=false`。时效看 `evidence.market_date`、`coverage.announcement_searches` 和财报期；续研看 `continuation`；未通过的报告看 `diagnostics` 与 `next_step`。分开看报告形成日的边界（`valuation_calc.boundary`）和最新收盘的边界（`current.valuation.boundary`）。保留 `open_questions`、报告编号、页码和期间。
 - **发起研究**：有新披露、关键缺口或实质错误时调 `research_request`，只传公开问题与证据。接续或质疑原报告时传 `parent_report_id` 并写明疑点。新报告通过复核后才引用。
 
 ## 二、止损
@@ -21,33 +18,27 @@
 1. 活动论文的结构化 L3 数值条件，经口径与报告期核实达标。标 `triggered` 并输出预设动作。
 2. 确定性证据推翻核心业务、监管可持续性或管理层诚信。主观或事件条件按 `候选信号 → 待确认 → 已确认触发` 推进，列明一手出处与反证，至少隔 1 个交易日复核后才确认。
 
-输出 `reduce` 或 `exit` 前，快照中该条 L3 的 `valid_for_action` 须为 `true`，并核对证据与动作相称：
+输出 `reduce` 或 `exit` 前，快照中该条 L3 的 `valid_for_action` 须为 `true`，且证据与动作相称，不齐时冻结交易建议，先重做论文：
 
 - `governance + exit` 有集团级实证；
 - `core_driver + exit` 写明核心利润或现金流占比与确认期数；
 - `aggregate + exit` 基于集团或主引擎的核心报表指标。
 
-不齐时冻结交易建议，先重做论文。
-
 ### 价格止损
 
-- **`stop_loss_15`**：完整复查，不直接形成交易。
+- **`stop_loss_15`**：重做研究并完整复查，不直接形成交易。
 - **`stop_loss_20`**：P3 门放行后目标减仓 50%，按交易所规则取不超过持仓的最接近整手或零股，复查后再决定是否清仓。
 - 分开写心理预警价（触发 L3 核查）与止损执行价。F/C 宽止损持仓的仓位接近或高于窄止损持仓时，提示“止损深度与仓位占比可能失衡”。
 
-**P3 流动性休克门**（仅第二档）：全市场有效跌停超过 500 家时延迟一次，24 小时内不给卖出股数。跌停家数只有 `policy_holdings_check` 采集，能否执行一律看它返回的 `p3.action_eligible`，不看 `status`（`clear` 也可能是价格已回升）。
+**P3 流动性休克门**（仅第二档）：全市场有效跌停超过 500 家时延迟一次，24 小时内不给卖出股数。能否执行只看 `policy_holdings_check` 返回的 `p3.action_eligible`，不看 `status`（`clear` 也可能是价格已回升）。
 
-| `p3.status` | 处理 |
-|---|---|
-| `deferred` | 沿用首次延迟的起始时间和原第二档线，到期复核 |
-| `incomplete` | 补齐或核实证据。延迟起始时间无效时，不按新触发放行，也不重启 24 小时 |
-| `untradeable` | 停牌或封死跌停，暂不可执行 |
-
-延迟期间价格回升，`policy_monitor` 会显示 `not_applicable`，到期仍要用 `policy_holdings_check` 复核原止损线。
+- `deferred`：沿用首次延迟的起始时间和原第二档线，到期复核。期间价格回升，`policy_monitor` 会显示 `not_applicable`，到期仍须复核原止损线。
+- `incomplete`：补齐或核实证据。延迟起始时间无效时，不按新触发放行，也不重启 24 小时。
+- `untradeable`：停牌或封死跌停，暂不可执行。
 
 ### C 框架第二档前置核查
 
-`valuation_framework` 为 C 的持仓，触发价格止损前逐项独立核查。第一档始终完整复查。
+`valuation_framework` 为 C 的持仓触及第二档时，先逐项独立核查：
 
 | 问题 | 状态 | 口径 |
 |---|---|---|
@@ -55,7 +46,7 @@
 | Q2 合并盈利 | `已转负` / `未转负` / `数据不足-待核实` | 以合并净利润为准，单一品种亏损不算公司转负 |
 | Q3 核心 L3 | `已证伪` / `未证伪` / `数据不足-待核实` | 对照结构化 L3，股价波动不算证伪 |
 
-- `底部区`、`未转负`、`未证伪` 三项都有实证：第二档最多减仓 50%，保留半仓观察。
+- `底部区`、`未转负`、`未证伪` 三项都有实证：最多减仓 50%，保留半仓观察。
 - `已转负`、`已证伪` 或执行前仍有 `数据不足-待核实`：按常规复查决定减仓或清仓。
 
 ## 三、基本面预警与框架止损
@@ -74,7 +65,7 @@ ROE、扣非或监管诚信触发红色时，同时启动框架复核。其中 C
 
 预警按 `account_cycle_analysis_current` 的 `reason_code` 与状态管理，`entry_valuation` 与 `unverified` 单独列示。核查后列出更新载荷待确认，证据不足保持 `pending`。
 
-## 四、L3 全量核查（步骤 2.5）
+## 四、L3 全量核查
 
 季报后或行业巨变时，按 `evidence_cadence` 核查活动论文的全部 L3：季报裁定 `quarterly` 与 `event`，`semiannual` 与 `annual` 只作检查点，`unspecified` 先确认分类。
 
