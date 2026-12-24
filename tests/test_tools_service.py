@@ -298,6 +298,8 @@ def test_database_failure_returns_service_failure_and_original_request_can_retry
         incomplete = args | {'batch': args['batch'] | {'snapshot': snapshot}}
         assert tool_error(client, token, 'account_submit', incomplete) == {
             'code': 'invalid_arguments', 'message': 'batch.snapshot.market_values: 缺 600519 市值'}
+        assert tool_error(client, token, 'account_submit', args | {'account_id': 'other'})['code'] == 'conflict'
+        assert conn.execute('SELECT count(*) FROM account_batches').fetchone()[0] == 0
         failed = tool_data(client, token, 'account_submit', args)['data']
         assert failed['status'] == 'service_failure'
         read = tool_data(client, token, 'account_receipt', {'account_id': 'test', 'receipt_id': failed['receipt_id']})
@@ -308,5 +310,6 @@ def test_database_failure_returns_service_failure_and_original_request_can_retry
         success = tool_data(client, token, 'account_submit', args)
         assert success['data']['status'] == 'posted'
         assert tool_data(client, token, 'account_submit', args) == success
+        assert tool_data(client, token, 'account_submit', {'batch': args['batch']}) == success
     finally:
         conn.close()

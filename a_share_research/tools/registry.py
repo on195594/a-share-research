@@ -136,6 +136,11 @@ class PolicyPortfolioScenario(PolicyMonitor):
 class Account(Arguments):
     account_id: str | None = Field(default=None, min_length=1, max_length=80)
 
+    @property
+    def bound_id(self) -> str:
+        assert self.account_id is not None  # invoke resolves the binding before dispatch.
+        return self.account_id
+
 
 class PortfolioAnalysis(Arguments):
     request_id: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)] | None = Field(
@@ -701,11 +706,11 @@ _NESTED_ROLES = {"account_cycle_analysis_initialize": "cycle_baseline", "account
 
 
 @dataclass(frozen=True)
-class Tool:
+class Tool[Args: BaseModel]:
     name: str
-    arguments: type[BaseModel]
+    arguments: type[Args]
     result: type[BaseModel]
-    handler: Callable[[Context, BaseModel], BaseModel]
+    handler: Callable[[Context, Args], BaseModel]
 
     access: Literal['read', 'write'] = 'read'
     collects: bool = False
@@ -749,8 +754,9 @@ def _research_report(ctx: Context, args: Report) -> Payload:
     return Payload(data=view)
 
 
-def _queue_run(submit, ctx: Context, args: BaseModel) -> Payload:
-    receipt = submit(ctx.connection, service.requester(ctx.connection, ctx.principal), **args.model_dump())
+def _request_research(ctx: Context, args: service.ResearchRequest) -> Payload:
+    requester = service.requester(ctx.connection, ctx.principal)
+    receipt = service.request_research(ctx.connection, requester, **args.model_dump())
     summary = service.run_summary(ctx.connection, receipt['run_id'])
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
@@ -854,7 +860,7 @@ def _authorized_read(read, ctx: Context, args: Arguments) -> Payload:
 
 
 def _cycle_current(ctx: Context, args: CycleAnalysis) -> Payload:
-    record = cycle_store.current(ctx.connection, args.account_id, args.cycle_id)
+    record = cycle_store.current(ctx.connection, args.bound_id, args.cycle_id)
     if record is None:
         raise ToolError('not_found', '尚无此持仓周期的分析记录', 404)
     return Payload(data=record)
@@ -863,9 +869,9 @@ def _cycle_current(ctx: Context, args: CycleAnalysis) -> Payload:
 def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
     with db.transaction(ctx.connection):
         ledger.authorize(ctx.connection, ctx.principal)
-        if account_view.bound_account_id(ctx.connection) != args.account_id:
+        if account_view.bound_account_id(ctx.connection) != args.bound_id:
             raise ToolError('conflict', '账户绑定已变化', 409)
-        return Payload(data=cycle_store.update(ctx.connection, args.account_id, args.cycle_id, args.update,
+        return Payload(data=cycle_store.update(ctx.connection, args.bound_id, args.cycle_id, args.update,
                                                actor_key_id=ctx.principal.key_id))
 
 
@@ -878,7 +884,7 @@ def _account_nav(ctx: Context, args: AccountNav) -> Payload:
 
     history = CloseHistory()
     return Payload(data=nav.daily(
-        ctx.connection, ctx.principal, args.account_id, today=nav.latest_close_day(datetime.now(db.SHANGHAI)),
+        ctx.connection, ctx.principal, args.bound_id, today=nav.latest_close_day(datetime.now(db.SHANGHAI)),
         start=args.start, end=args.end, fetch_trading_days=history.trading_days, fetch_index=history.index,
         fetch_closes=history.closes, fetch_suspended=history.suspended))
 
@@ -904,9 +910,11 @@ def _ledger_view(read, ctx: Context, args: Arguments) -> Payload:
     return Payload(data=read(ctx.connection, **dict(args)))
 
 
-def _tool(name: str, arguments: type[BaseModel], result: type,
-          handler: Callable[[Context, BaseModel], BaseModel], **kwargs) -> Tool:
+def _tool[Args: BaseModel](name: str, arguments: type[Args], result: type,
+                           handler: Callable[[Context, Args], BaseModel], **kwargs) -> Tool[Args]:
     model = _payload(result) if is_typeddict(result) else result
+    if not issubclass(model, BaseModel):
+        raise TypeError(f'{name}: expected a Pydantic model or TypedDict result')
     return Tool(name, arguments, model, handler, **kwargs)
 
 
@@ -930,12 +938,14 @@ _TOOLS = (
           lambda c,a: Payload(data=policies.guide(c.connection,c.principal,a.path))),
     _tool('policy_evaluation', PolicyEvaluation, PolicyEvaluationData, partial(_authorized_read, policies.evaluation)),
     _tool('account_cycle_analysis_initialize', CycleAnalysisInitialize, Payload,
-          lambda c,a: Payload(data=policy_service.initialize_cycle_baseline(c.connection,c.principal,a.account_id,a.cycle_id,a.initialize)),
+          lambda c, a: Payload(data=policy_service.initialize_cycle_baseline(
+              c.connection, c.principal, a.bound_id, a.cycle_id, a.initialize)),
           access='write'),
     _tool('account_cycle_analysis_current', CycleAnalysis, CycleRevisionData,
           _cycle_current),
     _tool('account_cycle_analysis_history', CycleAnalysisHistory, CycleHistoryData,
-          lambda c,a: Payload(data=cycle_store.history(c.connection,a.account_id,a.cycle_id,after_version=a.after_version,limit=a.limit))),
+          lambda c, a: Payload(data=cycle_store.history(
+              c.connection, a.bound_id, a.cycle_id, after_version=a.after_version, limit=a.limit))),
     _tool('account_cycle_analysis_update', CycleAnalysisUpdate, Payload,
           _cycle_update, access='write'),
     _tool('account_positions', Account, AccountPositionsData,
@@ -945,16 +955,15 @@ _TOOLS = (
     _tool('account_state', Account, AccountStateData,
           partial(_authorized_read, ledger.state)),
     _tool('account_submit', AccountSubmit, Payload,
-          lambda c,a: Payload(data=ledger.submit(c.connection, c.principal, a.account_id, a.batch,
-              _evidence_directory(c))),
+          lambda c, a: Payload(data=ledger.submit(c.connection, c.principal, a.bound_id, a.batch, _evidence_directory(c))),
           access='write', destructive=True),
     _tool('account_events', AccountEvents, AccountEventsData,
           partial(_authorized_read, ledger.events)),
     _tool('account_receipt', AccountReceipt, AccountReceiptData,
           partial(_authorized_read, ledger.receipt)),
     _tool('account_observe', AccountObserve, Payload,
-          lambda c,a: Payload(data=ledger.observe(c.connection,c.principal,a.account_id,a.observation,
-                                                 _evidence_directory(c),a.evidence_hash)), access='write'),
+          lambda c, a: Payload(data=ledger.observe(c.connection, c.principal, a.bound_id, a.observation,
+                                                  _evidence_directory(c), a.evidence_hash)), access='write'),
     _tool('research_search', ResearchSearch, ResearchSearchData,
           lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
     _tool('capital_decision_request', Arguments, Payload,
@@ -962,7 +971,7 @@ _TOOLS = (
           access='write', collects=True),
     _tool('capital_scores', Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
     _tool('capital_recommendation', CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
-    _tool('research_request', service.ResearchRequest, RunReceiptData, partial(_queue_run, service.request_research), access='write', collects=True),
+    _tool('research_request', service.ResearchRequest, RunReceiptData, _request_research, access='write', collects=True),
     _tool('research_status', ResearchStatus, ResearchStatusData, _research_status),
     _tool('research_card', Company, ResearchCardData,
           lambda c, a: Payload(data=research_queries.company_card(c.connection, a.code))),
