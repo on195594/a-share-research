@@ -152,23 +152,6 @@
   </details>
   {% endif %}
   {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
-  {% if scores.selection %}
-  <details class="block"><summary>AI 选股对照 · {{ scores.selection|length }} 笔买入，{{ scores.selection|map(attribute='pct.excess')|select('gt', 0)|list|length }} 笔跑赢初筛池</summary>
-  <p class="small muted">从模拟成交日开盘起的复权总收益，不扣费用；池与前列为来源批次冻结名单的等权组合，开盘买不进的席位记现金。</p>
-  <div class="table-wrap" tabindex="0" role="region" aria-label="AI 买入对比初筛池">
-  <table class="stack-table">
-    <thead><tr><th scope="col">股票</th><th scope="col">模拟成交日</th><th scope="col">对照</th><th scope="col" class="num">个股</th><th scope="col" class="num">池等权</th><th scope="col" class="num">前列等权</th><th scope="col" class="num">个股−池</th></tr></thead>
-    <tbody>
-    {% for item in scores.selection %}
-      <tr><th scope="row">{{ (names or {}).get(item.code, item.code) }}</th><td data-label="模拟成交日"><span class="date">{{ item.date }}</span></td>
-        <td data-label="对照">批次 {{ item.batch_id }} {{ item.group }} / {{ 'SQ3' if item.group == 'S10' else 'Q5' }}<br><span class="small muted">{{ item.horizon }} <span class="date">{{ item.mark_date }}</span></span></td>
-        {% for field, label in (('stock', '个股'), ('pool', '池等权'), ('top', '前列等权'), ('excess', '个股−池')) %}<td class="num" data-label="{{ label }}">{{ item.pct[field]|decimal_format('+.2f') }}%</td>{% endfor %}</tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-  </details>
-  {% endif %}
 <details class="block">
   <summary>计算口径</summary>
   {% if view %}<p class="small muted">{{ view.basis }}。</p>{% endif %}
