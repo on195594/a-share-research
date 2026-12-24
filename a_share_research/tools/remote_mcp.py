@@ -108,9 +108,11 @@ def _describe(tool: "Tool") -> types.Tool:
                                                         idempotent_hint=spec['idempotent']))
 
 
-def _result(value: dict, *, error: bool = False) -> types.CallToolResult:
-    return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(value, ensure_ascii=False))],
-                                structured_content=None if error else value, is_error=error)
+def _result(value: dict, *, error: bool = False) -> tuple[types.CallToolResult, int]:
+    text = json.dumps(value, ensure_ascii=False)
+    result = types.CallToolResult(content=[types.TextContent(type='text', text=text)],
+                                  structured_content=None if error else value, is_error=error)
+    return result, len(text.encode('utf-8'))
 
 
 class McpAccessToken(AccessToken):
@@ -241,24 +243,25 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
             logger.exception('Unexpected MCP tools/list failure')
             raise MCPError(types.INTERNAL_ERROR, '工具目录暂不可用，请稍后重试') from None
 
-    def audit(request: Request, name: str, started: float, code: str, result: types.CallToolResult | None = None,
-              detail: str = '') -> None:
-        call_log.info('mcp_call %s', json.dumps(dict(
-            key_id=_principal(request).key_id, tool=name, code=code,
-            ms=round((time.monotonic() - started) * 1000),
-            bytes=len(result.content[0].text.encode()) if result else 0, detail=detail[:200]), ensure_ascii=False))
-
     def called(request: Request, name: str, arguments: dict) -> types.CallToolResult:
         from a_share_research.tools.registry import ToolError, UnknownTool, invoke
 
         started = time.monotonic()
+        principal = _principal(request)
+
+        def audit(code: str, text_bytes: int, detail: str = '') -> None:
+            call_log.info('mcp_call %s', json.dumps(dict(
+                key_id=principal.key_id, tool=name, code=code,
+                ms=round((time.monotonic() - started) * 1000),
+                bytes=text_bytes, detail=detail[:200]), ensure_ascii=False))
+
         try:
-            with context(_principal(request), name, arguments) as ctx:
-                result = _result(with_page_urls(invoke(ctx, name, arguments), origin))
-            audit(request, name, started, 'ok', result)
+            with context(principal, name, arguments) as ctx:
+                result, text_bytes = _result(with_page_urls(invoke(ctx, name, arguments), origin))
+            audit('ok', text_bytes)
             return result
         except UnknownTool:
-            audit(request, name, started, 'unknown_tool')
+            audit('unknown_tool', 0)
             raise MCPError(types.INVALID_PARAMS, 'name: 工具不存在，请用 tools/list 查询可用名称') from None
         except ControlError as exc:
             code, message = exc.code, _BUSY
@@ -269,8 +272,8 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         except Exception:
             logger.exception('Unexpected MCP tool failure for %s', name)
             code, message = 'service_failure', '未取得成功回执，请先查询状态，再用原身份和原请求重试'
-        result = _result({'error': {'code': code, 'message': message}}, error=True)
-        audit(request, name, started, code, result, message)
+        result, text_bytes = _result({'error': {'code': code, 'message': message}}, error=True)
+        audit(code, text_bytes, message)
         return result
 
     async def call_tool(ctx, params):

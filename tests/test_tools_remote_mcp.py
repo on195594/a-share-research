@@ -155,14 +155,21 @@ def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
     client, tokens = remote
     token = tokens['assistant']
     caplog.set_level(logging.INFO, logger='a_share_research.tools.remote_mcp.calls')
-    assert not call(client, token, 'research_queue').get('isError')
-    call(client, token, 'research_report', {'report_id': 'wrong-type'})
+    reports = call(client, token, 'research_reports', {'code': '600519'})
+    text = reports['content'][0]['text']
+    assert json.loads(text) == reports['structuredContent']
+    invalid = call(client, token, 'research_report', {'report_id': 'wrong-type'})
     rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
     lines = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
              if r.name == 'a_share_research.tools.remote_mcp.calls']
     assert [(line['tool'], line['code']) for line in lines] == [
-        ('research_queue', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
-    assert len({line['key_id'] for line in lines}) == 1 and lines[0]['bytes'] > 0
+        ('research_reports', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
+    assert len({line['key_id'] for line in lines}) == 1
+    assert [line['bytes'] for line in lines] == [
+        len(text.encode('utf-8')),
+        len(invalid['content'][0]['text'].encode('utf-8')),
+        0,
+    ]
     assert 'report_id' in lines[1]['detail'] and token not in caplog.text
 
 
