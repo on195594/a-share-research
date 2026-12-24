@@ -65,7 +65,13 @@ def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
     assert result['status'] == 'done' and result['summary']['failures'] == []
     assert result['summary']['announcements_succeeded'] == ['603606']
     assert '频次超限' in result['summary']['consensus_prefetch']['reason']
-    assert research_queries.ScanHistory(scan_db, fields=('failures', 'scope', 'announcements_succeeded')).announcements.get('603606') is None
+    assert research_queries.ScanHistory(scan_db).announcements.get('603606') is None
+
+
+def test_scan_history_reads_the_index_instead_of_every_summary(conn):
+    indexed, = conn.execute("SELECT sql FROM sqlite_master WHERE name='scans_observations'").fetchone()
+    # SQLite falls back to parsing whole summaries, silently, unless the two expressions are the same.
+    assert ''.join(research_queries.ScanHistory.OBSERVATIONS.split()) in ''.join(indexed.split())
 
 
 def test_label_failure_leaves_codes_for_the_next_lookback(conn):
@@ -319,8 +325,10 @@ def test_scan_failure_recovery_and_unknown_scan(conn):
         scans.view(conn, scan_id + 100)
     assert exc.value.status == 404
     scan_id = enqueue_scan(conn)
-    # A malformed saved scan summary prevents reconstruction of scan history.
-    conn.execute("UPDATE scans SET summary='invalid' WHERE id=?", (scan_id - 1,))
+    with pytest.raises(sqlite3.OperationalError, match='malformed JSON'):  # The observations index parses every write.
+        conn.execute("UPDATE scans SET summary='invalid' WHERE id=?", (scan_id - 1,))
+    # A saved scan summary of the wrong shape prevents reconstruction of scan history.
+    conn.execute("UPDATE scans SET summary='[]' WHERE id=?", (scan_id - 1,))
     scans.execute(conn, scan_id, source=CapturedSources(), at=AT)
     assert scans.view(conn, scan_id)['status'] == 'failed'
     assert scans.view(conn, scan_id)['error']

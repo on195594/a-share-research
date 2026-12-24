@@ -701,7 +701,9 @@ def _account_state(conn, code=None):
     saved, reminders, monitor_current, stale_reason = None, None, False, None
     try:
         saved = _named(conn, account_view.latest_evaluation(conn))
-        reminders = _named(conn, account_view.current_monitor(conn, watermarks=source, activation=activation))
+        # The newest evaluation is usually the current monitor itself; read another only when it is not.
+        reminders = (saved if account_view.is_current_monitor(saved, watermarks=source, activation=activation)
+                     else _named(conn, account_view.current_monitor(conn, watermarks=source, activation=activation)))
     except policies.PolicyError as exc:
         gaps.append(str(exc))
     else:

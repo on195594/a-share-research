@@ -342,20 +342,22 @@ def closing_prices(conn, *, codes):
 class ScanHistory:
     """Current observations and report-bound check failures from one snapshot."""
 
-    def __init__(self, conn, scan_id=None, *, fields=('closes', 'failures', 'check_failures', 'coverage_gaps',
-                                                      'scope', 'announcements_succeeded', 'checks_succeeded',
-                                                      'price_deferred')):
+    # Matches the scans_observations index, so reading history never parses the summaries.
+    FIELDS = ('closes', 'failures', 'check_failures', 'coverage_gaps', 'scope', 'announcements_succeeded',
+              'checks_succeeded', 'price_deferred')
+    OBSERVATIONS = f"CAST(json_extract(summary, {', '.join(f"'$.{key}'" for key in FIELDS)}) AS TEXT)"
+
+    def __init__(self, conn, scan_id=None):
         self.rows = []
         self.announcements = {}
         self.checks = {}
         closes = {}
-        paths = ','.join(f"'$.{key}'" for key in fields)
         for row in conn.execute(f"""
-            SELECT id,status,requested_at,started_at,finished_at,error,json_extract(summary,{paths}) AS observations
+            SELECT id,status,requested_at,started_at,finished_at,error,{self.OBSERVATIONS} AS observations
             FROM scans ORDER BY id
         """):
             values = json.loads(row['observations']) if row['observations'] else []
-            summary = {k: v for k, v in zip(fields, values) if v is not None}
+            summary = {k: v for k, v in zip(self.FIELDS, values) if v is not None}
             self.rows.append({k: row[k] for k in ('id', 'status', 'requested_at', 'started_at', 'finished_at', 'error')}
                              | {'summary': summary})
             closes.update(summary.get('closes', {}))
@@ -373,7 +375,7 @@ class ScanHistory:
                 self.checks.pop((item['code'], item['report_id']), None)
             for failure in reversed(summary.get('check_failures') or []):
                 self.checks[failure['code'], failure['report_id']] = {'kind': 'check_failure', **failure, 'scan_id': row['id']}
-        self.closes = closes if 'closes' in fields else {}
+        self.closes = closes
 
     def close(self, code):
         return dict(self.closes.get(code, {'last_close': None, 'last_close_date': None}))

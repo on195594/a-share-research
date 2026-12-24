@@ -18,7 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 45
+SCHEMA_VERSION = 46
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -496,7 +496,17 @@ def _add_analysis_question(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE portfolio_analysis_tasks ADD COLUMN question TEXT")
 
 
-POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (_add_analysis_question,)
+def _index_scan_observations(conn: sqlite3.Connection) -> None:
+    """v46: keep each scan's small observations beside the index key; its summary is mostly frozen company cards."""
+    # SQLite never reads a bare json_extract from an index because the value carries a JSON subtype; CAST drops it.
+    conn.execute("""CREATE INDEX scans_observations ON scans(
+        id, status, requested_at, started_at, finished_at, error,
+        CAST(json_extract(summary, '$.closes', '$.failures', '$.check_failures', '$.coverage_gaps', '$.scope',
+                          '$.announcements_succeeded', '$.checks_succeeded', '$.price_deferred') AS TEXT))""")
+
+
+POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
+    _add_analysis_question, _index_scan_observations)
 
 
 def now() -> str:
