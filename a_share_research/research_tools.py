@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+from collections.abc import Iterable
 from copy import deepcopy
 from pathlib import Path
 from decimal import Decimal, DecimalException, ROUND_HALF_UP, localcontext
@@ -314,23 +315,29 @@ def unit_scope(pages: dict[int, str], page: int, end: int) -> dict:
     return {"units": [], "page": first, "stop": "limit", "region": "\n".join(reversed(region))}
 
 
-def default_unit(pages: dict[int, str], page: int, end: int | None = None) -> tuple[str, int] | None:
-    """The nearest document-wide default unit stated on a read page at or before `page` (up to `end` there)."""
-    for number in sorted((n for n in pages if n <= page), reverse=True):
-        if found := DEFAULT_UNIT.findall(pages[number] if number != page or end is None else pages[number][:end]):
+def _default_declaration(pages: Iterable[tuple[int, str]]) -> tuple[re.Match, int] | None:
+    """The last default-unit declaration on the first page that has one; pages come nearest first."""
+    for number, text in pages:
+        if found := list(DEFAULT_UNIT.finditer(text)):
             return found[-1], number
     return None
 
 
+def default_unit(pages: dict[int, str], page: int, end: int | None = None) -> tuple[str, int] | None:
+    """The document-wide default unit in force at `page`/`end` among read pages, with its page."""
+    numbers = sorted((n for n in pages if n <= page), reverse=True)
+    found = _default_declaration((n, pages[n][:end] if n == page else pages[n]) for n in numbers)
+    return (found[0][1], found[1]) if found else None
+
+
 def _default_unit_pages(pages: list[str], selected: list[int], existing: dict[int, str]) -> dict[int, str]:
-    """Keep the nearest default declaration for each hit, skipping pages already held or returned in full."""
+    """Keep the default declaration in force for each hit, skipping pages already held or returned in full."""
     declarations = {}
     for page in selected:
-        for number in range(page, 0, -1):
-            if match := DEFAULT_UNIT.search(pages[number - 1]):
-                if number not in selected and number not in existing:
-                    declarations[number] = match[0]
-                break
+        if found := _default_declaration((n, pages[n - 1]) for n in range(page, 0, -1)):
+            match, number = found
+            if number not in selected and number not in existing:
+                declarations[number] = match[0]
     return declarations
 
 

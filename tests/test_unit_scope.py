@@ -219,9 +219,12 @@ def test_billion_shares_never_use_the_currency_shorthand():
     assert compute(held, WRITE_OFF_THRESHOLD | {"unit": "亿股"})["unit"] == "亿股"
 
 
-def test_read_disclosure_saves_default_page_but_returns_only_its_declaration():
+# The variant puts an earlier 万元 default above the page's own 千元 one; the last declaration governs.
+@pytest.mark.parametrize("above", ["", "除有特别说明外，均以人民币万元为单位表示。\n"])
+def test_read_disclosure_returns_only_the_default_declaration_the_calculation_enforces(above):
     held = material("byd_half")
-    pages = DOCUMENTS["byd_half"]["pages"]
+    pages = dict(DOCUMENTS["byd_half"]["pages"])
+    pages["81"] = above + pages["81"]
     held.doc.pages = [pages.get(str(n), "") for n in range(1, 168)]
     held.doc.raw_pages = [""] * len(held.doc.pages)
     held.extra["catalog"] = {"D0": held.doc.info()}
@@ -230,9 +233,29 @@ def test_read_disclosure_saves_default_page_but_returns_only_its_declaration():
     result = tools.read_disclosure("D0", page=167, count=1)
     assert result["pages"] == {167: pages["167"]}
     assert result["unit_pages"] == {81: "除有特别说明外，均以人民币千元为单位"}
+    assert result["unit_hints"] == {"167": {"default": "千元", "default_page": 81}}
     assert held.pages == {81: pages["81"], 167: pages["167"]}
-    assert compute(held, RD_CAPITALIZED | {"source": "D0"})["unit"] == "千元"
-    assert "unit_pages" not in tools.read_disclosure("D0", query="研发支出", page=167)
+    figure = RD_CAPITALIZED | {"source": "D0"}
+    assert compute(held, figure)["unit"] == "千元"
+    with pytest.raises(ValueError, match="第81页.*千元.*万元"):
+        compute(held, figure | {"unit": "万元"})
+    # The declaring page is held now: the hint stays, the declaration is not returned again.
+    for query in ("", "研发支出"):
+        again = tools.read_disclosure("D0", query=query, page=167, count=1)
+        assert "unit_pages" not in again and again["unit_hints"] == result["unit_hints"]
+
+
+def test_default_stated_below_the_figure_on_its_page_does_not_apply():
+    held = material("byd_half", 81, 167)
+    pages = held.extra["sources"]["D1"]["pages"]
+    # Same-page variant: 万元 above the figure, 元 below it; both are nearer than page 81's 千元.
+    pages["167"] = ("除有特别说明外，均以人民币万元为单位表示。\n" + pages["167"]
+                    + "\n除有特别说明外，均以人民币元为单位表示。")
+    figure = RD_CAPITALIZED | {"line": RD_CAPITALIZED["line"] + 1}
+    assert compute(held, figure | {"unit": "万元"})["unit"] == "万元"
+    for unit in ("千元", "元"):
+        with pytest.raises(ValueError, match=f"按第167页全文单位声明应为 万元，不能按 {unit} 输入"):
+            compute(held, figure | {"unit": unit})
 
 
 def test_document_default_unit_applies_where_no_table_declaration_reaches():
