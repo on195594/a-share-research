@@ -10,11 +10,14 @@ from collections.abc import Mapping
 from datetime import date
 from decimal import Decimal, DecimalException, localcontext
 from math import isfinite
+from typing import Literal, get_args
 
 from a_share_research import forecasts, valuation
 
-ACTIONS = ("现在分批", "等价格", "回避")
-OPERATORS = (">=", "<=")
+Action = Literal["现在分批", "等价格", "回避"]
+Operator = Literal[">=", "<="]
+ACTIONS = get_args(Action)
+OPERATORS = get_args(Operator)
 WAIT_MONTHS = 6
 # Same-version reruns on one market day moved the v2 hurdle by up to ±5.5% around its midpoint (11-05: 新乳业
 # 15.89–17.74 around a 16.90 close flipped 现在分批/等价格). Within this band the side of the hurdle is not

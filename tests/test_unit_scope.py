@@ -219,6 +219,22 @@ def test_billion_shares_never_use_the_currency_shorthand():
     assert compute(held, WRITE_OFF_THRESHOLD | {"unit": "亿股"})["unit"] == "亿股"
 
 
+def test_read_disclosure_saves_default_page_but_returns_only_its_declaration():
+    held = material("byd_half")
+    pages = DOCUMENTS["byd_half"]["pages"]
+    held.doc.pages = [pages.get(str(n), "") for n in range(1, 168)]
+    held.doc.raw_pages = [""] * len(held.doc.pages)
+    held.extra["catalog"] = {"D0": held.doc.info()}
+    tools = ResearchTools(held, None)
+
+    result = tools.read_disclosure("D0", page=167, count=1)
+    assert result["pages"] == {167: pages["167"]}
+    assert result["unit_pages"] == {81: "除有特别说明外，均以人民币千元为单位"}
+    assert held.pages == {81: pages["81"], 167: pages["167"]}
+    assert compute(held, RD_CAPITALIZED | {"source": "D0"})["unit"] == "千元"
+    assert "unit_pages" not in tools.read_disclosure("D0", query="研发支出", page=167)
+
+
 def test_document_default_unit_applies_where_no_table_declaration_reaches():
     held = material("byd_half", 81, 167)
     assert compute(held, RD_CAPITALIZED)["unit"] == "千元"

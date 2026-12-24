@@ -3,7 +3,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from datetime import date
-from typing import Annotated, Literal, NotRequired, Required, TypedDict, cast
+from typing import Annotated, Literal, NotRequired, Required, TypedDict, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, with_config
 
@@ -11,7 +11,8 @@ from a_share_research import facts, gate
 from a_share_research.core import stock_codes
 
 SCHEMA_VERSION = 3
-VERDICTS = ("值得继续研究", "需要谨慎", "暂不值得")  # best first; a report takes exactly one
+Verdict = Literal["值得继续研究", "需要谨慎", "暂不值得"]  # best first; a report takes exactly one
+VERDICTS = get_args(Verdict)
 
 
 class PublicDisclosureEvent(BaseModel):

@@ -256,7 +256,7 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         receipt = session._call('submit', {}).structured_content
         result = session._call("classify_result", memos.classified(receipt)).structured_content
         assert result == {'status': 'review', **research_mcp.review_prompt(
-            material, session.submission, doubts=[], draft=session.draft)}
+            material, session.submission, doubts=[], draft=session.parsed.draft)}
         assert '盈利质量' not in result["prompt"]
         # Submitting moved to a new stage, which persisted the tool evidence.
         saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])

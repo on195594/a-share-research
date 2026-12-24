@@ -29,9 +29,7 @@ MAX_LABEL_CHARS = 160
 MAX_ASSUMPTION_CHARS = 200
 MAX_HOLDING_YEARS = 50
 MAX_MORE_OPERANDS = 10
-OPERATION_NAMES = {"difference": "差额", "sum": "合计", "multiply": "乘积", "growth_pct": "相对变动率",
-                   "change_pct": "相对变动率", "ratio": "比值", "ratio_pct": "比值（百分比）",
-                   "annual_return": "持有期复合年化回报"}
+Operation = Literal["difference", "sum", "multiply", "growth_pct", "change_pct", "ratio", "ratio_pct", "annual_return"]
 
 
 class _StrictArgs(BaseModel, extra="forbid", strict=True, allow_inf_nan=False):
@@ -96,7 +94,7 @@ class _ValuationArgs(_StrictArgs):
 
 class _CalculateArgs(_StrictArgs):
     label: str = Field(min_length=1, max_length=MAX_LABEL_CHARS)
-    operation: Literal[*OPERATION_NAMES]
+    operation: Operation
     holding_years: Annotated[float, Field(gt=0, le=MAX_HOLDING_YEARS)] | MISSING = MISSING
     left: OperandArgs
     right: OperandArgs
@@ -229,8 +227,7 @@ def method_cards(root) -> list[dict]:
     for path in sorted(Path(root).glob("*.md")):
         raw = path.read_text(encoding="utf-8")
         page = re.fullmatch(r"---\n(.*?)\n---\n(.*)", raw, re.S)
-        meta = _frontmatter(page[1]) if page else {}
-        if meta.get("status") != "stable" or not meta.get("title"):
+        if not page or (meta := _frontmatter(page[1])).get("status") != "stable" or not meta.get("title"):
             log.warning("方法卡未载入（需 frontmatter 含 title 且 status: stable）：%s", path.name)
             continue
         cards.append({"card": path.stem, "title": meta["title"], "verified_at": meta.get("verified_at") or None,
@@ -325,9 +322,16 @@ def default_unit(pages: dict[int, str], page: int, end: int | None = None) -> tu
     return None
 
 
-def default_unit_page(pages: list[str], page: int) -> int | None:
-    """In the whole document, the page of the nearest default-unit statement at or before `page`."""
-    return next((n for n in range(page, 0, -1) if DEFAULT_UNIT.search(pages[n - 1])), None)
+def _default_unit_pages(pages: list[str], selected: list[int], existing: dict[int, str]) -> dict[int, str]:
+    """Keep the nearest default declaration for each hit, skipping pages already held or returned in full."""
+    declarations = {}
+    for page in selected:
+        for number in range(page, 0, -1):
+            if match := DEFAULT_UNIT.search(pages[number - 1]):
+                if number not in selected and number not in existing:
+                    declarations[number] = match[0]
+                break
+    return declarations
 
 
 def unit_hints(pages: dict[int, str], selected: list[int]) -> dict:
@@ -497,7 +501,7 @@ def _line_operand(side: dict, material) -> dict:
     return side
 
 
-def calculate(table: list[dict], label: str, operation: str, left: dict, right: dict, *,
+def calculate(table: list[dict], label: str, operation: Operation, left: dict, right: dict, *,
               material=None, holding_years=None, more=None) -> dict:
     if not isinstance(label, str) or not 1 <= len(label) <= MAX_LABEL_CHARS:
         raise valuations.CalculationError(f"计算名称须为 1–{MAX_LABEL_CHARS} 字")
@@ -539,43 +543,49 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
     normalized_inputs = [{"value": str(val), "unit": orig if scaling else unit} for val, orig in zip(norm_values, units)]
     a, b = norm_values[0], norm_values[1]
     if operation == "difference":
+        name = "差额"
         result, formula = a - b, "left - right"
         unit = "个百分点" if unit == "%" else unit
     elif operation == "sum":
+        name = "合计"
         result, formula = (sum(norm_values, Decimal("0")), "sum(inputs)") if more is not None else (a + b, "left + right")
     elif operation == "multiply":
+        name = "乘积"
         result, formula = a * b, "left * right"
     elif operation == "annual_return":
+        name = "持有期复合年化回报"
         assert years is not None  # validated before resolving the operands
         with localcontext() as context:
             context.prec = 40
             result = valuations.annual_return(a, b, years) * 100
         formula, unit = f"((left / right)^(1 / {years}) - 1) * 100", "%"
-    elif operation == "growth_pct":
-        lp, rp = inputs[0]["period"], inputs[1]["period"]
-        same_metric = (
-            inputs[0]["ref"] == inputs[1]["ref"] if ("ref" in inputs[0] and "ref" in inputs[1])
-            else (bool(left.get("label") or right.get("label")) and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
-        )
-        if not same_metric:
-            raise valuations.CalculationError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label")
-        dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
-        if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
-                or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
-            hint = f"（对应上年同月日 {int(lp[:4]) - 1:04d}{lp[4:]}）" if dated else ""
-            raise valuations.CalculationError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比要求本期与上年同月日（YYYY-MM-DD）{hint}")
+    elif operation in ("growth_pct", "change_pct"):
+        name = "相对变动率"
+        if operation == "growth_pct":
+            lp, rp = inputs[0]["period"], inputs[1]["period"]
+            if "ref" in inputs[0] and "ref" in inputs[1]:
+                same_metric = inputs[0]["ref"] == inputs[1]["ref"]
+            else:
+                same_metric = (bool(left.get("label") or right.get("label"))
+                               and inputs[0]["label"].split("·")[-1] == inputs[1]["label"].split("·")[-1])
+            if not same_metric:
+                raise valuations.CalculationError("growth_pct 同比须为同一指标：表格两侧取同一 ref，PDF 原数用与披露科目一致的 label")
+            dated = re.fullmatch(r"\d{4}-\d{2}-\d{2}", lp)
+            if (not dated or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", rp)
+                    or lp[4:] != rp[4:] or int(lp[:4]) != int(rp[:4]) + 1):
+                hint = f"（对应上年同月日 {int(lp[:4]) - 1:04d}{lp[4:]}）" if dated else ""
+                raise valuations.CalculationError(f"growth_pct 收到 left.period={lp}，right.period={rp}；同比要求本期与上年同月日（YYYY-MM-DD）{hint}")
         if b <= 0:
-            raise valuations.CalculationError(f"right 基期（{b}）非正数，同比增速不适用")
-        result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
-    elif operation == "change_pct":
-        if b <= 0:
-            raise valuations.CalculationError(f"right 基期（{b}）非正数，相对变动率不适用")
+            metric = "同比增速" if operation == "growth_pct" else name
+            raise valuations.CalculationError(f"right 基期（{b}）非正数，{metric}不适用")
         result, formula, unit = (a / b - 1) * 100, "(left / right - 1) * 100", "%"
     elif operation in ("ratio", "ratio_pct"):
+        name = "比值"
         if b == 0:
             raise valuations.CalculationError("分母为零，不能计算比率")
         result, formula, unit = a / b, "left / right", u0 if scaling else "倍"
         if operation == "ratio_pct":
+            name = "比值（百分比）"
             result, formula, unit = result * 100, "left / right * 100", "%"
     else:
         raise valuations.CalculationError("未知计算操作")
@@ -592,7 +602,7 @@ def calculate(table: list[dict], label: str, operation: str, left: dict, right: 
         assumptions.append({"assumption": "指定持有年数；累计现金分红不再投资，非IRR", "value": str(years), "unit": "年"})
     if assumptions:
         precision += "；包含显式假设，不是已披露事实"
-    return {"id": f"C.{1 + sum(r['id'].startswith('C.') for r in table)}", "label": OPERATION_NAMES[operation],
+    return {"id": f"C.{1 + sum(r['id'].startswith('C.') for r in table)}", "label": name,
             "unit": unit, "values": {"result": str(result.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))},
             "exact_values": {"result": str(result)},
             "calculation": {"operation": operation, "formula": formula, "inputs": inputs, "requested_label": label,
@@ -777,7 +787,7 @@ class ResearchTools:
                 if terms and (squashed := re.sub(r"\s+", "", text)) and all(t in squashed for t in terms)]
         selected = [p for p in hits if p >= page][:count] if terms else list(range(page, min(page + count, len(doc.pages) + 1)))
         # Persist default-unit pages as evidence but return only their declaration lines.
-        defaults = {g for n in selected if (g := default_unit_page(doc.pages, n))} - set(selected) - set(existing.get("pages", {}))
+        defaults = _default_unit_pages(doc.pages, selected, existing.get("pages", {}))
         held = [*selected, *defaults]
         pages = {n: doc.pages[n - 1] for n in held}
         raw_pages = {n: doc.raw_pages[n - 1] for n in held}
@@ -805,7 +815,7 @@ class ResearchTools:
             self.material.extra["sources"][source] = candidate[source]
         return {"source": source, "document": doc.info(), "total_pages": len(doc.pages),
                 "matched_pages": hits[:60], "pages": {n: pages[n] for n in selected},
-                **({"unit_pages": {g: DEFAULT_UNIT.search(pages[g])[0] for g in sorted(defaults)}} if defaults else {}),
+                **({"unit_pages": defaults} if defaults else {}),
                 "unit_hints": unit_hints(self.material.source_registry()[source]["pages"], selected)}
 
     def financials(self, code: str):

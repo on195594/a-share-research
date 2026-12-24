@@ -180,6 +180,11 @@ async def test_submitting_new_draft_after_approved_review_invalidates_reviewed_s
         with pytest.raises(ValueError, match="缺少独立复核"):
             run.finish()
         await client.call_tool("review_submit", memos.APPROVE)
+        memos.write(run, verdict="invalid")
+        assert (await client.call_tool("submit", {})).structured_content["status"] == "rejected"
+        draft, problems, reviewed = run.finish()
+        assert draft == {} and problems[0]["where"] == "decision.json" and not reviewed
+        assert not run.review_audit()["binding"]["completed"]
         memos.write(run, "## 结论")
         assert (await client.call_tool("submit", {})).structured_content["status"] == "rejected"
         assert run.finish()[1] and not run.finish()[2]

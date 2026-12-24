@@ -5,11 +5,12 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Annotated, Any, Literal, NoReturn, get_args
+from typing import Annotated, Literal, get_args
 
 import anyio
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
+from jsonschema.protocols import Validator
 from mcp import types
 from mcp.server import Server
 from mcp.shared.exceptions import MCPError
@@ -34,7 +35,7 @@ CONTEXT_URI = "research://run/context"
 
 
 class ModelError(types.RequestParams):
-    kind: Literal[*runner_mcp.ERROR_KINDS]
+    kind: runner_mcp.ErrorKind
 
 
 class Input(BaseModel, extra="forbid", strict=True):
@@ -60,12 +61,12 @@ class NotPriced(Input):
 class Trigger(Input):
     metric: Text
     period: Text
-    op: Literal[*stance.OPERATORS]
+    op: stance.Operator
     value: float
 
 
 class StanceValues(Input):
-    action: Literal[*stance.ACTIONS]
+    action: stance.Action
     add_trigger: Trigger | None = None
 
 
@@ -75,12 +76,12 @@ class Forecast(Input):
     period: Text
     low: float
     high: float
-    confidence: Literal[*forecasts.CONFIDENCE]
+    confidence: forecasts.Confidence
 
 
 class PriorStatus(Input):
     ref: Text
-    status: Literal[*agenda.RISK_STATUSES, *agenda.CHECKPOINT_STATUSES]
+    status: Literal[agenda.RiskStatus, agenda.CheckpointStatus]
     text: Text
 
 
@@ -91,7 +92,7 @@ class Disposition(Input):
 
 class Decision(Input):
     """decision.json: the machine values only; every sentence lives in report.md."""
-    verdict: Literal[*report.VERDICTS]
+    verdict: report.Verdict
     valuation: Priced | NotPriced
     stance: StanceValues
     forecasts: list[Forecast] = []
@@ -205,7 +206,7 @@ def wording_identity() -> dict[str, str]:
             "tools_sha256": hashlib.sha256(canonical(tools).encode()).hexdigest()}
 
 
-def _schema_error(validator: Draft202012Validator, args: dict) -> str | None:
+def _schema_error(validator: Validator, args: dict) -> str | None:
     problem = best_match(validator.iter_errors(args))
     return None if problem is None else f"{problem.json_path}: {problem.message}"
 
@@ -331,6 +332,12 @@ def _valuation_summary(draft: dict, material: Material) -> dict | None:
     return None if not summary or "error" in summary else summary
 
 
+type _PendingClassification = (
+    tuple[Literal["support"], dict[str, memo.Entry], dict[str, memo.Entry]]
+    | tuple[Literal["issues"], list[dict]]
+)
+
+
 class ResearchSession:
     """One worker run over its workspace, evidence session, frozen submission and review."""
 
@@ -350,7 +357,6 @@ class ResearchSession:
             material.extra[INITIAL_EVIDENCE] = evidence_sha256(files)
         self.stage = "author"
         self.submission: Submission | None = None
-        self.draft: dict | None = None
         self.parsed: memo.Parsed | None = None
         self.draft_seq = 0
         self.reviewed_seq: int | None = None
@@ -362,7 +368,7 @@ class ResearchSession:
         self.review_rounds: list[dict] = []
         self.review_rejections = 0
         self.classify_paths: list[str] = []
-        self._pending: tuple[str, Any] | None = None
+        self._pending: _PendingClassification | None = None
         self.session_dir: Path | None = None  # where the runner keeps both roles' transcripts
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
@@ -410,10 +416,31 @@ class ResearchSession:
                 "effective_model_call_limit": self.effective_model_call_limit,
                 "remaining_ms": max(0, int((self.deadline - time.monotonic()) * 1000)) if self.deadline is not None else None}
 
-    def _excerpts(self, problems: list[dict]) -> list[dict]:
-        raws = {e.where: e.raw for e in self.parsed.entries} if self.parsed else {}
+    def _parse_submission(self, submission: Submission) -> memo.Parsed:
+        try:
+            decision = Decision.model_validate_json(submission.decision or "null").model_dump(exclude_none=True)
+        except ValidationError as exc:
+            return memo.Parsed({}, problems=[{"where": "decision.json", "problem": validation_message(exc.errors())}])
+        try:
+            parsed = memo.parse(submission.memo, decision, self.material)
+        except EvidenceError as exc:
+            return memo.Parsed({}, problems=[{"type": "source_input", "where": "sources", "problem": str(exc)}])
+        parsed.problems.extend(check(parsed.draft, self.material))
+        for i, response in enumerate(self.responses):
+            _, errors = self._review_citations(response["reply"])
+            parsed.problems.extend({"where": f"responses[{i}]", "type": "citation_calculation", "problem": error}
+                                   for error in errors)
+        return parsed
+
+    def _review_input(self) -> tuple[Submission, memo.Parsed]:
+        assert self.submission is not None and self.parsed is not None
+        return self.submission, self.parsed
+
+    @staticmethod
+    def _excerpts(parsed: memo.Parsed) -> list[dict]:
+        raws = {e.where: e.raw for e in parsed.entries}
         return [p | ({"excerpt": raws[p["where"]][:160]} if "excerpt" not in p and p.get("where") in raws else {})
-                for p in problems]
+                for p in parsed.problems]
 
     def _submit(self, args: dict) -> dict:
         if self._pending is not None or self.stage != "author" and not (self.stage == "review" and self._reviewed()):
@@ -421,51 +448,35 @@ class ResearchSession:
         if self.stage == "review":
             self._stage("author")
         self.submission = submission = self.workspace.freeze()
+        self.parsed = None
         self.draft_seq += 1
         self.reviewed_seq = self.reviewed_sha256 = None
         self._checkpoint()
         self.responses = [dict(r) for r in args.get("responses") or []]
-        self.parsed = None
-        try:
-            decision = Decision.model_validate_json(submission.decision or "null").model_dump(exclude_none=True)
-        except ValidationError as exc:
-            self.draft = {}
-            problems = [{"where": "decision.json", "problem": validation_message(exc.errors())}]
-        else:
-            try:
-                self.parsed = memo.parse(submission.memo, decision, self.material)
-            except EvidenceError as exc:
-                self.draft = {}
-                self.problems = [{"type": "source_input", "where": "sources", "problem": str(exc)}]
-                self._stage("check")
-                return {"status": "failed", "problems": _public(self.problems)}
-            self.draft = self.parsed.draft
-            problems = self.parsed.problems + check(self.draft, self.material)
-            for i, response in enumerate(self.responses):
-                _, errors = self._review_citations(response["reply"])
-                problems.extend({"where": f"responses[{i}]", "type": "citation_calculation", "problem": error}
-                                for error in errors)
-        if problems:
-            self.problems = self._excerpts(problems)
-            if any(p.get("type") == "source_input" for p in problems):
+        self.parsed = parsed = self._parse_submission(submission)
+        if parsed.problems:
+            self.problems = self._excerpts(parsed)
+            if any(p.get("type") == "source_input" for p in parsed.problems):
                 self._stage("check")
                 return {"status": "failed", "problems": _public(self.problems)}
             return {"status": "rejected", "stage": "check", "problems": _public(self.problems),
-                    "program_valuation": _valuation_summary(self.draft, self.material)}
+                    "program_valuation": _valuation_summary(parsed.draft, self.material)}
         self.problems = []
-        cited = {f"c{i}": e for i, e in enumerate(e for e in self.parsed.entries if e.cites)}
-        uncited = {f"u{i}": e for i, e in enumerate(self.parsed.uncited)}
+        cited = {f"c{i}": e for i, e in enumerate(e for e in parsed.entries if e.cites)}
+        uncited = {f"u{i}": e for i, e in enumerate(parsed.uncited)}
         if not cited and not uncited:
             return self._start_review([])
-        self._pending = ("support", (cited, uncited))
+        self._pending = ("support", cited, uncited)
         return {"status": "classify", "purpose": "support", "requests": _support_questions(cited, uncited, self.material)}
 
     def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
         if answers is None or not _support_answered(answers, cited, uncited):
             # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
+            _, parsed = self._review_input()
             return self._start_review([{"where": e.where, "sentence": e.text, "reason": "unverified",
-                                        "evidence": memo.evidence_text(e.cites, self.material)} for e in (*self.parsed.entries, *uncited.values())])
+                                        "evidence": memo.evidence_text(e.cites, self.material)}
+                                       for e in (*parsed.entries, *parsed.uncited)])
         self.classify_paths.append("support:classified")
         doubts = []
         for key, entry in cited.items():
@@ -480,10 +491,11 @@ class ResearchSession:
         return self._start_review(doubts)
 
     def _start_review(self, doubts: list[dict]) -> dict:
+        submission, parsed = self._review_input()
         self.doubts = doubts
         self._stage("review")
         self._review_calls = 0
-        prompts = review_prompt(self.material, self.submission, draft=self.draft,
+        prompts = review_prompt(self.material, submission, draft=parsed.draft,
                                 doubts=doubts, previous=self.blocking, responses=self.responses)
         return {"status": "review", **prompts}
 
@@ -534,9 +546,10 @@ class ResearchSession:
         return self._settle_review(issues)
 
     def _settle_review(self, issues: list[dict]) -> dict:
-        self.reviewed_seq, self.reviewed_sha256 = self.draft_seq, self.submission.sha256
+        submission, parsed = self._review_input()
+        self.reviewed_seq, self.reviewed_sha256 = self.draft_seq, submission.sha256
         blocking = [i for i in issues if i["blocking"]]
-        index = self.draft["evidence_index"]
+        index = parsed.draft["evidence_index"]
         for issue in issues:
             positions = memo.issue_locations(index, issue["cites"])
             issue["where"] = f"memo[{positions[0]}]" if positions else "missing"
@@ -564,17 +577,17 @@ class ResearchSession:
     def _classify_result(self, args: dict) -> dict:
         if self._pending is None:
             raise ValueError("没有等待决策模型结果的步骤")
-        kind, payload = self._pending
+        pending = self._pending
         self._pending = None
         with db.transaction(self.conn):
             for result in args["results"]:
                 db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
                             error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
-                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": kind})
+                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": pending[0]})
         answers = _answers(args["results"])
-        if kind == "support":
-            return self._support_result(*payload, answers)
-        return self._issue_result(payload, answers)
+        if pending[0] == "support":
+            return self._support_result(pending[1], pending[2], answers)
+        return self._issue_result(pending[1], answers)
 
     def _reviewed(self) -> bool:
         return (self.submission is not None and self.reviewed_seq == self.draft_seq
@@ -607,13 +620,13 @@ class ResearchSession:
         if self.reviewed_seq is None and not problems and self.stage == "review" and self._review_calls > 0:
             problems = [{"where": "review", "type": "review_format", "problem": "复核未提交有效的整轮决议"}]
         missing = "研究未提交稿件或终稿缺少独立复核"
-        if self.submission is None or self.draft is None:
+        if self.submission is None or self.parsed is None:
             raise ValueError(missing)
         reviewed = self._reviewed()
         if not reviewed and not problems:
             raise ValueError(missing)
         self.evidence.flush()
-        return self.draft, problems, reviewed
+        return self.parsed.draft, problems, reviewed
 
     def _evidence_call(self, name: str, args: dict) -> types.CallToolResult:
         value, failed = self.evidence.call(name, args, self.stage)
@@ -653,7 +666,7 @@ class ResearchSession:
             return runner_mcp.receipt({"error": "本阶段不允许调用该工具"}, error=True)
         return self._evidence_call(name, args)
 
-    async def _abort(self, category, exc) -> NoReturn:
+    async def _abort(self, category: str, exc: Exception) -> None:
         self.failure = {"category": category, "stage": self.stage, "message": str(exc)}
         self._fatal_error = exc
         self._scope.cancel()
@@ -685,10 +698,10 @@ class ResearchSession:
                     self.problems = [{"where": "review", "type": "review_format", "problem": str(exc)}]
                 return runner_mcp.receipt({"error": str(exc)}, error=True)
             except EvidenceError as exc:
-                await self._abort("source_input", exc)
+                return await self._abort("source_input", exc)
             except Exception:
                 log.exception("run %s failed in %s", self.run_id, name)
-                await self._abort("pipeline_error", RuntimeError("研究服务执行失败，请核对阶段记录"))
+                return await self._abort("pipeline_error", RuntimeError("研究服务执行失败，请核对阶段记录"))
 
         async def list_resources(ctx, params):
             return types.ListResourcesResult(resources=[resource])
@@ -699,7 +712,7 @@ class ResearchSession:
             try:
                 value = self._context()
             except EvidenceError as exc:
-                await self._abort("source_input", exc)
+                return await self._abort("source_input", exc)
             self._stage(self.stage)
             return types.ReadResourceResult(contents=[types.TextResourceContents(
                 uri=resource.uri, mime_type=resource.mime_type, text=json.dumps(value, ensure_ascii=False))])

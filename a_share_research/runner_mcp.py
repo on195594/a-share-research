@@ -3,13 +3,13 @@
 from collections.abc import Callable, Iterable, Mapping
 import io
 import json
-from typing import Any, IO, Protocol
+from typing import Any, IO, Literal, Protocol, get_args
 
 import anyio
 from mcp import types
 from mcp.server.stdio import stdio_server
 
-ERROR_KINDS = (
+ErrorKind = Literal[
     "timeout",
     "provider_error",
     "pi_runtime",
@@ -17,7 +17,7 @@ ERROR_KINDS = (
     "incomplete",
     "empty_output",
     "invalid_output",
-)
+]
 
 
 def object_schema(fields: Mapping[str, Any]) -> dict[str, Any]:
@@ -36,7 +36,7 @@ def tool(name: str, description: str, fields: Mapping[str, Any]) -> types.Tool:
 RECORD_CALL_META_FIELDS: dict[str, Any] = {
     "usage": {"type": ["object", "null"]},
     "seconds": {"type": "number", "minimum": 0},
-    "error_kind": {"enum": [None, *ERROR_KINDS]},
+    "error_kind": {"enum": [None, *get_args(ErrorKind)]},
     "identity": {"type": "object"},
     "stop_reason": {"type": ["string", "null"]},
 }

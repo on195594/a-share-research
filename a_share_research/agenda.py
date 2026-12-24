@@ -1,8 +1,11 @@
 """A continuation's verdict on each risk and checkpoint of the report it follows: report-time rules."""
 import re
+from typing import Literal, get_args
 
-RISK_STATUSES = ("已发生", "仍存在", "已缓解", "已证伪", "无法判断")
-CHECKPOINT_STATUSES = ("已触发", "未触发", "未到期", "无法判断")
+RiskStatus = Literal["已发生", "仍存在", "已缓解", "已证伪", "无法判断"]
+CheckpointStatus = Literal["已触发", "未触发", "未到期", "无法判断"]
+RISK_STATUSES = get_args(RiskStatus)
+CHECKPOINT_STATUSES = get_args(CheckpointStatus)
 STATUSES = {"risks": RISK_STATUSES, "checkpoints": CHECKPOINT_STATUSES}
 # Only these state an absence of evidence, so only these may stand without a source.
 NO_EVIDENCE = frozenset({"无法判断", "未到期"})

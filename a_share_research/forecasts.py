@@ -5,10 +5,12 @@ a closed interval for one financial-table row in the next periodic report, in th
 Post-disclosure V1 scoring runs offline via scripts/judgment_scoring_offline.py. See docs/judgment-validation.md.
 """
 from decimal import Decimal
+from typing import Literal, get_args
 
 from a_share_research import valuation
 
-CONFIDENCE = (60, 75, 90)
+Confidence = Literal[60, 75, 90]
+CONFIDENCE = get_args(Confidence)
 MIN_FORECASTS = 2
 QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
 
