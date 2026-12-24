@@ -1,12 +1,12 @@
 # 接入与运维
 
-先核[授权](../AGENTS.md#授权)、目标实例与 `DATA_DIR`。仓库根目录执行，`umask 077`。生产只用主工作区、干净 shell，不继承[开发环境](../README.md#本地运行)。
+先核[授权](../AGENTS.md#授权)、实例和 `DATA_DIR`。在仓库根目录设 `umask 077`。生产只用主工作区和干净 shell，不继承[开发环境](../README.md#本地运行)。
 
 ## 服务与凭据
 
-`https://stock.keyi.win`：`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据；Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 对 `/mcp` 限 28 MiB。
+生产站点为 `https://stock.keyi.win`。`/health` 查存活，`/ready` 查 schema、WAL 和旧凭据。Host/Origin 错误查 `PUBLIC_BASE_URL`。Nginx 和应用对 `/mcp` 请求体均限 28 MiB。
 
-外部 MCP 每宿主独立 OAuth（所有者在 `/connections` 授权）或 PAT。用 `list` 查编号、`revoke ID` 撤销，轮换前核对在途回执：
+每个宿主单独使用 OAuth（所有者在 `/connections` 授权）或 PAT。用 `list` 查 PAT 编号，轮换前核对在途回执，用 `revoke ID` 撤销。
 
 ```bash
 uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute/private/client.pat
@@ -14,39 +14,39 @@ uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute
 
 ### 宿主客户端
 
-宿主只接 MCP 地址 `https://stock.keyi.win/mcp`，不另装规则文件：使用规则随工具描述下发。HTTP 配置用 `Authorization: Bearer` 头引用环境变量 `ASHARE_{HOST}_ASSISTANT_TOKEN`，AGY 用插件变量。工具名称或描述变化后，在 Hermes 执行 `/reload mcp now` 或空闲时 `hermes gateway restart`：常驻进程沿用旧定义。
+使用规则随工具描述下发。HTTP 客户端引用 `ASHARE_{HOST}_ASSISTANT_TOKEN`，AGY 用插件变量。工具定义变化后，在 Hermes 执行 `/reload mcp now` 或空闲时 `hermes gateway restart`。
 
 ```json
 {"mcpServers": {"ashare": {"type": "http", "url": "https://stock.keyi.win/mcp",
   "headers": {"Authorization": "Bearer ${ASHARE_CLAUDE_ASSISTANT_TOKEN}"}}}}
 ```
 
-CLI 把 `scripts/ashare.py` 装到 `~/.local/bin/ashare`（0700），改动后避开[定时窗口](#hermes-定时任务)原子替换。
-
-[CLI](../scripts/ashare.py) 读 `~/.config/ashare/client.json`（0600，含 HTTPS `url` 和 `token`），Hermes 用 `hermes-assistant.json`，cron 可加 `connect` 指向 `http://127.0.0.1:8621`。验权：`ashare call research_card --json '{"code":"600519"}'`。结果未知（退出码 22）先查回执，只用原身份、原键和原内容重试。
+- 把 [CLI](../scripts/ashare.py) 装到 `~/.local/bin/ashare`（0700），更新时避开[定时窗口](#hermes-定时任务)原子替换。
+- `~/.config/ashare/client.json`（0600）填 HTTPS `url` 和 `token`。Hermes 用 `hermes-assistant.json`，cron 可加 `connect` 指向 `http://127.0.0.1:8621`。
+- 用 `ashare call research_card --json '{"code":"600519"}'` 验权。退出码 22 表示结果未知，先查回执，只用原身份、原键和原内容重试。
 
 ## 账户与政策
 
 - **入账**按写入工具的说明，以 `posted` 为准，更正用作废后重提。
-- **发布不切换政策。** 线上激活仅所有者本人用 `/policy` 或 `uv run python -m a_share_research.policy.registry`：`register --parameters` 取身份，`current` 核激活号（首次为空取 0），`activate` 指定身份、`--expected-id`、`--request-id` 和 `--reason`。参数文件归本人且仅本人可读。
+- **发布不切换政策。** 仅所有者本人可用 `/policy` 或 `uv run python -m a_share_research.policy.registry` 激活。用 `register --parameters` 取身份，`current` 核激活号（首次为空取 0），`activate` 指定身份、`--expected-id`、`--request-id` 和 `--reason`。参数文件归本人且仅本人可读。
 
 ## 模型配置
 
-在线 OAuth 用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 pi 文件锁。**禁止复制 `auth.json` 后在线运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录。
+在线 OAuth 共用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 Pi 文件锁。**禁止复制 `auth.json` 后联网运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录。
 
-默认[模型档](../a_share_research/model_profile.json)随镜像发布，覆写存 `DATA_DIR/models.json`，由「设置 → 模型设置」或 CLI 修改，撤销即恢复默认。`announcement_label` 未单独指定时跟随 `author`。CLI 候选文件替换整个覆写，须带上要保留的其他项；私放在 worker 可读的非生效路径，先预览，核准后应用：
+[默认模型档](../a_share_research/model_profile.json)随镜像发布，`announcement_label` 默认跟随 `author`。「设置 → 模型设置」和 CLI 共用 `DATA_DIR/models.json`。**CLI 替换整份覆写**，候选文件须包含保留项，放在 worker 可读的私有非生效路径。先预览，核准后应用。
 
 ```bash
 docker compose exec -T worker python -m a_share_research.model_profile --file /data/candidate.json
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-有运行中或待恢复的研究、运行中的扫描或快槽任务时会拒绝切换。应用前自动备份为 `models-backup-*.json`，回切用备份走同一入口。
+研究运行中或待恢复、扫描或快槽任务运行中均不能切换。撤销覆写恢复默认。替换或撤销已有覆写会生成 `models-backup-*.json`，回切用备份走同一入口。
 
-**升级 Pi**（版本锁在 [agent-runner/package.json](../agent-runner/package.json)，与宿主无关；但凭据和模型目录缓存与宿主共用，宿主跨大版本升级后要尽快跟上）：
+**升级 Pi** 时，runner 与宿主共用凭据和模型目录缓存，宿主跨大版本升级后尽快同步。
 
-1. 读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把五个 `@earendil-works/pi-*` 包一起改到同一版本。
-2. `make check test research`。
+1. 读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把[全部 Pi 包](../agent-runner/package.json)锁到同一版本。
+2. 按[本地检查](../README.md#本地检查)运行 `make check test research`。
 3. 没有运行中或待恢复的研究时[发布](#生产发布)，中断的研究不跨版本恢复。
 
 ## 快槽接单开关
