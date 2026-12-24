@@ -170,7 +170,7 @@ def test_monitor_page_orders_stops_and_renders_decimal_prices_from_a_saved_snaps
     def quote(price):
         return PriceQuote(price=price, quote_date=day.isoformat(), quote_time='15:00:00', source='fixture')
     saved = snapshot(positions, day=day, ledger_cash=Decimal('12665.53'),
-                     quotes={'601899': quote('24.7'), '000963': quote('24.02'), '603606': None}).model_dump(mode='json')
+                     quotes={'601899': quote('24.7'), '000963': quote('24.02'), '603606': None})
     page = template_filters.monitor_page(saved)
     assert page['figures']['cash'] == Decimal('12665.53')
     assert page['urgent'][0] == ('华东医药', '现价跌破第一档止损（低于止损线 3.2%）')
@@ -522,7 +522,7 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         total_assets=Decimal('10000') + price * 100, pool_high_water=Decimal('11000'), pool_drawdown=Decimal('0'),
         holdings={'600001': cap_rec.PricedHolding(100, 100, Decimal('8'), 'A', price)},
         candidate_closes={}, identity=active['identity'], activation_id=active['id'],
-        evidence_refs={'report_ids': []}, review_items=review_items,
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []}, review_items=review_items,
     )
     holdings = {'600001': dict(reason='等待下次复核')}
     proposal = dict(decision='keep', changes=[], keep_reason='等待下次复核', holdings=holdings, review_responses=responses)
@@ -542,6 +542,8 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
     note, = stop_row['decision_notes']
     assert overview.attention(receipt) == overview.portfolio_overview(conn)['attention']
     assert [entry['id'] for entry in view['remaining_review_items']] == ['R2']
+    # Frozen without a monitor, the decision cannot say whether any other alert came after it.
+    assert not any(note.get('after_decision') for row in view['attention']['review'] for note in row.get('decision_notes', []))
     page = html(web.home(owner_request('/')))
     if scenario == 'after_decision':
         assert note['after_decision'] and '决定之后出现' in page
@@ -918,6 +920,46 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
         retry={'label': '重新运行这次研究', 'note': None})
     assert failed_body['summary'] not in failed_html and '不展示结论' in failed_html
     assert failed_body['gaps'][0] in failed_html
+
+
+def test_home_reads_the_daily_brief_taken_after_a_posting(ledger_monitor, web, owner_request, monkeypatch):
+    """2026-12-24: a 14:31 posting, then the 15:38 brief valued the new book while home still cited the night before."""
+    (path, conn, principal, directory, sha), _, active, _ = ledger_monitor
+    book = (conn, principal, directory, sha)
+
+    def collect(capture, action, database):
+        capture.now, capture.quote_day = NOW.replace(hour=14), NOW.date()
+        prices = {'600001': ('9', '10'), domain.BENCHMARK: ('1.1', '1')}
+        capture.quotes = capture.valuation_quotes = {
+            code: domain.PriceQuote(price=Decimal(price), quote_date=NOW.date().isoformat(), quote_time='13:59:00',
+                                    previous_close=Decimal(previous), source='sina')
+            for code, (price, previous) in prices.items()}
+        return capture
+
+    monkeypatch.setattr(policy_service, '_collect', collect)
+    save_monitor(ledger_monitor)
+    fund = event(code=domain.BENCHMARK, shares=1000, price='1')
+    bought = batch(book, [fund], shares=100, cash='9000')
+    snapshot = Snapshot(positions={'600001': 100, domain.BENCHMARK: 1000}, cash='9000',
+                        market_values={'600001': 1200, domain.BENCHMARK: 1000}, total_assets=Decimal('11200'))
+    receipt = submit(book, bought.model_copy(update=dict(snapshot=snapshot)))
+    assert receipt['status'] == 'posted', receipt
+    assert overview.portfolio_overview(conn)['attention'] is None
+
+    brief = policy_service.evaluate_daily_brief(conn, principal, path, 'brief', active['id'])
+    view = overview.home_overview(conn)
+    assert (view['policy']['id'], view['policy']['current']) == (brief['id'], True) and view['attention'] is not None
+    lines = {h['code']: h['valuation'] for h in view['holdings']}
+    held = lines[domain.BENCHMARK]
+    assert (held['price'], held['market_value'], held['source']) == (Decimal('1.1'), 1100, 'evaluation')
+    assert held['daily_change_pct'] == pytest.approx(10)
+    figures = view['figures']
+    assert [Decimal(str(figures[k])) for k in ('stock_value', 'fund_value', 'cash', 'total_assets')] == [900, 1100, 9000, 11000]
+    # Sizing and capital decisions need the research comparison a brief does not carry.
+    assert policy_service.account_view.current_monitor(conn) is None and 'research_prompts' not in view
+    page = html(web.home(owner_request('/')))
+    assert '指数基金' in page and '止损价' in page and '待下次评估更新' not in page
+    assert '需要处理' in html(web.monitor_detail(owner_request(f"/policy/evaluations/{brief['id']}"), brief['id']))
 
 
 def test_posting_a_trade_keeps_dated_values_but_withholds_the_evaluations_judgment(ledger_monitor, web, owner_request,

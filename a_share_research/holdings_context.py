@@ -8,6 +8,7 @@ from a_share_research import research_queries
 from a_share_research.account import cycle_store, position_store
 from a_share_research.core import stock_codes
 from a_share_research.policy import account_view, state
+from a_share_research.policy.domain import BENCHMARK
 
 
 def positions(conn, source, code: str | None = None):
@@ -34,7 +35,7 @@ def positions(conn, source, code: str | None = None):
 def _saved_quotes(captured, close):
     """This holding's saved prices as (time, price, day change, source); a close alone carries only its date."""
     quote = (captured or {}).get('quote') or {}
-    if captured and captured['market_value'] is not None and quote.get('quote_date'):
+    if quote.get('price') is not None and quote.get('quote_date') and (captured or {}).get('market_value', 0) is not None:
         yield (f"{quote['quote_date']}T{quote['quote_time']}+08:00", Decimal(str(quote['price'])),
                quote.get('daily_change_pct'), 'evaluation')
     if close['last_close'] is not None and close['last_close_date']:
@@ -50,8 +51,12 @@ def valuations(conn, account_id, evaluation, history, *, evaluation_current) -> 
     """
     book = conn.execute('SELECT projection, cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     cash = Decimal(json.loads(book['projection'])['cash'])
-    result = evaluation['result'] if evaluation else {'holdings': []}
-    captured = {h['code']: h for h in result['holdings']}
+    captured = {}
+    if evaluation:
+        captured = {h['code']: h for h in evaluation.monitoring['holdings']}
+        # The engine lists companies only; the benchmark fund it valued beside them stays in the frozen input.
+        if fund := (evaluation['input'].get('valuation_quotes') or {}).get(BENCHMARK):
+            captured[BENCHMARK] = {'quote': fund | {'daily_change_pct': _change(fund['price'], fund['previous_close'])}}
     actions = {}
     for row in position_store.active_journal(conn, account_id):
         event = json.loads(row['event'])
@@ -72,24 +77,29 @@ def valuations(conn, account_id, evaluation, history, *, evaluation_current) -> 
                                            default=(None, None, None, None))
         value = price * shares if price is not None else None
         if value is not None:
-            priced.append((value, as_of))
+            priced.append((code, value, as_of))
         basis = Decimal(str(cycle['cost_price'])) * shares if cycle['cost_price'] else None
         gain = value - basis if value is not None and basis is not None else None
         lines[code] = dict(price=price, as_of=as_of, source=origin, daily_change_pct=change, market_value=value,
                            gain=gain, gain_pct=float(gain / basis * 100) if gain is not None else None)
     if evaluation_current:
-        figures = account_figures(result['account'])
+        figures = account_figures(evaluation.monitoring['account'])
     else:
         # Stop risk needs the evaluation's lines and policy, so it waits for the next one.
         if len(priced) == len(lines):
-            stocks = sum((value for value, _ in priced), Decimal(0))
-            figures = _figures(cash + stocks, cash, stocks, priced_at=min((as_of for _, as_of in priced), default=None))
+            fund = sum((value for code, value, _ in priced if code == BENCHMARK), Decimal(0))
+            stocks = sum((value for code, value, _ in priced if code != BENCHMARK), Decimal(0))
+            figures = _figures(cash + stocks + fund, cash, stocks, fund, priced_at=min((as_of for *_, as_of in priced), default=None))
         else:
-            figures = _figures(None, cash, None, priced_at=None)
+            figures = _figures(None, cash, None, None, priced_at=None)
     total = figures['total_assets']
     for line in lines.values():
         line['weight_pct'] = _share(line['market_value'], total)
     return lines, figures
+
+
+def _change(price, previous):
+    return float((Decimal(str(price)) / Decimal(str(previous)) - 1) * 100) if previous else None
 
 
 def _share(part, total):
@@ -98,16 +108,21 @@ def _share(part, total):
     return float(Decimal(str(part)) / Decimal(str(total)) * 100)
 
 
-def _figures(total, cash, stocks, *, priced_at, stop_risk=None, stop_risk_pct=None, stop_risk_limit_pct=None):
+def _figures(total, cash, stocks, fund, *, priced_at, stop_risk=None, stop_risk_pct=None, stop_risk_limit_pct=None):
     return dict(total_assets=total, cash=cash, cash_pct=_share(cash, total), stock_value=stocks,
-                stock_pct=_share(stocks, total), stop_risk=stop_risk, stop_risk_pct=stop_risk_pct,
+                stock_pct=_share(stocks, total), fund_value=fund, fund_pct=_share(fund, total), stop_risk=stop_risk, stop_risk_pct=stop_risk_pct,
                 stop_risk_limit_pct=stop_risk_limit_pct, priced_at=priced_at)
 
 
 def account_figures(account):
     """The evaluation's own valuation of the account; None where it could not value it."""
     # Evaluations saved before the ledger valued cash carry neither ledger_cash nor always a risk policy.
-    return _figures(account['portfolio_value'], account.get('ledger_cash'), account.get('stock_market_value'),
+    total, cash, stocks = account['portfolio_value'], account.get('ledger_cash'), account.get('stock_market_value')
+    # Total assets cover the benchmark fund, which the engine keeps out of the stock figure.
+    fund = None
+    if account.get('benchmark_sleeve_shares') and None not in (total, cash):
+        fund = Decimal(str(total)) - Decimal(str(cash)) - Decimal(str(stocks or 0))
+    return _figures(total, cash, stocks, fund,
                     priced_at=account['portfolio_value_as_of'], stop_risk=account.get('total_stop_risk'),
                     stop_risk_pct=account['total_stop_risk_pct'],
                     stop_risk_limit_pct=(account.get('risk_policy') or {}).get('max_portfolio_risk_pct'))

@@ -16,12 +16,21 @@ class _Unset:
 
 _UNSET = _Unset()
 
-_SAVED_MONITOR_QUERY = """
-    SELECT e.* FROM policy_evaluations e JOIN account_books b
-      ON e.capture_context ->> '$.source.account_id' = b.account_id
-     AND e.capture_context ->> '$.source.account_scope' = b.account_scope
-    WHERE b.is_bound=1 AND e.capture_context ->> '$.request.action'='policy.monitor'
-"""
+# The daily brief freezes the same engine's account snapshot; only the full monitor adds research comparisons.
+_MONITOR = ('policy.monitor',)
+_VALUED = ('policy.monitor', 'policy.daily_brief')
+
+
+def _saved(conn: sqlite3.Connection, actions: tuple[str, ...], evaluation_id: int | None = None) -> registry.Evaluation | None:
+    row = conn.execute(f"""
+        SELECT e.* FROM policy_evaluations e JOIN account_books b
+          ON e.capture_context ->> '$.source.account_id' = b.account_id
+         AND e.capture_context ->> '$.source.account_scope' = b.account_scope
+        WHERE b.is_bound=1 AND e.capture_context ->> '$.request.action' IN ({','.join('?' * len(actions))})
+          AND (? IS NULL OR e.id=?)
+        ORDER BY e.created_at DESC, e.id DESC LIMIT 1
+    """, (*actions, evaluation_id, evaluation_id)).fetchone()
+    return registry._evaluation(row) if row is not None else None
 
 
 def bound_account_id(conn: sqlite3.Connection) -> str:
@@ -111,21 +120,31 @@ def active_activation(conn: sqlite3.Connection) -> dict[str, Any] | None:
     return activation
 
 
+def is_applicable(
+    evaluation: Mapping[str, Any] | None,
+    *,
+    watermarks: Mapping[str, Any] | None,
+    activation: Mapping[str, Any] | None,
+) -> bool:
+    """True iff a saved evaluation was taken on this ledger state under the active policy."""
+    if evaluation is None or watermarks is None or activation is None:
+        return False
+    return (
+        evaluation['capture_context']['source'] == watermarks
+        and evaluation['identity'] == activation['identity']
+        and evaluation['activation_id'] == activation['id']
+    )
+
+
 def is_current_monitor(
     evaluation: Mapping[str, Any] | None,
     *,
     watermarks: Mapping[str, Any] | None,
     activation: Mapping[str, Any] | None,
 ) -> bool:
-    """True iff a saved evaluation is a monitor capture matching current watermarks and active policy."""
-    if evaluation is None or watermarks is None or activation is None:
-        return False
-    return (
-        evaluation.get('mode') == 'service_monitor_capture'
-        and evaluation['capture_context']['source'] == watermarks
-        and evaluation['identity'] == activation['identity']
-        and evaluation['activation_id'] == activation['id']
-    )
+    """True iff an applicable evaluation is a full monitor, as sizing and capital decisions need its research."""
+    return (evaluation is not None and evaluation.get('mode') == 'service_monitor_capture'
+            and is_applicable(evaluation, watermarks=watermarks, activation=activation))
 
 
 def monitor_stale_reason(
@@ -134,8 +153,8 @@ def monitor_stale_reason(
     watermarks: Mapping[str, Any] | None,
     activation: Mapping[str, Any] | None,
 ) -> str | None:
-    """Explain why a saved monitor receipt is not currently applicable, or None when it is current."""
-    if evaluation is None or is_current_monitor(evaluation, watermarks=watermarks, activation=activation):
+    """Explain why a saved evaluation is not currently applicable, or None when it is current."""
+    if evaluation is None or is_applicable(evaluation, watermarks=watermarks, activation=activation):
         return None
     reasons: list[str] = []
     source = evaluation['capture_context']['source']
@@ -150,21 +169,17 @@ def monitor_stale_reason(
         reasons.append('当前尚未启用有效政策')
     elif evaluation['identity'] != activation['identity'] or evaluation['activation_id'] != activation['id']:
         reasons.append(f"评估基于政策启用编号 {evaluation['activation_id']}，当前已切换至编号 {activation['id']}")
-    if evaluation.get('mode') != 'service_monitor_capture' and not reasons:
-        reasons.append('记录不是标准监控评估')
     return '；'.join(reasons) if reasons else '评估已不适用于当前账本或生效政策'
 
 
-def saved_monitor(conn: sqlite3.Connection, evaluation_id: int) -> registry.Evaluation | None:
-    """Read a historical bound-account monitor receipt by id without requiring current applicability."""
-    row = conn.execute(_SAVED_MONITOR_QUERY + ' AND e.id=?', (evaluation_id,)).fetchone()
-    return registry._evaluation(row) if row is not None else None
+def saved_evaluation(conn: sqlite3.Connection, evaluation_id: int) -> registry.Evaluation | None:
+    """Read a historical bound-account evaluation by id without requiring current applicability."""
+    return _saved(conn, _VALUED, evaluation_id)
 
 
-def latest_saved_monitor(conn: sqlite3.Connection) -> registry.Evaluation | None:
-    """Read the single latest bound-account monitor receipt; raises PolicyError if corrupt."""
-    row = conn.execute(_SAVED_MONITOR_QUERY + ' ORDER BY e.created_at DESC, e.id DESC LIMIT 1').fetchone()
-    return registry._evaluation(row) if row is not None else None
+def latest_evaluation(conn: sqlite3.Connection) -> registry.Evaluation | None:
+    """The newest valuation of the bound account, monitor or daily brief; raises PolicyError if corrupt."""
+    return _saved(conn, _VALUED)
 
 
 def current_monitor(
@@ -174,7 +189,7 @@ def current_monitor(
     activation: Mapping[str, Any] | None | _Unset = _UNSET,
 ) -> registry.Evaluation | None:
     """Return the latest bound-account monitor iff it matches current watermarks and active policy."""
-    saved = latest_saved_monitor(conn)
+    saved = _saved(conn, _MONITOR)
     if saved is None:
         return None
     current_watermarks = account_watermarks(conn) if isinstance(watermarks, _Unset) else watermarks

@@ -60,11 +60,10 @@ def _prompt_line(prompt, names):
     return (names.get(code, code) if code else ''), detail
 
 
-def monitor_page(policy: dict) -> dict:
+def monitor_page(snapshot: models.MonitorSnapshot) -> dict:
     """One saved evaluation arranged for reading: alerts by urgency, switch comparisons, distance to stop lines."""
     from a_share_research.holdings_context import account_figures
 
-    snapshot = models.MonitorSnapshot.model_validate(policy)
     attention = models.monitor_attention(snapshot)
     policy = snapshot.model_dump()
     names = _names(policy)

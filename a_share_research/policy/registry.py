@@ -236,6 +236,12 @@ class Evaluation(dict):
     """Preserve the stored JSON verbatim; reuse its checked model within this read."""
     snapshot: models.MonitorSnapshot | None = None
 
+    @property
+    def monitoring(self) -> dict:
+        """The stored account snapshot; a daily brief keeps it beside its text and dividend check."""
+        brief = self['capture_context']['request']['action'] == 'policy.daily_brief'
+        return self['result']['snapshot'] if brief else self['result']
+
 
 def _evaluation(row):
     try:
@@ -247,8 +253,7 @@ def _evaluation(row):
         action = result['capture_context']['request']['action']
         result['mode'] = result['capture_context']['mode']
         if action in ('policy.monitor', 'policy.daily_brief'):
-            raw = result['result'] if action == 'policy.monitor' else result['result']['snapshot']
-            result.snapshot = models.MonitorSnapshot.model_validate(raw)
+            result.snapshot = models.MonitorSnapshot.model_validate(result.monitoring)
         return result
     except (ValueError, KeyError, TypeError) as exc:
         raise PolicyError('评估记录或采集来源损坏') from exc

@@ -475,22 +475,16 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
                 trail=_capital_trail(conn, recommendation))
 
 
-def _saved_monitor(conn, evaluation_id=None):
-    if evaluation_id is None:
-        return account_view.latest_saved_monitor(conn)
-    return account_view.saved_monitor(conn, evaluation_id)
-
-
 def monitor_detail(conn, evaluation_id):
     try:
-        saved = _saved_monitor(conn, evaluation_id)
+        saved = account_view.saved_evaluation(conn, evaluation_id)
     except policies.PolicyError as exc:
         raise research_queries.RequestError(str(exc), 409) from exc
     if saved is None:
         if conn.execute('SELECT 1 FROM policy_evaluations WHERE id=?', (evaluation_id,)).fetchone():
             raise research_queries.RequestError('绑定账户没有这份监控评估', 404)
         return {'id': evaluation_id, 'archived': True}
-    return saved
+    return _named(conn, saved)
 
 
 def receipt_detail(conn, receipt_id):
@@ -513,6 +507,18 @@ def code_names(conn, account_id, codes):
     return names
 
 
+def _named(conn, saved):
+    """Fill names the ledger never recorded, so every reader shows the company rather than its code."""
+    if saved is None or saved.snapshot is None:
+        return saved
+    held = saved.snapshot.holdings
+    if unnamed := [h.code for h in held if not h.name]:
+        names = code_names(conn, saved['capture_context']['source']['account_id'], unnamed)
+        saved.snapshot = saved.snapshot.model_copy(update=dict(
+            holdings=type(held)(h if h.name else h.model_copy(update=dict(name=names.get(h.code))) for h in held)))
+    return saved
+
+
 def _receipt_refs(conn, account_id):
     query = 'SELECT id, created_at, status FROM account_batches WHERE account_id=?'
     order = ' ORDER BY id DESC LIMIT 1'
@@ -531,7 +537,7 @@ def _receipt_refs(conn, account_id):
 def _policy(saved, holding=None, *, current=False, stale_reason=None, price=None):
     if saved is None:
         return None
-    result = saved['result']
+    result = saved.monitoring
     reference = {k: saved[k] for k in ('id', 'identity', 'activation_id', 'created_at')}
     reference.update(as_of=result['as_of'], account_version=saved['capture_context']['source']['account_version'],
                      path=f"/policy/evaluations/{saved['id']}", policy_path='/policy',
@@ -648,6 +654,7 @@ class _AccountState:
     gaps: list[str]
     positions: dict
     saved: policies.Evaluation | None
+    reminders: policies.Evaluation | None  # the applicable full monitor, whose research a daily brief lacks
     monitor_current: bool
     stale_reason: str | None
 
@@ -677,28 +684,29 @@ def _account_state(conn, code=None):
     except policies.PolicyError as exc:
         if exc.status != 409:
             raise
-        return _AccountState(activation, None, None, [str(exc)], {}, None, False, None)
+        return _AccountState(activation, None, None, [str(exc)], {}, None, None, False, None)
     gaps.extend(current['policy_gaps'])
     source = current['source']
     if not source:
-        return _AccountState(activation, current, None, gaps, {}, None, False, None)
+        return _AccountState(activation, current, None, gaps, {}, None, None, False, None)
     account_id = source['account_id']
     opening = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account_id,)).fetchone()
     account = dict(path='/policy#policy-source', opened_at=opening['opened_at'],
                    **holdings_context.account_context(conn, source), **_receipt_refs(conn, account_id))
     positions = holdings_context.positions(conn, source, code)
-    saved, monitor_current, stale_reason = None, False, None
+    saved, reminders, monitor_current, stale_reason = None, None, False, None
     try:
-        saved = _saved_monitor(conn)
+        saved = _named(conn, account_view.latest_evaluation(conn))
+        reminders = _named(conn, account_view.current_monitor(conn, watermarks=source, activation=activation))
     except policies.PolicyError as exc:
         gaps.append(str(exc))
     else:
         if saved is None:
             gaps.append('暂无绑定账户的已保存监控评估')
         else:
-            monitor_current = account_view.is_current_monitor(saved, watermarks=source, activation=activation)
+            monitor_current = account_view.is_applicable(saved, watermarks=source, activation=activation)
             stale_reason = account_view.monitor_stale_reason(saved, watermarks=source, activation=activation)
-    return _AccountState(activation, current, account, gaps, positions, saved, monitor_current, stale_reason)
+    return _AccountState(activation, current, account, gaps, positions, saved, reminders, monitor_current, stale_reason)
 
 
 def _portfolio(conn, state, *, decision_at=None):
@@ -770,14 +778,17 @@ def _research_prompts(conn, saved, decision_at):
     return lines
 
 
-def _decision_attention(saved, reviewed, decision_at):
+def _decision_attention(saved, recommendation, decision_at):
     """Current alerts annotated with the decision's responses, and the review items no alert matches."""
+    reviewed = _reviewed_items(recommendation)
     if saved is None:
         return None, list(reviewed.values())
     snapshot = saved.snapshot
     assert snapshot is not None
     groups = models.monitor_attention_groups(snapshot)
     after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
+    # A decision frozen without a monitor saw only price stops, so other alerts may well predate it.
+    monitored = bool((recommendation.get('evidence_refs') or {}).get('monitor_evaluation_ids'))
     matched = set()
     alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
     for group in ('urgent', 'review'):
@@ -790,7 +801,8 @@ def _decision_attention(saved, reviewed, decision_at):
                 if item := reviewed.get(signal.dedup_key):
                     notes.append(dict(who=subject, response=item['response'], conflict=item['conflict']))
                     matched.add(signal.dedup_key)
-                elif after_decision and not isinstance(signal, models.DataGap):
+                elif after_decision and (isinstance(signal, models.PriceStopEscalation)
+                                         or monitored and not isinstance(signal, models.DataGap)):
                     notes.append(dict(who=subject, after_decision=True))
             if notes:
                 row['decision_notes'] = notes
@@ -849,11 +861,11 @@ def home_overview(conn: sqlite3.Connection) -> dict:
             for company in view['holdings'] or []:
                 if company['code'] in flagged:
                     company['gaps'] = [g for g in company['gaps'] if g != _NO_THESIS]
-        if prompts := _research_prompts(conn, saved, decision_at):
-            view['research_prompts'] = dict(items=prompts, path=view['policy']['path'])
+        if prompts := _research_prompts(conn, state.reminders, decision_at):
+            view['research_prompts'] = dict(items=prompts, path=f"/policy/evaluations/{state.reminders['id']}")
         if decision_at is None:
             return view | {'attention': attention(saved)}
-        alerts, remaining = _decision_attention(saved, _reviewed_items(recommendation), decision_at)
+        alerts, remaining = _decision_attention(saved, recommendation, decision_at)
         if remaining:
             view['remaining_review_items'] = remaining
         return view | {'attention': alerts}

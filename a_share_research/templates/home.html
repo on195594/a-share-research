@@ -43,6 +43,7 @@
   <dl class="portfolio-figures" id="portfolio-assets" aria-label="当前组合资产">
     <div><dt>总资产</dt><dd>{{ yuan(f.total_assets) }}</dd></div>
     <div><dt>股票</dt><dd>{{ yuan(f.stock_value) }}{% if f.stock_pct is defined and f.stock_pct is not none %} <span>{{ fmt(f.stock_pct, '.1f', '%') }}</span>{% endif %}</dd></div>
+    {% if f.fund_value %}<div class="fund"><dt>指数基金</dt><dd>{{ yuan(f.fund_value) }} <span>{{ fmt(f.fund_pct, '.1f', '%') }}</span></dd></div>{% endif %}
     <div><dt>现金</dt><dd>{{ yuan(f.cash) }}{% if f.cash_pct is not none %} <span>{{ fmt(f.cash_pct, '.1f', '%') }}</span>{% endif %}</dd></div>
     {% if evaluated %}<div><dt>止损风险</dt><dd{% if over %} class="flag"{% endif %}>{{ fmt(f.stop_risk_pct, '.1f', '%') if f.stop_risk_pct is not none else '未测算' }}
       {% if f.stop_risk_limit_pct is not none %}<span>{{ '已超' if over }}上限 {{ f.stop_risk_limit_pct }}%</span>{% endif %}</dd></div>{% endif %}
@@ -114,7 +115,7 @@
 </div>
 
 {# One row per holding, largest first; research, thesis and announcements live on the company page. #}
-{% macro distance(pct, line) %}{{ fmt(pct, '+.1f', '%') }}<small>{{ fmt(line, '.2f') }}</small>{% endmacro %}
+{% macro distance(pct, line) %}{{ fmt(pct, '+.1f', '%') }}{% if line is defined and line is not none %}<small>{{ fmt(line, '.2f') }}</small>{% endif %}{% endmacro %}
 <section class="holding-sheet" aria-labelledby="portfolio-holdings">
 <h2 id="portfolio-holdings" tabindex="-1">持仓 {% if view.holdings is not none %}<span class="small muted">{{ view.holdings|length }} 家</span>{% endif %}</h2>
 {% if view.holdings %}

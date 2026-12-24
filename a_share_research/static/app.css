@@ -363,6 +363,7 @@ form.inline { display: inline; margin: 0; }
   font-size: var(--text-sm);
   line-height: 1.45;
 }
+.portfolio-figures:has(.fund) { grid-template-columns: repeat(5, 1fr) auto; }
 .portfolio-figures div + div { border-left: 1px solid var(--line); padding-left: clamp(10px, 1.6vw, 24px); }
 .portfolio-figures div:not(:last-child) { padding-right: 8px; }
 .portfolio-figures :is(dt, dd span, small) { color: var(--muted); font-weight: 400; font-size: var(--text-compact); }
@@ -639,6 +640,7 @@ form.inline { display: inline; margin: 0; }
 .todo-list li + li { border-top: 1px solid var(--line); }
 .todo-list .todo-urgent { padding: 10px 12px; background: var(--caution-bg); border-radius: var(--radius); color: var(--caution-ink); }
 .todo-list .todo-urgent + li { border-top: 0; }
+.todo-list .todo-urgent + .todo-urgent { margin-top: 8px; }
 .todo-list .todo-urgent > :is(strong, a) { color: var(--caution); }
 .todo-response { margin: 4px 0 0; color: var(--ink); font-weight: 400; }
 .todo-response > p { margin: 0 0 4px; }
@@ -1418,6 +1420,7 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .holdings-table thead small::before { content: none; }
   .holdings-table th small { white-space: nowrap; }
   .portfolio-figures { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .portfolio-figures:has(.fund) { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .portfolio-figures .priced { grid-column: 1 / -1; display: flex; gap: 8px; align-items: baseline; margin-top: 4px; padding: 0; border: 0; }
   .portfolio-figures .priced dd { font-size: var(--text-compact); color: var(--muted); line-height: 1.4; }
 }
@@ -1428,7 +1431,7 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .page-wide main, .page-medium main { padding-block: 12px 32px; }
   .page-wide main:has(.portfolio-head) { padding-top: 4px; }
   .portfolio-head { margin-bottom: 8px; gap: 4px; }
-  .portfolio-figures { grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 6px; padding: 8px 12px; }
+  .portfolio-figures, .portfolio-figures:has(.fund) { grid-template-columns: repeat(6, minmax(0, 1fr)); row-gap: 6px; padding: 8px 12px; }
   .portfolio-figures div { grid-column: span 2; }
   .portfolio-figures div:first-child, .portfolio-figures .priced {
     display: flex;
@@ -1442,6 +1445,8 @@ a.plain:hover { text-decoration: underline; text-decoration-color: var(--accent)
   .portfolio-figures .priced { justify-content: flex-end; margin: 0; }
   .portfolio-figures div:nth-child(2) { border: 0; padding-left: 0; }
   .portfolio-figures div:nth-child(4) { padding-right: 0; }
+  .portfolio-figures:has(.fund) div { grid-column: span 3; }
+  .portfolio-figures:has(.fund) div:nth-child(4) { border: 0; padding-left: 0; }
   .portfolio-figures dd { font-size: var(--text-body); margin-top: 0; }
   .portfolio-figures dd span { display: block; margin-left: 0; }
   .home-top { gap: 10px; }

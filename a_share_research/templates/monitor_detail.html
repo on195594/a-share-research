@@ -5,8 +5,8 @@
 {% if view.archived %}
 <p class="notice">这份评估已归档。历史回执保留在切换前的归档库中。</p>
 {% else %}
-{% set result = view.result %}
-{% set page = result|monitor_page %}
+{% set result = view.monitoring %}
+{% set page = view.snapshot|monitor_page %}
 {# Level 1: verdict, then the account figures this evaluation valued. #}
 <p class="small muted">评估于 {{ result.as_of|shanghai_minute }}{% if page.figures.priced_at %} · 行情截至 {{ page.figures.priced_at|shanghai_minute }}{% endif %}</p>
 <p><strong>{{ page.status }}</strong>
