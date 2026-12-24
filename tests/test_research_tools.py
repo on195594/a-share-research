@@ -230,20 +230,22 @@ def test_evidence_session_flush_batches_real_calculations_and_errors(tmp_path):
         assert saved.extra['tools'][-1]['error']
 
 
-def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_path):
+def test_research_session_hands_frozen_submission_to_review_without_author_methods(tmp_path):
     from contextlib import closing
     from a_share_research import research_mcp
 
     material = deepcopy(MATERIAL)
+    methods = [{'card': 'earnings-quality-and-cash-conversion', 'title': '盈利质量'}]
+    material.extra['method_catalog'] = methods
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
-        session = research_mcp.ResearchSession(conn, run_id, material)
+        session = research_mcp.ResearchSession(conn, run_id, material, effective_model_call_limit=17)
         initial = session._context()
-        limits = session.active_profile.profile.limits
-        prompt_fields = ('system_prompt', 'prompt')
-        assert {k: initial[k] for k in prompt_fields} == research_mcp.author_prompt(
-            material,
-            model_calls=limits.model_calls, run_seconds=limits.run_seconds)
+        # The call budget, the method card, the decision fields and the quarter after the 2025 annual report.
+        for expected in ('最多 17 次模型调用', '盈利质量', '"verdict"', '"valuation"', '"stance"', '"forecasts"', '2026-03-31'):
+            assert expected in initial['prompt'], expected
+        # The author is told which two files to deliver.
+        assert all(name in initial['system_prompt'] for name in ('report.md', 'decision.json'))
         assert not (session.workspace.author / 'tables/calculations.jsonl').exists()
         session._call('calculate', {'label': '经营现金流差额', 'operation': 'difference',
                                    'left': {'ref': 'T.op_cash', 'period': '2025-12-31'},
@@ -251,13 +253,25 @@ def test_research_context_cache_preserves_prompts_and_refreshes_after_tools(tmp_
         for role in (session.workspace.author, session.workspace.review):
             assert json.loads((role / "tables/calculations.jsonl").read_text()) == material.table[-1]
         assert session._context() == initial
-        material.extra['methods_used'] = [{'card': 'earnings-quality-and-cash-conversion', 'title': '盈利质量'}]
+        material.extra['methods_used'] = methods
         memos.write(session)
+        submitted = [(session.workspace.author / name).read_text().strip() for name in ('report.md', 'decision.json')]
         receipt = session._call('submit', {}).structured_content
-        result = session._call("classify_result", memos.classified(receipt)).structured_content
-        assert result == {'status': 'review', **research_mcp.review_prompt(
-            material, session.submission, doubts=[], draft=session.parsed.draft)}
-        assert '盈利质量' not in result["prompt"]
+        # Later edits to either author file must not reach the reviewer.
+        memos.write(session, memos.TEXT.replace('现金转化仍需核对', '提交后的改写'), forecasts=[])
+        answers = memos.classified(receipt)
+        [(batch, key)] = [(batch, key) for request, batch in zip(receipt['requests'], answers['results'], strict=True)
+                          for key, claim in request['context']['state']['claims'].items() if '现金转化仍需核对' in claim]
+        batch['answers'][key] = {'choice': 'contradicted',
+                                 'probabilities': {'consistent': 0.02, 'contradicted': 0.96, 'absent': 0.02}}
+        result = session._call("classify_result", answers).structured_content
+        assert result['status'] == 'review'
+        assert all(text in result['prompt'] for text in submitted)
+        # Only the doubted cash flow sentence brings its table values; the consistent revenue sentence does not.
+        assert '924.64' in result['prompt'] and '615.22' in result['prompt']
+        assert '1720.54' not in result['prompt']
+        assert result['system_prompt'] and result['system_prompt'] != initial['system_prompt']
+        assert '盈利质量' not in result['system_prompt'] + result['prompt']
         # Submitting moved to a new stage, which persisted the tool evidence.
         saved_snap = json.loads(conn.execute("SELECT material FROM runs WHERE id=?", (run_id,)).fetchone()[0])
         saved = load_material(saved_snap)
