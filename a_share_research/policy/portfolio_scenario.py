@@ -53,6 +53,7 @@ class RuledLeg:
     total_assets_after: Decimal
     position_stop_risk_pct: Decimal
     total_stop_risk_pct: Decimal
+    second_stop_ratio: Decimal | None  # Stop width a stock buy was ruled under; None otherwise.
     settlement: trading_costs.FillSettlement | None = None
 
 
@@ -101,9 +102,8 @@ def _reduction(code: str, holding: Holding, close: Decimal, risk_per_share: Deci
     return ReductionReference(required_shares=required, executable_shares=min(required, available))
 
 
-def opening_risk(framework: str, close: Decimal, fill: Decimal, shares: int) -> tuple[Decimal, Decimal]:
+def opening_risk(second: Decimal, close: Decimal, fill: Decimal, shares: int) -> tuple[Decimal, Decimal]:
     """Second stop from the assumed fill, and the loss to it marked from the close."""
-    second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
     stop = domain.stop_price(fill, second)
     return stop, shares * risk.stop_risk_per_share(close, stop)
 
@@ -134,6 +134,7 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
     frameworks = {code: h.framework for code, h in holdings.items()}
     per_share = {code: _holding_risk_per_share(code, closes[code], h) for code, h in holdings.items()}
     risks = {code: h.shares * per_share[code] for code, h in holdings.items()}
+    second_stops: dict[str, Decimal] = {}
     initial_denominator = risk_denominator(total_assets, risk_policy)
     reductions = {code: _reduction(code, holdings[code], closes[code], per_share[code], initial_denominator,
                                    single_fraction, slippage)
@@ -178,7 +179,8 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
             framework = frameworks.get(code, leg.framework)
             if framework is None or framework not in domain.FRAMEWORK_ALIASES:
                 return 0, "missing_framework", f"{code} 新开仓须指定 A/B/C/D/E/F 框架，以计算第二档参考止损线。", None
-            _, added_risk = opening_risk(framework, closes[code], settlement.fill_price, shares)
+            second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
+            _, added_risk = opening_risk(second, closes[code], settlement.fill_price, shares)
             projected = risks | {code: risks.get(code, Decimal(0)) + added_risk}
             single_limit = denominator_after * single_fraction
             for stock, amount in projected.items():
@@ -192,6 +194,7 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
                                                     f"上限 {portfolio_limit:.2f} 元。"), None
             risks[code] = projected[code]
             frameworks[code] = framework
+            second_stops[code] = second
         cash += delta
         total_assets = assets_after
         if shares != leg.shares:
@@ -210,6 +213,7 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
             cash_after=cash, total_assets_after=total_assets,
             position_stop_risk_pct=risks.get(leg.code, Decimal(0)) * 100 / denominator,
             total_stop_risk_pct=sum(risks.values(), Decimal(0)) * 100 / denominator,
+            second_stop_ratio=second_stops.get(leg.code) if executed and leg.side == "buy" else None,
             settlement=settlement,
         ))
     denominator = risk_denominator(total_assets, risk_policy)

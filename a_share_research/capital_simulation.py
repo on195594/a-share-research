@@ -14,6 +14,8 @@ from a_share_research.policy import domain
 from a_share_research.policy.domain import BENCHMARK
 
 CENT = Decimal('0.01')
+# Second stops in force for every ruling saved before it froze its own ratio. Never follow later framework changes.
+_UNFROZEN_SECOND_STOPS = {'A通用': '0.8', 'B银行': '0.82', 'C资源': '0.75', 'D公用': '0.82', 'E消费': '0.8', 'F科技': '0.72'}
 
 
 @dataclass(frozen=True)
@@ -72,7 +74,8 @@ def start(record: dict, close_day: str) -> dict:
     path = Portfolio(Decimal(snapshot['cash']), Decimal(0), positions)
     legs = [
         dict(index=leg.index, change=leg.change, code=leg.code, side=leg.side, shares=leg.shares,
-             framework=leg.framework, committed_cash=str(-leg.cash_delta) if leg.side == 'buy' else '0',
+             framework=leg.framework, second_stop_ratio=leg.second_stop_ratio,
+             committed_cash=str(-leg.cash_delta) if leg.side == 'buy' else '0',
              valid_until=leg.valid_until, status='pending', reason=None)
         for leg in capital_recommendations.executable_legs(record)
     ]
@@ -174,6 +177,14 @@ def _half(code: str, shares: int) -> int:
     return min(shares, lots * 100)
 
 
+def _second_stop(leg: dict[str, Any]) -> Decimal | None:
+    """The stop ratio the leg was ruled under, not the one current code would give its framework."""
+    if (ratio := leg.get('second_stop_ratio')) is not None:
+        return Decimal(ratio)
+    framework = leg['framework']
+    return None if framework is None else Decimal(_UNFROZEN_SECOND_STOPS[domain.FRAMEWORK_ALIASES[framework]])
+
+
 class _Session:
     """One book's opening auction. The public step only mutates these local copies."""
 
@@ -182,7 +193,7 @@ class _Session:
         self.quotes, self.slippage, self.result = quotes, slippage, result
 
     def trade(self, code: str, side: trading_costs.Side, shares: int, source: str,
-              framework: str | None = None) -> dict[str, Any]:
+              second_stop: Decimal | None = None) -> dict[str, Any]:
         q = self.quotes[code]
         if q.open is None or q.close is None:
             raise ValueError(f'{code} 缺少开盘价或收盘价，无法模拟成交')
@@ -203,10 +214,9 @@ class _Session:
                 self.path.positions[code] = Position(0, Decimal(0), q.close, None, 'clear')
             p = self.path.positions[code]
             if code != BENCHMARK:
-                if framework is None:
-                    raise ValueError(f'{code} 缺少止损框架，无法计算买入止损线')
-                second = domain.get_stop_loss_pct(domain.FRAMEWORK_ALIASES[framework])[1]
-                stop = domain.stop_price(price, second)
+                if second_stop is None:
+                    raise ValueError(f'{code} 缺少第二档止损比例，无法计算买入止损线')
+                stop = domain.stop_price(price, second_stop)
                 combined = stop * shares
                 if p.shares:
                     if p.stop is None:
@@ -264,7 +274,7 @@ class _Session:
                 reason = '现金不足'
         leg['reason'] = reason
         if reason is None:
-            trade = self.trade(code, side, shares, 'recommendation', leg['framework'])
+            trade = self.trade(code, side, shares, 'recommendation', _second_stop(leg))
             leg.update(status='filled', **{k: trade[k] for k in ('date', 'price', 'cash_delta')})
             if self.result['first_fill'] is None:
                 self.result['first_fill'] = self.day

@@ -312,6 +312,7 @@ class ExecutableLeg:
     side: Side
     shares: int
     framework: str | None
+    second_stop_ratio: str | None  # None on sells, the benchmark and rulings saved before the ratio was frozen.
     valid_until: str
     cash_delta: Decimal
 
@@ -359,6 +360,7 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
             side=side,
             shares=int(ruled['executed_shares']),
             framework=framework,
+            second_stop_ratio=None if (ratio := ruled.get('second_stop_ratio')) is None else str(ratio),
             valid_until=valid_until,
             cash_delta=Decimal(str(ruled['cash_delta'])),
         ))

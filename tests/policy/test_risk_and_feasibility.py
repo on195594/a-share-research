@@ -16,7 +16,7 @@ from a_share_research.account import evidence, ledger
 from a_share_research.account.reconciliation import Opening
 from a_share_research.core import trading_costs
 from a_share_research.core.providers import sina_quotes
-from a_share_research.policy import monitor_engine, registry, risk
+from a_share_research.policy import domain, monitor_engine, registry, risk
 from a_share_research.policy.domain import PriceQuote
 from a_share_research.policy.portfolio_scenario import Holding, Leg, adjudicate_plan
 from policy.helpers import holding_facts, snapshot, stock
@@ -153,6 +153,8 @@ def test_rotation_uses_net_proceeds_and_reports_in_execution_order(frozen):
     result = _adjudicate(**frozen, legs=[Leg('buy', '000981', 700), sale])
     sold, bought = result['legs']
     assert [(r['index'], r['status']) for r in result['legs']] == [(1, 'executable'), (0, 'executable')]
+    assert sold['second_stop_ratio'] is None and bought['second_stop_ratio'] == domain.get_stop_loss_pct(
+        domain.FRAMEWORK_ALIASES[frozen['holdings']['000981'].framework])[1]
     assert sold['cash_delta'] == Decimal('17468.59') and bought['cash_delta'] == Decimal('-16646.80')
     assert result['cash_after'] == Decimal('2321.79')
     assert result['total_assets_after'] == Decimal('90946.79')

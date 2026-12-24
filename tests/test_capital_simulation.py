@@ -17,11 +17,13 @@ def quote(opened, close, *, upper=100, lower=1, adj=1, locked=False):
                      D(str(adj)), D(str(upper)), D(str(lower)), D(1), locked)
 
 
-def rotation(orders, *, cash=0, stop='5'):
+def rotation(orders, *, cash=0, stop='5', frozen=None):
     shares = 400
     labelled = [dict(code=c, side=s, shares=n, framework='A') for c, s, n in orders]
     legs = [dict(code=c, side=s, index=i, executed_shares=n, cash_delta=float(cash_delta(s, c, n, D(10))))
             for i, (c, s, n) in enumerate(orders)]
+    if frozen is not None:
+        legs = [leg | dict(second_stop_ratio=frozen) for leg in legs]
     rec = dict(snapshot=dict(cash=str(cash), total_assets=str(cash + shares * 10),
                              holdings={A: dict(shares=shares, close='10', framework='A', stop_loss_20=stop)}),
                proposal=dict(decision='change', changes=[dict(valid_until=SECOND, legs=labelled)]),
@@ -221,3 +223,12 @@ def test_split_legs_retain_per_leg_settlement_and_minimum_commission():
     assert [D(leg['cash_delta']) for leg in split_out['result']['legs']] == [D('993.49'), D('993.49')]
     assert [D(leg['cash_delta']) for leg in single_out['result']['legs']] == [D('1991.98')]
     assert D(split_out['result']['mark']['adopt_assets']) < D(single_out['result']['mark']['adopt_assets'])
+
+
+@pytest.mark.parametrize('frozen, stop', [(0.9, 9), (None, 8)])
+def test_buy_stop_keeps_the_ratio_it_was_ruled_under(monkeypatch, frozen, stop):
+    """A later framework width must not move an open simulation, nor one saved before the ratio was frozen."""
+    state = rotation([(B, 'buy', 100)], cash=2000, frozen=frozen)
+    monkeypatch.setattr('a_share_research.policy.framework_catalog.DEFAULT_STOP_LOSS_PCT', (D('.6'), D('.5')))
+    out = step(state, FIRST, quote(10, 10), b=quote(10, 10))
+    assert D(out['paths']['adopt']['positions'][B]['stop']) == D(stop)
