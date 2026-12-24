@@ -53,6 +53,7 @@ def test_capital_trial_needs_the_industry_map_that_lets_it_open_a_position(trial
     monkeypatch.setattr(db, 'DATA', tmp_path / 'without')
     with pytest.raises(RuntimeError, match='行业映射'):
         trial.prepare('capital', source, tmp_path / 'without', None)
+    assert not (tmp_path / 'without').exists()
     live = industry_cache_path(source.parent)
     live.parent.mkdir(parents=True)
     live.write_text('{"map": 1}')

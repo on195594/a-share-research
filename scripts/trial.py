@@ -34,14 +34,14 @@ def prepare(capability: str, database: Path, data: Path, models: Path | None) ->
 
     if db.DATA != data:
         raise RuntimeError("DATA_DIR 已被提前读取，无法确认隔离，停止试跑")
-    backup.create(database, data)
     industry_map, copied = (industry.industry_cache_path(folder) for folder in (database.parent, data))
+    if capability == "capital" and not industry_map.exists():
+        # Every company would lack a framework, so the trial could never open a position.
+        raise RuntimeError(f"缺少行业映射 {industry_map}，备份不含此文件，请从线上数据目录复制")
+    backup.create(database, data)
     if industry_map.exists():
         copied.parent.mkdir(parents=True)
         shutil.copyfile(industry_map, copied)
-    elif capability == "capital":
-        # Every company would lack a framework, so the trial could never open a position.
-        raise RuntimeError(f"缺少行业映射 {industry_map}，备份不含此文件，请从线上数据目录复制")
     models = models or database.with_name("models.json")
     if models.exists():
         shutil.copyfile(models, data / "models.json")
