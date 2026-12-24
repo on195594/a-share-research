@@ -1046,8 +1046,6 @@ td.num, th.num, :is(th, td)[data-align="right"] { text-align: right; }
 }
 /* Five short columns fit a 390px phone without stacking. */
 .stop-table th, .stop-table td { padding: 8px 4px; }
-.date-range-fields { display: flex; flex-wrap: wrap; gap: 8px 16px; }
-.date-range-fields > div { flex: 1 1 140px; }
 thead th { background: var(--band); color: var(--muted); font-weight: 600; }
 tbody th { font-weight: 500; white-space: normal; min-width: 5.5em; }
 .scenario-table tbody th { min-width: auto; }

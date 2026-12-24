@@ -10,7 +10,7 @@ import threading
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -425,24 +425,16 @@ def _nav_chart(days: list[dict]) -> dict | None:
 
 
 @pages.get("/account/nav")
-async def account_nav(request: Request, start: str = "", end: str = ""):
+async def account_nav(request: Request):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
-    enabled = _holdings_actions(request)
-    start, end = start.strip(), end.strip()
-    context = dict(view=None, error=None, start=start, end=end)
-    arguments = {key: value for key, value in (("start", start), ("end", end)) if value}
-    try:
-        for value in arguments.values():
-            date.fromisoformat(value)
-    except ValueError:
-        context["error"] = "起点和终点须为 YYYY-MM-DD 格式的日期"
-    if not enabled:
+    context = dict(view=None, error=None)
+    if not _holdings_actions(request):
         context["error"] = "Web 账户读取未启用"
-    elif context["error"] is None:
+    else:
         try:
-            context["view"] = await web_account.invoke(request, "account_nav", arguments)
+            context["view"] = await web_account.invoke(request, "account_nav", {})
         except ToolError as exc:
             context["error"] = str(exc)
     overview = _overview()

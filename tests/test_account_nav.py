@@ -325,17 +325,6 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             assert html.select_one('.nav-performance .lead').get_text(' ', strip=True) == '跑赢基准 1.95 个百分点'
             # A young account's month window is the whole span, so it is not repeated.
             assert len(html.select('.period-table tbody tr')) == 1
-            custom = (await browser.get('/account/nav', params={'start': '2026-11-17', 'end': '2026-11-20'})).text
-            custom = BeautifulSoup(custom, 'html.parser')
-            assert custom.select_one('form[action="/account/nav"]').find_parent('details').has_attr('open')
-            # The selected closes are 17,980 to 17,750 and 6370.8859 to 6272.6511.
-            assert [c.get_text(' ', strip=True) for c in custom.select('.period-table tbody tr')[-1].find_all(['th', 'td'])] == [
-                '指定区间 2026-11-17 起 至 2026-11-20', '-1.28%', '-1.54%', '+0.26']
-            failed = (await browser.get('/account/nav', params={'end': '2026-11-01'})).text
-            assert '可查区间为 2026-11-12' in failed and 'name="end" type="date" value="2026-11-01"' in failed
-            assert not BeautifulSoup(failed, 'html.parser').select('figure[data-chart]')
-            malformed = (await browser.get('/account/nav', params={'start': ' bad '})).text
-            assert 'YYYY-MM-DD' in malformed and 'href="/account/nav">查看默认区间' in malformed
             nav_market['index'].pop(date(2026, 11, 13))
             limited = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
             assert len(limited.select('[aria-label="逐日净值"] tbody tr')) == 1
@@ -347,6 +336,10 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             recent = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
             assert '收盘值缺失' in recent.select_one('.nav-performance').get_text()
             assert not recent.select('.notice.caution')
+            nav_market['index'].clear()
+            failed = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
+            assert failed.select_one('.notice.caution[role="alert"]').get_text(strip=True)
+            assert not failed.select('.nav-performance') and failed.select_one('#score-title')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url) as anonymous:
             assert (await anonymous.get('/account/nav')).headers['location'] == '/login'
 
