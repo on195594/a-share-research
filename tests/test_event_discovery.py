@@ -239,7 +239,8 @@ def test_rank_candidates_uses_report_rc_only_as_tie_breaker():
     assert [c["code"] for c in ranked] == ["000002", "000001", "603606"]
 
 
-def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, monkeypatch):
+def test_tick_queues_one_per_tick_stops_at_daily_cap_and_respects_cooldown(conn, monkeypatch):
+    monkeypatch.setattr(event_discovery, "DAILY_CAP", 3)
     from a_share_research.batches import NEW_RULE
 
     _seed_batch(
@@ -292,7 +293,7 @@ def test_tick_queues_one_per_tick_caps_daily_at_3_and_respects_cooldown(conn, mo
     assert event_discovery.tick(conn, now=now, pro=pro) is True
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 3
 
-    # Tick 4 hits daily cap of 3 even if tushare_cache.db is wiped (computed directly from runs).
+    # Tick 4 hits the daily cap even if tushare_cache.db is wiped (computed directly from runs).
     cache_db = Path(db.DATA) / "tushare_cache.db"
     if cache_db.exists():
         cache_db.unlink()
@@ -355,7 +356,7 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
                                            run_request=DiscoveryScreenRun())
     submitted, used = event_discovery.submitted_state(conn, [day], codes, today_iso=at.date().isoformat())
     assert submitted == {(day, candidate) for candidate in codes}
-    assert used == event_discovery.DAILY_CAP
+    assert used == 1 + len(codes)
 
 
 def test_fetch_cninfo_periodic_reports_truncation():

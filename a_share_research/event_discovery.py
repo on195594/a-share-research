@@ -31,7 +31,7 @@ from a_share_research.screening_factors import windfall
 log = logging.getLogger(__name__)
 
 REQUESTER = "event-discovery"
-DAILY_CAP = 3
+DAILY_CAP = 10
 COOLDOWN_SECONDS = 1800
 AFTER_QUEUE_COOLDOWN_SECONDS = 60
 LOOKBACK_TRADE_DAYS = 3
