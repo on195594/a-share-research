@@ -137,6 +137,9 @@ MAX_REVIEW_REJECTIONS = 2
 ISSUE_CATEGORIES = ("fact", "basis", "calculation", "omission", "judgment", "gap")
 ISSUE_CRITERIA = load_texts("research/classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
 BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
+# An error is often split between these three, so their sum decides, not the top category. A missed error ships while a
+# false return costs one revision, so the line sits below even odds. scripts/issue_eval.py measures it on labelled issues.
+ERROR_AT = 0.4
 
 _SUBMISSION_WORDING = tool_wording("research/tools/submission.fields.json", {
     "submit": (SubmitInput, ("responses",)),
@@ -306,6 +309,18 @@ def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
         k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},
         "questions": {k: questions[k] for k in chunk}}}
         for chunk in (list(questions)[i:i + CLASSIFY_BATCH] for i in range(0, len(questions), CLASSIFY_BATCH))]
+
+
+def _issues_answered(answers: dict, count: int) -> bool:
+    return all(isinstance(a := answers.get(f"i{i}_category"), dict) and isinstance(p := a.get("probabilities"), dict)
+               and all(_probability(p.get(c)) for c in ISSUE_CATEGORIES) for i in range(count))
+
+
+def issue_category(answer: dict) -> str:
+    """The likeliest category on the side, error or not, that the summed probabilities put the issue on."""
+    p = answer["probabilities"]
+    error = sum(p[c] for c in BLOCKING_CATEGORIES) >= ERROR_AT
+    return max((c for c in ISSUE_CATEGORIES if (c in BLOCKING_CATEGORIES) == error), key=lambda c: p[c])
 
 
 def _answers(results: list[dict]) -> dict[str, dict] | None:
@@ -530,23 +545,22 @@ class ResearchSession:
             [{"text": i["text"], "evidence": i["evidence_text"]} for i in issues], self.submission.memo)}
 
     def _issue_result(self, issues: list[dict], answers) -> dict:
-        if answers is not None and not all(
-                isinstance(a := answers.get(f"i{i}_category"), dict) and isinstance(a.get("choice"), str)
-                and a["choice"] in ISSUE_CATEGORIES for i in range(len(issues))):
+        if answers is not None and not _issues_answered(answers, len(issues)):
             answers = None
-        # A reviewer who rejects the report over an omission gets the author to answer it once. Omissions never use up
-        # the last rejection: one that survives the revision ships as an open question instead of failing the run.
-        returned = any(i["blocking"] and i.get("category") == "omission" for r in self.review_rounds[:-1] for i in r["issues"])
-        answer_omissions = (not self.review_rounds[-1]["agree"] and not returned
-                            and self.review_rejections < MAX_REVIEW_REJECTIONS)
+        # A reviewer who rejects the report gets the author to answer every issue once, whatever its category. Issues
+        # that are not errors never use up the last rejection: one that survives the revision ships as an open question
+        # instead of failing the run.
+        returned = any(i["blocking"] and "category" in i and i["category"] not in BLOCKING_CATEGORIES
+                       for r in self.review_rounds[:-1] for i in r["issues"])
+        answer_all = (not self.review_rounds[-1]["agree"] and not returned
+                      and self.review_rejections < MAX_REVIEW_REJECTIONS)
         self.classify_paths.append("issues:error_all_blocking" if answers is None else "issues:classified")
         for i, issue in enumerate(issues):
             if answers is None:
                 issue["blocking"] = True
                 continue
-            category = answers[f"i{i}_category"]["choice"]
-            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES
-                      or category == "omission" and answer_omissions}
+            category = issue_category(answers[f"i{i}_category"])
+            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES or answer_all}
         return self._settle_review(issues)
 
     def _settle_review(self, issues: list[dict]) -> dict:
@@ -583,11 +597,17 @@ class ResearchSession:
             raise ValueError("没有等待决策模型结果的步骤")
         pending = self._pending
         self._pending = None
+        # Full answers with what each was about: thresholds can only be recalibrated from what production saw.
+        subjects = ({f"i{i}_category": issue["id"] for i, issue in enumerate(pending[1])} if pending[0] == "issues"
+                    else {k: e.where for k, e in (pending[1].cited | pending[1].uncited).items()})
         with db.transaction(self.conn):
             for result in args["results"]:
+                answered = result["answers"] or {}
                 db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
                             error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
-                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": pending[0]})
+                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": pending[0],
+                                                          "draft_seq": self.draft_seq, "answers": answered,
+                                                          "subjects": {k: subjects[k] for k in answered if k in subjects}})
         answers = _answers(args["results"])
         if pending[0] == "support":
             return self._support_result(pending[1], answers)

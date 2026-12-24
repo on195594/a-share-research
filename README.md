@@ -37,7 +37,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - 另开进程沿用同组变量，按[任务分工](ARCHITECTURE.md)运行 `uv run python -m a_share_research.worker --lane slow` 或改用 `--lane fast`。披露取证需 `pdftotext` 和 `poppler-data`。
 - 单股研究用 `uv run python -m a_share_research.research 600519`。**省略代码会跑整个付费评估集。**
 - 先查[资源](AGENTS.md#验证与交付)和 [Pi 凭据](docs/operations.md#模型配置)。按需注入行情令牌。实时取数和复制缓存避开盘中及 [Hermes 时段](docs/operations.md#hermes-定时任务)。`TUSHARE_CACHE=0` 不关闭卖方预测预算或冷却。
-- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
+- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`luna-issues-20261225/`、`policy-samples/`、`eval-reports/` 与归档基线。
 
 ## 能力试跑
 

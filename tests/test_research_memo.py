@@ -198,7 +198,7 @@ def test_frozen_submission_and_review_binding(session):
     receipt = session._review({"agree": False, "critique": "扣非口径有误", "issues": [
         {"text": "扣非利润数字取错期间", "evidence": f"[{CORE_PROFIT_LINES}]"}]})
     assert receipt["status"] == "classify"
-    choice = {"i0_category": {"type": "choice", "choice": "fact", "probabilities": {"fact": 0.9}, "confidence": 0.9}}
+    choice = {"i0_category": memos.issue_answer(fact=0.9)}
     receipt = session._classify_result({"results": [
         {"answers": choice, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
     assert receipt["status"] == "rejected" and receipt["stage"] == "review"
@@ -218,7 +218,7 @@ def test_review_issue_classification_decides_blocking(session):
     receipt = session._review({"agree": True, "critique": "基本同意", "issues": [
         {"text": "中性情景利润可能偏乐观", "evidence": ""}, {"text": "可补充分红政策", "evidence": ""}]})
     picks = {"i0_category": "judgment", "i1_category": "gap"}
-    answers_ = {k: {"type": "choice", "choice": v, "probabilities": {v: 0.8}, "confidence": 0.8} for k, v in picks.items()}
+    answers_ = {k: memos.issue_answer(**{v: 0.8}) for k, v in picks.items()}
     receipt = session._classify_result({"results": [
         {"answers": answers_, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
     assert receipt["status"] == "complete"
@@ -236,10 +236,10 @@ def _review_round(session, turn, agree, *categories):
     return session._classify_result(memos.classified(receipt, *categories))
 
 
-def test_an_omission_the_reviewer_rejects_over_goes_back_once_then_ships_named(session):
-    # Run 412 shipped with the reviewer saying no, and the author never saw either omission.
+def test_issues_the_reviewer_rejects_over_go_back_once_then_ship_named(session):
+    # Runs 412 and 423 shipped with the reviewer saying no, and the author never saw the omissions or the judgment.
     first = _review_round(session, 0, False, "omission", "judgment")
-    assert first["status"] == "rejected" and [p["id"] for p in first["problems"]] == ["R1.1"]
+    assert first["status"] == "rejected" and [p["id"] for p in first["problems"]] == ["R1.1", "R1.2"]
     assert _review_round(session, 1, False, "omission")["status"] == "complete"
     _, problems, reviewed = session.finish()
     assert reviewed and [(p["id"], p["type"], p["blocking"]) for p in problems] == [("R2.1", "omission", False)]
@@ -253,6 +253,23 @@ def test_an_omission_never_fails_the_run(session):
     for turn in range(2):
         assert _review_round(session, turn, False, "fact")["status"] == "rejected"
     assert _review_round(session, 2, False, "omission")["status"] == "complete"
+
+
+def test_an_error_split_between_categories_still_goes_back(session):
+    # The omission is the single likeliest category, but together the three kinds of error are likelier.
+    split = memos.issue_answer(omission=0.4, fact=0.25, basis=0.2, calculation=0.1)
+    assert split["choice"] == "omission" and research_mcp.issue_category(split) == "fact"
+    assert research_mcp.issue_category(memos.issue_answer(omission=0.6, fact=0.2, judgment=0.1)) == "omission"
+
+
+def test_classifier_answers_are_kept_with_what_they_were_about(session, conn):
+    assert _review_round(session, 0, True, "gap")["status"] == "complete"
+    kept = [json.loads(r[0]) for r in conn.execute("SELECT identity FROM calls WHERE run_id=? ORDER BY id", (session.run_id,))]
+    support = {k: v for call in kept if call["purpose"] == "support" for k, v in call["subjects"].items()}
+    assert set(support.values()) == {e.where for e in session.parsed.entries if e.cites} | {e.where for e in session.parsed.uncited}
+    assert all(call["answers"].keys() == call["subjects"].keys() and call["draft_seq"] == 1 for call in kept)
+    assert kept[-1]["subjects"] == {"i0_category": "R1.1"}
+    assert kept[-1]["answers"]["i0_category"]["probabilities"].keys() == set(research_mcp.ISSUE_CATEGORIES)
 
 
 def test_partial_issue_classification_cannot_authorize_publication(session):

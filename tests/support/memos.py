@@ -2,6 +2,7 @@
 import json
 
 from a_share_research import agenda, forecasts
+from a_share_research.research_mcp import ISSUE_CATEGORIES
 
 TEXT = """## 结论
 现金转化仍需核对。[T.op_cash]
@@ -36,13 +37,20 @@ def write(session, text=TEXT, **fields):
     (session.workspace.author / "decision.json").write_text(json.dumps(decision(session.material) | fields))
 
 
+def issue_answer(**likely):
+    """A category answer whose remaining probability is spread evenly over the other categories."""
+    rest = [c for c in ISSUE_CATEGORIES if c not in likely]
+    p = likely | dict.fromkeys(rest, (1 - sum(likely.values())) / len(rest))
+    return {"type": "choice", "choice": max(p, key=p.get), "probabilities": p, "confidence": max(p.values())}
+
+
 def classified(receipt, *choices):
     """Every cited sentence consistent; `choices` are the categories of the review issues."""
     def answer(key, question):
         if question["type"] == "bool":
             return {"probability": 0.95}
         if key.endswith("_category"):
-            return {"choice": choices[int(key[1:].split("_")[0])]}
+            return issue_answer(**{choices[int(key[1:].split("_")[0])]: 0.95})
         return {"choice": "consistent", "probabilities": {"consistent": 0.96, "contradicted": 0.02, "absent": 0.02}}
     return {"results": [{"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
                          "stop_reason": "stop", "usage": {}, "seconds": 0.1,
