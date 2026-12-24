@@ -257,6 +257,27 @@ def test_stance_alone_needs_a_fresh_report_and_price_wait_needs_the_price(stance
     assert _run_stance(stance_card, day=date(2026, 11, 3))[1] and _run_stance(stance_card)[1] == []
 
 
+# Literal ratings on purpose: reordering the displayed ratings must not change who qualifies.
+@pytest.mark.parametrize(('verdict', 'eligible'), [('值得继续研究', True), ('需要谨慎', False), ('暂不值得', False)])
+def test_only_worth_researching_verdict_qualifies(stance_card, cards, verdict, eligible):
+    stance_card['verdict'] = verdict
+    assert bool(_run_stance(stance_card)[1]) is eligible
+
+    stance_card['stance_calc'] = {'action': '等价格', 'price': 83.08, 'valid_until': '2027-05-04'}
+    row = research_cards.project_card(stance_card['code'], stance_card)
+    assert research_cards.at_wait_price(row, date(2026, 11, 4)) is eligible
+
+    held, candidate = card_by_code(cards, '600900'), card_by_code(cards, '600309')
+    candidate['verdict'] = verdict
+    for card, value in ((held, 0.02), (candidate, 0.06)):
+        card['current']['valuation']['annual_returns']['中性'] = value
+        card['current']['valuation']['neutral_return_without_dividends'] = value
+    candidate['current']['valuation']['horizon'] = 2
+    research, _, _ = research_cards.summarize(
+        {'status': 'ok', 'cards': [held, candidate], 'missing': []}, ['600900'], date(2026, 11, 2))
+    assert bool(research['opportunity_costs']) is eligible
+
+
 def test_untradable_board_keeps_research_but_drops_advice(stance_card):
     day = date(2026, 11, 4)
     payload = {'status': 'ok', 'cards': [stance_card], 'missing': []}
