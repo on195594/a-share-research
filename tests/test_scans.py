@@ -13,7 +13,7 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import announcement_labels, api_keys, companies, db, disclosure_checks, overview, research_queries, scans, service, stance, valuation
+from a_share_research import announcement_labels, api_keys, companies, db, disclosure_checks, overview, reading, research_queries, scans, service, stance, valuation
 from a_share_research.tools import Context
 from support.batches import groups
 from support.continuation import insert_captured_report, BODY as CAPTURED_BODIES, load
@@ -68,10 +68,14 @@ def test_consensus_prefetch_error_is_not_an_announcement_failure(scan_db):
     assert research_queries.ScanHistory(scan_db).announcements.get('603606') is None
 
 
-def test_scan_history_reads_the_index_instead_of_every_summary(conn):
-    indexed, = conn.execute("SELECT sql FROM sqlite_master WHERE name='scans_observations'").fetchone()
+@pytest.mark.parametrize(('index', 'expression'), [
+    ('scans_observations', research_queries.ScanHistory.OBSERVATIONS),
+    ('scans_label_calls', reading.SCAN_LABEL_CALLS),
+])
+def test_scan_readers_use_the_index_instead_of_every_summary(conn, index, expression):
+    indexed, = conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (index,)).fetchone()
     # SQLite falls back to parsing whole summaries, silently, unless the two expressions are the same.
-    assert ''.join(research_queries.ScanHistory.OBSERVATIONS.split()) in ''.join(indexed.split())
+    assert ''.join(expression.split()) in ''.join(indexed.split())
 
 
 def test_label_failure_leaves_codes_for_the_next_lookback(conn):

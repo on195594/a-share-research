@@ -802,6 +802,9 @@ _USAGE_SUMS = """count(*) AS calls, coalesce(sum(seconds), 0.0) AS seconds,
        coalesce(sum(usage ->> '$.input'), 0) AS input, coalesce(sum(usage ->> '$.output'), 0) AS output,
        coalesce(sum(usage ->> '$.cacheRead'), 0) AS cache_read, coalesce(sum(usage ->> '$.cost.total'), 0.0) AS cost"""
 
+# Matches the scans_label_calls index, so counting requests never parses the summaries.
+SCAN_LABEL_CALLS = "CAST(json_extract(summary, '$.label_calls') AS TEXT)"
+
 
 def run_usage(conn, run_id: int) -> dict:
     """Model requests one research run made, including failed and retried ones."""
@@ -831,7 +834,7 @@ def model_usage(conn, months: int = 6) -> dict:
                             substr(coalesce(s.started_at, s.finished_at, s.requested_at), 1, 7)) AS month,
                    'announcement_label' AS purpose, s.id AS run_id,
                    call.value ->> '$.seconds' AS seconds, call.value -> '$.usage' AS usage
-            FROM scans s, json_each(CASE WHEN json_valid(s.summary) THEN s.summary END, '$.label_calls') AS call
+            FROM scans s, json_each({SCAN_LABEL_CALLS}) AS call
             WHERE typeof(call.key) = 'integer' AND call.type = 'object'
               AND call.value ->> '$.step' = 'announcement_label'),
         all_calls AS (

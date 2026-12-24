@@ -18,7 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 46
+SCHEMA_VERSION = 47
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -505,8 +505,14 @@ def _index_scan_observations(conn: sqlite3.Connection) -> None:
                           '$.announcements_succeeded', '$.checks_succeeded', '$.price_deferred') AS TEXT))""")
 
 
+def _index_scan_label_calls(conn: sqlite3.Connection) -> None:
+    """v47: the usage page counts each scan's labelling requests without parsing its summary."""
+    conn.execute("""CREATE INDEX scans_label_calls ON scans(
+        id, requested_at, started_at, finished_at, CAST(json_extract(summary, '$.label_calls') AS TEXT))""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _add_analysis_question, _index_scan_observations)
+    _add_analysis_question, _index_scan_observations, _index_scan_label_calls)
 
 
 def now() -> str:
