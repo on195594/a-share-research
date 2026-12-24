@@ -136,9 +136,9 @@ def _check(conn, task):
 
 
 class AnalysisSession:
-    stage = STAGE
+    stage: model_profile.Stage = STAGE
 
-    def __init__(self, conn, task, facts, active):
+    def __init__(self, conn, task, facts, active: model_profile.ActiveProfile):
         self.conn, self.task, self.task_id = conn, task, task['id']
         self.active_profile = active
         self.system_prompt = _load_instruction()

@@ -7,7 +7,7 @@ from jsonschema import Draft202012Validator
 from mcp import types
 
 from a_share_research import db, fast_mcp, runner_process
-from a_share_research.model_profile import ActiveProfile
+from a_share_research.model_profile import ActiveProfile, Stage
 from a_share_research.prompts import load_texts, render_prompt
 from a_share_research.runner_mcp import object_schema, receipt, record_call_tool
 
@@ -55,7 +55,7 @@ def parse(arguments: dict, count: int) -> list[str]:
 
 
 class LabelSession:
-    stage = STAGE
+    stage: Stage = STAGE
 
     def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile,
                  record_call: Callable[[dict], None]):

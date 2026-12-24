@@ -1,5 +1,8 @@
 """One private MCP connection per fast task. Only the declared model tools reach Pi."""
+from __future__ import annotations
+
 import time
+from typing import TYPE_CHECKING, Protocol
 
 import anyio
 from mcp import types
@@ -8,10 +11,22 @@ from mcp.shared.exceptions import MCPError
 
 from a_share_research import gate
 
+if TYPE_CHECKING:
+    from a_share_research.model_profile import ActiveProfile, Stage
+
 CONTEXT_URI = 'fast://task/context'
 
 
-def context(session, *, budget: str, max_attempts: int, submit: str | None, prompt: str) -> dict:
+class ContextSession(Protocol):
+    """The session fields every fast task context is built from."""
+    task_id: int
+    stage: Stage
+    active_profile: ActiveProfile
+    deadline: float  # time.monotonic() clock
+    system_prompt: str
+
+
+def context(session: ContextSession, *, budget: str, max_attempts: int, submit: str | None, prompt: str) -> dict:
     """The worker and runner both resolve the stage through the same frozen profile."""
     return dict(task_id=session.task_id, step=session.stage, profile_sha256=session.active_profile.sha256,
                 budget=budget, max_attempts=max_attempts, submit=submit,

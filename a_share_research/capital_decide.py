@@ -91,7 +91,7 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
 
 
 class CapitalSession:
-    stage = STAGE
+    stage: model_profile.Stage = STAGE
 
     def __init__(self, conn, task, snapshot, parameters, material, *,
                  cards: dict[str, dict | None], active_profile: model_profile.ActiveProfile):
