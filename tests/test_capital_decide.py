@@ -262,7 +262,8 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     hurdle = milk['body']['valuation_calc']['v2']['support_below']
     # One card, never double checked: under the old gate this company could not be bought at all.
     assert companies['002946']['hurdle_prices'] == [hurdle] and companies['002946']['framework']
-    assert len(companies['601899']['hurdle_prices']) == 2
+    confirmed = companies['601899']['hurdle_prices']
+    assert len(confirmed) == 2 and confirmed[0] != confirmed[1]
     assert companies.keys() == cards.keys()
     assert snapshot.candidate_closes.keys() == companies.keys() | {'515800'}
 
@@ -270,7 +271,7 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     conn.execute("UPDATE runs SET intent='continuation' WHERE intent='blind_second_check'")
     _, _, continued, _ = capital_material.prepare_session(conn)
     prices, = (c['hurdle_prices'] for c in continued['companies'] if c['code'] == '601899')
-    assert len(prices) == 1
+    assert prices == confirmed[:1]
 
     small, oversized = buy(100), buy(90000)
     for proposal in (small, oversized):

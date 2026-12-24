@@ -493,6 +493,15 @@ def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
     # At a 0% sleeve these amounts would read as a clear gain or loss against the benchmark target.
     assert {plan['tradeoff'] for plan in (funded_buy, mixed['proposed'], negative, into_bench)} == {'未知'}
 
+    # One sleeve lot beside a stock that gains more than the lot costs: even a worthless ETF leaves the plan ahead.
+    rich = replace(snapshot, cash=Decimal(10000))
+    strong = cards | {'000982': cards['000982'] | {'expected_return': 0.3}}
+    certain = capital_material.rule(
+        rich, parameters, [Leg('buy', '000982', 300, 'A通用'), Leg('buy', '515800', 100)], cards=strong,
+    )['comparison']['proposed']
+    assert certain['expected_net_diff_yuan'] > certain['benchmark_delta_yuan'] > 0
+    assert certain['benchmark_breakeven_annual_return'] == -1
+
     # 5. Inapplicable cases must stay None without fabricating numbers:
     # 5a. No benchmark change
     no_bench = capital_material.rule(snapshot, parameters, [Leg('sell', '600981', 100)], cards=cards)['comparison']['proposed']

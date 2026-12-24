@@ -3,8 +3,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime
-from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow, localcontext
-from math import isfinite
+from decimal import Decimal, localcontext
 import sqlite3
 from typing import Any, Literal
 
@@ -30,28 +29,14 @@ def _compound_gain(mv: Decimal, rate: Decimal, horizon: Decimal) -> Decimal:
         return mv * (base ** horizon - Decimal(1))
 
 
-def _benchmark_breakeven_annual_return(
-    expected_net_diff: Decimal, benchmark_mv: Decimal, horizon: Decimal,
-) -> Decimal | None:
+def _benchmark_breakeven_annual_return(expected_net_diff: Decimal, benchmark_mv: Decimal, horizon: Decimal) -> Decimal:
     """Annualized benchmark return over ``horizon`` at which the plan matches keeping.
 
     A plan that releases the sleeve wins below this rate, one that adds to it wins above.
-    Defined only when the sleeve moves over a positive horizon and the rate stays above total loss.
+    It stops at -100%: past that no sleeve return changes the outcome, so adding always wins and releasing never does.
     """
-    if not benchmark_mv or horizon <= 0:
-        return None
-    growth = Decimal(1) - expected_net_diff / benchmark_mv
-    if growth <= 0:
-        return None
-    with localcontext() as ctx:
-        ctx.prec = 40
-        try:
-            value = growth ** (Decimal(1) / horizon) - Decimal(1)
-        except (InvalidOperation, Overflow, DivisionByZero):
-            return None
-    if not value.is_finite() or not isfinite(float(value)):
-        return None
-    return value
+    growth = max(Decimal(0), 1 - expected_net_diff / benchmark_mv)
+    return growth ** (1 / horizon) - 1
 
 
 _RETURNS = ('expected', 'conservative', 'neutral', 'optimistic')
@@ -142,7 +127,7 @@ def _drift_3pp(
 def _classified(plan: dict[str, Any]) -> dict[str, Any]:
     expected, drift = plan['expected_net_diff_yuan'], plan['drift_3pp_yuan']
     # The sleeve is counted at 0%, so an amount that moves it cannot say whether the plan is worth it.
-    if expected is None or drift is None or plan.get('benchmark_delta_yuan'):
+    if expected is None or plan.get('benchmark_delta_yuan'):
         tradeoff = '未知'
     elif expected > drift:
         tradeoff = '改善超过误差'
@@ -233,7 +218,7 @@ def _evaluate_ruling(adjudication: portfolio_scenario.Adjudication,
     rounded = {key: None if value is None else _rounded(value) for key, value in outcomes.items()}
 
     drift_3pp_yuan = _drift_3pp(net_mv, valid_cards, horizon)
-    breakeven = _benchmark_breakeven_annual_return(expected_net_diff, benchmark_mv, horizon)
+    breakeven = _benchmark_breakeven_annual_return(expected_net_diff, benchmark_mv, horizon) if benchmark_mv else None
 
     return _classified(base | rounded | dict(
         comparable=True, horizon_years=_rounded(horizon), annual_pre_cost_diff_yuan=_rounded(annual_pre_cost_diff),
@@ -395,7 +380,7 @@ def _companies(
         cards[code] = summary = _summary(conn, research_cards.project_card(code, card))
         framework, confirmed = domain.infer_framework(snapshot.candidate_industries.get(code))
         evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())
-        # A continuation inherits its predecessor's assumptions; listing both would look like agreement.
+        # Only a confirmed pair is two opinions; a continuation would repeat its predecessor's assumptions.
         estimates = evidence.cards if evidence.status == '已独立二检' else evidence.cards[:1]
         rows.append(dict(
             code=code, name=card['name'], report_id=card['report_id'], close=float(close), industry=snapshot.candidate_industries.get(code),
