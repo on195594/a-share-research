@@ -5,7 +5,7 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Annotated, Literal, get_args
+from typing import Annotated, Literal, NamedTuple, get_args
 
 import anyio
 from jsonschema import Draft202012Validator
@@ -332,10 +332,13 @@ def _valuation_summary(draft: dict, material: Material) -> dict | None:
     return None if not summary or "error" in summary else summary
 
 
-type _PendingClassification = (
-    tuple[Literal["support"], dict[str, memo.Entry], dict[str, memo.Entry]]
-    | tuple[Literal["issues"], list[dict]]
-)
+class _SupportSentences(NamedTuple):
+    """The sentences sent to the classifier, by question key."""
+    cited: dict[str, memo.Entry]
+    uncited: dict[str, memo.Entry]
+
+
+type _PendingClassification = tuple[Literal["support"], _SupportSentences] | tuple[Literal["issues"], list[dict]]
 
 
 class ResearchSession:
@@ -465,21 +468,23 @@ class ResearchSession:
         cited = {f"c{i}": e for i, e in enumerate(e for e in parsed.entries if e.cites)}
         uncited = {f"u{i}": e for i, e in enumerate(parsed.uncited)}
         if not cited and not uncited:
-            return self._start_review([])
-        self._pending = ("support", cited, uncited)
+            return self._start_review(submission, parsed, [])
+        self._pending = ("support", _SupportSentences(cited=cited, uncited=uncited))
         return {"status": "classify", "purpose": "support", "requests": _support_questions(cited, uncited, self.material)}
 
-    def _support_result(self, cited: dict[str, memo.Entry], uncited: dict[str, memo.Entry], answers) -> dict:
-        if answers is None or not _support_answered(answers, cited, uncited):
-            # No sentence may disappear when classification fails or returns partial answers.
+    def _support_result(self, asked: _SupportSentences, answers) -> dict:
+        submission, parsed = self._review_input()
+        if answers is None or not _support_answered(answers, asked.cited, asked.uncited):
+            # No sentence may disappear when classification fails or returns partial answers. The parsed memo also
+            # holds figures without a citation, which were never sent to the classifier.
             self.classify_paths.append("support:error_all_doubtful")
-            _, parsed = self._review_input()
-            return self._start_review([{"where": e.where, "sentence": e.text, "reason": "unverified",
-                                        "evidence": memo.evidence_text(e.cites, self.material)}
-                                       for e in (*parsed.entries, *parsed.uncited)])
+            return self._start_review(submission, parsed, [
+                {"where": e.where, "sentence": e.text, "reason": "unverified",
+                 "evidence": memo.evidence_text(e.cites, self.material)}
+                for e in (*parsed.entries, *parsed.uncited)])
         self.classify_paths.append("support:classified")
         doubts = []
-        for key, entry in cited.items():
+        for key, entry in asked.cited.items():
             p = answers[key]["probabilities"]
             if p["contradicted"] < DOUBT_AT and p["absent"] < ABSENT_AT:
                 continue
@@ -487,11 +492,10 @@ class ResearchSession:
             doubts.append({"where": entry.where, "sentence": entry.text, "support": round(p["consistent"], 2),
                            "evidence": memo.evidence_text(entry.cites, self.material), "reason": reason})
         doubts += [{"where": e.where, "sentence": e.text, "reason": "uncited", "evidence": ""}
-                   for key, e in uncited.items() if answers[key]["probability"] >= UNCITED_AT]
-        return self._start_review(doubts)
+                   for key, e in asked.uncited.items() if answers[key]["probability"] >= UNCITED_AT]
+        return self._start_review(submission, parsed, doubts)
 
-    def _start_review(self, doubts: list[dict]) -> dict:
-        submission, parsed = self._review_input()
+    def _start_review(self, submission: Submission, parsed: memo.Parsed, doubts: list[dict]) -> dict:
         self.doubts = doubts
         self._stage("review")
         self._review_calls = 0
@@ -586,7 +590,7 @@ class ResearchSession:
                             identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": pending[0]})
         answers = _answers(args["results"])
         if pending[0] == "support":
-            return self._support_result(pending[1], pending[2], answers)
+            return self._support_result(pending[1], answers)
         return self._issue_result(pending[1], answers)
 
     def _reviewed(self) -> bool:

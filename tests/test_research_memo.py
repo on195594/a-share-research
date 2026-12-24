@@ -156,14 +156,20 @@ def failed_classifier() -> dict:
     return {"answers": None, "stop_reason": "error", "error": "down", "usage": None, "seconds": 0.1, "identity": {}}
 
 
-def test_classifier_failure_turns_every_cited_sentence_into_a_doubt(session, conn):
-    receipt = submit(session, memo_text())
+def test_classifier_failure_turns_every_sentence_into_a_doubt(session, conn):
+    # The checkpoint restates the draft's own forecast bound: a figure without a citation that passes the checks
+    # but is never put to the classifier.
+    prose, own_figure = "公司已完成核心网改造。", "本次预测下限为 5000 亿元。"
+    text = memo_text().replace("## 经营\n", f"## 经营\n{prose}\n")
+    receipt = submit(session, text.rstrip("\n") + own_figure + "\n")
     assert receipt["status"] == "classify"
+    assert own_figure not in json.dumps(receipt["requests"], ensure_ascii=False)
     receipt = session._classify_result({"results": [failed_classifier() for _ in receipt["requests"]]})
     assert receipt["status"] == "review"
     assert session.classify_paths == ["support:error_all_doubtful"]
-    cited = [e.where for e in session.parsed.entries if e.cites]
-    assert [d["where"] for d in session.doubts] == cited and cited
+    cited = [e.text for e in session.parsed.entries if e.cites]
+    assert cited and sorted(d["sentence"] for d in session.doubts) == sorted([*cited, prose, own_figure])
+    assert prose in receipt["prompt"] and own_figure in receipt["prompt"]
     assert {d["reason"] for d in session.doubts} == {"unverified"}
     assert research_mcp.DOUBT_TEXTS["unverified"] in receipt["prompt"]
     errors = conn.execute("SELECT error FROM calls WHERE run_id=? AND step='classify'", (session.run_id,)).fetchall()
