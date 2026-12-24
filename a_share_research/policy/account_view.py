@@ -143,9 +143,7 @@ def monitor_stale_reason(
         reasons.append('当前账本状态未核实')
     elif source != watermarks:
         if source.get('account_version') != watermarks.get('account_version'):
-            reasons.append(
-                f"评估基于账户版本 {source.get('account_version')}，账本已更新到版本 {watermarks.get('account_version')}"
-            )
+            reasons.append('评估之后账本有新入账，止损与提醒待下次评估更新')
         else:
             reasons.append('账本观察或持仓分析已更新')
     if activation is None:

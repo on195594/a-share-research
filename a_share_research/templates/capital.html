@@ -1,9 +1,10 @@
 {% extends "base.html" %}
-{% from "_capital_ruling.html" import leg_title, review_items, ruling, scenario_amount %}
+{% from "_capital_ruling.html" import leg_title, review_items, ruling, scenario_amount, window %}
 {% from "_capital_score.html" import execution, latest, terms %}
 {% macro company_records(company) %}
 {% set named = company.reports + company.later_reports %}
-<h3>{% if named %}{{ named[0].name }} {% endif %}<a class="code" href="/stock/{{ company.code }}">{{ company.code }}</a></h3>
+{% set name = company.name or (named[0].name if named else '') %}
+<h3>{% if name %}{{ name }} {% endif %}<a class="code" href="/stock/{{ company.code }}">{{ company.code }}</a></h3>
 <ul class="list">
   {% for label, reports in [('当时采用', company.reports), ('此后新出', company.later_reports)] %}{% for report in reports %}
   <li>{{ label }} <a href="{{ report.path }}">报告 #{{ report.id }}{% if report.verdict %} · {{ report.verdict }}{% endif %}</a> <span class="small muted date">{{ report.completed_at|shanghai_minute }}</span></li>
@@ -13,8 +14,8 @@
     <span class="small muted">公告 {{ item.announced }} · 发现于 {{ item.detected_at|shanghai_minute }}</span></li>
   {% endfor %}
 </ul>
-{% if not company.reports %}<p class="small muted">缺少当时采用的报告。</p>{% endif %}
-{% if not company.later_reports and not company.disclosures %}<p class="small muted">此后没有新报告或披露。</p>{% endif %}
+{% if not company.reports %}<p class="small muted">没有当时采用的研究报告{{ '，此后也没有新报告或披露' if not company.later_reports and not company.disclosures }}。</p>
+{% elif not company.later_reports and not company.disclosures %}<p class="small muted">此后没有新报告或披露。</p>{% endif %}
 {% endmacro %}
 {% macro company(item) %}{% if item.name %}{{ item.name }} {% endif %}{% if item.code %}<a class="code" href="/stock/{{ item.code }}">{{ item.code }}</a>{% endif %}{% endmacro %}
 {% macro evidence_trail(trail) %}
@@ -56,15 +57,15 @@
       {% if view.latest_trade_date %}<dd class="small muted">账本最近成交 {{ view.latest_trade_date }}</dd>{% endif %}</div>
     {% if view.execution.status != 'no_trade' %}
     <div><dt>模拟至今差额（元）</dt><dd class="num">{{ latest(sim) }}</dd>
+      <dd class="small muted">采纳建议比维持原组合多出的扣费后资产</dd>
       <dd class="small muted">模拟成交 · {{ view.simulation_status or '缺少记录' }}</dd></div>
-    <div><dt>模拟期限差额（元）</dt><dd class="num">{{ terms(sim) }}</dd></div>
+    {% if sim and sim.checkpoints %}<div><dt>模拟期限差额（元）</dt><dd class="num">{{ terms(sim) }}</dd></div>{% endif %}
     {% endif %}
   </dl>
   {% if sim and sim.error %}<p class="notice caution">模拟推进失败 · {{ sim.error }}</p>{% endif %}
-  {% if sim and sim.mark %}<p class="small muted">模拟差额为采纳建议与维持原组合的扣费后资产之差。</p>{% endif %}
   <section class="decision-sheet" aria-labelledby="decision-title">
     <h2 id="decision-title">当时的建议</h2>
-    <p class="card-meta"><span class="date">{{ recommendation.close_day }} 收盘</span><span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
+    <p class="card-meta">{% set windows = recommendation.changes | map(attribute='valid_until') | unique | list %}{% if windows | length == 1 %}{{ window(recommendation.changes[0]) }}{% endif %}<span class="date">生成于 {{ recommendation.created_at | shanghai_minute }}</span></p>
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {{ ruling(recommendation, recommendation.changes) }}
     {{ review_items(view.remaining_review_items) }}
@@ -84,7 +85,7 @@
     <details class="block"{% if not traded and not changed %} open{% endif %}><summary>此后没有新报告或披露的持仓 {{ unchanged | length }} 只</summary>
       <ul class="list">
       {% for company in unchanged %}
-        <li><a href="/stock/{{ company.code }}">{{ company.reports[0].name or company.code }}</a>
+        <li><a href="/stock/{{ company.code }}">{{ company.name or company.reports[0].name or company.code }}</a>
           {% for report in company.reports %} · <a href="{{ report.path }}">当时采用 #{{ report.id }}{% if report.verdict %} · {{ report.verdict }}{% endif %}</a> <span class="small muted date">{{ report.completed_at|shanghai_minute }}</span>{% endfor %}</li>
       {% endfor %}
       </ul>

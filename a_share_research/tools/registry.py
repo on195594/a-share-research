@@ -223,6 +223,7 @@ class CompanyOverviewItem(TypedDict):
     evidence_path: str
     held: bool
     position: dict | None
+    valuation: dict | None
     research: dict | None
     holdings_research: dict | None
     announcements: list[dict]
@@ -288,6 +289,7 @@ class PortfolioAnalysisData(TypedDict):
 @with_config(_OPEN)
 class PortfolioOverviewData(TypedDict):
     account: dict | None
+    figures: dict | None
     policy: dict | None
     attention: dict[str, list[dict]] | None
     gaps: list[str]

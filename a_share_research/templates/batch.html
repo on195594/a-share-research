@@ -59,7 +59,6 @@
     <figure class="figure" data-chart>
       <figcaption><strong>累计模拟收益</strong><span class="readout" aria-live="polite">{{ "机械组合与全收益基准同期比较" if mechanical else "选定组合与对照组、全收益基准同期比较" }}</span></figcaption>
       {{ bars(performance.groups, "各组合累计模拟收益", emphasis=true) }}
-      {{ data_list(performance.groups) }}
     </figure>
     {% if not mechanical %}
     <figure class="figure" data-chart>
@@ -93,6 +92,15 @@
 </section>
 {% endif %}
 
+{% if pools | map(attribute='candidates') | select | list %}
+{% set pool_percentiles = batch.rule.version in ("screen-v1.5", "screen-v1.6") %}
+<section aria-label="名单读法">
+  <p class="muted small">候选按分位加权：扣非 ROE、现金含量、扣非利润增速各 20%，低市盈率 40%。名单格内为因子原值，底色为{% if pool_percentiles %}行业分位或全池分位{% else %}行业内分位{% endif %}（市盈率越低分位越高）：
+    <span class="heat-key"><i class="h0"></i>&lt;0.6<i class="h1"></i>0.6<i class="h2"></i>0.75<i class="h3"></i>0.85<i class="h4"></i>≥0.95</span></p>
+  <p class="muted small factor-basis" id="factor-basis">因子口径：扣非 ROE 为近 3 个年报扣非 ROE 的平均值；现金含量为这 3 年经营现金流合计 ÷ 合并净利润合计；扣非增速为扣非净利润的 3 年复合增速；市盈率为初筛日的 PE（TTM，归母口径）。</p>
+  {% if not mechanical %}<p class="legend-row small muted"><span class="pips" aria-hidden="true"><i></i><i></i><i class="on"></i></span>三格依次为暂不值得、需要谨慎、值得继续研究；× 为未通过复核或研究失败。</p>{% endif %}
+</section>
+{% endif %}
 {% for pool in pools %}
   {% with rows=pool.candidates, selected=pool.selected, mechanical_codes=pool.mechanical_codes, ranking=pool.ranking, universe=pool.universe, prefix=pool.prefix, overview=pool.overview, sparks=pool.sparks, market_strip=pool.market_strip, mechanical_label=pool.mechanical_label, mechanical_short=pool.mechanical_short %}
     {% if dual %}
@@ -104,5 +112,5 @@
     {% include "_batch_pool.html" %}
   {% endwith %}
 {% endfor %}
-<p>{% if results or batch.groups or batch.h1_meta or batch.universe %}<a href="#batch-sections">返回批次章节</a> · {% endif %}<a href="/batches">全部批次</a></p>
+<p><a href="/batches">全部批次</a></p>
 {% endblock %}

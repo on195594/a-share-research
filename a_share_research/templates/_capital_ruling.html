@@ -46,10 +46,10 @@
 <span class="date">有效至 <time datetime="{{ change.valid_until }}">{{ change.valid_until }}</time></span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}
 {%- endmacro %}
 {# ``holdings`` carries the author's reason for each held stock; a ruling that left the stock unchanged lists it as kept instead. #}
-{% macro capital_change(change, holdings, historical=false, titled=true) %}
+{% macro capital_change(change, holdings, historical=false, titled=true, dated=true) %}
 <div class="capital-change">
   {% if titled %}{% for leg in change.legs %}<h3>{{ leg_title(leg) }}</h3>{% endfor %}{% endif %}
-  {% if historical %}<p class="small muted">{{ window(change) }}</p>{% endif %}
+  {% if historical and dated %}<p class="small muted">{{ window(change) }}</p>{% endif %}
   {% for leg in change.legs if leg.status != 'executable' %}
   <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
   {% endfor %}
@@ -86,7 +86,9 @@
 <h3 class="keep-title">维持现状</h3>
 <p>{{ recommendation.keep_reason }}</p>
 {% else %}
-{% for change in changes %}{{ capital_change(change, recommendation.holdings, historical=true) }}{% endfor %}
+{# One shared window is stated above the rulings; only differing ones repeat per change. #}
+{% set dated = changes | map(attribute='valid_until') | unique | list | length > 1 %}
+{% for change in changes %}{{ capital_change(change, recommendation.holdings, historical=true, dated=dated) }}{% endfor %}
 <dl class="decision-summary">
   <div><dt>裁决后现金</dt><dd>{{ recommendation.cash_after | decimal_format(',.2f') }}<small>元</small></dd></div>
   <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
@@ -179,10 +181,10 @@
 </details>
 {% endif %}
 {% endmacro %}
-{% macro review_items(items, title='待复查项与回应') %}
+{% macro review_items(items) %}
 {% if items %}
 <details class="card-fold">
-  <summary>{{ title }}</summary>
+  <summary>待复查项与回应</summary>
   <ul class="list">{% for item in items %}
     <li><strong>{{ item.id }} · {{ item.code or '组合' }}</strong> · {{ item.text }}
       {% if item.response %}<p>{{ item.response }}</p>{% endif %}

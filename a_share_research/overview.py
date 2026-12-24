@@ -361,15 +361,17 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
 def _capital_research(conn, recommendation, decision_at):
     refs = recommendation.get('evidence_refs', {})
     adopted = set(refs.get('report_ids', ())) | set(refs.get('candidate_report_ids', ()))
-    codes = dict.fromkeys(leg['code'] for change in recommendation['changes'] for leg in change['legs'])
-    codes.update(dict.fromkeys(h['code'] for h in recommendation['holdings']))
-    companies = {code: dict(code=code, reports=[], later_reports=[], disclosures=[]) for code in codes}
+    names = {}
+    for item in [leg for change in recommendation['changes'] for leg in change['legs']] + recommendation['holdings']:
+        names[item['code']] = names.get(item['code']) or item.get('name')
+    companies = {code: dict(code=code, name=name, reports=[], later_reports=[], disclosures=[])
+                 for code, name in names.items()}
     for row in conn.execute(f"""
         SELECT r.id, r.company_key, r.name, r.verdict, COALESCE(u.finished_at, r.created_at) AS completed_at
         FROM reports r JOIN runs u ON u.id=r.run_id
         WHERE r.company_key IN (SELECT value FROM json_each(?)) AND {research_queries.BLIND_FORMAL_REPORT}
         ORDER BY completed_at DESC, r.id DESC
-    """, (json.dumps(list(codes)),)):
+    """, (json.dumps(list(names)),)):
         company = companies[row['company_key']]
         if row['id'] in adopted:
             target = company['reports']
@@ -526,7 +528,7 @@ def _receipt_refs(conn, account_id):
     }
 
 
-def _policy(saved, holding=None, *, current=False, stale_reason=None):
+def _policy(saved, holding=None, *, current=False, stale_reason=None, price=None):
     if saved is None:
         return None
     result = saved['result']
@@ -540,50 +542,26 @@ def _policy(saved, holding=None, *, current=False, stale_reason=None):
     if holding is None:
         if not current:
             return reference | {'action_status': None, 'review_status': None, 'data_status': None,
-                                'status_text': None, 'escalations': [], 'data_gaps': [], 'figures': None}
+                                'status_text': None, 'escalations': [], 'data_gaps': []}
         return reference | {k: result[k] for k in ('action_status', 'review_status', 'data_status')} | {
             'status_text': models.monitor_status(saved.snapshot),
-            **issues(None),
-            'figures': account_figures(result['account'])}
+            **issues(None)}
     captured = next((h for h in result['holdings'] if h['cycle_id'] == holding['cycle_id']), None)
     if captured is None:
         return None
     if not current:
-        return reference | {'stop_risk_pct': None, 'weight_pct': None, 'gain_pct': None,
-                            'market_value': None, 'price': None, 'daily_change_pct': None, 'gain': None,
-                            'stop_price': None, 'stop_distance_pct': None,
+        return reference | {'stop_risk_pct': None, 'stop_price': None, 'stop_distance_pct': None,
                             'escalations': [], 'data_gaps': []}
-    value, shares, cost = captured['market_value'], captured['shares'], captured['cost_price']
-    basis = shares * Decimal(str(cost)) if None not in (shares, cost) and cost else None
-    price = Decimal(str(value)) / shares if value is not None and shares else None
     # A zero line is the benchmark sleeve's placeholder, not a price to watch.
     stop = Decimal(str(captured.get('stop_loss_15') or 0)) or None
     return reference | {'stop_risk_pct': captured['stop_risk_pct'],
-                        'weight_pct': captured['portfolio_weight_pct'],
-                        'market_value': value,
-                        'price': price,
-                        'daily_change_pct': (captured.get('quote') or {}).get('daily_change_pct'),
                         'stop_price': stop,
                         'stop_distance_pct': _pct(price, stop) - 100 if price and stop else None,
-                        'gain': Decimal(str(value)) - basis if value is not None and basis is not None else None,
-                        'gain_pct': _pct(value, basis) - 100 if value is not None and basis is not None else None,
                         **issues(captured['code'])}
 
 
 def _pct(part, whole):
     return float(Decimal(str(part)) / Decimal(str(whole)) * 100)
-
-
-def account_figures(account):
-    """The evaluation's own valuation of the account; None where it could not value it."""
-    # Evaluations saved before the ledger valued cash carry neither ledger_cash nor always a risk policy.
-    total, cash = account['portfolio_value'], account.get('ledger_cash')
-    return {'total_assets': total, 'cash': cash,
-            'cash_pct': _pct(cash, total) if None not in (total, cash) and Decimal(str(total)) > 0 else None,
-            'stock_value': account.get('stock_market_value'), 'stock_pct': account.get('stock_weight_pct'),
-            'stop_risk': account.get('total_stop_risk'), 'stop_risk_pct': account['total_stop_risk_pct'],
-            'stop_risk_limit_pct': (account.get('risk_policy') or {}).get('max_portfolio_risk_pct'),
-            'priced_at': account['portfolio_value_as_of']}
 
 
 def _announcements(events, reviews, path, *, decision_at=None):
@@ -609,7 +587,7 @@ def _announcements(events, reviews, path, *, decision_at=None):
     return announcements
 
 
-def _company(conn, code, held, position, saved, history, *, monitor_current=False, stale_reason=None, decision_at=None):
+def _company(conn, code, held, position, valuation, saved, history, *, monitor_current=False, stale_reason=None, decision_at=None):
     from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = research_queries.events(conn, code=code)
@@ -644,11 +622,11 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
     if failure := history.announcements.get(code):
         gaps.append(failure['reason'])
 
-    policy = _policy(saved, position, current=monitor_current, stale_reason=stale_reason) if position else None
+    price = valuation and valuation['price']
+    policy = _policy(saved, position, current=monitor_current, stale_reason=stale_reason, price=price) if position else None
     if research:
-        # The evaluation's price keeps both distances on one quote; the line is the one an add must reach.
+        # The holding's price keeps both distances on one quote; the line is the one an add must reach.
         threshold = stance.add_threshold(card, date.fromisoformat(db.now()[:10]))
-        price = policy and policy.get('price')
         research.update(add_threshold=threshold,
                         add_distance_pct=_pct(price, threshold) - 100 if price and threshold else None)
     if position and not position['theses'] and not benchmark:
@@ -657,7 +635,7 @@ def _company(conn, code, held, position, saved, history, *, monitor_current=Fals
         gaps.append('本次持仓周期暂无可引用的监控评估')
     return dict(code=code, name=card['name'] if card else (position or {}).get('name'), path=path,
                 evidence_path=f'{path}#evidence-{code}',
-                held=held, position=position, research=research, holdings_research=holdings_research,
+                held=held, position=position, valuation=valuation, research=research, holdings_research=holdings_research,
                 announcements=_announcements(events, reviews, path, decision_at=decision_at),
                 policy=policy, gaps=gaps)
 
@@ -673,9 +651,15 @@ class _AccountState:
     monitor_current: bool
     stale_reason: str | None
 
-    def company(self, conn, code, history, *, decision_at=None):
+    def valuations(self, conn, history):
+        if self.account is None:
+            return {}, None
+        return holdings_context.valuations(conn, self.account['account_id'], self.saved, history,
+                                           evaluation_current=self.monitor_current)
+
+    def company(self, conn, code, history, valuations, *, decision_at=None):
         held = code in self.current['codes'] if self.current else None
-        return _company(conn, code, held, self.positions.get(code), self.saved, history,
+        return _company(conn, code, held, self.positions.get(code), valuations.get(code), self.saved, history,
                         monitor_current=self.monitor_current, stale_reason=self.stale_reason, decision_at=decision_at)
 
 
@@ -719,14 +703,15 @@ def _account_state(conn, code=None):
 
 def _portfolio(conn, state, *, decision_at=None):
     codes = state.current['codes'] if state.current else None
-    history = research_queries.ScanHistory(conn) if codes else None
-    holdings = None if codes is None else [state.company(conn, code, history, decision_at=decision_at) for code in codes]
+    history = research_queries.ScanHistory(conn)
+    valuations, figures = state.valuations(conn, history)
+    holdings = None if codes is None else [state.company(conn, code, history, valuations, decision_at=decision_at)
+                                           for code in codes]
     if holdings:
-        # Largest position first; holdings the evaluation could not weigh go last, by code.
-        holdings.sort(key=lambda c: (
-            -Decimal(str(weight)) if (c['policy'] or {}).get('current') and (weight := c['policy'].get('weight_pct')) is not None else 1,
-            c['code']))
-    return dict(account=state.account,
+        # Largest position first; unpriced holdings go last, by code.
+        values = {code: line['market_value'] for code, line in valuations.items()}
+        holdings.sort(key=lambda c: (-(values.get(c['code']) or 0), c['code']))
+    return dict(account=state.account, figures=figures,
                 policy=_policy(state.saved, current=state.monitor_current, stale_reason=state.stale_reason),
                 gaps=state.gaps, holdings=holdings)
 
@@ -831,7 +816,8 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
         state = _account_state(conn, code)
         if history is None:
             history = research_queries.ScanHistory(conn)
-        return state.company(conn, code, history) | {'account': state.account, 'account_gaps': state.gaps}
+        valuations, _ = state.valuations(conn, history)
+        return state.company(conn, code, history, valuations) | {'account': state.account, 'account_gaps': state.gaps}
 
 
 def portfolio_overview(conn: sqlite3.Connection) -> dict:

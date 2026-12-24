@@ -239,20 +239,20 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
 
     response = web.home(owner_request('/'))
     assert response.context['view']['recommendation'] == rec
-    html = BeautifulSoup(response.body, 'html.parser')
-    panel = html.find('section', attrs={'aria-labelledby': 'decision-title'})
+    panel = BeautifulSoup(response.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
     text = panel.get_text(' ', strip=True)
+    assert '这份建议已不适用' in text and '甲公司' not in text and '丙公司' not in text
+    assert '快照后已入账 1 笔成交，本建议未计入，下次资金决定按最新账本计算' in text
+    assert panel.find('form', action='/capital/decision') is None
+    # An inapplicable ruling is read in full on its own page, one link away.
+    original = panel.find('a', href=f"/capital/{saved['id']}")['href']
+    detail = web.capital_detail(owner_request(original), saved['id'])
+    text = BeautifulSoup(detail.body, 'html.parser').find('main').get_text(' ', strip=True)
     assert '买入 丙公司 10000 股（已拒绝）' in text
     assert '卖出 甲公司 100 股' in text and '已调整，原申请 101 股' in text
     assert adjusted['detail'] in text and rejected['detail'] in text and text.count('已过有效期') == 1
-    assert '快照后已入账 1 笔成交，本建议未计入，下次资金决定按最新账本计算' in text
-    assert panel.find('form', action='/capital/decision') is None
     assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
-    history = panel.find('summary', string='当时的建议').parent
-    assert not history.has_attr('open') and '卖出 甲公司 100 股' in history.get_text(' ', strip=True)
-    assert '订单仍按期交付' in history.get_text()
-    history.decompose()
-    assert '这份建议已不适用' in panel.get_text() and '卖出 甲公司' not in panel.get_text(' ', strip=True)
+    assert '订单仍按期交付' in text
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
     nav = asyncio.run(web.account_nav(owner_request('/account/nav')))
     scored = BeautifulSoup(nav.body, 'html.parser').select_one('#score-rows .plan-legs').get_text(' ', strip=True)
@@ -339,10 +339,8 @@ def test_published_change_requires_its_effective_activation(bound_snapshot, web,
 
     page = web.home(owner_request('/'))
     panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
-    history = panel.find('summary', string='当时的建议').parent
-    assert '买入 丙公司 100 股' in history.get_text(' ', strip=True)
-    history.decompose()
-    assert '这份建议已不适用' in panel.get_text() and '买入 丙公司' not in panel.get_text(' ', strip=True)
+    assert '这份建议已不适用' in panel.get_text() and '丙公司' not in panel.get_text()
+    assert panel.find('a', href=f"/capital/{saved['id']}")
     rec = page.context['view']['recommendation']
     assert rec['applicability']['status'] == ('policy_unavailable' if scenario == 'unavailable' else 'policy_changed')
     assert '政策' in rec['applicability']['reason']

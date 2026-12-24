@@ -25,21 +25,19 @@
     <p class="notice caution">测算缺口：{{ calc.error }}</p>
     <p class="muted">本次未生成参考区间，需补齐上述数据后重新研究。</p>
   {% elif calc.scenarios %}
-    <p class="window">行情日 {{ calc.as_of }} · 退出时点 {{ calc.exit_date }} · 实际跨度 {{ number(calc.horizon, ' 年') }}</p>
-    <h3>保守／中性情景边界（v1）</h3>
-    <p>按报告行情日收盘 {{ number(calc.close, ' 元') }}：<strong>{{ calc.zone or '区间倒置，暂不划分所处区域' }}</strong>。</p>
-    <dl class="snapshot valuation-snapshot" aria-label="情景测算参考边界">
-      <div><dt>保守情景支持区上界</dt><dd class="num">{{ number(calc.zones.support_below) }}<small>元</small></dd></div>
-      <div><dt>中性情景透支区下界</dt><dd class="num">{{ number(calc.zones.stretched_above) }}<small>元</small></dd></div>
-    </dl>
+    <p class="window">行情日 {{ calc.as_of }} 收盘 {{ number(calc.close, ' 元') }} · 退出时点 {{ calc.exit_date }} · 实际跨度 {{ number(calc.horizon, ' 年') }}</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="两种算法的门槛价与透支价">
+      <table>
+        <thead><tr><th scope="col">算法</th><th scope="col" class="num">支持区上界（元）</th><th scope="col" class="num">透支区下界（元）</th><th scope="col">收盘所处区域</th><th scope="col" class="num">期望年化</th></tr></thead>
+        <tbody>
+          {% if calc.v2 %}<tr><th scope="row">概率加权</th><td class="num">{{ number(calc.v2.support_below) }}</td><td class="num">{{ number(calc.v2.stretched_above) }}</td><td>{{ calc.v2.zone or '区间倒置' }}</td><td class="num">{{ percent(calc.v2.annual_return) }}</td></tr>{% endif %}
+          <tr><th scope="row">保守／中性边界</th><td class="num">{{ number(calc.zones.support_below) }}</td><td class="num">{{ number(calc.zones.stretched_above) }}</td><td>{{ calc.zone or '区间倒置，暂不划分' }}</td><td class="num">—</td></tr>
+        </tbody>
+      </table>
+    </div>
     {% if calc.zones.inverted %}<p class="notice caution">支持区上界不低于透支区下界，区间倒置，不能据此划分区域。</p>
     {% endif %}
-    <p class="muted small">支持区上界按保守情景、年化门槛 {{ percent(calc.r) }}；透支区下界按中性情景、年化门槛 {{ percent(calc.r_low) }}；两者之间为中性区。</p>
-    {% if calc.v2 %}
-    <h3>概率加权期望回报（v2）</h3>
-    <p class="hint">与 v1 假设不同，同为“中性区”不表示门槛价相同。</p>
-    <p>按三情景概率加权：期望年化 <span class="num">{{ percent(calc.v2.annual_return) }}</span>，<strong>{{ calc.v2.zone or '区间倒置' }}</strong>；期望回报门槛价 <span class="num">{{ number(calc.v2.support_below, ' 元') }}</span>，透支价 <span class="num">{{ number(calc.v2.stretched_above, ' 元') }}</span>。</p>
-    {% endif %}
+    <p class="muted small">{% if calc.v2 %}概率加权按三情景概率测算，其支持区上界即期望回报门槛价。{% endif %}保守／中性边界的上界按保守情景、年化门槛 {{ percent(calc.r) }}，下界按中性情景、年化门槛 {{ percent(calc.r_low) }}。两者之间为中性区。</p>
 
     <h3>三种情景</h3>
     <p class="muted small">年份列为{{ '扣非归母净利润' if calc.basis == 'core_profit' else '归母净利润' }}，单位亿元；退出 PE 对应 {{ calc.years[-1] }} 年利润。</p>

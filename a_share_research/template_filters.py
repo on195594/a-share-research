@@ -62,7 +62,7 @@ def _prompt_line(prompt, names):
 
 def monitor_page(policy: dict) -> dict:
     """One saved evaluation arranged for reading: alerts by urgency, switch comparisons, distance to stop lines."""
-    from a_share_research.overview import account_figures
+    from a_share_research.holdings_context import account_figures
 
     snapshot = models.MonitorSnapshot.model_validate(policy)
     attention = models.monitor_attention(snapshot)

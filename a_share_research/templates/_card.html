@@ -35,7 +35,7 @@
 <ol class="card-list {{ cls }}">
 {% for t in items %}{% set ref = section ~ '[' ~ loop.index0 ~ ']' %}
   <li>
-    <a class="plain" href="{{ c.links.get(ref) or c.id | item_link(ref) }}">{{ t|plain_text }} <span>报告原文 <b aria-hidden="true">→</b></span></a>
+    <a class="plain" href="{{ c.links.get(ref) or c.id | item_link(ref) }}">{{ t|plain_text }} <span aria-hidden="true">→</span></a>
     {% if checks and ref in checks %}{{ disclosure_check(checks[ref]) }}{% endif %}
   </li>
 {% endfor %}
@@ -53,6 +53,25 @@
 {% endif %}
 {% endmacro %}
 
+{# Report-date prices beside the latest saved close, so the page states each price once. #}
+{% macro prices(c, research) %}
+{% set priced = c.passed and c.stance and c.stance.has_prices %}
+{% set current = research.current if research else {} %}
+{% set moved = current.last_close_date and not (priced and current.last_close_date == c.stance_market_date) %}
+{% if priced or moved or current.current_zone %}
+<dl class="snapshot card-prices" aria-label="价格与门槛">
+  {% if priced %}
+  <div><dt>期望回报门槛价</dt><dd class="num">{{ '%.2f'|format(c.stance.hurdle) }}<small>元</small></dd></div>
+  <div><dt>报告收盘价 <span class="date">{{ c.stance_market_date or '日期未记录' }}</span></dt><dd class="num">{{ '%.2f'|format(c.stance.close) }}<small>元</small></dd></div>
+  {% endif %}
+  {% if moved %}<div><dt>最新收盘 <span class="date">{{ current.last_close_date }}</span></dt><dd class="num">{% if current.last_close is not none %}{{ '%.2f'|format(current.last_close) }}<small>元</small>{% else %}—{% endif %}</dd></div>{% endif %}
+  {% if current.current_zone %}<div><dt>当前估值位置</dt><dd>{{ current.current_zone }}</dd></div>{% endif %}
+</dl>
+{% endif %}
+{% if research and research.zone_note %}<p class="card-note"><strong class="flag">{{ research.zone_note }}</strong></p>{% endif %}
+{% if research and research.report_id != c.id %}<p class="card-note">估值位置依据<a href="{{ research.path }}">上次通过的报告</a>。</p>{% endif %}
+{% endmacro %}
+
 {# Company page: the whole card, every list item linking to its place in the report. #}
 {% macro full_card(c, due=none, research=none) %}
 <article class="card full" id="card-{{ c.code }}" tabindex="-1">
@@ -61,26 +80,21 @@
     <a class="btn" href="/reports/{{ c.id }}">阅读完整报告</a>
   </header>
   {{ dates(c, due) }}
-  {% if research %}
-  <p class="card-note rolling"><strong>滚动估值</strong>{% if research.report_id != c.id %}（依据<a href="{{ research.path }}">上次通过的报告</a>）{% endif %} · {{ research.current.current_zone or '暂无测算' }}
-    {% if research.current.last_close_date %} · {{ research.current.last_close_date }} 收盘{% if research.current.last_close is not none %} {{ '%.2f'|format(research.current.last_close) }} 元{% endif %}{% endif %}
-    {% if research.zone_note %}<strong class="flag">{{ research.zone_note }}</strong>{% endif %}</p>
-  {% endif %}
   {% if c.passed %}
   {{ coverage_note(c.consensus) }}
   {% if c.verdict %}{{ verdict_scale(c.verdict) }}{% endif %}
   <p class="card-thesis">{% if not c.verdict %}研究判断：{% endif %}{{ c.summary|plain_text if c.summary else '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
+  {{ prices(c, research) }}
   {% if c.decision_change %}{{ decision_change(c.decision_change) }}{% endif %}
   {{ cautions(c) }}
   {% if c.stance %}<section class="card-section" aria-label="报告时点研究立场">
-    <p><strong>报告时点研究立场：{{ c.stance.action }}</strong></p>
+    <p><strong>报告时点研究立场：{{ c.stance.action }}</strong>{% if c.stance.valid_until %} <span class="small muted date">原有效期至 {{ c.stance.valid_until }}</span>{% endif %}</p>
     {% if c.stance.text %}<p>{{ c.stance.text|plain_text }}</p>{% endif %}
-    <p class="card-note">行情截至 {{ c.stance_market_date or '未记录' }}，未按现价更新。</p>
-    {% if c.stance.has_prices %}<p class="card-note">报告收盘价 {{ '%.2f'|format(c.stance.close) }} 元 · 期望回报门槛价 {{ '%.2f'|format(c.stance.hurdle) }} 元{% if c.stance.valid_until %}（原有效期至 {{ c.stance.valid_until }}）{% endif %}。</p>{% endif %}
+    {% if not c.stance.has_prices %}<p class="card-note">行情截至 {{ c.stance_market_date or '未记录' }}。</p>{% endif %}
 {% for ref in ('add_trigger', 'trigger') %}{% if ref in c.checks %}{% set check = c.checks[ref] %}
     <div data-disclosure-trigger="{{ ref }}"><p class="card-note">{{ '后续加仓条件' if ref == 'add_trigger' else '等待证据条件' }}：{{ check.label }} {{ check.period }} {{ check.condition }} {{ check.unit }}</p>{{ disclosure_check(check) }}</div>
     {% endif %}{% endfor %}    {{ flip_sensitivity(c.stance, 'card-note') }}
-    <p class="card-note"><a href="{{ c.links.stance or c.id | item_link('stance') }}">查看立场依据与出处</a></p>
+    <p class="card-note"><a href="{{ c.links.stance or c.id | item_link('stance') }}">立场依据与出处</a></p>
   </section>{% endif %}
   {% if c.risks %}
   <section class="card-section" id="risks" tabindex="-1">
@@ -110,6 +124,6 @@
     <p class="card-note">取自报告保存的财务数据表；利润与现金流为累计值，余额为期末值，估值为 <span class="date">{{ c.market_date }}</span> 收盘（TTM）。</p>
   </details>
   {% endif %}
-  {% else %}{{ failed(c) }}{% endif %}
+  {% else %}{{ failed(c) }}{{ prices(c, research) }}{% endif %}
 </article>
 {% endmacro %}

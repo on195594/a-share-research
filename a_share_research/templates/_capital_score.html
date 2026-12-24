@@ -3,7 +3,7 @@
 
 {% macro execution(item, explain=true) -%}
   {{ execution_labels[item.status] }}
-  {%- if item.status == 'partial' %} {{ item.matched_shares }}/{{ item.total_shares }} 股{% endif %}
+  {%- if item.status == 'partial' %} <span class="nowrap">{{ item.matched_shares }}/{{ item.total_shares }} 股</span>{% endif %}
   {% if explain and item.status == 'unexecuted' %}<br><span class="small muted">已过期，未匹配到成交</span>{% endif %}
   {% if item.reason %}<br><span class="small muted">{{ item.reason }}</span>{% endif %}
   {% if item.repeat_of %}<br><span class="small muted">沿用 <span class="date">{{ item.repeat_of }}</span> 的匹配结果</span>{% endif %}

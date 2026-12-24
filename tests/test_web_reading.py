@@ -121,7 +121,7 @@ def test_candidate_factor_periods_and_base_from_frozen_batch():
                                     mechanical=True, csrf='', frozen_by={})
             assert '2023–2025' not in html and '2022→2025' not in html and '基数' not in html
             assert f'>{expected[0]}</dd>' in html and f'>{expected[1]}</dd>' in html
-    template = (TEMPLATES / '_batch_pool.html').read_text()
+    template = (TEMPLATES / 'batch.html').read_text()
     assert '经营现金流合计 ÷ 合并净利润合计' in template
     assert '扣非净利润的 3 年复合增速' in template
     assert 'PE（TTM，归母口径）' in template
@@ -322,10 +322,10 @@ def test_home_separates_missing_monitor_from_unvalued_portfolio():
     html = render('home.html', view=view)
     assert gap in html and '暂无待处理事项' not in html and '总资产' not in html
     figures = dict(total_assets=None, cash=None, cash_pct=None, stop_risk_pct=None)
-    policy = dict(current=True, path='/policy/evaluations/1', as_of='2026-12-07T15:00:00+08:00', figures=figures)
-    view.update(policy=policy, gaps=[], attention=dict(urgent=[], review=[], watch=[]))
+    policy = dict(current=True, path='/policy/evaluations/1', as_of='2026-12-07T15:00:00+08:00')
+    view.update(policy=policy, figures=figures, gaps=[], attention=dict(urgent=[], review=[], watch=[]))
     html = render('home.html', view=view)
-    assert '缺少总资产估值' in html and 'id="portfolio-assets"' not in html
+    assert '暂不合计总资产' in html and 'id="portfolio-assets"' not in html
     view['attention'].update(urgent=[dict(who='华东医药', text='跌破止损线')], review=[dict(who='新乳业', text='需要复核')],
                              watch=[dict(who='观察公司', text='持续观察')])
     figures.update(total_assets=Decimal('1234567.8'), stock_value=976567.8, stock_pct=79.1, cash=258000, cash_pct=20.9,

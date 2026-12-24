@@ -7,9 +7,7 @@
 {% set states = {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'} %}
 {% set f = analysis.facts if analysis else none %}
 <section class="card" id="analysis" aria-labelledby="analysis-title">
-  <div class="card-head">
-    <h2 id="analysis-title">AI 持仓分析</h2>
-  </div>
+  <h2 id="analysis-title">AI 持仓分析</h2>
   {% if analysis %}
   <p class="card-meta" role="status">
     <span>#{{ analysis.task_id }} · {{ states[analysis.status] }}</span>
@@ -68,7 +66,7 @@
   {% set others = analysis_history | default([]) | rejectattr('id', 'equalto', analysis.task_id if analysis else 0) | list %}
   {% if others %}
   <details class="card-fold" id="analysis-history">
-    <summary>其他分析 <span class="muted">{{ others | length }} 份</span></summary>
+    <summary>{{ '其他分析' if analysis else '过往分析' }} <span class="muted">{{ others | length }} 份</span></summary>
     <ul class="list">{% for item in others %}
       <li><a href="{{ item.path }}">#{{ item.id }} · {{ item.question | truncate(60) if item.question else '通盘分析' }}</a>
         <span class="small muted">{{ item.created_at|shanghai_minute }}{% if item.status != 'done' %} · {{ states[item.status] }}{% elif item.stale %} · 账本此后有变动{% endif %}</span></li>

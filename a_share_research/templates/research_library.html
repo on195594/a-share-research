@@ -199,7 +199,6 @@
   <tbody aria-labelledby="group-{{ key }}">
     <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}" tabindex="-1">
       {{ label }} <span class="count">{{ groups[key]|length }}</span>
-      {% if key == 'near' %}<small>已到价，或高出门槛不超过 {{ near_distance|decimal_format('.0%') }}</small>{% endif %}
       <small class="axis" aria-hidden="true">收盘 / 门槛</small>
     </th></tr>
     {% for c in groups[key] %}{{ row(c) }}{% endfor %}
@@ -207,7 +206,7 @@
   {% endfor %}
   {% endif %}
 </table>
-<p class="small muted table-note">{% if not recent %}组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“两研到价”。</p>
+<p class="small muted table-note">{% if not recent %}接近门槛指已到价，或高出门槛不超过 {{ near_distance|decimal_format('.0%') }}；组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“两研到价”。</p>
 {% else %}
 <p class="notice">还没有可查的研究记录。</p>
 {% endif %}

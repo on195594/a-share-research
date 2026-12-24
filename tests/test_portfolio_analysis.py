@@ -303,7 +303,11 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     assert ledger.submit(conn, actor, 'a', request, directory)['status'] == 'posted'
     assert analysis.request(conn, actor, request_id='missing')['stale']
     api_keys.enable_web_proxy(conn)
-    page = web.home(owner_request('/portfolio/overview'))
+    # An answer about an older ledger leaves the front page but opens in full, with its warning, from the list.
+    listed = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').select_one('#analysis')
+    assert listed.select_one('[role=alert]') is None
+    assert listed.select_one('#analysis-history a')['href'] == result['path']
+    page = web.home(owner_request('/'), analysis=task['task_id'])
     section = BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
     alert = section.select_one('[role=alert]')
     assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details')

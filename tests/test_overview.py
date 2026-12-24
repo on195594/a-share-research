@@ -195,9 +195,9 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     # Row and account figures are the evaluation's own valuation, not a second one.
     captured, account = receipt['result']['holdings'][0], receipt['result']['account']
     # This fixture has no quote, so the row shows neither weight nor gain rather than a guess.
-    assert captured['market_value'] is None and old['policy']['weight_pct'] is old['policy']['gain_pct'] is None
-    assert old['policy']['daily_change_pct'] is None
-    figures = invoke(ctx, 'account_portfolio_overview', {})['data']['policy']['figures']
+    assert captured['market_value'] is None and old['valuation']['weight_pct'] is old['valuation']['gain_pct'] is None
+    assert old['valuation']['daily_change_pct'] is None
+    figures = invoke(ctx, 'account_portfolio_overview', {})['data']['figures']
     assert (figures['total_assets'], figures['cash'], figures['stop_risk_pct']) == (
         account['portfolio_value'], account['ledger_cash'], account['total_stop_risk_pct'])
     # Unpriced, the account has no total to divide by, so the page shows no figure cards.
@@ -223,7 +223,7 @@ def test_reopening_detaches_thesis_and_monitor_from_the_closed_cycle(ledger_moni
     assert current['held'] and current['position']['shares'] == 100
     assert portfolio['policy']['id'] == receipt['id'] and portfolio['policy']['account_version'] == 0
     assert portfolio['account']['version'] == 2
-    assert '评估基于账户版本 0，账本已更新到版本 2' in html(web.home(owner_request('/portfolio/overview')))
+    assert '评估之后账本有新入账' in html(web.home(owner_request('/portfolio/overview')))
     assert not any('NAV' in gap for gap in portfolio['gaps'])
     assert overview.monitor_detail(conn, receipt['id']) == receipt
     assert overview.receipt_detail(conn, portfolio['account']['last_receipt']['id']) == posted
@@ -351,8 +351,8 @@ def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bou
 
     _, conn, *_ = bound_book
 
-    def visit(code, status=200, report=None):
-        return html(web.stock_page(owner_request(f'/stock/{code}'), code, report), status)
+    def visit(code, status=200):
+        return html(web.stock_page(owner_request(f'/stock/{code}'), code), status)
 
     assert '还没有研究过' in visit('600002', 404)
     held = visit('600001')
@@ -376,7 +376,6 @@ def test_company_page_uses_blind_judgment_and_keeps_holdings_without_reports(bou
     assert '知仓研究' in aware and '知仓结论' not in aware and '知仓样本' not in aware and '阅读完整报告' not in aware
     assert '保存的经营序列' in held
     assert 'id="vitals"' not in aware and 'id="vitals"' not in unheld
-    assert '这份报告不属于当前公司' in visit('600001', 404, report=39)
 
 
 def test_trade_receipt_shows_changes_and_retires_alerts_of_the_older_evaluation(ledger_monitor, web, owner_request):
@@ -768,6 +767,15 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
     assert activity['execution_basis_gap_reason'] is None
 
 
+def test_review_page_names_securities_known_only_to_the_ledger(server, scores_harness):
+    conn, client, url = server
+    h = scores_harness
+    name = overview.ledger.holding_names(conn, 'a')['600001']
+    h.save('2026-11-12', [dict(side='sell', code='600001', shares=100)])
+    client.post('/auth/dev', headers={'Origin': url})
+    assert f'{name} 100 股' in BeautifulSoup(client.get('/account/nav').text, 'html.parser').get_text(' ', strip=True)
+
+
 def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(server, scores_harness, monkeypatch):
     from support.continuation import insert_captured_report
 
@@ -808,7 +816,8 @@ def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(se
     before = overview.capital_scores(conn, 'real')
     page = client.get(path)
     assert page.status_code == 200 and 'Accept' in page.headers['vary'] and '排队中' not in page.text
-    assert all(text in page.text for text in ('部分执行 100/200 股', '-15.30', '示例',
+    assert '部分执行 100/200 股' in BeautifulSoup(page.text, 'html.parser').get_text(' ', strip=True)
+    assert all(text in page.text for text in ('-15.30', '示例',
                                                 f'/reports/{original}', f'/reports/{later}', 'https://example.org/d'))
     data = client.get(path, headers=headers).json()
     assert 'task' not in data and data['recommendation']['id'] == saved['id']
@@ -855,7 +864,7 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
     registry.activate(conn, manifest['identity'], expected_id=active['id'], request_id='re-act', reason='refresh')
     portfolio_stale = overview.portfolio_overview(conn)
     assert portfolio_stale['attention'] is None
-    assert portfolio_stale['policy']['current'] is False and portfolio_stale['policy']['figures'] is None
+    assert portfolio_stale['policy']['current'] is False and portfolio_stale['figures']['stop_risk_pct'] is None
     assert '政策启用编号' in portfolio_stale['policy']['stale_reason']
     company_stale = overview.company_overview(conn, '600001')
     assert company_stale['policy']['current'] is False and company_stale['policy']['stop_risk_pct'] is None
@@ -911,14 +920,54 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
     assert failed_body['gaps'][0] in failed_html
 
 
-def test_holding_row_takes_the_day_change_from_the_evaluations_own_quote():
-    class Saved(dict):
-        snapshot = None
+def test_posting_a_trade_keeps_dated_values_but_withholds_the_evaluations_judgment(ledger_monitor, web, owner_request,
+                                                                                  monkeypatch):
+    configured = ledger_monitor
+    (_, conn, principal, directory, sha), _, _, _ = configured
+    book = (conn, principal, directory, sha)
+    day = NOW.date().isoformat()
 
-    captured = dict(cycle_id='c', code='000001', shares=100, cost_price='10', market_value=Decimal('900'),
-                    stop_loss_15=8.5, stop_risk_pct=1.0, portfolio_weight_pct=5.0, quote=dict(daily_change_pct=-3.5))
-    saved = Saved(id=1, identity='i', activation_id=1, created_at='t', capture_context={'source': {'account_version': 1}},
-                  result=dict(as_of='t', holdings=[captured], escalations=[], data_gaps=[]))
-    position = {'cycle_id': 'c'}
-    assert overview._policy(saved, position, current=True)['daily_change_pct'] == -3.5
-    assert overview._policy(saved, position, current=False)['daily_change_pct'] is None
+    def collect(capture, action, database):
+        capture.now, capture.quote_day = NOW.replace(hour=14), NOW.date()
+        capture.quotes = {'600001': domain.PriceQuote(price=Decimal('9'), quote_date=day, quote_time='13:59:00',
+                                                     previous_close=Decimal('10'), source='sina')}
+        return capture
+
+    def scan_close(price):
+        conn.execute("INSERT INTO scans(status, requested_at, summary) VALUES ('done', ?, ?)",
+                     (overview.db.now(), json.dumps({'closes': {'600001': {'last_close': price, 'last_close_date': day}}})))
+
+    monkeypatch.setattr(policy_service, '_collect', collect)
+    save_monitor(configured)
+    scan_close(9.5)
+    before = overview.portfolio_overview(conn)
+    held = before['holdings'][0]
+    # While it applies, the evaluation is the only price source: its stops and values share one quote.
+    assert (held['valuation']['price'], held['valuation']['source']) == (Decimal('9'), 'evaluation')
+    assert held['valuation']['daily_change_pct'] is not None and held['policy']['stop_price'] is not None
+    assert Decimal(before['figures']['total_assets']) == Decimal(before['figures']['cash']) + 9 * held['position']['shares']
+
+    assert submit(book, batch(book, [event(price='10')], shares=200, cash='9000'))['status'] == 'posted'
+    after = overview.portfolio_overview(conn)
+    held = after['holdings'][0]
+    value = held['valuation']
+    # The same day's close is newer than an intraday quote, and it values today's shares and cost.
+    assert (value['price'], value['as_of'], value['source'], value['market_value']) == (Decimal('9.5'), day, 'scan_close', 1900)
+    assert value['gain'] == 1900 - 200 * Decimal(str(held['position']['cost_price']))
+    assert (after['figures']['cash'], after['figures']['total_assets']) == (9000, 10900)
+    assert after['figures']['stop_risk_pct'] is after['figures']['stop_risk_limit_pct'] is None
+    assert held['policy']['stop_price'] is held['policy']['stop_risk_pct'] is None and after['attention'] is None
+    assert overview.company_overview(conn, '600001')['valuation'] == value
+    page = html(web.home(owner_request('/')))
+    assert '1,900' in page and '10,900' in page and '止损价' not in page
+
+    # A payout after the close makes that price incomparable, so nothing is valued rather than guessed.
+    payout = event('dividend', shares=0, price=0, cash='10', broker_id='payout',
+                   occurred_at=f'{NOW.date() + timedelta(days=1)}T09:00:00+08:00')
+    monkeypatch.setattr(acct_ledger.db, 'now', lambda: f'{NOW.date() + timedelta(days=1)}T16:00:00+08:00')
+    receipt = submit(book, batch(book, [payout], version=1, shares=200, cash='9010'))
+    assert receipt['status'] == 'posted', receipt
+    unpriced = overview.portfolio_overview(conn)
+    assert unpriced['holdings'][0]['valuation']['price'] is None
+    assert unpriced['figures']['total_assets'] is None and unpriced['figures']['cash'] == 9010
+    assert '暂不合计总资产' in html(web.home(owner_request('/')))

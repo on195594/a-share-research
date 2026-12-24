@@ -52,9 +52,8 @@
   <p class="decision-note">收盘建议尚未生成。</p>
   {% endif %}
 </div>
-{% if recommendation %}
+{% if live %}
 <div class="decision-body">
-  {% if live %}
   {% if recommendation.decision == 'keep' %}<p>{{ recommendation.keep_reason }}</p>{% endif %}
   {% for change in changes %}{{ capital_change(change, recommendation.holdings, titled=changes|length > 1) }}{% endfor %}
   {% if whole %}
@@ -66,13 +65,6 @@
   </details>
   {% endif %}
   {{ review_items(view.remaining_review_items) }}
-  {% else %}
-  <details class="card-fold">
-    <summary>当时的建议</summary>
-    {{ ruling(recommendation, recommendation.changes) }}
-  </details>
-  {{ review_items(view.remaining_review_items, '当时的待复查项与回应') }}
-  {% endif %}
 </div>
 {% endif %}
 </section>

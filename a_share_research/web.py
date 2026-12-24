@@ -335,6 +335,9 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
         except LedgerError as exc:
             return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None,
                     "max_question": portfolio_analysis.MAX_QUESTION}
+        # An answer about an older ledger waits in the list; its own link still opens it in full.
+        if analysis is None and task and task["status"] == "done" and task["stale"]:
+            task = None
         pending = task and task["status"] in ("queued", "running")
         return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
                     analysis_history=portfolio_analysis.history(conn, actor), max_question=portfolio_analysis.MAX_QUESTION,
@@ -445,11 +448,13 @@ async def account_nav(request: Request, start: str = "", end: str = ""):
         except ToolError as exc:
             context["error"] = str(exc)
     overview = _overview()
+    from a_share_research.account import ledger
     with db.transaction(conn, immediate=False):
         scope = overview.bound_scope(conn)
         scores = overview.capital_scores(conn, scope, nav_view=context["view"])
-        codes = {leg["code"] for row in scores["rows"] for leg in row["legs"]}
-        names = overview.code_names(conn, scope, codes) if codes else {}
+        codes = ({leg["code"] for row in scores["rows"] for leg in row["legs"]}
+                 | {item["code"] for item in scores["owner_activity"]["unmatched_trades"]["items"]})
+        names = overview.code_names(conn, ledger.bound_account(conn)["account_id"], codes) if codes else {}
     trend = _nav_chart(context["view"]["days"]) if context["view"] else None
     return render(request, "nav.html", session, scores=scores, names=names, trend=trend, **context)
 
@@ -707,7 +712,7 @@ def scan_detail(request: Request, scan_id: int):
 
 
 @pages.get("/stock/{code}")
-def stock_page(request: Request, code: str, report: int | None = None):
+def stock_page(request: Request, code: str):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
@@ -725,9 +730,6 @@ def stock_page(request: Request, code: str, report: int | None = None):
         blind = [r for r in reports if r["input_mode"] == "blind"]
         ordered = sorted(blind, key=lambda r: (bool(r["replay_of"]), bool(r["feedback_text"])))
         head = ordered[0] if ordered else None
-        selected = next((r for r in reports if r["id"] == report), None) if report is not None else head
-        if report is not None and selected is None:
-            return not_found(request, session, "这份报告不属于当前公司。")
 
         @cache
         def full(report_id):
@@ -743,16 +745,13 @@ def stock_page(request: Request, code: str, report: int | None = None):
                 "check_failure": scan_history.checks.get((code, head["id"])),
                 "coverage": head["coverage"],
                 "created_at": head["created_at"]}
-        comp = reading.comparison(conn, full(selected['id'])[0]) if selected is not None else None
-        if card and head is selected:
-            card['decision_change'] = reading.decision_change(conn, head, card, comp)
+            card['decision_change'] = reading.decision_change(conn, head, card, reading.comparison(conn, full(head['id'])[0]))
         from a_share_research import candidates
         independent_rerun = candidates.rerun_is_independent(conn, code)
     return render(request, "stock.html", session, reports=reports, code=code, request_id=uuid.uuid4().hex, card=card,
                   company_overview=overview, independent_rerun=independent_rerun,
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
-                  comparison=comp,
                   track=charts.verdict_track(blind))
 
 

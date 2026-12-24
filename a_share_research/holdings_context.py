@@ -5,7 +5,7 @@ import json
 import sqlite3
 
 from a_share_research import research_queries
-from a_share_research.account import cycle_store
+from a_share_research.account import cycle_store, position_store
 from a_share_research.core import stock_codes
 from a_share_research.policy import account_view, state
 
@@ -29,6 +29,88 @@ def positions(conn, source, code: str | None = None):
                        for item in theses if item['status'] == 'active'],
         }
     return positions
+
+
+def _saved_quotes(captured, close):
+    """This holding's saved prices as (time, price, day change, source); a close alone carries only its date."""
+    quote = (captured or {}).get('quote') or {}
+    if captured and captured['market_value'] is not None and quote.get('quote_date'):
+        yield (f"{quote['quote_date']}T{quote['quote_time']}+08:00", Decimal(str(quote['price'])),
+               quote.get('daily_change_pct'), 'evaluation')
+    if close['last_close'] is not None and close['last_close_date']:
+        yield close['last_close_date'], Decimal(str(close['last_close'])), None, 'scan_close'
+
+
+def valuations(conn, account_id, evaluation, history, *, evaluation_current) -> tuple[dict, dict]:
+    """The ledger's holdings at saved prices, with the account totals they add up to.
+
+    An applicable evaluation is the only price source, so its stops and these figures share one quote. Once the
+    ledger has moved on, each holding takes its newest saved price, dated, against today's shares and cost; a
+    price older than a dividend or split of that company is no longer comparable and is left out.
+    """
+    book = conn.execute('SELECT projection, cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    cash = Decimal(json.loads(book['projection'])['cash'])
+    result = evaluation['result'] if evaluation else {'holdings': []}
+    captured = {h['code']: h for h in result['holdings']}
+    actions = {}
+    for row in position_store.active_journal(conn, account_id):
+        event = json.loads(row['event'])
+        if event['kind'] in ('adjustment', 'dividend'):
+            actions.setdefault(event['code'], []).append(research_queries.aware_shanghai(event['occurred_at']).date())
+    lines, priced = {}, []
+    for cycle in json.loads(book['cost_projection'])['cycles']:
+        if cycle['exit_date'] is not None:
+            continue
+        code, shares = cycle['code'], cycle['shares']
+        quotes = list(_saved_quotes(captured.get(code), history.close(code)))
+        if evaluation_current:
+            quotes = [q for q in quotes if q[3] == 'evaluation']
+        else:
+            quotes = [q for q in quotes if not any(date.fromisoformat(q[0][:10]) < day for day in actions.get(code, ()))]
+        # A date alone is that session's close, so an intraday quote of the same day is older.
+        as_of, price, change, origin = max(quotes, key=lambda q: q[0] if len(q[0]) > 10 else f'{q[0]}T15:00:00+08:00',
+                                           default=(None, None, None, None))
+        value = price * shares if price is not None else None
+        if value is not None:
+            priced.append((value, as_of))
+        basis = Decimal(str(cycle['cost_price'])) * shares if cycle['cost_price'] else None
+        gain = value - basis if value is not None and basis is not None else None
+        lines[code] = dict(price=price, as_of=as_of, source=origin, daily_change_pct=change, market_value=value,
+                           gain=gain, gain_pct=float(gain / basis * 100) if gain is not None else None)
+    if evaluation_current:
+        figures = account_figures(result['account'])
+    else:
+        # Stop risk needs the evaluation's lines and policy, so it waits for the next one.
+        if len(priced) == len(lines):
+            stocks = sum((value for value, _ in priced), Decimal(0))
+            figures = _figures(cash + stocks, cash, stocks, priced_at=min((as_of for _, as_of in priced), default=None))
+        else:
+            figures = _figures(None, cash, None, priced_at=None)
+    total = figures['total_assets']
+    for line in lines.values():
+        line['weight_pct'] = _share(line['market_value'], total)
+    return lines, figures
+
+
+def _share(part, total):
+    if part is None or total is None or Decimal(str(total)) <= 0:
+        return None
+    return float(Decimal(str(part)) / Decimal(str(total)) * 100)
+
+
+def _figures(total, cash, stocks, *, priced_at, stop_risk=None, stop_risk_pct=None, stop_risk_limit_pct=None):
+    return dict(total_assets=total, cash=cash, cash_pct=_share(cash, total), stock_value=stocks,
+                stock_pct=_share(stocks, total), stop_risk=stop_risk, stop_risk_pct=stop_risk_pct,
+                stop_risk_limit_pct=stop_risk_limit_pct, priced_at=priced_at)
+
+
+def account_figures(account):
+    """The evaluation's own valuation of the account; None where it could not value it."""
+    # Evaluations saved before the ledger valued cash carry neither ledger_cash nor always a risk policy.
+    return _figures(account['portfolio_value'], account.get('ledger_cash'), account.get('stock_market_value'),
+                    priced_at=account['portfolio_value_as_of'], stop_risk=account.get('total_stop_risk'),
+                    stop_risk_pct=account['total_stop_risk_pct'],
+                    stop_risk_limit_pct=(account.get('risk_policy') or {}).get('max_portfolio_risk_pct'))
 
 
 def account_context(conn, source):

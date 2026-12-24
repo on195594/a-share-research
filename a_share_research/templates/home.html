@@ -25,7 +25,8 @@
 {% block main %}
 {% set account = view.account %}
 {% set policy = view.policy %}
-{% set f = policy.figures if policy and policy.current else none %}
+{% set f = view.figures %}
+{% set evaluated = policy and policy.current %}
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
 {% set alerts = view.attention %}
@@ -36,25 +37,24 @@
 {% set todo_count = (1 if unposted else 0) + view.gaps|length + urgent|length + review|length + ns.held %}
 <header class="portfolio-head">
   <h1 class="page-title">我的组合</h1>
-  <nav class="portfolio-actions" aria-label="账户操作">
-    {% if todo_count %}<a href="#portfolio-todo"{% if urgent or unposted %} class="flag"{% endif %}>待处理 {{ todo_count }}</a>{% endif %}
-    {% if view.holdings %}<a href="#portfolio-holdings">持仓明细</a>{% endif %}
-    {% if analysis_request %}<a href="#analysis">AI 持仓分析</a>{% endif %}
-    <a href="/policy">投资政策</a>
-  </nav>
+  <a class="link" href="/policy">投资政策</a>
   {% if f and f.total_assets is not none %}
   {% set over = f.stop_risk_pct is not none and f.stop_risk_limit_pct is not none and f.stop_risk_pct|float > f.stop_risk_limit_pct|float %}
   <dl class="portfolio-figures" id="portfolio-assets" aria-label="当前组合资产">
     <div><dt>总资产</dt><dd>{{ yuan(f.total_assets) }}</dd></div>
     <div><dt>股票</dt><dd>{{ yuan(f.stock_value) }}{% if f.stock_pct is defined and f.stock_pct is not none %} <span>{{ fmt(f.stock_pct, '.1f', '%') }}</span>{% endif %}</dd></div>
     <div><dt>现金</dt><dd>{{ yuan(f.cash) }}{% if f.cash_pct is not none %} <span>{{ fmt(f.cash_pct, '.1f', '%') }}</span>{% endif %}</dd></div>
-    <div><dt>止损风险</dt><dd{% if over %} class="flag"{% endif %}>{{ fmt(f.stop_risk_pct, '.1f', '%') if f.stop_risk_pct is not none else '未测算' }}
-      {% if f.stop_risk_limit_pct is not none %}<span>{{ '已超' if over }}上限 {{ f.stop_risk_limit_pct }}%</span>{% endif %}</dd></div>
+    {% if evaluated %}<div><dt>止损风险</dt><dd{% if over %} class="flag"{% endif %}>{{ fmt(f.stop_risk_pct, '.1f', '%') if f.stop_risk_pct is not none else '未测算' }}
+      {% if f.stop_risk_limit_pct is not none %}<span>{{ '已超' if over }}上限 {{ f.stop_risk_limit_pct }}%</span>{% endif %}</dd></div>{% endif %}
     {% if f.priced_at %}<div class="priced"><dt>行情</dt><dd><time datetime="{{ f.priced_at }}">{{ f.priced_at|shanghai_minute }}</time></dd></div>{% endif %}
   </dl>
   {% endif %}
 </header>
-{% if f and f.total_assets is none %}<p class="notice caution">本次评估缺少总资产估值。</p>{% endif %}
+{% set weighed = f and f.total_assets is not none %}
+{% if f and not weighed %}
+{% set unpriced = view.holdings|selectattr('valuation.price', 'none')|list %}
+<p class="notice caution">{{ unpriced|map(attribute='name')|select|join('、') or '有持仓' }}缺少可用报价，暂不合计总资产。{% if f.cash is not none %}现金 {{ yuan(f.cash) }}。{% endif %}</p>
+{% endif %}
 
 <div class="home-top">
 {% include "_capital_decision.html" %}
@@ -118,35 +118,37 @@
 <section class="holding-sheet" aria-labelledby="portfolio-holdings">
 <h2 id="portfolio-holdings" tabindex="-1">持仓 {% if view.holdings is not none %}<span class="small muted">{{ view.holdings|length }} 家</span>{% endif %}</h2>
 {% if view.holdings %}
-{% set largest = view.holdings|map(attribute='policy')|select|map(attribute='weight_pct', default=none)|select|map('float')|max|default(0) %}
-<div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="ledger-table holdings-table" id="holdings">
-  <thead><tr><th scope="col">证券</th><th scope="col" class="num">市值<small>仓位</small></th>
+{% set largest = view.holdings|map(attribute='valuation')|select|map(attribute='weight_pct')|select|max|default(0) %}
+{# Outside an applicable evaluation prices are saved ones: one shared date goes below, exceptions in their row. #}
+{% set price_day = view.holdings|map(attribute='valuation')|select|map(attribute='as_of')|select|map('truncate', 10, true, '')|max|default('') if not evaluated else '' %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="ledger-table holdings-table{% if not evaluated %} saved-prices{% endif %}" id="holdings">
+  <thead><tr><th scope="col">证券</th><th scope="col" class="num">市值{% if weighed %}<small>仓位</small>{% endif %}</th>
     <th scope="col" class="num">浮动盈亏<small>较成本</small></th><th scope="col" class="num">现价<small>当日涨跌</small></th>
-    <th scope="col" class="num">距第一档止损<small>止损价</small></th><th scope="col" class="num">距加仓门槛<small>门槛价</small></th>
-    <th scope="col" class="num">止损风险<small>占总资产</small></th></tr></thead>
+    {% if evaluated %}<th scope="col" class="num">距第一档止损<small>止损价</small></th>{% endif %}<th scope="col" class="num">距加仓门槛<small>门槛价</small></th>
+    {% if evaluated %}<th scope="col" class="num">止损风险<small>占总资产</small></th>{% endif %}</tr></thead>
   <tbody>
   {% for company in view.holdings %}
+    {% set v = company.valuation %}
     {% set p = company.policy if company.policy and company.policy.current else none %}
     {% set position = company.position %}
     {% set r = company.research %}
     <tr><th scope="row"><a href="/stock/{{ company.code }}"><span>{{ company.name or company.code }}</span>
       <small>{{ company.code }}{% if position %} · {{ position.shares }} 股 <span class="nowrap">· 成本 {{ fmt(position.cost_price, '.2f') }}</span>{% endif %}</small></a></th>
-      <td class="num weight" data-label="市值 / 仓位">{{ fmt(p.market_value, ',.0f') }}
-        <small>{{ fmt(p.weight_pct, '.1f', '%') }}</small>
-        {% if largest and p and p.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(p.weight_pct|float / largest * 100) }}%" height="3" rx="1.5"/></svg>{% endif %}</td>
+      <td class="num weight" data-label="市值{{ ' / 仓位' if weighed }}">{{ fmt(v.market_value, ',.0f') }}
+        {% if weighed %}<small>{{ fmt(v.weight_pct, '.1f', '%') }}</small>{% endif %}
+        {% if largest and v and v.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(v.weight_pct / largest * 100) }}%" height="3" rx="1.5"/></svg>{% endif %}</td>
       {# Caution colour is kept for what may need action; an ordinary loss reads from its sign. #}
-      {% set tone = 'pos' if p and p.gain is defined and p.gain is not none and p.gain|float > 0 else '' %}
+      {% set tone = 'pos' if v and v.gain is not none and v.gain > 0 else '' %}
       {% set sign = '+' if tone else '' %}
-      {% set change = p.daily_change_pct if p else none %}
       {% set dropped = p and p.escalations|selectattr('reason_code', 'equalto', 'daily_drop')|list %}
-      {% set broken = p and p.stop_distance_pct is defined and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
-      <td class="num gain {{ tone }}" data-label="浮动盈亏">{{ fmt(p.gain, sign ~ ',.0f') }}
-        <small>{{ fmt(p.gain_pct, sign ~ '.1f', '%') }}</small></td>
-      <td data-label="现价 / 当日" class="num">{{ fmt(p.price, '.2f') }}
-        <small{% if dropped %} class="flag"{% endif %}>{{ fmt(change, '+.1f', '%') }}</small></td>
-      <td data-label="距第一档止损" class="num{% if broken %} flag{% endif %}">{% if broken %}已破&nbsp;{% endif %}{{ distance(p.stop_distance_pct, p.stop_price) }}</td>
-      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct if p else none, r.add_threshold) }}</td>
-      <td data-label="止损风险" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td></tr>
+      {% set broken = p and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
+      <td class="num gain {{ tone }}" data-label="浮动盈亏">{{ fmt(v.gain, sign ~ ',.0f') }}
+        <small>{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}</small></td>
+      <td data-label="现价 / 当日" class="num">{{ fmt(v.price, '.2f') }}
+        <small{% if dropped %} class="flag"{% endif %}>{% if v and v.daily_change_pct is not none or evaluated %}{{ fmt(v.daily_change_pct, '+.1f', '%') }}{% endif %}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %} <span class="nowrap">{{ v.as_of[5:10] }}</span>{% endif %}</small></td>
+      {% if evaluated %}<td data-label="距第一档止损" class="num{% if broken %} flag{% endif %}">{% if broken %}已破&nbsp;{% endif %}{{ distance(p.stop_distance_pct, p.stop_price) }}</td>{% endif %}
+      <td data-label="距加仓门槛" class="num">{{ distance(r.add_distance_pct, r.add_threshold) }}</td>
+      {% if evaluated %}<td data-label="止损风险" class="num">{{ fmt(p.stop_risk_pct, '.2f', '%') }}</td>{% endif %}</tr>
   {% endfor %}
   </tbody>
 </table></div>
@@ -154,7 +156,8 @@
 {% endif %}
 {% if account %}<p class="small muted table-note">账本最近记录 {{ account.source_updated_at|shanghai_minute }}
   {%- if account.last_receipt %} · 最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a>{% endif %}
-  {% if view.holdings %} · 成本为账本移动平均，浮动盈亏未扣卖出费用 · 到门槛价不等于可以加仓{% endif %}</p>
+  {% if price_day %} · 现价为 {{ price_day }} 已存报价{% endif %}
+  {%- if view.holdings %} · 成本为移动平均，盈亏未扣卖出费用 · 到门槛价不等于可以加仓{% endif %}</p>
 {% else %}<p class="small"><a href="/policy#policy-source">核对账户来源</a></p>{% endif %}
 </section>
 
