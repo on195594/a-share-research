@@ -359,6 +359,28 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     assert used == 1 + len(codes)
 
 
+@pytest.mark.parametrize("ready_used,new,ready,expected", [
+    (0, True, True, ["ready"]), (1, True, True, ["ready"]), (2, True, True, ["new"]),
+    (0, True, False, ["ready", "new"]), (2, False, True, ["new", "ready"]), (2, False, False, ["new", "ready"]),
+    (4, True, True, []),
+])
+def test_second_checks_leave_reserved_seats_to_new_companies(conn, monkeypatch, ready_used, new, ready, expected):
+    _seed_batch(conn, [{"code": "000001.SZ", "name": "样本", "status": "ok", "windfall": None}])
+    _save_formal_report(conn, "603606", coverage="2026-09-30")
+    now = datetime.fromisoformat("2026-12-02T18:00:00+08:00")
+    monkeypatch.setattr(db, "now", lambda: now.isoformat())
+    monkeypatch.setattr(event_discovery, "DAILY_CAP", 4)
+    monkeypatch.setattr(event_discovery, "READY_FIRST", 2)
+    monkeypatch.setattr(event_discovery, "recent_trade_days", lambda pro, at: ["20261202"])
+    for i in range(ready_used):
+        db.create_run(conn, f"00001{i}", request_id=f"ready:00001{i}:2026-09-30", status="done")
+    asked = []
+    monkeypatch.setattr(event_discovery, "_queue_new", lambda *a, **k: asked.append("new") or new)
+    monkeypatch.setattr(event_discovery, "_queue_ready", lambda *a, **k: asked.append("ready") or ready)
+    assert event_discovery.tick(conn, now=now, pro=object()) is (bool(expected) and (new or ready))
+    assert asked == expected
+
+
 def test_fetch_cninfo_periodic_reports_truncation():
     transport = httpx.MockTransport(lambda req: httpx.Response(
         200, json={"announcements": [{"secCode": "002648"}], "hasMore": True}))

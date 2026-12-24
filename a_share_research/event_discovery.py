@@ -31,7 +31,9 @@ from a_share_research.screening_factors import windfall
 log = logging.getLogger(__name__)
 
 REQUESTER = "event-discovery"
-DAILY_CAP = 10
+DAILY_CAP = 16
+# Second checks queue first up to this many a day; beyond it they only take seats new companies leave empty.
+READY_FIRST = 6
 COOLDOWN_SECONDS = 1800
 AFTER_QUEUE_COOLDOWN_SECONDS = 60
 LOOKBACK_TRADE_DAYS = 3
@@ -782,6 +784,30 @@ def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None
     return [{"id": 0, "code": best["code"], "title": chosen.title, "announced": chosen.announced, "url": chosen.url, "kind": "forecast"}]
 
 
+def _queue_new(conn, latest_day: str, lookback_days: list[str], today_iso: str, at: datetime,
+               now: datetime | None, pro) -> bool:
+    """Queue the strongest newly disclosed earnings inflection."""
+    ranked, daily_used = discover(
+        conn, latest_day, lookback_days=lookback_days, today_iso=today_iso, now=now, pro=pro,
+    )
+    if not ranked or daily_used >= DAILY_CAP:
+        return False
+    best = ranked[0]
+    ann_compact = best["announced"].replace("-", "")
+    trigger = DiscoveryTrigger.model_validate({k: best[k] for k in DiscoveryTrigger.model_fields if k in best})
+    frozen_events = [PublicDisclosureEvent.model_validate(e) for e in _trigger_events(best, as_of=at.date())]
+    run_id = research_queries.enqueue_blind_run(
+        conn, f"{ann_compact}:{best['code']}", code=best["code"], name=best["name"], requester=REQUESTER,
+        run_request=DiscoveryScreenRun(trigger=trigger, events=frozen_events),
+    )
+    log.info(
+        "event_discovery queued run %s for %s (%s) on %s (ann=%s): source=%s period=%s yoy=%.1f%% acc=%.1fpp pe=%.1f rc=%s (used=%s/%s)",
+        run_id, best["code"], best["name"], latest_day, best["announced"], best["source"], best["period"],
+        best["yoy"] * 100, best["acceleration"] * 100, best["dynamic_pe"], best["rc_count"], daily_used + 1, DAILY_CAP,
+    )
+    return True
+
+
 def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
     """Queue at most one research run per idle tick within the shared daily allowance."""
     global _next_tick
@@ -814,30 +840,20 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
     close_day = (trade_days[-2] if len(trade_days) >= 2 else None) if (
         latest_day == at.strftime("%Y%m%d") and at.hour < 15
     ) else latest_day
-    if card_codes and close_day is not None and _queue_ready(
-        conn, card_codes, date.fromisoformat(disclosure_checks._day(close_day)), pro, now_iso=at.isoformat(),
-    ):
-        _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
-        return True
-    if not pool:
+    ready_used, = conn.execute(
+        "SELECT count(*) FROM runs WHERE kind='research' AND request_id GLOB 'ready:*' AND created_at >= ?", (today_iso,)
+    ).fetchone()
+
+    def queue_ready() -> bool:
+        return bool(card_codes) and close_day is not None and _queue_ready(
+            conn, card_codes, date.fromisoformat(disclosure_checks._day(close_day)), pro, now_iso=at.isoformat(),
+        )
+
+    def queue_new() -> bool:
+        return bool(pool) and _queue_new(conn, latest_day, lookback_days, today_iso, at, now, pro)
+
+    order = (queue_ready, queue_new) if ready_used < READY_FIRST else (queue_new, queue_ready)
+    if not any(queue() for queue in order):
         return False
-    ranked, daily_used = discover(
-        conn, latest_day, lookback_days=lookback_days, today_iso=today_iso, now=now, pro=pro,
-    )
-    if not ranked or daily_used >= DAILY_CAP:
-        return False
-    best = ranked[0]
-    ann_compact = best["announced"].replace("-", "")
-    trigger = DiscoveryTrigger.model_validate({k: best[k] for k in DiscoveryTrigger.model_fields if k in best})
-    frozen_events = [PublicDisclosureEvent.model_validate(e) for e in _trigger_events(best, as_of=at.date())]
-    run_id = research_queries.enqueue_blind_run(
-        conn, f"{ann_compact}:{best['code']}", code=best["code"], name=best["name"], requester=REQUESTER,
-        run_request=DiscoveryScreenRun(trigger=trigger, events=frozen_events),
-    )
     _next_tick = time.monotonic() + AFTER_QUEUE_COOLDOWN_SECONDS
-    log.info(
-        "event_discovery queued run %s for %s (%s) on %s (ann=%s): source=%s period=%s yoy=%.1f%% acc=%.1fpp pe=%.1f rc=%s (used=%s/%s)",
-        run_id, best["code"], best["name"], latest_day, best["announced"], best["source"], best["period"],
-        best["yoy"] * 100, best["acceleration"] * 100, best["dynamic_pe"], best["rc_count"], daily_used + 1, DAILY_CAP,
-    )
     return True
