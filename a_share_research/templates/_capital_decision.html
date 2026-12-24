@@ -43,7 +43,7 @@
     <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
     <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
     {% if plan and plan.comparable and plan.horizon_years %}
-    <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
+    <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，现金和 ETF 按零收益计，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
     {% endif %}
   </ul>
   {% endif %}

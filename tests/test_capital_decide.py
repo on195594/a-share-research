@@ -266,6 +266,12 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     assert companies.keys() == cards.keys()
     assert snapshot.candidate_closes.keys() == companies.keys() | {'515800'}
 
+    # An ordinary continuation inherits the earlier assumptions, so its matching price is not a second opinion.
+    conn.execute("UPDATE runs SET intent='continuation' WHERE intent='blind_second_check'")
+    _, _, continued, _ = capital_material.prepare_session(conn)
+    prices, = (c['hurdle_prices'] for c in continued['companies'] if c['code'] == '601899')
+    assert len(prices) == 1
+
     small, oversized = buy(100), buy(90000)
     for proposal in (small, oversized):
         proposal['changes'][0]['legs'][0]['code'] = '002946'
@@ -1081,7 +1087,15 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
         keep_reason='新成交入账后重新核对，保持现有持仓与现金',
     )
     replies = scripted(monkeypatch, [second_proposal])
+    # The rerun replaces #1, so its author must see what #1 advised.
+    shown = []
+    respond = capital_decide.runner_process.run_fast
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda s: (shown.append(s.material['history']), respond(s)))
     assert worker.run_once(conn, 'fast') and not replies[0].is_error
+    replaced, = shown[0]['decisions']
+    assert (replaced['close_day'], replaced['decision']) == ('2026-11-27', 'change')
+    assert replaced['reasons'][0]['reason_vs_keep'] == json.loads(
+        conn.execute('SELECT proposal FROM capital_recommendations WHERE id=1').fetchone()[0])['changes'][0]['reason_vs_keep']
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2
     old_rec = capital_recommendations.get(conn, 1)
     new_rec = capital_recommendations.get(conn, 2)

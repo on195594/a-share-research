@@ -33,15 +33,14 @@ def _compound_gain(mv: Decimal, rate: Decimal, horizon: Decimal) -> Decimal:
 def _benchmark_breakeven_annual_return(
     expected_net_diff: Decimal, benchmark_mv: Decimal, horizon: Decimal,
 ) -> Decimal | None:
-    """Annualized return of the released benchmark sleeve over ``horizon`` that matches keeping.
+    """Annualized benchmark return over ``horizon`` at which the plan matches keeping.
 
-    Defined only when a comparable plan releases benchmark exposure (benchmark_mv < 0) over a
-    positive horizon and remains above total loss (1 + expected_net_diff / released > 0).
+    A plan that releases the sleeve wins below this rate, one that adds to it wins above.
+    Defined only when the sleeve moves over a positive horizon and the rate stays above total loss.
     """
-    if benchmark_mv >= 0 or horizon <= 0:
+    if not benchmark_mv or horizon <= 0:
         return None
-    released = -benchmark_mv
-    growth = Decimal(1) + expected_net_diff / released
+    growth = Decimal(1) - expected_net_diff / benchmark_mv
     if growth <= 0:
         return None
     with localcontext() as ctx:
@@ -142,7 +141,8 @@ def _drift_3pp(
 
 def _classified(plan: dict[str, Any]) -> dict[str, Any]:
     expected, drift = plan['expected_net_diff_yuan'], plan['drift_3pp_yuan']
-    if expected is None or drift is None or (expected and not drift):  # No drift: only the benchmark sleeve moves.
+    # The sleeve is counted at 0%, so an amount that moves it cannot say whether the plan is worth it.
+    if expected is None or drift is None or plan.get('benchmark_delta_yuan'):
         tradeoff = '未知'
     elif expected > drift:
         tradeoff = '改善超过误差'
@@ -394,7 +394,9 @@ def _companies(
             continue
         cards[code] = summary = _summary(conn, research_cards.project_card(code, card))
         framework, confirmed = domain.infer_framework(snapshot.candidate_industries.get(code))
-        estimates = ready_set.period_evidence(conn, card, snapshot.as_of.date()).cards
+        evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())
+        # A continuation inherits its predecessor's assumptions; listing both would look like agreement.
+        estimates = evidence.cards if evidence.status == '已独立二检' else evidence.cards[:1]
         rows.append(dict(
             code=code, name=card['name'], report_id=card['report_id'], close=float(close), industry=snapshot.candidate_industries.get(code),
             framework=framework if confirmed else None,
@@ -452,5 +454,5 @@ def prepare_session(
                                      reference_reductions=current['reductions']),
             monitor=_monitor(snapshot.monitor),
             csi800_total_return_pct=snapshot.csi800_total_return_pct, market_breadth=snapshot.market_breadth,
-            history=capital_execution.recent(conn, snapshot, before_close_day=close_day))
+            history=capital_execution.recent(conn, snapshot))
         return snapshot, parameters, material, held | cards

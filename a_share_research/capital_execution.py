@@ -23,8 +23,7 @@ def _matching_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
     return executable
 
 
-def changes(conn: sqlite3.Connection, account_scope: str | None, *,
-            before_close_day: str | None = None) -> Iterator[tuple[sqlite3.Row, dict]]:
+def changes(conn: sqlite3.Connection, account_scope: str | None) -> Iterator[tuple[sqlite3.Row, dict]]:
     """Group identical execution windows, independent of simulation scoring and selection."""
     seen_trades = {}
     for row in conn.execute(f"""
@@ -33,11 +32,11 @@ def changes(conn: sqlite3.Connection, account_scope: str | None, *,
                r.ruling -> '$.origin' AS origin_json,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
                r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
-        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id AND :before IS NULL
-        WHERE r.account_scope=:scope AND (:before IS NULL OR r.close_day<:before) AND r.proposal ->> '$.decision'='change'
+        FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
           AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
         ORDER BY r.close_day, r.id
-    """, dict(scope=account_scope, before=before_close_day)):
+    """, (account_scope,)):
         legs = json.loads(row['legs'])
         changes = json.loads(row['changes'])
         holdings = json.loads(row['holdings'])
@@ -149,17 +148,20 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
 RECENT_DECISIONS = 6
 
 
-def recent(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot, *, before_close_day: str) -> dict:
-    """What was advised lately, why, and what the owner actually traded. Memory for the author, not standing orders."""
-    records = [rec for _, rec in changes(conn, snapshot.account_scope, before_close_day=before_close_day)]
+def recent(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot) -> dict:
+    """What was advised lately, why, and what the owner actually traded. Memory for the author, not standing orders.
+
+    A rerun after new postings also sees the advice it is about to replace for the same close.
+    """
+    records = [rec for _, rec in changes(conn, snapshot.account_scope)]
     matches = match(conn, snapshot.account_scope, records, as_of=snapshot.as_of, posted_batch_id=snapshot.posted_batch_id)
     executions = {rec['id']: matches.summary(rec) for rec in records}
     decisions: list[dict] = []
     for row in conn.execute(f"""
         SELECT r.id, r.close_day, r.proposal, r.ruling -> '$.legs' AS legs FROM capital_recommendations r
-        WHERE r.account_scope=? AND r.close_day<? AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+        WHERE r.account_scope=? AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
         ORDER BY r.close_day DESC LIMIT ?
-    """, (snapshot.account_scope, before_close_day, RECENT_DECISIONS)):
+    """, (snapshot.account_scope, RECENT_DECISIONS)):
         proposal = json.loads(row['proposal'])
         decision = dict(close_day=row['close_day'], decision=proposal['decision'])
         if proposal['decision'] == 'keep':
@@ -170,7 +172,7 @@ def recent(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot,
             reasons=[{key: change[key] for key in ('reason_vs_keep', 'invalidating_evidence', 'valid_until')}
                      for change in proposal['changes']],
             execution=executions[row['id']]))
-    since = min((d['close_day'] for d in decisions), default=before_close_day)
+    since = min((d['close_day'] for d in decisions), default='')
     trades = [dict(date=t['date'], side=t['side'], code=t['code'], shares=t['shares'], price=float(t['price']))
               for t in matches.trades if t['date'] >= since]
     return dict(decisions=decisions, owner_trades=trades)

@@ -482,19 +482,25 @@ def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
     assert negative['expected_net_diff_yuan'] < 0
     assert negative['benchmark_breakeven_annual_return'] is not None and negative['benchmark_breakeven_annual_return'] < 0
 
-    # 4. Inapplicable cases must stay None without fabricating numbers:
-    # 4a. No benchmark change
-    no_bench = capital_material.rule(snapshot, parameters, [Leg('sell', '600981', 100)], cards=cards)['comparison']['proposed']
-    assert no_bench['benchmark_breakeven_annual_return'] is None
-    # 4b. Net benchmark purchase
-    buy_bench = capital_material.rule(
+    # 4. Moving a stock into the sleeve gives the return the sleeve must beat to make up for the stock.
+    into_bench = capital_material.rule(
         snapshot, parameters, [Leg('buy', '515800', 500), Leg('sell', '600981', 100)], cards=cards,
     )['comparison']['proposed']
-    assert buy_bench['benchmark_delta_yuan'] > 0 and buy_bench['benchmark_breakeven_annual_return'] is None
-    # 4c. Benchmark-only sale (no stock horizon)
+    bought, needed = into_bench['benchmark_delta_yuan'], into_bench['benchmark_breakeven_annual_return']
+    assert bought > 0 and into_bench['expected_net_diff_yuan'] < 0 < needed
+    sleeve_gain = bought * ((1 + needed) ** into_bench['horizon_years'] - 1)
+    assert sleeve_gain + into_bench['expected_net_diff_yuan'] == pytest.approx(0, abs=1.5)
+    # At a 0% sleeve these amounts would read as a clear gain or loss against the benchmark target.
+    assert {plan['tradeoff'] for plan in (funded_buy, mixed['proposed'], negative, into_bench)} == {'未知'}
+
+    # 5. Inapplicable cases must stay None without fabricating numbers:
+    # 5a. No benchmark change
+    no_bench = capital_material.rule(snapshot, parameters, [Leg('sell', '600981', 100)], cards=cards)['comparison']['proposed']
+    assert no_bench['benchmark_breakeven_annual_return'] is None
+    # 5b. Benchmark-only sale (no stock horizon)
     bench_only = capital_material.rule(snapshot, parameters, [Leg('sell', '515800', 1000)], cards=cards)['comparison']['proposed']
     assert bench_only['benchmark_breakeven_annual_return'] is None
-    # 4d. Missing valuation (not comparable)
+    # 5c. Missing valuation (not comparable)
     unvalued = capital_material.rule(
         snapshot, parameters, [Leg('sell', '515800', 3100), Leg('buy', '000982', 300, 'A通用')],
         cards={'600981': cards['600981'], '000982': None},
@@ -635,7 +641,6 @@ def _publish_pair(conn, code, body, *, created_at=AS_OF, paired=True):
     (592, None, 592, '误差范围内'),
     (592.01, None, 592, '改善超过误差'),
     (None, None, None, '未知'),
-    (-5, -5, 0.0, '未知'),  # Only the benchmark sleeve moves.
     (0.0, 0.0, 0.0, '误差范围内'),
 ])
 def test_capital_tradeoff(expected, conservative, drift, label):

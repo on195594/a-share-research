@@ -14,7 +14,7 @@
   <div><dt>±3pp 漂移</dt><dd class="num">±{{ p.drift_3pp_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
   <div><dt>已知成本</dt><dd class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}<small>元</small></dd></div>
 </dl>
-<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}{% if p.benchmark_breakeven_annual_return is defined and p.benchmark_breakeven_annual_return is not none %} · 基准盈亏平衡年化 <span class="num">{{ (p.benchmark_breakeven_annual_return * 100) | decimal_format('+.2f') }}%</span>（515800 低于此值本方案预期跑赢维持）{% endif %}</p>
+<p class="small muted">同期限 <span class="num">{{ p.horizon_years | decimal_format('.2f') }}</span> 年 · 年均 <span class="num">{{ p.expected_net_annualized_yuan | decimal_format('+,.2f') }}</span> 元 · {{ plan_cash(p) }}{% if p.benchmark_breakeven_annual_return is defined and p.benchmark_breakeven_annual_return is not none %} · 基准盈亏平衡年化 <span class="num">{{ (p.benchmark_breakeven_annual_return * 100) | decimal_format('+.2f') }}%</span>（515800 {{ '高于' if p.benchmark_delta_yuan > 0 else '低于' }}此值本方案预期跑赢维持）{% endif %}</p>
 {% elif p.comparable %}
 <p class="small muted">无可执行交易，预期差额 0.00 元。</p>
 {% else %}
