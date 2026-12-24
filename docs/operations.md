@@ -45,9 +45,7 @@ docker compose exec -T worker python -m a_share_research.runner_process --apply 
 
 **升级 Pi** 时，runner 与宿主共用凭据和模型目录缓存，宿主跨大版本升级后尽快同步。
 
-1. 读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把[全部 Pi 包](../agent-runner/package.json)锁到同一版本。
-2. 按[本地检查](../README.md#本地检查)运行 `make check test research`。
-3. 没有运行中或待恢复的研究时[发布](#生产发布)，中断的研究不跨版本恢复。
+读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把[全部 Pi 包](../agent-runner/package.json)锁到同一版本，运行 `make check test research`。没有运行中或待恢复的研究时[发布](#生产发布)，中断的研究不跨版本恢复。
 
 ## 快槽接单开关
 
@@ -82,7 +80,7 @@ uv run python -m a_share_research.integrity --db /absolute/private/new-recovery/
 
 1. `git fetch origin main` 后用线上完整 SHA 执行 `make release-check BASE=<线上SHA>`，逐笔核对会一起上线的提交。
 2. 改配置先私备 `.env`（0600），获准后发布加 `--allow-config`。待入场冻结批次拦截发布时，`--allow-frozen-entry` 每次另批。
-3. 构建与发布须同一 `HEAD == origin/main`。主线前进就重新核对并构建，不用回退绕过预检。
+3. 主线前进就重新核对并构建，不用回退绕过预检。
 
 ```bash
 set -e -o pipefail
@@ -95,7 +93,7 @@ uv run python -m a_share_research.deploy "$code" \
   "$HOME/.local/share/a-share-research-evaluations/deploy-$code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-发布器自行预检、排空、备份、迁移、启动并核对，以 `succeeded` 回执为准。仅留最近 3 份备份和两级回退镜像，要长期留存须提前外存。
+以 `succeeded` 回执为准。仅留最近 3 份备份和两级回退镜像，要长期留存须提前外存。
 
 **验收**：生产 shell 指定生产 `DATA_DIR` 和站点 `PUBLIC_BASE_URL`，执行 `uv run python scripts/readonly_web_check.py`，不用回环或开发登录。手工验收只签发 ≤15 分钟只读会话，不输出状态或 cookie，用完吊销；仅 GET/HEAD。
 
