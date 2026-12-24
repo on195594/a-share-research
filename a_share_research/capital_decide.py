@@ -91,6 +91,8 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
 
 
 class CapitalSession:
+    stage = STAGE
+
     def __init__(self, conn, task, snapshot, parameters, material, *,
                  cards: dict[str, dict | None], active_profile: model_profile.ActiveProfile):
         self.conn, self.task_id = conn, task['id']
@@ -102,7 +104,6 @@ class CapitalSession:
         self.candidate_codes = companies | snapshot.candidate_closes.keys()
         self.evidence = portfolio_evidence.Evidence(companies | snapshot.holdings.keys(), snapshot.as_of)
         self.active_profile = active_profile
-        self.role = active_profile.profile.role_for[STAGE]
         self.system_prompt = render_capital_system_prompt()
         self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         limits = active_profile.profile.limits
@@ -117,11 +118,8 @@ class CapitalSession:
         self.last_error_kind: str | None = None
 
     def _context(self):
-        return dict(task_id=self.task_id, step=STAGE, role=self.role,
-                    budget='capital_decision_attempts', submit='submit_proposal', max_attempts=self.limit, profile_sha256=self.active_profile.sha256,
-                    remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=self.system_prompt,
-                    prompt=render_prompt('capital/task.j2', material=gate.canonical(self.material)))
+        return fast_mcp.context(self, budget='capital_decision_attempts', max_attempts=self.limit, submit='submit_proposal',
+                                prompt=render_prompt('capital/task.j2', material=gate.canonical(self.material)))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)

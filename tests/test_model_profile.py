@@ -158,7 +158,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
 
     def check_capital(session):
         context = session._context()
-        assert context["role"] == "capital"
+        assert context["step"] == "capital_decide"
         seen_capital.append((session.active_profile, context["profile_sha256"],
                              session.deadline, context["remaining_ms"]))
         session.finished = True
@@ -580,10 +580,10 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
         "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
     }
 
-    runner_process.run_fast(SimpleNamespace(task_id=1, role="capital", deadline=10.0, active_profile=active))
+    runner_process.run_fast(SimpleNamespace(task_id=1, stage="capital_decide", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {"CAPITAL_PROV_API_KEY"}
 
-    runner_process.run_fast(SimpleNamespace(task_id=2, role="portfolio", deadline=10.0, active_profile=active))
+    runner_process.run_fast(SimpleNamespace(task_id=2, stage="portfolio", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {"PORTFOLIO_PROV_API_KEY"}
 
     label_session = announcement_labels.LabelSession(1, ["标题"], active, [].append)

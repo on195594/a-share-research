@@ -837,7 +837,7 @@ test("research session identity follows the initial system instructions and tool
 });
 
 const capitalContext = "fast://task/context";
-const task = { task_id: 1, step: "capital_decide", role: profile.role_for.capital_decide as string, budget: "capital_decision_attempts",
+const task = { task_id: 1, step: "capital_decide", budget: "capital_decision_attempts",
   tools: ["evaluate_legs", "submit_proposal"], submit: "submit_proposal" as string | null,
   system_prompt: "capital instructions", prompt: "frozen materials", profile_sha256: profile.sha256,
   max_attempts: 4, remaining_ms: 60_000 };
@@ -963,9 +963,10 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
   assert.deepEqual(rejectedAudit.events, [capitalContext, "record_call", "audit settled", "closed"]);
 
   for (const invalid of [{ system_prompt: "" }, { task_id: 2 }, { profile_sha256: "unexpected" },
-    { role: "constructor" }, { budget: "constructor" }]) {
-    const w = capitalWorker([], { context: { ...task, ...invalid } });
+    { role: "portfolio" }, { step: "constructor" }, { budget: "constructor" }]) {
+    const w = capitalWorker([["submit_proposal"]], { context: { ...task, ...invalid } });
     await assert.rejects(w.run, { code: 1, message: "Invalid fast task or frozen profile mismatch" });
+    assert.equal(w.requests.length, 0);
     assert.deepEqual(w.events, [capitalContext, "closed"]);
   }
 });
@@ -973,7 +974,7 @@ test("capital stops with a protocol error on audit rejection or an invalid task"
 test("fast text tasks deliver only the last complete answer and keep internal tools private", async () => {
   const text = {
     ...task, submit: null, tools: ["evaluate_legs"], budget: "portfolio_analysis_calls",
-    step: "portfolio", role: "portfolio",
+    step: "portfolio",
   };
   const direct = capitalWorker([{ text: "answer" }], { context: { ...text, tools: [] } });
   await direct.run();
@@ -1015,7 +1016,7 @@ test("fast text tasks deliver only the last complete answer and keep internal to
 });
 
 test("a single-attempt submission ends after one audited call, whatever the worker or model answers", async () => {
-  const label = { ...task, step: "announcement_label", role: profile.role_for.announcement_label, budget: "model_calls",
+  const label = { ...task, step: "announcement_label", budget: "model_calls",
     tools: ["submit_proposal"], max_attempts: 1 };
   const accepted = capitalWorker([["submit_proposal"]], { context: label });
   await accepted.run();
@@ -1250,7 +1251,7 @@ test("check resolves all roles with credentials and reports pi version and profi
     { PI_AGENT_DIR: checkDir, OPENAI_API_KEY: "offline-test" },
     mockMcpResponder({
       contextUri: capitalContext,
-      context: { ...task, step: "announcement_label", role: "announcement_label", tools: ["submit_labels"], submit: "submit_labels",
+      context: { ...task, step: "announcement_label", tools: ["submit_labels"], submit: "submit_labels",
         profile_sha256: sha256(JSON.stringify(badLabel)) },
       toolNames: ["record_call", "submit_labels"],
       onToolCall: method => assert.fail(`Unexpected label request ${method}`),
@@ -1378,7 +1379,6 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.ok(!recorded.isError);
           await client.request("research/model_error", { kind: "incomplete:length" });
         } else if (kind === "portfolio") {
-          assert.equal(context.role, "portfolio");
           assert.equal(context.step, "portfolio");
           const recordSchema = declared.find(tool => tool.name === "record_call")?.inputSchema as { properties: Record<string, unknown> };
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
@@ -1408,7 +1408,7 @@ for (const kind of ["research", "capital", "portfolio", "label"] as const) {
           assert.deepEqual(Object.keys(recordSchema.properties).sort(),
             ["error_kind", "identity", "messages", "response", "seconds", "step", "stop_reason", "tools", "usage"]);
           const capitalProfile = await readProfile("a_share_research/model_profile.json");
-          assert.equal(context.role, "capital");
+          assert.equal(context.step, "capital_decide");
           const requests: Request[] = [];
           await assert.rejects(runFast(client, role => resolveRole(runtime, capitalProfile, role), capitalProfile,
             fakeStream([{ truncated: "unfinished text" }], requests), context.task_id), incomplete);

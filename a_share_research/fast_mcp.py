@@ -1,4 +1,6 @@
 """One private MCP connection per fast task. Only the declared model tools reach Pi."""
+import time
+
 import anyio
 from mcp import types
 from mcp.server import Server
@@ -7,6 +9,14 @@ from mcp.shared.exceptions import MCPError
 from a_share_research import gate
 
 CONTEXT_URI = 'fast://task/context'
+
+
+def context(session, *, budget: str, max_attempts: int, submit: str | None, prompt: str) -> dict:
+    """The worker and runner both resolve the stage through the same frozen profile."""
+    return dict(task_id=session.task_id, step=session.stage, profile_sha256=session.active_profile.sha256,
+                budget=budget, max_attempts=max_attempts, submit=submit,
+                remaining_ms=max(0, int((session.deadline - time.monotonic()) * 1000)),
+                system_prompt=session.system_prompt, prompt=prompt)
 
 
 async def serve(session, read_stream, write_stream, *, visible, internal):

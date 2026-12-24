@@ -203,7 +203,7 @@ ANSWER = '## 仓位复核\n\n**独立观点** <script>alert(1)</script> ![x](htt
 
 def complete(session):
     assert not session.conn.in_transaction
-    model = session.active_profile.profile.roles[session._context()['role']]
+    model = session.active_profile.profile.stage_model(session._context()['step'])
     session._record(dict(step='portfolio', identity={'pi_version': '1.11.0',
                                                'actual': {'model': model.model, 'provider': model.provider}},
                          usage={'input': 27}, seconds=2, error_kind=None, stop_reason='stop'))
@@ -390,7 +390,7 @@ def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quo
                     'public_data', 'disclosure_page', 'record_call', 'finish_text',
                 }
                 assert task['tools'] == ['public_data', 'disclosure_page']
-                assert task['submit'] is None and task['role'] == task['step'] == 'portfolio'
+                assert task['submit'] is None and task['step'] == 'portfolio'
                 assert all(w not in task['prompt'] for w in ('仅供旧判断', 'account_id', 'cycle_id', 'shares', 'legacy'))
                 call = dict(step='portfolio', seconds=1, identity={'pi_version': '1.11.0'},
                             usage=None, error_kind=None, stop_reason='toolUse')

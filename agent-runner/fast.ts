@@ -20,7 +20,7 @@ export async function runFast(client: McpClient, resolve: (role: string, purpose
   const name = s.str({ minLength: 1 });
   const context = s.obj({
     task_id: s.lit(taskId), profile_sha256: s.lit(profile.sha256), max_attempts: safeInt(1),
-    step: name, role: s.oneOf(Object.keys(profile.roles)), budget: s.oneOf(Object.keys(limits)),
+    step: s.oneOf(Object.keys(profile.role_for)), budget: s.oneOf(Object.keys(limits)),
     tools: s.arr(name), submit: s.nullable(name), remaining_ms: s.num(), system_prompt: name, prompt: name,
   });
   const validated = s.compile(context).validate(JSON.parse(contents.text));
@@ -30,7 +30,7 @@ export async function runFast(client: McpClient, resolve: (role: string, purpose
     last: [], submit: ["submit"], finish: [], wrapUp: ["calls?"], wrapUpSubmit: ["calls?"], closed: [],
   });
   const deadline = performance.now() + Math.min(task.remaining_ms, limits.run_seconds * 1000);
-  const role = await resolve(task.role, task.step);
+  const role = await resolve(profile.role_for[task.step], task.step);
   if (task.max_attempts > limits[task.budget]) throw new RunnerError(4, "Fast task attempt limit reached");
   const catalog = await client.listTools();
   const submit = task.submit;

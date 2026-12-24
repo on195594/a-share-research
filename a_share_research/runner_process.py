@@ -185,7 +185,7 @@ def _task_providers(mode: str, session, profile: ModelProfile) -> tuple[str, ...
         return (profile.stage_model("author").provider, profile.stage_model("review").provider,
                 *(model.provider for model in profile.classifiers.values()))
     if mode == "fast":
-        return (profile.roles[session.role].provider,)
+        return (profile.stage_model(session.stage).provider,)
     raise ValueError(f"未知 runner 用途：{mode}")
 
 

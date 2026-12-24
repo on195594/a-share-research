@@ -55,10 +55,11 @@ def parse(arguments: dict, count: int) -> list[str]:
 
 
 class LabelSession:
+    stage = STAGE
+
     def __init__(self, scan_id: int, titles: list[str], active_profile: ActiveProfile,
                  record_call: Callable[[dict], None]):
         self.task_id, self.titles, self.active_profile = scan_id, titles, active_profile
-        self.role = active_profile.profile.role_for[STAGE]
         self.record_call = record_call
         self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
         self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
@@ -72,11 +73,8 @@ class LabelSession:
 
     def _context(self) -> dict:
         titles = json.dumps([{'id': i, 'title': t} for i, t in enumerate(self.titles, 1)], ensure_ascii=False)
-        return dict(task_id=self.task_id, step=STAGE, role=self.role, budget='model_calls', submit='submit_labels',
-                    max_attempts=1, profile_sha256=self.active_profile.sha256,
-                    remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=self.system_prompt,
-                    prompt=render_prompt('announcement/task.j2', titles=titles))
+        return fast_mcp.context(self, budget='model_calls', max_attempts=1, submit='submit_labels',
+                                prompt=render_prompt('announcement/task.j2', titles=titles))
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)

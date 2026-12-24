@@ -136,10 +136,11 @@ def _check(conn, task):
 
 
 class AnalysisSession:
+    stage = STAGE
+
     def __init__(self, conn, task, facts, active):
         self.conn, self.task, self.task_id = conn, task, task['id']
         self.active_profile = active
-        self.role = active.profile.role_for[STAGE]
         self.system_prompt = _load_instruction()
         self.audit = active.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         fields = load_texts(FIELD_SOURCE, *portfolio_facts.MODEL_FIELDS)
@@ -157,11 +158,8 @@ class AnalysisSession:
 
     def _context(self):
         _check(self.conn, self.task)
-        return dict(task_id=self.task_id, role=self.role, step=STAGE,
-                    budget='portfolio_analysis_calls', submit=None,
-                    profile_sha256=self.active_profile.sha256, max_attempts=self.limit,
-                    remaining_ms=max(0, int((self.deadline - time.monotonic()) * 1000)),
-                    system_prompt=self.system_prompt, prompt=self.prompt)
+        return fast_mcp.context(self, budget='portfolio_analysis_calls', max_attempts=self.limit,
+                                submit=None, prompt=self.prompt)
 
     def _record(self, call):
         AUDIT_SCHEMA.validate(call)
