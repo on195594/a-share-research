@@ -1,4 +1,4 @@
-{% from "_capital_ruling.html" import capital_change, leg_title, review_items, ruling, ruling_notes, scenario_amount, window %}
+{% from "_capital_ruling.html" import leg_title, window %}
 {% set task = view.task %}
 {% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
 {% set whole = applicability and applicability.status == 'current' %}
@@ -6,18 +6,24 @@
 {# The stop risk before the ruling is not frozen with it; the evaluation's figure fits only when priced at the same close. #}
 {% set priced = f.priced_at | shanghai_minute if f and f.priced_at else '' %}
 {% set risk_before = f.stop_risk_pct if whole and priced[:10] == recommendation.close_day and priced[11:] >= '15:00' else none %}
-{% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}<span class="num">{{ after | decimal_format(spec) }}{% if unit == '%' %}%{% else %}<small>{{ unit }}</small>{% endif %}</span>{% endmacro %}
-<section class="decision" aria-labelledby="decision-title">
-<div class="decision-head{% if live %} live{% endif %}">
+{% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}<span class="num">{{ after | decimal_format(spec) }}{{ unit if unit == '%' }}</span>{% if unit != '%' %} {{ unit }}{% endif %}{% endmacro %}
+{# The author's paragraphs run long: the first sentence states the case, the rest opens in place. #}
+{% macro reasoned(text) %}
+{% set lead, stop, detail = text.partition('。') %}
+<p>{{ lead }}{{ stop }}</p>
+{% if detail %}<details class="more-reason"><summary>完整理由</summary><p>{{ detail }}</p></details>{% endif %}
+{% endmacro %}
+<section class="decision{% if live %} live{% endif %}" aria-labelledby="decision-title">
+<div class="decision-head">
   <div class="decision-meta">
     <h2 id="decision-title">资金决定</h2>
     {% if recommendation %}
     <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time></p>
-    <a href="/capital/{{ recommendation.id }}">原建议与执行 <span aria-hidden="true">→</span></a>
+    <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
     {% endif %}
   </div>
   {% if task %}
-  <p class="{{ 'notice caution' if task.status == 'failed' else 'decision-note' }}"><span class="date">{{ task.close_day }} 收盘</span>建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
+  <p class="{{ 'notice caution' if task.status == 'failed' else 'decision-note' }}"><span class="date">{{ task.close_day }} 收盘</span> 建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
   {% endif %}
   {% if recommendation and recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
   {% if live and recommendation.decision == 'keep' %}
@@ -33,17 +39,13 @@
     {% endfor %}
   </ul>
   {% if whole %}
-  <dl class="decision-figures">
-    <div><dt>裁决后现金</dt><dd>{{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</dd></div>
-    <div><dt>裁决后组合止损风险</dt><dd>{{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</dd></div>
+  <ul class="decision-effects" aria-label="裁决后的变化">
+    <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
+    <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
     {% if plan and plan.comparable and plan.horizon_years %}
-    <div><dt>扣费后预期，比不动</dt><dd>{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}<small>元</small></dd>
-      <dd class="aside">{{ plan.horizon_years | decimal_format('.1f') }} 年合计，<span class="num">漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}</span></dd></div>
-    <div><dt>保守情景，比不动</dt><dd>{{ scenario_amount(plan.conservative_net_diff_yuan, '+,.0f') }}</dd>
-      {% if plan.neutral_net_diff_yuan is defined %}<dd class="aside">中性 {{ scenario_amount(plan.neutral_net_diff_yuan, '+,.0f') }} · 乐观 {{ scenario_amount(plan.optimistic_net_diff_yuan, '+,.0f') }}</dd>{% endif %}
-    </div>
+    <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
     {% endif %}
-  </dl>
+  </ul>
   {% endif %}
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>
@@ -54,17 +56,23 @@
 </div>
 {% if live %}
 <div class="decision-body">
-  {% if recommendation.decision == 'keep' %}<p>{{ recommendation.keep_reason }}</p>{% endif %}
-  {% for change in changes %}{{ capital_change(change, recommendation.holdings, titled=changes|length > 1) }}{% endfor %}
-  {% if whole %}
-  {{ ruling_notes(recommendation, '本建议') }}
-  {% else %}
-  <details class="card-fold">
-    <summary>查看已到期的改变与当时的裁决</summary>
-    {{ ruling(recommendation, recommendation.changes | selectattr('expired')) }}
-  </details>
-  {% endif %}
-  {{ review_items(view.remaining_review_items) }}
+  {% if recommendation.decision == 'keep' %}{{ reasoned(recommendation.keep_reason) }}{% endif %}
+  {% for change in changes %}
+  <div class="decision-change-why">
+    {% if changes | length > 1 %}<h3>{% for leg in change.legs %}{{ '、' if not loop.first }}{{ leg.name or leg.code }}{% endfor %}</h3>{% endif %}
+    {% for leg in change.legs if leg.status != 'executable' %}
+    <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
+    {% endfor %}
+    {{ reasoned(change.reason_vs_keep) }}
+    <dl class="change-reasons">
+      <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
+      <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
+      {% for leg in change.legs if leg.latest_check is defined %}
+      <div><dt>后续披露</dt><dd>{{ leg.name or leg.code }} · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</dd></div>
+      {% endfor %}
+    </dl>
+  </div>
+  {% endfor %}
 </div>
 {% endif %}
 </section>

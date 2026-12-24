@@ -475,7 +475,8 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
                           '2026-11-26', prop)
     hist_before = overview.capital_recommendation(conn, snap_wm1.account_scope, rec2['id'])['recommendation']
     assert hist_before['versus_previous']['ledger_status'] == 'no_postings'
-    assert '期间账本无新入账或冲销，上次尚未入账执行' in web.home(owner_request('/')).body.decode()
+    assert '期间账本无新入账或冲销，上次尚未入账执行' in web.capital_detail(
+        owner_request(f"/capital/{rec2['id']}"), rec2['id']).body.decode()
 
     trade_batch = account_ledger.submit(conn, assistant, 'book', dict(
         expected_version=legacy_void['version'], evidence_hashes=[sha],
@@ -489,7 +490,7 @@ def test_postings_since_interval_isolates_future_voids_and_previous_change_ledge
     rec3 = save_for_close(conn, creator, snap_wm2, '2026-11-27', prop)
     rec3_view = overview.capital_recommendation(conn, snap_wm1.account_scope, rec3['id'])['recommendation']
     assert rec3_view['versus_previous']['ledger_status'] == 'postings_recorded'
-    latest_html = web.home(owner_request('/')).body.decode()
+    latest_html = web.capital_detail(owner_request(f"/capital/{rec3['id']}"), rec3['id']).body.decode()
     assert '持仓与现金相同，但期间账本有新入账或冲销' in latest_html
     assert '上次未执行' not in latest_html and '尚未入账执行' not in latest_html
 

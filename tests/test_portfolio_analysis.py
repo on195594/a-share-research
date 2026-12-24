@@ -310,7 +310,7 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     page = web.home(owner_request('/'), analysis=task['task_id'])
     section = BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
     alert = section.select_one('[role=alert]')
-    assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details')
+    assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details', open=False)
     assert '本次模型' not in section.text and '未调用模型' in section.select_one('details[open]').text
     assert '当日盈亏 未计算' in section.text
     analysis.request(conn, actor, request_id='empty')

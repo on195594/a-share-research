@@ -6,8 +6,10 @@
 {%- endmacro %}
 {% set states = {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'} %}
 {% set f = analysis.facts if analysis else none %}
-<section class="card" id="analysis" aria-labelledby="analysis-title">
-  <h2 id="analysis-title">AI 持仓分析</h2>
+{% set error = analysis_error or (analysis and analysis.error) %}
+{# One line until it is asked for, still working or went wrong. #}
+<details class="card" id="analysis"{% if analysis_open or refresh or error %} open{% endif %}>
+  <summary><h2>AI 持仓分析</h2> <span class="muted">{% if analysis %}{{ states[analysis.status] }} · {{ (analysis.completed_at or analysis.created_at)|shanghai_minute }}{% elif analysis_history %}过往 {{ analysis_history|length }} 份{% endif %}</span></summary>
   {% if analysis %}
   <p class="card-meta" role="status">
     <span>#{{ analysis.task_id }} · {{ states[analysis.status] }}</span>
@@ -21,7 +23,6 @@
   {% else %}
   <p class="card-note">依据已核实的账本和行情独立分析，不沿用研报或政策判断。有新成交请先入账。</p>
   {% endif %}
-  {% set error = analysis_error or (analysis and analysis.error) %}
   {% if error or (analysis and analysis.stale) or (f and (f.unposted or f.gaps)) %}
   <div class="notice caution" role="alert">
     {% if error %}<p>{{ error }}</p>{% endif %}
@@ -82,4 +83,4 @@
     <button class="btn secondary" type="submit">{{ '重新分析' if analysis or analysis_error else '分析当前持仓' }}</button>
   </form>
   {% endif %}
-</section>
+</details>

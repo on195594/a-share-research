@@ -39,8 +39,17 @@
 {% set account = company.account %}
 <p>{% if company.held %}当前持仓{% if company.position %} {{ company.position.shares }} 股 · 本周期买入日 {{ company.position.buy_date }}{% endif %}{% else %}持仓状态尚未核实{% endif %}</p>
 <dl class="policy-facts overview-facts">
+  {% set v = company.valuation %}
+  {% if company.position %}
+  <div><dt>持仓盈亏</dt><dd>成本 <span class="num">{{ company.position.cost_price|decimal_format('.3f') }}</span>
+    {%- if v and v.price is not none %} · 现价 <span class="num">{{ v.price|decimal_format('.3f') }}</span> · 市值 <span class="num">{{ v.market_value|decimal_format(',.0f') }}</span> 元
+    {%- if v.weight_pct is not none %}（占总资产 {{ v.weight_pct|decimal_format('.1f') }}%）{% endif %}
+    {%- if v.gain is not none %} · 浮盈亏 <span class="num">{{ v.gain|decimal_format('+,.0f') }}</span> 元{% endif %}
+    <span class="block muted">行情 {{ v.as_of|shanghai_minute }} · 成本为移动平均，盈亏未扣卖出费用</span>{% endif %}</dd></div>
+  {% endif %}
   {% if company.policy %}
   <div><dt>监控评估</dt><dd><a href="{{ company.policy.path }}">评估于 {{ company.policy.as_of|shanghai_minute }}</a>
+    {%- if policy_current and company.policy.stop_price is not none %} · 第一档止损 <span class="num">{{ company.policy.stop_price|decimal_format('.2f') }}</span>{% endif %}
     {%- if policy_current and company.policy.stop_risk_pct is not none %} · 止损风险占组合 <span class="num">{{ company.policy.stop_risk_pct|decimal_format('.2f') }}%</span>{% endif %}
     {% if not policy_current %}<strong class="flag block">{{ company.policy.stale_reason or '评估已不适用于当前账本或生效政策' }}</strong>{% endif %}</dd></div>
   {% endif %}

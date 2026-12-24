@@ -677,7 +677,7 @@ def test_first_stop_without_monitor_requires_response_before_freeze(account, mon
     assert read['holdings'][0]['stop_loss_15'] == '10.200'
     assert json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation'] == read
     html = web_module.home(owner_request('/')).body.decode()
-    assert '待复查项与回应' in html and item['text'] in html and responses['R1'] in html
+    assert item['text'] in html and responses['R1'] in html
 
 
 @pytest.mark.parametrize('change,reason', [

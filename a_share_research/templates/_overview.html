@@ -15,8 +15,3 @@
 <ul class="facts">{% for who, text in policy|monitor_lines(own_code) %}<li>{% if who %}{{ who }} · {% endif %}{{ text }}</li>{% endfor %}</ul>
 {% endif %}
 {% endmacro %}
-
-{# Version and policy identity live on the evaluation page; here only a stale evaluation is worth a line. #}
-{% macro policy_link(policy) %}
-<p><a href="{{ policy.path }}">监控评估</a> · 评估于 {{ policy.as_of|shanghai_minute }}{% if not policy.current %} · <strong class="flag">{{ policy.stale_reason or '评估已不适用于当前账本或生效政策' }}</strong>{% endif %}</p>
-{% endmacro %}

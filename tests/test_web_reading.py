@@ -127,15 +127,11 @@ def test_candidate_factor_periods_and_base_from_frozen_batch():
     assert 'PE（TTM，归母口径）' in template
 
 
-def test_research_library_shows_all_verdicts_once_and_home_keeps_coverage_reminders(web, owner_request, monkeypatch):
-    from a_share_research import companies
-
+def test_research_library_shows_all_verdicts_once_and_home_none(web, owner_request):
     # Change one verdict in the isolated captured set so only this company qualifies.
     web.conn.execute("UPDATE reports SET verdict='值得继续研究' WHERE id=39")
-    monkeypatch.setattr(companies, 'due_report', lambda today: ('2026-09-30', '2026 年三季报'))
     home = web.home(owner_request('/')).body.decode()
     assert '值得继续研究' not in home and 'id="card-' not in home
-    assert home.count('未覆盖 2026 年三季报') == 1 and 'id="attention"' in home
 
     page = web.research_library(owner_request('/research-library'))
     html = page.body.decode()
@@ -331,13 +327,32 @@ def test_home_separates_missing_monitor_from_unvalued_portfolio():
     figures.update(total_assets=Decimal('1234567.8'), stock_value=976567.8, stock_pct=79.1, cash=258000, cash_pct=20.9,
                    stop_risk_pct=Decimal('3.25'), stop_risk_limit_pct=18, stop_risk=40123)
     html = render('home.html', view=view)
-    assert html.index('总资产') < html.index('资金决定') < html.index('跌破止损线') < html.index('需要复核')
-    assert html.index('<details class="watch-list">') < html.index('持续观察') < html.index('</details>')
+    assert html.index('总资产') < html.index('资金决定') < html.index('跌破止损线') < html.index('需要复核') < html.index('>持仓')
+    assert html.index('<details class="watch-list') < html.index('持续观察') < html.index('</details>')
     assert html.count('评估于') == 1 and html.count('1,234,568<small>元</small>') == 1
-    assert '<span>79.1%</span>' in html and '<dd>3.2%' in html and '评估于 2026-12-07 15:00' in html
+    assert '<strong>79.1%</strong>' in html and '<dd>3.2%' in html and '评估于 2026-12-07 15:00' in html
     figures.update(cash=None, cash_pct=None, stop_risk=None, stop_risk_limit_pct=None)
     legacy = render('home.html', view=view)
-    assert '现金</dt><dd>未记录</dd>' in legacy and '上限' not in legacy
+    assert '现金</dt><dd><span>未记录</span></dd>' in legacy and '上限' not in legacy
+
+
+def test_pending_items_merge_by_company_without_hiding_a_stop_or_conflict():
+    company = dict(code='600990', name='甲公司', gaps=['本次持仓周期缺少在仓论点'], announcements=[
+        dict(id=1, title='重大合同公告', unresolved=True, source_url=None), dict(id=2, title='已读公告', unresolved=False)])
+    stop = dict(code='600990', reason_code='price_stop_1', text='跌破第一档止损', response='维持', conflict=None)
+    clash = dict(code='600991', reason_code='thesis', text='论点待复核', response=None, conflict='裁决仍为加仓')
+    view = dict(holdings=[company], gaps=['600990 周期 event:abc123 待初始化政策框架', '账本待核对'],
+                attention=dict(urgent=[], review=[dict(who=None, text='现金偏低'), dict(who='甲公司', text='估值偏高')], watch=[]),
+                recommendation=dict(applicability=dict(status='current')), remaining_review_items=[stop, clash])
+    groups = {g['who']: g for g in template_filters.pending_groups(view)}
+    assert list(groups) == ['甲公司', '组合', '600991', '账户'] and [g['count'] for g in groups.values()] == [5, 1, 1, 1]
+    first = groups['甲公司']
+    assert first['path'] == '/stock/600990' and [i['text'] for i in first['shown']] == ['跌破第一档止损']
+    assert [i['text'] for i in first['folded']] == ['估值偏高', '待初始化政策框架', '本次持仓周期缺少在仓论点', '重大合同公告']
+    assert [i['text'] for i in groups['600991']['shown']] == ['论点待复核']
+    # Responses to a ruling that no longer applies describe an old price, not today's work.
+    view['recommendation']['applicability']['status'] = 'ledger_changed'
+    assert '跌破第一档止损' not in str(template_filters.pending_groups(view))
 
 
 def _publish_candidate_report(conn, sample, request_id, *, run_request=UserQuestionRun(),
