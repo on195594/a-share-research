@@ -188,14 +188,20 @@ def evidence_sha256(files: dict[str, str]) -> str:
 
 def evidence_files(material: Material) -> dict[str, str]:
     """Relative path → text of every host-written evidence file for this material."""
+    # Old replays can include entire reports and requests. Only expose agenda fields.
+    agenda_fields = ("report_id", "researched", "period", "market_date", "announcement_searches", "risks", "checkpoints")
+    prior = material.extra.get("prior") or {}
+    context = [{k: item[k] for k in agenda_fields if k in item} for item in material.extra.get("context", [])
+               if item["report_id"] != prior.get("report_id")]
     files = {"company.md": render_format(
         "workspace_company.j2", name=material.name, code=material.code, market_date=material.market_date,
         ownership=material.extra.get("ownership"), region_mix=material.extra.get("region_mix"),
-        question=material.question, context=material.extra.get("context"),
+        question=material.question, context=context,
         gaps=material.extra.get("gaps"), events=material.extra.get("events"),
         holdings_snapshot=holdings_projection(material.extra.get("holdings_snapshot")))}
-    if prior := material.extra.get("prior"):
-        files["prior.json"] = json.dumps(prior, ensure_ascii=False, indent=1) + "\n"
+    if prior:
+        agenda = {k: prior[k] for k in agenda_fields if k in prior}
+        files["prior.json"] = json.dumps(agenda, ensure_ascii=False, indent=1) + "\n"
     groups: dict[str, list[dict]] = {}
     for row in material.table:
         groups.setdefault(_table_group(row["id"]), []).append(row)

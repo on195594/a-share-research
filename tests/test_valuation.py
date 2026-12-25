@@ -253,6 +253,22 @@ def test_v2_rolls_with_close_and_date_like_v1():
     assert valuation.at(STORED[2]['valuation_calc'], 30, '2026-11-03')['v2'] is None
 
 
+def test_stress_uses_the_rolled_price_and_only_moves_five_points_of_neutral_weight():
+    calc = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
+    frozen = deepcopy(calc)
+    rolled = valuation.at(calc, 33, '2027-10-26')
+    total = .30 * 302.90217 + .45 * 327.911827 + .25 * 319.697432
+    current_cap = 297.18 * 33 / 36.03
+    expected = (total / current_cap) ** (1 / rolled['horizon']) - 1
+    assert rolled['neutral_to_conservative_5pp_return'] == pytest.approx(expected)
+    assert rolled['v2']['probabilities'] == {'保守': .25, '中性': .5, '乐观': .25}
+    assert calc == frozen
+    floor = valuation.compute(with_probabilities(assumptions(), (55, 5, 40)), BODY['table'], BODY['market_date'])
+    at_floor = valuation.at(floor, 33, '2027-10-26')
+    assert at_floor['v2'] and at_floor['neutral_to_conservative_5pp_return'] is None
+    assert valuation.at(STORED[2]['valuation_calc'], 30, '2026-11-03')['neutral_to_conservative_5pp_return'] is None
+
+
 def test_v2_probability_contract():
     assert not valuation.problems(with_probabilities(assumptions(), (5, 90, 5)), BODY['table'])
     wrong_sum = with_probabilities(assumptions(), (25, 50, 30))

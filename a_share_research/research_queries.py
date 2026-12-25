@@ -203,6 +203,14 @@ def validate_independent(independent: bool, *, question: str = "", parent_report
         raise RequestError("独立盲研不能同时指定自定义问题、前序报告或知仓上下文", 400)
 
 
+# Explicit first-person trades and position sizes in otherwise public research questions.
+PERSONAL_POSITION = re.compile(
+    r"我(?:的|本人)?(?:账户|持仓|仓位|成本价|买入价|持有|已持有|卖了|买了|(?:刚|已经|已|最近)(?:卖出|买入|买了|卖了|建仓|加仓|减仓|清仓))"
+    r"|我(?:现有|有|手上有|还有)约?[\d.,]+万?元"
+    r"|[\d.,]+万?元(?:的)?(?:建首仓|建仓|加仓|减仓|仓位)"
+)
+
+
 def submission_code(code: str, request_id: str, question: str = "", *, parent_report_id: int | None = None) -> str:
     valid_code = stock_codes.normalize_key(code) if stock_codes.CODE_RE.fullmatch(code) else ""
     if (not valid_code and (code or parent_report_id is None)) or not 1 <= len(request_id) <= 128 or len(question) > 4000:

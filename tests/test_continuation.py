@@ -93,9 +93,11 @@ def test_only_user_requests_require_an_answer_and_prior_is_an_independent_agenda
     assert row['status'] == 'done'
     assert material.request.intent == row['intent'] == intent
     body = json.loads(row['body'])
-    claims = _research_context(conn, material.code, row['id'])[0]['claims_to_recheck']
-    assert claims['summary'] == body['summary'] == '现金转化仍需核对。'
-    assert claims['verdict'] == row['verdict'] == body['verdict'] == '需要谨慎'
+    context = _research_context(conn, material.code, row['id'])[0]
+    assert body['summary'] == '现金转化仍需核对。'
+    assert row['verdict'] == body['verdict'] == '需要谨慎'
+    assert context['risks'] == [r['text'] for r in body['risks']]
+    assert not {'request', 'claims_to_recheck', 'summary', 'verdict', 'memo'} & context.keys()
     if expected_prior is not None:
         assert body['prior'] == {'report_id': expected_prior, 'period': '2026-06-30'}
         assert body['prior_status']
@@ -199,6 +201,10 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
         " 'https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf', 'major_risk', 2, '2026-12-01T18:05:00+08:00', 'queued_review')"
     )
     conn.commit()
+    # The continuation fixture omits the methods in the original correction.
+    records = json.loads((ROOT / "tests/data/research-methods.json").read_text())["reports"]
+    methods = next(r["body"]["methods"] for r in records if r["id"] == 12)
+    conn.execute("UPDATE reports SET body=json_set(body, '$.methods', json(?)) WHERE id=12", (json.dumps(methods),))
     run_id = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=True)
     material = deepcopy(MATERIAL)
     material.extra["catalog"] = {"D0": material.doc.info()}
@@ -236,8 +242,11 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     for dropped in ("需要谨慎", "反馈部分成立", "预收支持减弱", "请核查这条结论是否把证据边界收得过紧",
                     "98,421,697,395.39", "claims_to_recheck", "prior_agenda"):
         assert dropped not in prompt, dropped
-    # Ordinary continuation keeps the full correction for rechecking.
+    # Historical corrections remain searchable only for ordinary work.
+    from a_share_research.research_tools import research_methods
+    assert 12 in {m.get("report_id") for m in research_methods(conn, "现金流")}
+    assert all("card" in m for m in seen["extra"]["method_catalog"])
+    assert 12 not in {m.get("report_id") for m in research_methods(conn, "现金流", catalog=seen["extra"]["method_catalog"])}
     full = next(entry for entry in ordinary if entry["report_id"] == 12)
-    assert full["claims_to_recheck"]["summary"] == BODY[12]["summary"]
-    assert full["claims_to_recheck"]["answer"] == BODY[12]["answer"]
-    assert full["request"]["feedback"]["text"].startswith("请核查这条结论是否把证据边界收得过紧")
+    assert full["risks"] == [r["text"] for r in BODY[12]["risks"]]
+    assert "claims_to_recheck" not in full and "request" not in full

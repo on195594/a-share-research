@@ -1,6 +1,6 @@
 """Research stance: structured validation, buy thresholds, and boundary metrics for frozen reports.
 
-New reports choose 现在分批, 等价格 or 回避. A next-disclosure add_trigger is optional for
+New reports choose 现在分批, 等价格, 回避 or 等证据. A next-disclosure add_trigger is optional for
 现在分批 and never blocks the first tranche. Post-maturity V4 scoring runs offline via
 scripts/judgment_scoring_offline.py.
 
@@ -14,7 +14,7 @@ from typing import Literal, get_args
 
 from a_share_research import forecasts, valuation
 
-Action = Literal["现在分批", "等价格", "回避"]
+Action = Literal["现在分批", "等价格", "回避", "等证据"]
 Operator = Literal[">=", "<="]
 ACTIONS = get_args(Action)
 OPERATORS = get_args(Operator)
@@ -184,7 +184,7 @@ def wait_price(value, table: list[dict], market_date: str) -> tuple[float | None
 def problems(stance, table: list[dict], value, market_date: str) -> list[str]:
     """Structure only; the stance text and cites use checking's ordinary item checks."""
     if not isinstance(stance, dict):
-        return ['stance 须为 {"action": "现在分批 | 等价格 | 回避", "text": "理由", "cites": [出处]}']
+        return [f"stance 须包含 action（{'、'.join(ACTIONS)}）、理由 text 和出处 cites"]
     out = []
     action = stance.get("action")
     if action not in ACTIONS:

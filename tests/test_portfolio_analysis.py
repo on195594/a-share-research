@@ -70,6 +70,8 @@ def test_bound_book_snapshot_redacts_cash_and_shares(bound_book, quotes):
     assert 'fields' not in f.model_input()
     assert all(field.description is None for field in facts.Line.model_fields.values())
     position, = f.model_input()['positions']
+    assert 'cost' not in position and 'floating' not in position
+    assert f.report()['lines'][0]['cost'] is not None
     assert (position['weight_pct'], position['contribution_pp']) == ('9.9099', '0.9091')
 
 

@@ -220,11 +220,17 @@ def at(calc: dict, close, day: str) -> dict:
             neutral_dividends = number(calc['scenarios']['中性']['dividends'], '中性.dividends')
             support = base_close * totals['保守'] / (cap * (1 + r) ** horizon)
             stretched = base_close * totals['中性'] / (cap * (1 + r_low) ** horizon)
-            v2 = None
+            v2 = stressed_return = None
             if isinstance(calc.get('v2'), dict):
                 probabilities = {name: number(calc['v2']['probabilities'][name], f'v2.{name}') for name in SCENARIOS}
-                v2 = expected(totals, probabilities, close=p, cap=current_cap, base_close=base_close, base_cap=cap,
-                              horizon=horizon, r=r, r_low=r_low)
+                basis = dict(close=p, cap=current_cap, base_close=base_close, base_cap=cap, horizon=horizon, r=r, r_low=r_low)
+                v2 = expected(totals, probabilities, **basis)
+                # A one-way stress on the same close, never a replacement for the frozen weights.
+                stressed = probabilities.copy()
+                stressed['中性'] -= Decimal('0.05')
+                stressed['保守'] += Decimal('0.05')
+                if all(PROBABILITY_RANGE[0] <= 100 * w <= PROBABILITY_RANGE[1] for w in stressed.values()):
+                    stressed_return = expected(totals, stressed, **basis)['annual_return']
             return json_numbers({
                 'annual_returns': {name: (total / current_cap) ** (1 / horizon) - 1 for name, total in totals.items()},
                 # Sensitivity endpoint within the frozen nonnegative dividend assumption, not a realized-return bound.
@@ -233,6 +239,7 @@ def at(calc: dict, close, day: str) -> dict:
                 'support_below': support, 'stretched_above': stretched, 'inverted': support >= stretched,
                 'zone': price_zone(p, support, stretched), 'horizon': horizon, 'as_of': day, 'close': p,
                 'assumption': '按冻结累计分红尚未支付测算。', 'v2': v2,
+                'neutral_to_conservative_5pp_return': stressed_return,
             })
     except KeyError as exc:
         return empty | {'reason': f'缺少测算字段 {exc.args[0]}，无法滚动测算'}

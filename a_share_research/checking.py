@@ -208,6 +208,8 @@ def check(report: dict, material: Material) -> list[dict]:
                  for p in stances.problems(stance, material.table, None if val_problems else value, material.market_date)]
     if isinstance(stance, dict):
         item_sections.append(("stance.text", [stance]))
+        if stance.get("action") == "等证据" and not any(gap.strip() for gap in report.get("gaps") or []):
+            problems.append({"where": "gaps", "problem": "等证据须列出影响决定的证据缺口"})
     pricing = valuation.pricing_inputs(value)
     own_values = _own_values(report)
     for section, items in item_sections:

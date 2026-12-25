@@ -10,7 +10,7 @@ from pydantic import Field, ValidationError
 
 from a_share_research import (
     capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
-    portfolio_evidence, report, research_queries, runner_process,
+    portfolio_evidence, report, research_queries, reviewing, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
@@ -48,13 +48,14 @@ class EvaluateLegsInput(capital_recommendations.Fields):
 
 class ResearchReportInput(capital_recommendations.Fields):
     code: capital_recommendations.Code
+    report_id: int | None = Field(default=None, gt=0)
 
 
 _DESCRIPTIONS = load_texts("capital/tools/descriptions.json", "research_report", "evaluate_legs", "submit_proposal")
 REPORT_FIELDS = ('verdict', 'summary', 'memo', 'answer', 'business', 'financial', 'risks', 'valuation', 'valuation_calc',
-                 'stance', 'stance_calc', 'judgment', 'checkpoints', 'open_questions', 'gaps')
+                 'stance', 'stance_calc', 'judgment', 'checkpoints', 'open_questions', 'gaps', 'market_date', 'review_audit')
 RESEARCH_REPORT = types.Tool(name='research_report', description=_DESCRIPTIONS['research_report'],
-                             input_schema=strict_tool_schema(ResearchReportInput))
+                             input_schema=strict_tool_schema(ResearchReportInput, omit_optional_nulls=True))
 EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
@@ -147,17 +148,22 @@ class CapitalSession:
     def _research_report(self, arguments):
         """The report this session froze, not one published since."""
         try:
-            code = ResearchReportInput.model_validate(arguments).code
+            request = ResearchReportInput.model_validate(arguments)
+            code = request.code
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         card = self.cards.get(code)
         if card is None:
             return receipt({'error': f'{code} 在本次材料中没有研究报告'}, error=True)
+        report_id = request.report_id or card['report_id']
+        if report_id not in capital_material.frozen_report_ids(card):
+            return receipt({'error': f'{code} 的本次材料未包含该报告'}, error=True)
         stored, period, created = self.conn.execute(
             f"SELECT {research_queries.report_fields_sql(REPORT_FIELDS)}, coalesce(r.coverage, r.period), r.created_at"
-            " FROM reports r WHERE r.id=?", (card['report_id'],)).fetchone()
+            " FROM reports r WHERE r.id=? AND r.company_key=?", (report_id, code)).fetchone()
         body = report.load_report_body(stored, fields=REPORT_FIELDS)['stored']
-        return receipt(dict(code=code, report_id=card['report_id'], covers_period=period, created_at=created)
+        review = reviewing.final_opinion(body.pop('review_audit', None))
+        return receipt(dict(code=code, report_id=report_id, covers_period=period, created_at=created, review=review)
                        | {key: body[key] for key in REPORT_FIELDS if body.get(key) is not None})
 
     def _evaluate_legs(self, arguments):
@@ -175,7 +181,14 @@ class CapitalSession:
                 legs, held=self.snapshot.holdings.keys(),
                 candidate_codes=self.candidate_codes, frameworks=self.frameworks, path_prefix='legs',
             )
-            return receipt(self._rule(legs))
+            # The host retains the complete ruling for publication and simulation.
+            result = self._rule(legs)
+            del result['total_assets_after']
+            for leg in result['legs']:
+                del leg['total_assets_after']
+            if 'comparison' in result:
+                del result['comparison']['keep']['total_assets_yuan']
+            return receipt(result)
         except ValidationError as exc:
             return receipt({'error': validation_message(exc.errors(include_input=False))}, error=True)
         except capital_recommendations.ProposalError as exc:

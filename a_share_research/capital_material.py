@@ -2,13 +2,13 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal, localcontext
 import sqlite3
 from typing import Any, Literal
 
 from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, cycle_review, db,
-                              ready_set, report, research_queries, stance, valuation)
+                              ready_set, report, research_queries, reviewing, stance, valuation)
 from a_share_research.account import ledger
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards
@@ -327,25 +327,48 @@ def _monitor(monitor: models.MonitorSnapshot | None) -> dict[str, Any]:
     )
 
 
-def _summary(conn: sqlite3.Connection, row: dict[str, Any], *,
+def frozen_report_ids(summary: dict) -> list[int]:
+    ids = [summary['report_id']]
+    if paired := summary.get('paired_report'):
+        ids.append(paired['report_id'])
+    return ids
+
+
+def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date, *,
              held_shares: int | None = None) -> dict[str, Any]:
     card = row['card']
-    projection = research_queries.report_fields_sql(('gaps',), column='body')
+    fields = ('market_date', 'gaps', 'review_audit')
+    projection = research_queries.report_fields_sql(fields, column='body')
     raw, = conn.execute(f"SELECT {projection} FROM reports WHERE id=?", (card['report_id'],)).fetchone()
+    body = report.load_report_body(raw, fields=fields)
+    review = reviewing.final_opinion(body.get('review_audit'))
+    evidence = ready_set.period_evidence(conn, card, day)
     # Holding and buying share one yardstick: returns rolled to the frozen close, not the cost basis.
     # A card under review suspends its range reading, so it carries the reason instead of returns.
     paused = row['card_status'] != '有效'
-    horizon = (card['current'].get('valuation') or {}).get('horizon')
+    rolled = {} if paused else card['current'].get('valuation') or {}
+    horizon = rolled.get('horizon')
+    stress = rolled.get('neutral_to_conservative_5pp_return')
+    flip = rolled.get('flip_distance')
     returns = {f'{name}_return': None if paused or (rate := row.get(f'{name}_return')) is None else round(rate, 4)
                for name in _RETURNS}
     summary: dict[str, Any] = {
         k: row[k] for k in ('card_status', 'verdict', 'stance_action', 'stance_price', 'stance_valid_until')
     } | returns | {
-        'horizon_years': None if paused or horizon is None else round(horizon, 2),
-    } | ({'note': row['note']} if paused else {}) | {
-        'report_id': card['report_id'], 'summary': card['summary'], 'risks': list(card['risks']),
-        'gaps': report.load_report_body(raw, fields=('gaps',)).get('gaps', []),
-        'hurdle_price': stance.hurdle_price(card)}
+        'horizon_years': None if horizon is None else round(horizon, 2),
+        'boundary': rolled.get('boundary'), 'flip_distance': round(flip, 4) if flip is not None else None,
+        'neutral_to_conservative_5pp_return': round(stress, 4) if stress is not None else None,
+        'report_id': card['report_id'], 'market_date': body.get('market_date'), 'summary': card['summary'],
+        'hurdle_price': stance.hurdle_price(card), 'review_agree': review['agree'] if review else None,
+        'risks': card['risks'], 'gaps': body.get('gaps', []), 'open_questions': card['open_questions'],
+    }
+    if row.get('note'):
+        summary['note'] = row['note']
+    if review and not review['agree']:
+        summary['critique'] = review.get('critique')
+    if evidence.status == '已独立二检':
+        summary['paired_report'] = {k: evidence.cards[1][k] for k in
+                                    ('report_id', 'market_date', 'verdict', 'stance_action', 'threshold')}
     if row['stance_add_trigger'] is not None:
         check = research_cards.add_trigger_check_summary(card.get('checks'), card.get('check_failure'))
         summary['add_trigger_reference'] = research_cards.add_trigger_reference(
@@ -378,19 +401,15 @@ def _companies(
         card = research_queries.card_or_none(conn, code, history=history)
         if card is None:
             continue
-        cards[code] = summary = _summary(conn, research_cards.project_card(code, card))
+        cards[code] = summary = _summary(conn, research_cards.project_card(code, card), snapshot.as_of.date())
         framework, confirmed = domain.infer_framework(snapshot.candidate_industries.get(code))
-        evidence = ready_set.period_evidence(conn, card, snapshot.as_of.date())
-        # Only a confirmed pair is two opinions; a continuation would repeat its predecessor's assumptions.
-        estimates = evidence.cards if evidence.status == '已独立二检' else evidence.cards[:1]
-        rows.append(dict(
-            code=code, name=card['name'], report_id=card['report_id'], close=float(close), industry=snapshot.candidate_industries.get(code),
-            framework=framework if confirmed else None,
-            **{key: summary[key] for key in ('card_status', 'verdict', 'stance_action', 'summary', 'horizon_years', 'note',
-                                             *(f'{name}_return' for name in _RETURNS)) if key in summary},
-            hurdle_prices=[item['threshold'] for item in estimates] or [summary['hurdle_price']],
-            researched_at=(card.get('completed_at') or '')[:10]))
-        report_ids.append(card['report_id'])
+        # Keep the leading counterevidence visible even for companies whose full report is never opened.
+        preview = {k: v[:1] if k in ('risks', 'gaps', 'open_questions') else v
+                   for k, v in summary.items() if v != []}
+        rows.append(dict(code=code, name=card['name'], close=float(close), industry=snapshot.candidate_industries.get(code),
+                         framework=framework if confirmed else None, researched_at=(card.get('completed_at') or '')[:10],
+                         **preview))
+        report_ids.extend(frozen_report_ids(summary))
     return rows, cards, report_ids
 
 
@@ -417,9 +436,9 @@ def prepare_session(
         for code, holding in sorted(snapshot.holdings.items()):
             card = research_queries.card_or_none(conn, code, history=history)
             held[code] = None if card is None else _summary(
-                conn, research_cards.project_card(code, card), held_shares=holding.shares)
-            if card is not None:
-                held_report_ids.append(card['report_id'])
+                conn, research_cards.project_card(code, card), snapshot.as_of.date(), held_shares=holding.shares)
+            if summary := held[code]:
+                held_report_ids.extend(frozen_report_ids(summary))
         companies, cards, report_ids = _companies(
             conn, snapshot, parameters, [code for code in codes if code not in held], history=history)
         snapshot = replace(
@@ -428,7 +447,7 @@ def prepare_session(
             evidence_refs=snapshot.evidence_refs | dict(report_ids=held_report_ids, candidate_report_ids=report_ids))
         current = rule(snapshot, parameters, [])
         account = capital_recommendations.SNAPSHOT.dump_python(snapshot, mode='json', include={
-            'as_of', 'cash', 'total_assets', 'holdings', 'pool_high_water', 'pool_drawdown', 'review_items'})
+            'as_of', 'cash', 'holdings', 'pool_drawdown', 'review_items'})
         material: dict[str, Any] = dict(
             close_day=close_day, account=account, holding_names=snapshot.holding_names, holding_cards=held,
             companies=companies,
@@ -440,7 +459,7 @@ def prepare_session(
                                      reference_reductions=current['reductions']),
             monitor=_monitor(snapshot.monitor),
             csi800_total_return_pct=snapshot.csi800_total_return_pct, market_breadth=snapshot.market_breadth,
-            history=capital_execution.recent(conn, snapshot),
+            replaces=capital_execution.replacing(conn, snapshot.account_scope, close_day),
             past_reviews=cycle_review.for_decision(conn, ledger.bound_account(conn)['account_id'],
                                                    set(held) | {row['code'] for row in companies}))
         return snapshot, parameters, material, held | cards

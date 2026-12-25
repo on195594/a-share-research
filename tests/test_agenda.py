@@ -104,14 +104,6 @@ def test_status_entries_can_be_corrected_and_compact_readers_can_explain_them(tm
     assert view["report"]["prior_status"] == body["prior_status"] and view["report"]["prior"]["report_id"] == 37
     assert view["continuation"]["previous_risks"] == BODY[37]["risks"]
     target = _research_context(conn, "603606.SH", 39)[0]
-    assert target["claims_to_recheck"]["prior_status"] == body["prior_status"]
-    # risks[0] names the prior report's item, which this report's own risks[0] is not.
-    agenda_shown = target["prior_agenda"]
-    assert agenda_shown["report_id"] == 37
-    assert agenda_shown["period"] == conn.execute("SELECT coverage FROM reports WHERE id = 37").fetchone()[0]
-    assert agenda_shown["risks"] == [item["text"] for item in BODY[37]["risks"]]
-    assert agenda_shown["checkpoints"] == [item["text"] for item in BODY[37].get("checkpoints", [])]
-    assert agenda_shown["risks"][0] != target["claims_to_recheck"]["risks"][0]["text"]
-    # A report that continued nothing carries no old agenda.
-    assert "prior_agenda" not in _research_context(conn, "603606.SH", 37)[0]
+    assert "prior_agenda" not in target and "prior_status" not in target
+    assert target["risks"] == [item["text"] for item in body["risks"]]
     conn.close()

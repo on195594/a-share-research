@@ -1,6 +1,6 @@
 {% set next_period = next_period or "下一期" -%}
 {% set conservative, neutral, optimistic = scenarios -%}
-{% set buy, wait, avoid = actions -%}
+{% set buy, wait, avoid, await_evidence = actions -%}
 {% set promising, cautious, unattractive = verdicts -%}
 {% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
@@ -28,12 +28,14 @@ valuation
 - exit_pe 是第三年末市场最可能为这门生意付的倍数，由那时的增速、资本回报和所处周期决定。近五年市盈率分布和同业现值是参照，不是起点；参照须与 basis 同口径，扣非利润对 M.core_pe_ttm 各行，归母利润对 M.pe_ttm 各行，缺同口径的行就不作比较；明显偏离近五年中位数时，写明是什么长期变化让过去不再适用。周期高点的利润配更低的倍数。
 - {{ conservative }}和{{ optimistic }}从{{ neutral }}向两边展开。利润难估就把情景拉开。
 - payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红先扣掉，valuation 会返回它约占多少。
+- 每个情景的概率反映哪些证据支持它、哪些证据削弱它。在 ## {{ headings.valuation }} 解释最影响权重的证据和仍然拿不准的假设。
 - 用 valuation 测算最终情景，它会指出不合规的输入；## {{ headings.valuation }} 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才不定价，改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
 - {{ buy }} 表示现价值得开始建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": "{{ operators | join(' 或 ') }}", "value": 数字} 指定后续加仓条件。
 - {{ wait }} 表示已定价，且现价高于程序按期望年化 {{ hurdle_pct }}% 算出的门槛价。
+- {{ await_evidence }} 表示即使价格合适也要先核实关键事实。保留有依据的估值，在 gaps 列出缺口，说明看到什么会改变行动。
 - {{ avoid }} 表示没有持有的理由。
 
 verdict 评公司本身，现价贵不贵由 stance 表达。
@@ -50,8 +52,7 @@ prior_status
 - 对 prior.json 中 risks、checkpoints 的每一条按下标（从 0 起）各判定一次，上次议程的交代只写在这里。risks 用：{{ risk_statuses | join('、') }}；checkpoints 用：{{ checkpoint_statuses | join('、') }}。
 - text 写本期证据并带引用标记。仅“{{ no_evidence | join('”、“') }}”可不带出处，也不写数字，交代证据缺口或待核时点。
 - 以 prior.json 的报告期和逐项公告检索范围为基线，判断新披露或更正是否改变盈利、估值或行动条件。report.md 的风险和检查点重新挑选。
-- prior.json 的 valuation 是上次的假设，不是约束。看法不同就改，在 ## {{ headings.valuation }} 写明上次的取值为什么不再适用；看法没变就沿用，不为显得有新意而改。
-- 前后数字由程序逐项列在报告页，正文不必罗列。说某项维持时，写明是哪一项、凭什么证据，不写“买入条件没有改变”这类总括。
+- 按本期证据独立定价。交稿冻结后，程序会向复核员和读者列出两次估值与预测的差异。
 {%- endif %}
 {%- if events %}
 

@@ -37,64 +37,22 @@ def _research_context(conn, code: str, parent_id: int | None, *, holdings: bool 
     code = stock_codes.normalize_key(code)
     # The explicit parent passed submit's mode check; recent corrections follow this run's mode.
     parents = conn.execute(
-        "SELECT r.id, r.body, r.passed, r.coverage, r.company_key, u.request FROM reports r JOIN runs u ON u.id = r.run_id"
+        "SELECT r.id, r.body, r.passed, r.coverage, r.company_key, r.created_at FROM reports r JOIN runs u ON u.id = r.run_id"
         " WHERE r.company_key = ? AND u.kind = 'research' AND (r.id = ? OR (r.passed = 1 AND u.status = 'done'"
         f" AND json_type(u.request, '$.feedback') = 'object' AND {_mode(holdings)})) ORDER BY (r.id = ?) DESC, r.id DESC LIMIT 3",
         (code, parent_id, parent_id),
     ).fetchall()
-    context = []
-    for parent in parents:
-        body = report_body.load_report_body(parent["body"], conn)
-        content = body["stored"] if parent["passed"] else body.get("facts", {})
-        claims = {k: content.get(k) for k in ("summary", "answer", "methods", "checkpoints", "prior_status", "risks", "business", "financial", "memo")}
-        if parent["passed"]:
-            claims["verdict"] = content.get("verdict")
-        # Retired methods must not return through automatic same-company context.
-        if parent["id"] != parent_id:
-            claims["methods"] = None
-        # Public intent only: a holdings-aware parent's snapshot never travels as context.
-        request = {k: v for k, v in (json.loads(parent["request"] or "{}") or {}).items()
-                   if k not in ("holdings_context", "holdings_snapshot")}
-        entry = {"report_id": parent["id"], "request": request,
-                 "basis": "report" if parent["passed"] else "facts",
-                 "claims_to_recheck": claims}
-        if parent["id"] == parent_id:
-            entry.update(_baseline_window(parent, body))
-        if agenda := _corrected_agenda(conn, body):
-            entry["prior_agenda"] = agenda
-        context.append(entry)
-    return context
+    return [_agenda(row, report_body.load_report_body(row["body"], conn)) for row in parents]
 
 
-def _corrected_agenda(conn, body: report_body.Report) -> dict | None:
-    """The old items a corrected report's prior_status refs point into, unavailable in its own risks and checkpoints."""
-    if body["prior"] is None:
-        return None
-    row = conn.execute("SELECT id, body, created_at, coverage, company_key FROM reports WHERE id = ?",
-                       (body["prior"]["report_id"],)).fetchone()
-    if row is None:
-        return None
-    item = _agenda(conn, row)
-    for key in ("valuation", "not_priced", "forecasts"):
-        item.pop(key, None)
-    return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
-
-
-def _baseline_window(row, body: report_body.Report) -> dict:
+def _agenda(row, body: report_body.Report) -> dict:
+    content = body if row["passed"] else body.get("facts", {})
     # Each search has its own until, keyword and truncation status. A peer's search cannot cover this company.
-    return {"period": row["coverage"], "announcement_searches": [
-        search for search in body.get("announcement_searches", []) if search.get("code") == row["company_key"]
-    ]}
-
-
-def _agenda(conn, row) -> dict:
-    body = report_body.load_report_body(row["body"], conn)
-    researched = row["created_at"][:10]
-    out = {"report_id": row["id"], "researched": researched, **_baseline_window(row, body),
-           "market_date": body.get("market_date"),
-           "risks": [item["text"] for item in body["risks"]],
-           "checkpoints": [item["text"] for item in body["checkpoints"]]}
-    return out | revisions.terms(body)
+    searches = [s for s in body.get("announcement_searches", []) if s.get("code") == row["company_key"]]
+    return {"report_id": row["id"], "researched": row["created_at"][:10], "period": row["coverage"],
+            "market_date": body.get("market_date"), "announcement_searches": searches,
+            "risks": [item["text"] for item in content.get("risks") or []],
+            "checkpoints": [item["text"] for item in content.get("checkpoints") or []]}
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:
@@ -103,11 +61,15 @@ def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, paren
     selection = (research_queries.FORMAL_REPORT if parent_id is None
                  else "r.id = ? AND r.passed = 1 AND u.status = 'done' AND u.kind = 'research'")
     row = conn.execute(
-        "SELECT r.id, r.body, r.created_at, r.coverage, r.company_key FROM reports r JOIN runs u ON u.id = r.run_id"
+        "SELECT r.id, r.body, r.passed, r.created_at, r.coverage, r.company_key FROM reports r JOIN runs u ON u.id = r.run_id"
         f" WHERE r.company_key = ? AND r.run_id < ? AND {selection} AND {_mode(holdings)} ORDER BY r.id DESC LIMIT 1",
         (code, run_id) if parent_id is None else (code, run_id, parent_id),
     ).fetchone()
-    return _agenda(conn, row) if row else None
+    if row is None:
+        return None
+    body = report_body.load_report_body(row["body"], conn)
+    # Only the host compares pricing and forecasts after the submission is frozen.
+    return _agenda(row, body) | revisions.terms(body)
 
 
 FINANCIAL_CHECKS = ("T.roe", "T.core_profit", "T.op_cash", "T.capex", "T.fcf")
@@ -361,6 +323,8 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
         if events:
             material.extra["events"] = events
     material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
+    if independent:
+        material.extra["method_catalog"] = [m for m in material.extra["method_catalog"] if "card" in m]
     material.extra["replay_start"] = material.replay_start()
     with runner_process.time_left(deadline):
         workspace.preload(material)

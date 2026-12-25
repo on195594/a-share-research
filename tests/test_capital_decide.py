@@ -14,7 +14,7 @@ from mcp.shared.memory import create_client_server_memory_streams
 from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import (
-    api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
+    api_keys, candidates, capital_decide, capital_execution, capital_material, capital_recommendations, capital_scoring, contract,
     cycle_review, db, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
@@ -185,6 +185,9 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
     material = json.loads(first_call['messages'][1]['content'])
     assert not {'research_questions', 'research_blocked'} & material.keys()
     assert {c['code'] for c in material['companies']} == {'600991', '600993'}
+    public = next(c for c in material['companies'] if c['code'] == '600991')
+    assert public['gaps'] == CARD_GAPS[:1] and '知仓私有缺口' not in calls_json
+    assert 'history' not in material and material['replaces'] is None
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record is not None and record['proposal'] == KEEP and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:real:2026-11-27'
@@ -261,17 +264,22 @@ def test_author_may_open_any_researched_company_with_a_confirmed_industry(ready_
     companies = {c['code']: c for c in material['companies']}
     hurdle = milk['body']['valuation_calc']['v2']['support_below']
     # One card, never double checked: under the old gate this company could not be bought at all.
-    assert companies['002946']['hurdle_prices'] == [hurdle] and companies['002946']['framework']
-    confirmed = companies['601899']['hurdle_prices']
-    assert len(confirmed) == 2 and confirmed[0] != confirmed[1]
+    assert companies['002946']['hurdle_price'] == hurdle and companies['002946']['framework']
+    assert 'paired_report' not in companies['002946']
+    confirmed = companies['601899']
+    assert confirmed['paired_report']['threshold'] != confirmed['hurdle_price']
+    assert confirmed['paired_report']['stance_action'] == SAMPLES[0]['body']['stance_calc']['action']
+    assert confirmed['paired_report']['report_id'] in snapshot.evidence_refs['candidate_report_ids']
+    assert confirmed['risks'] == [SAMPLES[2]['body']['risks'][0]['text']]
+    assert 'total_assets' not in material['account'] and 'pool_high_water' not in material['account']
     assert companies.keys() == cards.keys()
     assert snapshot.candidate_closes.keys() == companies.keys() | {'515800'}
 
-    # An ordinary continuation inherits the earlier assumptions, so its matching price is not a second opinion.
+    # A continuation is not an independent second opinion.
     conn.execute("UPDATE runs SET intent='continuation' WHERE intent='blind_second_check'")
     _, _, continued, _ = capital_material.prepare_session(conn)
-    prices, = (c['hurdle_prices'] for c in continued['companies'] if c['code'] == '601899')
-    assert prices == confirmed[:1]
+    latest, = (c for c in continued['companies'] if c['code'] == '601899')
+    assert latest['hurdle_price'] == confirmed['hurdle_price'] and 'paired_report' not in latest
 
     small, oversized = buy(100), buy(90000)
     for proposal in (small, oversized):
@@ -334,13 +342,51 @@ def test_author_reads_the_frozen_report_and_only_companies_in_the_material(ready
     session = capital_decide.CapitalSession(conn, task, snapshot, parameters, material, cards=cards,
                                             active_profile=model_profile.load_active())
     listed = next(c for c in material['companies'] if c['code'] == '601899')
-    publish_sample(conn, SAMPLES[0])  # Published after the freeze.
+    later = publish_sample(conn, SAMPLES[0])  # Published after the freeze.
+    later_id, = conn.execute('SELECT id FROM reports WHERE run_id=?', (later,)).fetchone()
+    paired = listed['paired_report']['report_id']
+    other = session._research_report({'code': '601899', 'report_id': paired}).structured_content
+    assert other['report_id'] == paired and other['valuation_calc'] == SAMPLES[0]['body']['valuation_calc']
+    assert session._research_report({'code': '601899', 'report_id': later_id}).is_error
+    assert session._research_report({'code': '600519', 'report_id': paired}).is_error
+    assert session._research_report({'code': '600991', 'report_id': paired}).is_error
+    assert session._research_report({'code': '601899', 'report_id': True}).is_error
     read = session._research_report({'code': '601899'}).structured_content
     assert read['report_id'] == listed['report_id'] and read['summary'] == SAMPLES[2]['body']['summary']
     assert read['valuation_calc'] == SAMPLES[2]['body']['valuation_calc'] and read['risks']
     for reply in (session._research_report({'code': '600519'}), session._research_report({}),
                   session.evidence.read('public_data', {'topic': 'prices', 'code': '600519'})):
         assert reply.is_error
+
+
+def test_only_a_bound_final_review_can_signal_dissent(ready_account):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    code = '601899'
+    latest = research_queries.company_card(conn, code)['report_id']
+    last = dict(draft_seq=2, draft_sha256='2' * 64)
+    review = dict(version='memo', binding=last | {'completed': True}, rounds=[
+        dict(draft_seq=1, draft_sha256='1' * 64, agree=True, critique='旧稿'),
+        last | dict(agree=False, critique='回款证据不足', private='内部备注')])
+
+    def prepare():
+        conn.execute("UPDATE reports SET body=json_set(body,'$.review_audit',json(?)) WHERE id=?",
+                     (json.dumps(review), latest))
+        snapshot, parameters, material, cards = capital_material.prepare_session(conn)
+        task = dict(id=1, request_id='r', created_by=1, close_day=material['close_day'], ledger_version=0)
+        session = capital_decide.CapitalSession(conn, task, snapshot, parameters, material, cards=cards,
+                                                active_profile=model_profile.load_active())
+        item = next(c for c in material['companies'] if c['code'] == code)
+        return item, session._research_report({'code': code}).structured_content
+
+    item, full = prepare()
+    assert item['review_agree'] is False and item['critique'] == '回款证据不足'
+    assert full['review'] == dict(agree=False, critique='回款证据不足') and 'review_audit' not in full
+    assert item['boundary'] is not None and item['flip_distance'] is not None
+    assert item['neutral_to_conservative_5pp_return'] != item['expected_return']
+    review['binding']['draft_sha256'] = '3' * 64
+    item, full = prepare()
+    assert item.get('review_agree') is None and 'critique' not in item and full['review'] is None
 
 
 def test_detail_page_replays_what_the_author_opened_and_tried(ready_account, web, owner_request, monkeypatch):
@@ -942,6 +988,8 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(funded_acc
     assert [leg['status'] for leg in record['ruling']['legs']] == ['executable', 'executable']
     assert 'risk_advisories' not in record['ruling']
     comp = record['ruling']['comparison']
+    assert 'total_assets_after' in record['ruling'] and 'total_assets_yuan' in comp['keep']
+    assert all('total_assets_after' in leg for leg in record['ruling']['legs'])
     assert comp['proposed']['kind'] == 'sell_then_buy' and comp['proposed']['comparable']
     assert comp['sell_to_cash']['kind'] == 'sell_to_cash' and comp['sell_to_cash']['comparable']
     assert comp['buy_vs_sell_to_cash_yuan'] is not None
@@ -985,6 +1033,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                 assert not partial.is_error and not session.finished and session.attempt == 1
                 assert [leg['status'] for leg in partial.structured_content['legs']] == ['executable', 'executable']
                 assert partial.structured_content['comparison']['proposed']['kind'] == 'sell_then_buy'
+                assert 'total_assets' not in json.dumps(partial.structured_content)
 
                 too_big = await client.call_tool('evaluate_legs', {'legs': [
                     {'side': 'buy', 'code': '601899', 'shares': 90000},
@@ -1115,10 +1164,12 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     # The rerun replaces #1, so its author must see what #1 advised.
     shown = []
     respond = capital_decide.runner_process.run_fast
-    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda s: (shown.append(s.material['history']), respond(s)))
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda s: (shown.append(s.material['replaces']), respond(s)))
     assert worker.run_once(conn, 'fast') and not replies[0].is_error
-    replaced, = shown[0]['decisions']
+    replaced, = shown
     assert (replaced['close_day'], replaced['decision']) == ('2026-11-27', 'change')
+    assert 'execution' not in replaced and 'owner_trades' not in replaced
+    assert capital_execution.replacing(conn, 'real', '2026-11-30') is None
     assert replaced['reasons'][0]['reason_vs_keep'] == json.loads(
         conn.execute('SELECT proposal FROM capital_recommendations WHERE id=1').fetchone()[0])['changes'][0]['reason_vs_keep']
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2

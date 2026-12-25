@@ -3,7 +3,7 @@ import json
 from copy import deepcopy
 
 from a_share_research import reading, research, research_mcp, revisions
-from a_share_research.workspace import Submission
+from a_share_research.workspace import Submission, evidence_files
 from support.continuation import BODY
 from support.reports import MATERIAL
 
@@ -74,6 +74,12 @@ def test_reviewer_reads_the_comparison_and_a_first_report_has_none(monkeypatch):
         return research_mcp.review_prompt(material, submission, draft=draft, doubts=[], **kwargs)["prompt"]
     assert "与上次报告的数字对比" not in prompt()
     material.extra["prior"] = {"report_id": 1, "period": "2026-09-30", **revisions.terms(report())}
+    material.extra["context"] = [{"report_id": 2, "request": {"question": "旧提问"},
+                                  "claims_to_recheck": {"memo": "旧稿"}, "checkpoints": ["核实回款"]}]
+    files = evidence_files(material)
+    assert json.loads(files["prior.json"]) == {"report_id": 1, "period": "2026-09-30"}
+    assert "旧稿" not in files["company.md"] and "旧提问" not in files["company.md"]
+    assert "核实回款" in files["company.md"]
     for text in (prompt(), prompt(previous=[])):
         assert "中性情景退出市盈率：8 倍 → 7.4 倍" in text and "期望回报门槛价：31.25 元 → 30.24 元" in text
 

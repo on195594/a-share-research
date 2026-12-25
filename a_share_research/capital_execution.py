@@ -154,34 +154,19 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
     return Matches(None if trades else '首份改变建议后缺少已入账成交记录', trades, dict(by_root))
 
 
-RECENT_DECISIONS = 6
-
-
-def recent(conn: sqlite3.Connection, snapshot: capital_recommendations.Snapshot) -> dict:
-    """What was advised lately, why, and what the owner actually traded. Memory for the author, not standing orders.
-
-    A rerun after new postings also sees the advice it is about to replace for the same close.
-    """
-    records = [rec for _, rec in changes(conn, snapshot.account_scope)]
-    matches = match(conn, snapshot.account_scope, records, as_of=snapshot.as_of, posted_batch_id=snapshot.posted_batch_id)
-    executions = {rec['id']: matches.summary(rec) for rec in records}
-    decisions: list[dict] = []
-    for row in conn.execute(f"""
-        SELECT r.id, r.close_day, r.proposal, r.ruling -> '$.legs' AS legs FROM capital_recommendations r
-        WHERE r.account_scope=? AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
-        ORDER BY r.close_day DESC LIMIT ?
-    """, (snapshot.account_scope, RECENT_DECISIONS)):
-        proposal = json.loads(row['proposal'])
-        decision = dict(close_day=row['close_day'], decision=proposal['decision'])
-        if proposal['decision'] == 'keep':
-            decisions.append(decision | dict(reason=proposal.get('keep_reason')))
-            continue
-        decisions.append(decision | dict(
-            net_shares=capital_recommendations.net_trades(json.loads(row['legs'])),
-            reasons=[{key: change[key] for key in ('reason_vs_keep', 'invalidating_evidence', 'valid_until')}
-                     for change in proposal['changes']],
-            execution=executions[row['id']]))
-    since = min((d['close_day'] for d in decisions), default='')
-    trades = [dict(date=t['date'], side=t['side'], code=t['code'], shares=t['shares'], price=float(t['price']))
-              for t in matches.trades if t['date'] >= since]
-    return dict(decisions=decisions, owner_trades=trades)
+def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
+    """Only a same-close rerun needs the recommendation it supersedes."""
+    row = conn.execute("""
+        SELECT id, close_day, proposal, ruling -> '$.legs' AS legs FROM capital_recommendations
+        WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1
+    """, (scope, close_day)).fetchone()
+    if row is None:
+        return None
+    proposal = json.loads(row['proposal'])
+    decision = dict(recommendation_id=row['id'], close_day=row['close_day'], decision=proposal['decision'])
+    if proposal['decision'] == 'keep':
+        return decision | dict(reason=proposal.get('keep_reason'))
+    return decision | dict(
+        net_shares=capital_recommendations.net_trades(json.loads(row['legs'])),
+        reasons=[{key: change[key] for key in ('reason_vs_keep', 'invalidating_evidence', 'valid_until')}
+                 for change in proposal['changes']])

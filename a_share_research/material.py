@@ -136,17 +136,12 @@ class Material:
 
 
 def holdings_projection(snapshot: dict | None) -> dict | None:
-    """The researcher sees the position facts, not account identity, ledger ids or account size."""
+    """The active theses are hypotheses to check. The ledger remains on the host."""
     if not snapshot:
         return None
-    position = snapshot.get("position")
-    weight = snapshot.get("weight")
-    view = {k: snapshot[k] for k in ("status", "reason", "monitor", "gaps") if snapshot.get(k) is not None}
-    if position:
-        view["position"] = {k: position[k] for k in ("shares", "cost_price", "buy_date", "holding_days", "theses")}
-    if weight:
-        view["weight"] = {k: weight[k] for k in ("weight_pct", "close", "close_date", "total_assets_as_of", "reason")
-                          if k in weight}
+    view = {k: snapshot[k] for k in ("status", "reason") if snapshot.get(k) is not None}
+    if position := snapshot.get("position"):
+        view["theses"] = [{k: thesis[k] for k in ("l1", "l2")} for thesis in position["theses"]]
     return {"status": snapshot["status"], "facts": json.dumps(view, ensure_ascii=False)}
 
 

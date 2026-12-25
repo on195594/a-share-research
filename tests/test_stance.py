@@ -32,7 +32,16 @@ def stance_problems(value, table=None, valuation_value=None):
 def test_fixture_stance_passes_and_schema_names_next_period():
     assert not [p for p in checking.check(report(), MATERIAL) if p['where'] == 'stance']
     assert stance_problems(ADD) == []
-    assert any('stance.action' in p for p in stance_problems(EVIDENCE))
+    assert stance_problems(EVIDENCE)  # Legacy trigger stays read-only.
+    pending = {k: v for k, v in EVIDENCE.items() if k != "trigger"}
+    assert stance_problems(pending) == []
+    draft = report()
+    draft["stance"] = {k: draft["stance"][k] for k in ("text", "cites")} | {"action": "等证据"}
+    draft["gaps"] = [" "]
+    assert any(p["where"] == "gaps" for p in checking.check(draft, MATERIAL))
+    draft["gaps"] = ["尚无下半年经营现金流数据"]
+    assert not any(p["where"] in ("stance", "gaps") for p in checking.check(draft, MATERIAL))
+    assert research.stance_calc(pending, None, MATERIAL.market_date) == {"action": "等证据"}
     schema = research_mcp.author_prompt(material())["prompt"]
     assert '"stance"' in schema and '"period": "2026-09-30"' in schema and 'probability' in schema
 

@@ -91,6 +91,19 @@ def audit_view(value):
     return clean
 
 
+def final_opinion(value) -> dict | None:
+    """Only the review of the published draft counts. Older protocols did not capture agreement."""
+    audit = audit_view(value)
+    if not audit or audit["version"] != "memo" or not audit["rounds"]:
+        return None
+    binding = audit["binding"] or {}
+    last = audit["rounds"][-1]
+    if (not binding.get("completed") or "agree" not in last
+            or not all(binding.get(k) and binding[k] == last.get(k) for k in ("draft_seq", "draft_sha256"))):
+        return None
+    return {k: last[k] for k in ("agree", "critique") if k in last}
+
+
 def binding_view(value):
     if not isinstance(value, dict):
         return None

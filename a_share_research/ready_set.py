@@ -63,7 +63,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
     """The two newest formal blind runs with a stance on the newest coverage, newest first."""
     if card is None:
         return PeriodEvidence([], '无卡')
-    inputs = ('stance_calc', 'valuation_calc', 'market_date', 'prior', 'parent_report_id')
+    inputs = ('stance_calc', 'valuation_calc', 'market_date', 'prior', 'parent_report_id', 'verdict')
     rows = conn.execute(f"""
         WITH formal AS (
             SELECT r.id, r.created_at, coalesce(r.coverage,r.period) AS period
@@ -97,7 +97,7 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             continue
         fields = stance.stance_summary(body, {})
         result.append(dict(report_id=row['id'], run_id=row['run_id'], contract=row['contract'], period=row['period'],
-                           market_date=body.get('market_date'),
+                           market_date=body.get('market_date'), verdict=body.get('verdict'),
                            stance_action=fields['stance_action'], threshold=stance.buy_threshold(fields, stance.hurdle_price(body), day)))
         if len(result) == 1:
             continue

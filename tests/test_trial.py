@@ -71,11 +71,11 @@ def test_capital_trial_repeats_a_decided_close_without_seeing_that_decision(tria
     assert first['status'] == 'done', first['error']
     shown = []
     respond = runner_process.run_fast
-    monkeypatch.setattr(runner_process, 'run_fast', lambda s: (shown.append(s.material['history']['decisions']), respond(s)))
+    monkeypatch.setattr(runner_process, 'run_fast', lambda s: (shown.append(s.material['replaces']), respond(s)))
     second = trial._capital(conn, None)
     assert second['status'] == 'done' and second['result']['proposal']['decision'] == 'keep'
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
-    assert shown == [[]]
+    assert shown == [None]
     with pytest.raises(db.sqlite3.IntegrityError, match='append-only'):
         conn.execute('DELETE FROM capital_recommendations')
 
@@ -85,5 +85,6 @@ def test_research_trial_reports_the_run_it_requested(trial, conn, monkeypatch):
     monkeypatch.setattr(companies, 'company', lambda code: {'code': '600000.SH', 'zwjc': '示例股份'})
     monkeypatch.setattr(worker, 'run_once', lambda conn, lane: conn.execute(
         "UPDATE runs SET status='failed', error='停在这里' WHERE status='queued'"))
-    outcome = trial._research(conn, '600000')
+    outcome = trial._research(conn, '600000', independent=True)
+    assert conn.execute("SELECT intent FROM runs WHERE id=?", (outcome['task_id'],)).fetchone()[0] == 'blind_second_check'
     assert (outcome['status'], outcome['error'], outcome['result']) == ('failed', '停在这里', None)

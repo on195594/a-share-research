@@ -84,7 +84,7 @@ class Facts(BaseModel):
         return dict(session=self.session, captured_at=self.captured_at, cash_pct=None if self.cash_pct is None else str(self.cash_pct),
                     gaps=self.gaps,
                     unposted=self.unposted, positions=[line.model_dump(mode='json', include={
-                        'code', 'cost', 'price', 'quote_at', 'source', *MODEL_FIELDS,
+                        'code', 'price', 'quote_at', 'source', *MODEL_FIELDS,
                     }) | {'held': bool(line.shares)} for line in self.lines])
 
 
