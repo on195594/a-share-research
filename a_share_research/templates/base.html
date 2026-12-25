@@ -27,7 +27,7 @@
     <a href="{{ href }}"{% if path == href or (path ~ '/').startswith(prefixes) %} aria-current="page"{% endif %}><svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24"><path d="{{ icon }}"/></svg>{{ label }}</a>
     {% endfor %}
   </nav>
-  <a href="/connections"{% if path == '/connections' %} aria-current="page"{% endif %}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>设置</a>
+  <a href="/connections"{% if path in ('/connections', '/usage') %} aria-current="page"{% endif %}><svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24"><path d="M3 7h5m5 0h8M3 17h9m5 0h4"/><circle cx="10.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>设置</a>
   <form class="shell-logout" method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="link" type="submit">退出</button></form>
 </div>
 </header>

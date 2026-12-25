@@ -739,6 +739,30 @@ h2 > .small { font-weight: 400; margin-left: 4px; }
 .setting-address { margin-bottom: 16px; }
 .setting-address .hint:empty { display: none; }
 .setting-reset { margin-top: 8px; }
+.setting-list a.setting-row { flex-wrap: nowrap; color: var(--ink); text-decoration: none; }
+.setting-list a.setting-row:hover { background: var(--accent-tint); }
+.setting-list a.setting-row:focus-visible { outline-offset: -3px; }
+.setting-list a.setting-row::after { content: ""; flex: none; width: 6px; height: 6px; border: solid var(--muted); border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+
+/* Model usage: one fold per month, the full page width for its eight columns. */
+.usage-months details > .usage-table { width: 100%; max-width: none; padding: 0; font-size: var(--text-sm); }
+.usage-table :is(th, td) { padding: 9px 6px; }
+.usage-table tbody th { font-weight: 500; }
+.usage-table tfoot :is(th, td) { font-weight: 650; border-bottom: 0; }
+.usage-note { margin-top: 12px; }
+@media (min-width: 641px) {
+  .usage-table :is(th, td):first-child { padding-left: 18px; }
+  .usage-table :is(th, td):last-child { padding-right: 18px; }
+}
+@media (max-width: 640px) {
+  .usage-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .usage-table, .usage-table tbody, .usage-table tfoot { display: block; }
+  .usage-table tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px 12px; padding: 12px 18px; border-top: 1px solid var(--line); }
+  .usage-table tr > :is(th, td) { padding: 0; border: 0; text-align: left; white-space: nowrap; }
+  .usage-table tr > th { grid-column: 1 / 3; font-weight: 650; }
+  .usage-table tr > .usage-cost { grid-area: 1 / 3; text-align: right; font-weight: 650; }
+  .usage-table td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-weight: 400; font-size: var(--text-compact); }
+}
 
 .field-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0 12px; align-items: end; }
 .field-pair[hidden] { display: none; }

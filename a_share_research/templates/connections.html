@@ -77,7 +77,8 @@
 <h1 class="page-title">设置</h1>
 <section aria-labelledby="models-heading">
   <h2 id="models-heading">模型设置</h2>
-  <p class="small muted">改动从下一个任务起生效。保存时不检查模型和凭据，填错时对应任务会在推理前报错停止。<a href="/usage">每月模型用量</a></p>
+  <p class="small muted">改动从下一个任务起生效。保存时不检查模型和凭据，填错时对应任务会在推理前报错停止。</p>
+  <ul class="setting-list"><li><a class="setting-row" href="/usage"><strong>每月模型用量</strong></a></li></ul>
   {% set general_error = model_error and model_purpose not in model_groups | map(attribute=1) | sum(start=[]) | map(attribute=0) %}
   {% if general_error %}<p class="notice caution" role="alert">{{ model_error }}</p>{% endif %}
   {% for title, rows in model_groups %}
