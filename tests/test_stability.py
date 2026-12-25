@@ -140,7 +140,6 @@ def _recorded_trial(
     author_session: str | None = 'a' * 32,
     review_session: str | None = 'b' * 32,
     support_classifier: dict | None = {'provider': 'openai', 'model': 'gpt-6-luna'},
-    issues_classifier: dict | None = {'provider': 'openai', 'model': 'gpt-6-luna'},
     methods: list[dict] | None = [{'card': 'cash-conversion', 'title': '现金流核对', 'method': {'text': '核对回款'}}],
     review_model: str | None = None,
     market_date: str | None = None,
@@ -204,8 +203,6 @@ def _recorded_trial(
     if support_classifier is not None:
         db.log_call(conn, run_id, 'classify', identity=support_classifier | {'purpose': 'support', 'stop_reason': 'stop', 'pi_version': pi_version})
     db.log_call(conn, run_id, 'review', identity=review_call)
-    if issues_classifier is not None:
-        db.log_call(conn, run_id, 'classify', identity=issues_classifier | {'purpose': 'issues', 'stop_reason': 'stop', 'pi_version': pi_version})
     return identity
 
 
@@ -215,7 +212,7 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
     path = tmp_path / 'compare.db'
     conn = db.migrate_database(path)
     _recorded_trial(conn, 1, SAMPLES[116])
-    _recorded_trial(conn, 2, SAMPLES[116], **({'issues_classifier': None} if change == 'partial' else {}))
+    _recorded_trial(conn, 2, SAMPLES[116], **({'support_classifier': None} if change == 'partial' else {}))
     _recorded_trial(conn, 3, SAMPLES[116], support_classifier={'provider': 'openai', 'model': 'other'},
                     pi_version='1.9.0' if change == 'second_variable' else '1.8.0')
     if change in ('no_actual', 'wrong_actual'):
@@ -237,7 +234,7 @@ def test_single_change_needs_evidence_for_every_run(tmp_path, change):
                                allow=('pi_version',), baseline_measured=measured, candidate_measured=measured)
     assert not result['attributable']
     if change == 'partial':
-        assert 'classifier.issues' in result['missing_conditions']
+        assert 'classifier.support' in result['missing_conditions']
     elif change in ('no_actual', 'wrong_actual'):
         assert 'classifier.support' in result['missing_conditions']
     elif change == 'invalid_evidence':

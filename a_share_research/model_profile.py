@@ -23,7 +23,7 @@ Role = Literal["author", "reviewer", "capital", "portfolio"]
 ROLES: tuple[Role, ...] = get_args(Role)
 GenerativePurpose = Literal[Role, "announcement_label"]
 Stage = Literal["author", "review", "capital_decide", "portfolio", "announcement_label"]
-ClassifierPurpose = Literal["support", "issues"]
+ClassifierPurpose = Literal["support"]
 Reasoning = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 Text = Annotated[str, Field(pattern=r"\S")]
 _RAW_PROFILE = PROFILE_PATH.read_bytes()

@@ -274,7 +274,6 @@ class ValuationCalc(TypedDict, total=False):
     scenarios: dict[str, Scenario]
     consensus: dict
     v2: WeightedReturn | None
-    paid_dividends: dict
     not_priced: bool
     error: str
 

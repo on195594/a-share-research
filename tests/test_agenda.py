@@ -6,7 +6,7 @@ import pytest
 
 from a_share_research import db, reading, service
 from a_share_research.checking import check
-from a_share_research.drafts import open_questions, published
+from a_share_research.drafts import published
 from a_share_research.research import _research_context
 from a_share_research import memo
 from support import memos
@@ -73,14 +73,6 @@ def test_published_keeps_prior_status_and_verified_source():
     draft = memo.parse(memos.TEXT, memos.decision(mat), mat).draft
     draft["prior_status"] = statuses()
     assert published(draft)["prior_status"] == statuses()
-
-
-def test_a_true_gap_ships_named_but_a_disputed_status_blocks():
-    gap = [{"id": "I1", "blocking": False, "type": "question", "where": "prior_status[1]", "problem": "缺下一期销售费用"}]
-    assert open_questions(gap, reviewed=True) == gap
-    assert open_questions([{**gap[0], "type": "claim", "blocking": True}], reviewed=True) is None
-    omitted = [{**gap[0], "type": "omission"}]  # Contract 20: an omission ships named, it is not a dispute.
-    assert open_questions(omitted, reviewed=True) == omitted
 
 
 # ---------- real reports ----------

@@ -20,7 +20,7 @@ from a_share_research.core.providers.tushare_common import TushareHTTPError
 from a_share_research import workspace
 from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession, wording_identity
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
-from a_share_research.drafts import open_questions, published
+from a_share_research.drafts import published
 from a_share_research.research_tools import method_cards_dir, run_method_catalog, workspace_digest
 
 log = logging.getLogger(__name__)
@@ -413,12 +413,6 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         body["prior"] = {"report_id": prior["report_id"], "period": prior["period"]}
     if events := material.extra.get("events"):
         body["events"] = events
-    if (unanswered := open_questions(problems, reviewed)) is not None:
-        body["open_questions"] = [{"id": p["id"], "type": p["type"], "where": p["where"], "problem": p["problem"]}
-                                  for p in unanswered]
-        body["gaps"] = body["gaps"] + [f"{'复核指出遗漏' if p['type'] == 'omission' else '复核认为尚未完成'}：{p['problem']}"
-                                       for p in unanswered]
-        problems = []
     if problems:
         review_format = any(p.get("type") == "review_format" for p in problems)
         body["failure"] = {"stage": "review" if reviewed or review_format else "check",

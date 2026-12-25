@@ -21,24 +21,44 @@ BASE = [("2024-04-20", "2023-12-31", 80e8), ("2024-04-20", "2024-03-31", 20e8), 
         ("2025-04-20", "2025-03-31", 30e8)]
 
 
-def history(days=600, start="2024-05-01", cap=2000e4):
+def history(days=600, start="2025-04-21", cap=2000e4):
     return pd.DataFrame({"ts_code": "600519.SH", "trade_date": pd.bdate_range(start, periods=days).strftime("%Y-%m-%d"),
                          "pe_ttm": 1.0, "total_mv": cap})
 
 
-def test_the_rolling_profit_changes_only_when_disclosed_and_ignores_later_restatements():
-    rows = [*BASE, ("2026-04-20", "2024-12-31", 1e8)]
-    known = material.deducted_ttm(deducted(*rows)).set_index("period")["ttm"]
-    assert known.to_dict() == {"2023-12-31": 80e8, "2025-03-31": 110e8}  # 30 + 100 − 20
-    pe = material._core_pe(history(), deducted(*rows)).set_index("trade_date")["pe_ttm"]
-    assert pe["2025-04-18"] == pytest.approx(25) and pe["2025-04-21"] == pytest.approx(2000 / 110)
+def totals(rows, **columns):
+    known = material.deducted_ttm(deducted(*rows).assign(**columns))
+    return {day.date().isoformat(): None if pd.isna(v) else round(v / 1e8, 2) for day, v in zip(known["announced"], known["ttm"])}
 
 
-def test_a_missing_year_earlier_figure_keeps_the_last_known_total_but_not_as_todays_multiple():
-    listed = deducted(("2025-04-20", "2024-12-31", 100e8), ("2025-04-28", "2025-03-31", 30e8))
-    assert list(material.deducted_ttm(listed)["period"]) == ["2024-12-31"]
-    assert material.core_pe_row({"trade_date": "2025-05-06", "total_mv": 2000e4}, listed) is None
-    row = material.core_pe_row({"trade_date": "2025-05-06", "total_mv": 2000e4}, deducted(*BASE))
+def test_the_rolling_profit_uses_only_what_was_disclosed_by_each_day():
+    # 30 + 100 − 20 once both the annual and the first quarter are out; a correction counts from its own date.
+    assert totals(BASE) == {"2024-04-20": None, "2025-04-20": 110.0}
+    assert totals([*BASE, ("2025-06-01", "2024-12-31", 90e8)]) == {"2024-04-20": None, "2025-04-20": 110.0, "2025-06-01": 100.0}
+    late_annual = [*BASE[:2], ("2025-04-28", "2024-12-31", 100e8), ("2025-04-20", "2025-03-31", 30e8)]
+    assert totals(late_annual) == {"2024-04-20": None, "2025-04-20": None, "2025-04-28": 110.0}
+    pe = material._core_pe(history(start="2024-05-01"), deducted(*BASE)).set_index("trade_date")["pe_ttm"]
+    assert pd.isna(pe["2025-04-18"]) and pe["2025-04-21"] == pytest.approx(2000 / 110)
+
+
+def test_versions_filed_under_one_date_blank_the_history_whichever_order_they_arrive():
+    # 000858: the first half of 2025 carries 194.80 and, from a 2026 correction, 46.12 under the same announcement date.
+    rows = [("2025-04-28", "2024-12-31", 317.4e8), ("2025-04-28", "2024-06-30", 188.6e8),
+            ("2025-08-28", "2025-06-30", 194.8e8), ("2025-08-28", "2025-06-30", 46.12e8)]
+    for order in (rows, rows[:2] + rows[:1:-1]):
+        assert totals(order)["2025-08-28"] is None
+    assert totals([*rows[:3], ("2025-08-28", "2025-06-30", 194.8e8)])["2025-08-28"] == 323.6
+
+
+def test_a_restated_or_missing_year_earlier_figure_gives_no_total_and_no_multiple():
+    # 000657: the disclosed bases imply +50%, the source reports +100% on a base restated by a merger.
+    rate = [None, None, None, 50.0]
+    assert totals(BASE, dt_netprofit_yoy=rate)["2025-04-20"] == 110.0
+    restated = deducted(*BASE).assign(dt_netprofit_yoy=[None, None, None, 100.0])
+    market = {"trade_date": "2025-05-06", "total_mv": 2000e4}
+    assert material.core_pe_row(market, restated) is None
+    assert material.core_pe_row(market, deducted(*BASE[2:])) is None  # Just listed: no first quarter a year earlier.
+    row = material.core_pe_row(market, deducted(*BASE))
     assert row is not None and row["values"] == {"2025-05-06": "18.18"}
 
 
@@ -71,17 +91,22 @@ def test_the_report_reference_follows_the_profit_basis_and_never_falls_back(monk
     assert seen == [expected, None]
 
 
+def event(cash, ex_date, *periods):
+    return {"period": periods[0], "periods": set(periods), "restated": Decimal(cash), "ex_date": ex_date, "cash": Decimal(cash)}
+
+
 def test_only_the_first_forecast_years_gone_dividends_are_marked_and_the_price_is_untouched():
-    ttm = {"value": Decimal("3"), "events": [{"period": "2025-12-31", "restated": Decimal("2"), "ex_date": "2026-07-01", "cash": Decimal("2")},
-                                             {"period": "2026-06-30", "restated": Decimal("1"), "ex_date": "2026-10-01", "cash": Decimal("1")}]}
+    ttm = {"value": Decimal("3"), "events": [event("2", "2026-07-01", "2025-12-31"), event("1", "2026-10-01", "2026-06-30")]}
     row = material.paid_dividend_row(ttm, 2026, BODY["market_date"])
-    assert row["values"] == {BODY["market_date"]: "1.00"} and "2026 年度" in row["label"]
+    assert row is not None and row["values"] == {BODY["market_date"]: "1.00"} and "2026 年度" in row["label"]
     value = assumptions()
-    before = valuation.compute(value, BODY["table"], BODY["market_date"])
-    after = valuation.compute(value, [*BODY["table"], row], BODY["market_date"])
+    assert valuation.compute(value, [*BODY["table"], row], BODY["market_date"]) == valuation.compute(value, BODY["table"], BODY["market_date"])
+    last = valuation.program_rows(valuation.pricing_inputs(value), [*BODY["table"], row], BODY["market_date"])[-1]
     # 297.18 亿元 ÷ 36.03 元 = 8.2481 亿股; × 1 元 ÷ (16.5 + 17.13) 亿元
-    assert after.pop("paid_dividends") == pytest.approx({"year": 2026, "per_share": 1.0, "share_of_neutral": 297.18 / 36.03 / 33.63})
-    assert after == before
-    priced = valuation.pricing_inputs(value)
-    last = valuation.program_rows(priced, [*BODY["table"], row], BODY["market_date"])[-1]
-    assert last["values"] == {"result": "24.53"} and "不应包含" in last["label"]
+    assert last["values"] == {"result": "24.53"} and last["calculation"]["metric"] == "paid_dividends"
+
+
+def test_a_payout_filed_under_two_fiscal_years_is_left_out_rather_than_guessed():
+    ttm = {"events": [event("0.05", "2026-01-20", "2025-09-30", "2026-01-07")]}
+    assert material.paid_dividend_row(ttm, 2026, "2026-12-24") is None
+    assert material.paid_dividend_row({"events": [event("0.05", "2025-12-20", "2024-12-31", "2025-06-30")]}, 2026, "2026-12-24") is not None

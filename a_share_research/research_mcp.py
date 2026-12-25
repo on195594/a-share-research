@@ -134,12 +134,6 @@ DOUBT_TEXTS = load_texts("research/review_doubts.reasons.json", *DOUBT_REASONS)
 CLASSIFY_BATCH = 4
 # Review rejections the author may answer; the next blocking review ends the run as failed.
 MAX_REVIEW_REJECTIONS = 2
-ISSUE_CATEGORIES = ("fact", "basis", "calculation", "omission", "judgment", "gap")
-ISSUE_CRITERIA = load_texts("research/classify_issue_category.criteria.json", *ISSUE_CATEGORIES)
-BLOCKING_CATEGORIES = {"fact", "basis", "calculation"}
-# An error is often split between these three, so their sum decides, not the top category. A missed error ships while a
-# false return costs one revision, so the line sits below even odds. scripts/issue_eval.py measures it on labelled issues.
-ERROR_AT = 0.4
 
 _SUBMISSION_WORDING = tool_wording("research/tools/submission.fields.json", {
     "submit": (SubmitInput, ("responses",)),
@@ -306,29 +300,6 @@ def _support_answered(answers: dict, cited: dict, uncited: dict) -> bool:
         isinstance(a := answers.get(k), dict) and _probability(a.get("probability")) for k in uncited)
 
 
-def _issue_questions(issues: list[dict], memo_text: str) -> list[dict]:
-    questions = {f"i{i}_category": {"type": "choice", "criteria": ISSUE_CRITERIA,
-                                    "instructions": render_prompt("research/classify_issue_category.j2", index=i).rstrip("\n")}
-                 for i in range(len(issues))}
-    # Each request carries the whole memo: the category depends on what the report actually says.
-    return [{"context": {"state": {"report": memo_text, "issues": {
-        k.rsplit("_", 1)[0]: issues[int(k[1:].rsplit("_", 1)[0])] for k in chunk}},
-        "questions": {k: questions[k] for k in chunk}}}
-        for chunk in (list(questions)[i:i + CLASSIFY_BATCH] for i in range(0, len(questions), CLASSIFY_BATCH))]
-
-
-def _issues_answered(answers: dict, count: int) -> bool:
-    return all(isinstance(a := answers.get(f"i{i}_category"), dict) and isinstance(p := a.get("probabilities"), dict)
-               and all(_probability(p.get(c)) for c in ISSUE_CATEGORIES) for i in range(count))
-
-
-def issue_category(answer: dict) -> str:
-    """The likeliest category on the side, error or not, that the summed probabilities put the issue on."""
-    p = answer["probabilities"]
-    error = sum(p[c] for c in BLOCKING_CATEGORIES) >= ERROR_AT
-    return max((c for c in ISSUE_CATEGORIES if (c in BLOCKING_CATEGORIES) == error), key=lambda c: p[c])
-
-
 def _answers(results: list[dict]) -> dict[str, dict] | None:
     """A failed batch invalidates the entire classification."""
     merged = {}
@@ -340,12 +311,11 @@ def _answers(results: list[dict]) -> dict[str, dict] | None:
 
 
 def _public(problems: list[dict]) -> list[dict]:
-    return [{k: v for k, v in p.items() if k in ("id", "where", "problem", "excerpt", "category", "evidence")} for p in problems]
+    return [{k: v for k, v in p.items() if k in ("id", "where", "problem", "excerpt", "evidence")} for p in problems]
 
 
 def _public_blocking(blocking: list[dict]) -> list[dict]:
-    return [{"id": i["id"], "category": i.get("category"), "problem": i["text"], "evidence": i["evidence"]}
-            for i in blocking]
+    return [{"id": i["id"], "problem": i["text"], "evidence": i["evidence"]} for i in blocking]
 
 
 def _valuation_summary(draft: dict, material: Material) -> dict | None:
@@ -357,9 +327,6 @@ class _SupportSentences(NamedTuple):
     """The sentences sent to the classifier, by question key."""
     cited: dict[str, memo.Entry]
     uncited: dict[str, memo.Entry]
-
-
-type _PendingClassification = tuple[Literal["support"], _SupportSentences] | tuple[Literal["issues"], list[dict]]
 
 
 class ResearchSession:
@@ -392,7 +359,7 @@ class ResearchSession:
         self.review_rounds: list[dict] = []
         self.review_rejections = 0
         self.classify_paths: list[str] = []
-        self._pending: _PendingClassification | None = None
+        self._pending: _SupportSentences | None = None
         self.session_dir: Path | None = None  # where the runner keeps both roles' transcripts
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
@@ -490,7 +457,7 @@ class ResearchSession:
         uncited = {f"u{i}": e for i, e in enumerate(parsed.uncited)}
         if not cited and not uncited:
             return self._start_review(submission, parsed, [])
-        self._pending = ("support", _SupportSentences(cited=cited, uncited=uncited))
+        self._pending = _SupportSentences(cited=cited, uncited=uncited)
         return {"status": "classify", "purpose": "support", "requests": _support_questions(cited, uncited, self.material)}
 
     def _support_result(self, asked: _SupportSentences, answers) -> dict:
@@ -544,51 +511,21 @@ class ResearchSession:
         round_ = {"draft_seq": self.draft_seq, "draft_sha256": self.submission.sha256, "agree": args["agree"],
                   "critique": args["critique"], "issues": issues, "doubts": self.doubts}
         self.review_rounds.append(round_)
-        if not issues:
-            return self._settle_review([])
-        self._pending = ("issues", issues)
-        return {"status": "classify", "purpose": "issues", "requests": _issue_questions(
-            [{"text": i["text"], "evidence": i["evidence_text"]} for i in issues], self.submission.memo)}
-
-    def _issue_result(self, issues: list[dict], answers) -> dict:
-        if answers is not None and not _issues_answered(answers, len(issues)):
-            answers = None
-        # A reviewer who rejects the report gets the author to answer every issue once, whatever its category. Issues
-        # that are not errors never use up the last rejection: one that survives the revision ships as an open question
-        # instead of failing the run.
-        returned = any(i["blocking"] and "category" in i and i["category"] not in BLOCKING_CATEGORIES
-                       for r in self.review_rounds[:-1] for i in r["issues"])
-        answer_all = (not self.review_rounds[-1]["agree"] and not returned
-                      and self.review_rejections < MAX_REVIEW_REJECTIONS)
-        self.classify_paths.append("issues:error_all_blocking" if answers is None else "issues:classified")
-        for i, issue in enumerate(issues):
-            if answers is None:
-                issue["blocking"] = True
-                continue
-            category = issue_category(answers[f"i{i}_category"])
-            issue |= {"category": category, "blocking": category in BLOCKING_CATEGORIES or answer_all}
         return self._settle_review(issues)
 
     def _settle_review(self, issues: list[dict]) -> dict:
+        """Every issue goes back: the reviewer files only verified errors here, and disagreement in the critique."""
         submission, parsed = self._review_input()
         self.reviewed_seq, self.reviewed_sha256 = self.draft_seq, submission.sha256
-        blocking = [i for i in issues if i["blocking"]]
-        index = parsed.draft["evidence_index"]
         for issue in issues:
-            positions = memo.issue_locations(index, issue["cites"])
-            issue["where"] = f"memo[{positions[0]}]" if positions else "missing"
-            if not issue["blocking"]:
-                for pos in positions:
-                    index[pos].setdefault("question_ids", []).append(issue["id"])
-        self.problems = [{"id": i["id"], "type": "omission" if i.get("category") in ("omission", "gap") else "question",
-                          "where": i["where"], "problem": i["text"], "blocking": False}
-                         for i in issues if not i["blocking"]]
-        self.blocking = blocking
-        if not blocking:
+            positions = memo.issue_locations(parsed.draft["evidence_index"], issue["cites"])
+            issue |= {"where": f"memo[{positions[0]}]" if positions else "missing", "blocking": True}
+        self.blocking = issues
+        self.problems = [{"id": i["id"], "type": "claim", "where": i["where"], "problem": i["text"], "blocking": True}
+                         for i in issues]
+        if not issues:
             return {"status": "complete", "problems": []}
-        public = _public_blocking(blocking)
-        held = [{"id": i["id"], "type": "claim", "where": i["where"], "problem": i["text"], "blocking": True} for i in blocking]
-        self.problems = held + self.problems
+        public = _public_blocking(issues)
         self.review_rejections += 1
         self._checkpoint()
         if self.review_rejections > MAX_REVIEW_REJECTIONS:
@@ -601,23 +538,19 @@ class ResearchSession:
     def _classify_result(self, args: dict) -> dict:
         if self._pending is None:
             raise ValueError("没有等待决策模型结果的步骤")
-        pending = self._pending
+        asked = self._pending
         self._pending = None
         # Full answers with what each was about: thresholds can only be recalibrated from what production saw.
-        subjects = ({f"i{i}_category": issue["id"] for i, issue in enumerate(pending[1])} if pending[0] == "issues"
-                    else {k: e.where for k, e in (pending[1].cited | pending[1].uncited).items()})
+        subjects = {k: e.where for k, e in (asked.cited | asked.uncited).items()}
         with db.transaction(self.conn):
             for result in args["results"]:
                 answered = result["answers"] or {}
                 db.log_call(self.conn, self.run_id, "classify", usage=result["usage"], seconds=result["seconds"],
                             error=f"决策模型未完成（{result['stop_reason']}）" if result["stop_reason"] != "stop" else None,
-                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": pending[0],
+                            identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": "support",
                                                           "draft_seq": self.draft_seq, "answers": answered,
                                                           "subjects": {k: subjects[k] for k in answered if k in subjects}})
-        answers = _answers(args["results"])
-        if pending[0] == "support":
-            return self._support_result(pending[1], answers)
-        return self._issue_result(pending[1], answers)
+        return self._support_result(asked, _answers(args["results"]))
 
     def _reviewed(self) -> bool:
         return (self.submission is not None and self.reviewed_seq == self.draft_seq

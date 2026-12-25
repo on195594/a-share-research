@@ -121,20 +121,18 @@
       {% if body.failure %}<p class="small">停止阶段：{{ {'check': '原文与计算检查', 'review': '独立复核'}.get(body.failure.stage, '研究处理') }}；{{ {'review_format': '复核响应无效，未接受解决声明', 'substantive_review': '实质问题仍未解决', 'citation_calculation': '引用、数字或报告结构检查未通过', 'source_input': '来源身份存在冲突', 'generation_format': '成文响应格式无效'}.get(body.failure.category, '流程未能完成') }}。<a href="?scope=1#research-scope">查看具体问题与已存原文</a>；不会自动重跑。</p>{% endif %}
       {% if last_passed %}<p><a href="/reports/{{ last_passed.id }}">查看上次通过复核的报告 · {{ last_passed.created_at[:10] }}</a></p>{% endif %}
     {% endif %}
-    {% if revisions and (revisions.changed or revisions.compared) %}
+    {% if revisions and (revisions.changed or not revisions.not_compared) %}
     <details class="block" id="revisions" tabindex="-1">
-      <summary>与上次相比的假设{% if revisions.hurdle_only %} · 估值假设未改，门槛价随行情日变动{% if revisions.changed | length > 1 %}，另有 {{ revisions.changed | length - 1 }} 项预测调整{% endif %}{% elif revisions.changed %} · {{ revisions.changed | length }} 项变化{% else %} · 未改{% endif %}</summary>
-      <p class="small muted">程序按两次报告的冻结数字对比，<a href="/reports/{{ revisions.report_id }}">查看上次报告</a>。</p>
+      <summary>与上次相比的估值与预测 · {% if revisions.changed %}{{ revisions.changed | length }} 项变化{% else %}所比较的数字未变{% endif %}</summary>
+      <p class="small muted">程序比较两次报告冻结的估值输入、门槛价和同期预测区间，不含文字写的触发条件。<a href="/reports/{{ revisions.report_id }}">查看上次报告</a>。{% for reason in revisions.not_compared %}{{ reason }}。{% endfor %}</p>
       {% if revisions.changed %}
-      <div class="table-wrap" tabindex="0" role="region" aria-label="与上次报告相比变化的假设">
+      <div class="table-wrap" tabindex="0" role="region" aria-label="与上次报告相比变化的数字">
         <table>
           <thead><tr><th scope="col">项目</th><th scope="col" class="num">上次</th><th scope="col" class="num">本次</th></tr></thead>
           <tbody>{% for c in revisions.changed %}<tr><th scope="row">{{ c.item }}</th><td class="num">{{ c.before }}</td><td class="num">{{ c.after }}</td></tr>{% endfor %}</tbody>
         </table>
       </div>
       {% endif %}
-      {% if revisions.unchanged %}<p class="small muted">未变：{{ revisions.unchanged | join('、') }}。</p>{% endif %}
-      {% if not revisions.compared %}<p class="small muted">上次或本次没有可比的估值记录，估值假设未对比。</p>{% endif %}
     </details>
     {% endif %}
     {% if report.passed and body.open_questions %}

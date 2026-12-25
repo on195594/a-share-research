@@ -49,7 +49,7 @@
         {% endfor %}</tbody>
       </table>
     </div>
-    <p class="muted small">假设派息率 {{ number(v.payout_pct, '%') }}{% if calc.paid_dividends %}（只计买入后能收到的；{{ calc.paid_dividends.year }} 年度已除权每股 {{ compact(calc.paid_dividends.per_share) }} 元，约占中性前两年利润 {{ percent(calc.paid_dividends.share_of_neutral) }}，不应计入）{% endif %}；年化回报按退出市值与退出前累计分红计算。</p>
+    <p class="muted small">假设派息率 {{ number(v.payout_pct, '%') }}{% if rows.get('M.dps_paid') and (rows['M.dps_paid']['values'].values() | first | float) > 0 %}（{{ calc.years[0] }} 年度另有每股 {{ rows['M.dps_paid']['values'].values() | first }} 元已除权，现在买入收不到）{% endif %}；年化回报按退出市值与退出前累计分红计算。</p>
     {% if not body.evidence_index %}<h3>假设依据</h3>
     {{ items(v.rationale, rows, '假设依据', documents) }}{% endif %}
 
@@ -78,7 +78,7 @@
 
     <details class="block">
       <summary>历史 PE 与卖方预测对照</summary>
-      <h3>近 5 年 PE 分位参照 · {{ '扣非' if calc.pe_reference and calc.pe_reference.basis == 'core_profit' else '归母' }}口径</h3>
+      <h3>近 5 年 PE 分位参照 · {{ '扣非' if ((calc.pe_reference.basis or 'net_profit') if calc.pe_reference else calc.basis) == 'core_profit' else '归母' }}口径</h3>
       {% if calc.pe_reference %}<p>30 分位 <span class="num">{{ number(calc.pe_reference.p30, ' 倍') }}</span> · 50 分位 <span class="num">{{ number(calc.pe_reference.p50, ' 倍') }}</span> · 70 分位 <span class="num">{{ number(calc.pe_reference.p70, ' 倍') }}</span>。</p>
       <p class="muted small">{% if calc.pe_reference.basis == 'core_profit' %}按 TuShare 每日总市值除以当时已披露的滚动四季扣非归母净利润计算，剔除亏损日。{% else %}来源：报告行情日对应的 TuShare 历史市盈率，剔除空值与非正值。{% if calc.basis == 'core_profit' %}本报告用扣非利润测算，与这组分位口径不同，不宜直接比较。{% endif %}{% endif %}</p>
       {% else %}<p class="muted">未记录同口径的近 5 年 PE 分位，资料缺口见报告记录。</p>{% endif %}

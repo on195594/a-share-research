@@ -27,7 +27,7 @@ valuation
 - 利润看公司已经证明的能力能走到哪：已披露的经营结果、订单和产能爬坡、供需与价格，以及管理层过去说到做到的程度。还没有证据支撑的计划放进{{ optimistic }}情景。
 - exit_pe 是第三年末市场最可能为这门生意付的倍数，由那时的增速、资本回报和所处周期决定。近五年市盈率分布和同业现值是参照，不是起点；参照须与 basis 同口径，扣非利润对 M.core_pe_ttm 各行，归母利润对 M.pe_ttm 各行，缺同口径的行就不作比较；明显偏离近五年中位数时，写明是什么长期变化让过去不再适用。周期高点的利润配更低的倍数。
 - {{ conservative }}和{{ optimistic }}从{{ neutral }}向两边展开。利润难估就把情景拉开。
-- payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红扣掉再算，扣多少看 valuation 返回的已除权占比。有扣减时，正文写明全年派息率、扣掉多少、得到多少。
+- payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红先扣掉，valuation 会返回它约占多少。
 - 用 valuation 测算最终情景，它会指出不合规的输入；## {{ headings.valuation }} 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才不定价，改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
@@ -50,8 +50,8 @@ prior_status
 - 对 prior.json 中 risks、checkpoints 的每一条按下标（从 0 起）各判定一次，上次议程的交代只写在这里。risks 用：{{ risk_statuses | join('、') }}；checkpoints 用：{{ checkpoint_statuses | join('、') }}。
 - text 写本期证据并带引用标记。仅“{{ no_evidence | join('”、“') }}”可不带出处，也不写数字，交代证据缺口或待核时点。
 - 以 prior.json 的报告期和逐项公告检索范围为基线，判断新披露或更正是否改变盈利、估值或行动条件。report.md 的风险和检查点重新挑选。
-- prior.json 的 valuation 是上次的假设，不是约束。你现在的看法不同就改，在 ## {{ headings.valuation }} 写明改了什么、为什么上次的取值不对或不再适用；看法没变就沿用，不为显得有新意而改。
-- 两次的情景、派息率、门槛价和预测区间由程序逐项对比，列在报告页。正文只写改动的原因，不写“买入条件没有改变”“估值假设维持”这类总括。
+- prior.json 的 valuation 是上次的假设，不是约束。看法不同就改，在 ## {{ headings.valuation }} 写明上次的取值为什么不再适用；看法没变就沿用，不为显得有新意而改。
+- 前后数字由程序逐项列在报告页，正文不必罗列。说某项维持时，写明是哪一项、凭什么证据，不写“买入条件没有改变”这类总括。
 {%- endif %}
 {%- if events %}
 
@@ -68,6 +68,6 @@ sources
 {{ last_rejection.critique }}
 
 阻断问题：
-{% for p in last_rejection.problems %}- {{ p.id }}{% if p.category %}（{{ p.category }}）{% endif %}：{{ p.problem }}{% if p.evidence %}（依据：{{ p.evidence }}）{% endif %}
+{% for p in last_rejection.problems %}- {{ p.id }}：{{ p.problem }}{% if p.evidence %}（依据：{{ p.evidence }}）{% endif %}
 {% endfor %}
 {%- endif %}

@@ -1,14 +1,13 @@
-"""What a continuation changed in its assumptions, computed from both reports' frozen numbers.
+"""Which numbers a continuation changed since the report it follows, read from both reports' frozen inputs.
 
-Prose that says "the buying terms are unchanged" is not evidence: the author's prior.json, the reviewer's prompt and every
-reader of the report take the answer from here. The stance stays out, because an author must not inherit the last answer.
+It says what differs, never why: the program does not know the reason, and the buying terms also include wording it does
+not compare. The stance stays out, because an author must not inherit the last answer.
 """
 from collections.abc import Mapping
+from decimal import Decimal
 from typing import TypedDict
 
 from a_share_research import stance as stances, valuation
-
-HURDLE = "期望回报门槛价"
 
 
 class Change(TypedDict):
@@ -19,9 +18,7 @@ class Change(TypedDict):
 
 class Revisions(TypedDict):
     changed: list[Change]
-    unchanged: list[str]
-    compared: bool  # False: a report did not record comparable assumptions, so silence here means nothing.
-    hurdle_only: bool  # The price moved with the market date, share count or payouts already made; no assumption did.
+    not_compared: list[str]  # Why some numbers are missing here; an empty `changed` says nothing about those.
 
 
 def pricing(value, hurdle) -> dict | None:
@@ -39,14 +36,17 @@ def pricing(value, hurdle) -> dict | None:
         if scenario is None or any(k not in scenario for k in fields):
             return None
         anchored[name] = {k: scenario[k] for k in fields}
-    return {**{k: value[k] for k in inputs}, "scenarios": anchored, "hurdle_price": round(float(hurdle), 4)}
+    return {**{k: value[k] for k in inputs}, "scenarios": anchored, "hurdle_price": round(float(hurdle), 2)}
+
+
+FORECAST_FIELDS = ("metric", "period", "low", "high", "confidence")
 
 
 def terms(report: Mapping, hurdle=None) -> dict:
     """The comparable numbers of a saved report, or of a draft whose hurdle price the host has just computed."""
     value = report.get("valuation")
-    out: dict = {"forecasts": [{k: item["forecast"][k] for k in ("metric", "period", "low", "high")}
-                               for item in report.get("checkpoints") or [] if "forecast" in item]}
+    forecasts = [item.get("forecast") or {} for item in report.get("checkpoints") or []]
+    out: dict = {"forecasts": [{k: f[k] for k in FORECAST_FIELDS} for f in forecasts if all(k in f for k in FORECAST_FIELDS)]}
     if isinstance(value, Mapping) and "not_priced" in value:
         out["not_priced"] = True
     elif priced := pricing(value, stances.hurdle_price(report) if hurdle is None else hurdle):
@@ -55,48 +55,54 @@ def terms(report: Mapping, hurdle=None) -> dict:
 
 
 def _number(value) -> str:
-    text = f"{float(value):.2f}".rstrip("0").rstrip(".")
-    return "0" if text == "-0" else text
+    """The input as given: rounding here would show two different inputs as one."""
+    return f"{Decimal(str(value)).normalize():f}"
 
 
-def _valuation_items(value: dict) -> dict[str, str]:
+def _pricing_items(value: dict, years: list[int], same_basis: bool) -> dict[str, str]:
     out = {"利润口径": "扣非归母净利润" if value["basis"] == "core_profit" else "归母净利润",
            "测算年度": f"{value['years'][0]}–{value['years'][-1]}"}
-    for name, scenario in value["scenarios"].items():
-        out[f"{name}情景利润"] = " / ".join(map(_number, scenario["profit"])) + " 亿元"
-        out[f"{name}情景退出市盈率"] = f"{_number(scenario['exit_pe'])} 倍"
-        out[f"{name}情景概率"] = f"{_number(scenario['probability'])}%"
-    return out | {"派息率": f"{_number(value['payout_pct'])}%", HURDLE: f"{value['hurdle_price']:.2f} 元"}
+    if same_basis:
+        for name, scenario in value["scenarios"].items():
+            profit = dict(zip(value["years"], scenario["profit"]))
+            if years:
+                span = f"{years[0]}–{years[-1]}" if len(years) > 1 else f"{years[0]}"
+                out[f"{name}情景 {span} 年利润"] = " / ".join(_number(profit[y]) for y in years) + " 亿元"
+            out[f"{name}情景退出市盈率"] = f"{_number(scenario['exit_pe'])} 倍"
+            out[f"{name}情景概率"] = f"{_number(scenario['probability'])}%"
+        out["派息率"] = f"{_number(value['payout_pct'])}%"
+    return out | {"期望回报门槛价": f"{value['hurdle_price']:.2f} 元"}
 
 
-def _forecast_items(before: list[dict], after: list[dict], table: list) -> tuple[dict[str, str], dict[str, str]]:
-    """Forecast ranges for the periods both reports looked at; a period disclosed in between is settled, not revised."""
-    shared = {f["period"] for f in before} & {f["period"] for f in after}
+def _forecast_items(forecasts: list[dict], shared: set[str], table: list) -> dict[str, str]:
     rows = {r["id"]: r for r in table}
-
-    def ranges(forecasts):
-        out: dict[str, str] = {}
-        for f in forecasts:
-            if f["period"] in shared:
-                row = rows.get(f["metric"], {})
-                out[f"{f['period']} {row.get('label', f['metric'])}预测"] = (
-                    f"{_number(f['low'])} 至 {_number(f['high'])} {row.get('unit', '')}".rstrip())
-        return out
-    return ranges(before), ranges(after)
+    out = {}
+    for f in forecasts:
+        if f["period"] in shared:
+            row = rows.get(f["metric"], {})
+            amount = f"{_number(f['low'])} 至 {_number(f['high'])} {row.get('unit', '')}".rstrip()
+            out[f"{f['period']} {row.get('label', f['metric'])}预测"] = f"{amount}（把握 {_number(f['confidence'])}%）"
+    return out
 
 
 def compare(before: Mapping, after: Mapping, table: list) -> Revisions:
-    """Every assumption of either report, split by whether the reader would see a different number."""
-    old, new = _forecast_items(before.get("forecasts") or [], after.get("forecasts") or [], table)
+    """Every compared number that differs. Profit is matched by calendar year and only on one profit basis."""
+    # A period disclosed in between is settled, not revised, so only periods both reports forecast are compared.
+    earlier, later = before.get("forecasts") or [], after.get("forecasts") or []
+    shared = {f["period"] for f in earlier} & {f["period"] for f in later}
+    old, new = _forecast_items(earlier, shared, table), _forecast_items(later, shared, table)
+    not_compared = []
     was, now = before.get("valuation"), after.get("valuation")
-    missing = "未设"
     if was and now:
-        old, new = _valuation_items(was) | old, _valuation_items(now) | new
+        years = sorted(set(was["years"]) & set(now["years"]))
+        same_basis = was["basis"] == now["basis"]
+        if not same_basis:
+            not_compared.append("两次利润口径不同，情景利润、倍数和派息率不能直接比较")
+        old, new = (_pricing_items(side, years, same_basis) | items for side, items in ((was, old), (now, new)))
     elif (was or before.get("not_priced")) and (now or after.get("not_priced")):
         old, new = ({"定价": "已定价" if side else "不定价"} | items for side, items in ((was, old), (now, new)))
-    changed: list[Change] = [{"item": k, "before": old.get(k, missing), "after": new.get(k, missing)}
-                             for k in old | new if old.get(k) != new.get(k)]
-    assumptions = {c["item"] for c in changed if not c["item"].endswith("预测")}
-    return {"changed": changed, "unchanged": [k for k in old if old[k] == new.get(k)],
-            "compared": bool((was or before.get("not_priced")) and (now or after.get("not_priced"))),
-            "hurdle_only": assumptions == {HURDLE}}
+    else:
+        not_compared.append("上次或本次没有可比的估值记录")
+    return {"changed": [{"item": k, "before": old.get(k, "未设"), "after": new.get(k, "未设")}
+                        for k in old | new if old.get(k) != new.get(k)],
+            "not_compared": not_compared}

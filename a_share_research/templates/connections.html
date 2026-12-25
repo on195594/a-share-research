@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}设置 · 个股研究{% endblock %}
-{% set classifier_labels = {'classifier_support': '引文支持分类', 'classifier_issues': '复核问题分类'} %}
+{% set classifier_labels = {'classifier_support': '引文支持分类'} %}
 {% set model_groups = [
   ('研究与公告', [('author', '研究作者'), ('reviewer', '复核')] + classifier_labels | items | list + [('announcement_label', '公告标题标注')]),
   ('资金与持仓', [('capital', '资金决定'), ('portfolio', 'AI 持仓分析')]),

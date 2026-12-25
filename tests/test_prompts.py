@@ -118,7 +118,7 @@ def test_wording_version_follows_every_shipped_file(tmp_path, monkeypatch):
     descriptions.write_text(descriptions.read_text() + "\n")
     assert prompts.wording_version("research") != shipped
     assert prompts.wording_version("research", tools=False) == instructions
-    criteria = tmp_path / "prompts/research/classify_issue_category.criteria.json"
+    criteria = tmp_path / "prompts/research/classify_support_claim.criteria.json"
     criteria.rename(criteria.with_name("renamed.json"))
     assert prompts.wording_version("research", tools=False) != instructions
     assert prompts.wording_version("capital") == others
@@ -166,7 +166,7 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
                 render_capital_system_prompt(), capital_decide.proposal_schema(["600519"]),
                 labels["system_prompt"], labels["prompt"])
 
-    def run_submission_and_asymmetric_classifiers():
+    def run_submission_and_support_classifier():
         case = deepcopy(moutai)
         run_id = db.create_run(scan_db, case.code, status="running")
         db.save_material(scan_db, run_id, case.snapshot())
@@ -186,29 +186,26 @@ def test_author_only_edit_keeps_facts_review_and_classification_isolated(scan_db
         to_review = session._classify_result({"results": [failed for _ in support_req["requests"]]})
         assert to_review["status"] == "review" and session.doubts
 
-        # Issue classification failure treats all review issues as blocking (never ships unverified).
-        issue_req = session._review({"agree": False, "critique": "核对口径",
-                                     "issues": [{"text": "现金流期间有误", "evidence": "[T.op_cash]"}]})
-        assert issue_req["status"] == "classify"
-        blocked = session._classify_result({"results": [failed for _ in issue_req["requests"]]})
+        blocked = session._review({"agree": False, "critique": "核对口径",
+                                   "issues": [{"text": "现金流期间有误", "evidence": "[T.op_cash]"}]})
         assert blocked["status"] == "rejected" and blocked["stage"] == "review"
 
         # Valid revision + normal classification + clean review approves that exact draft digest.
         memos.reviewed(session)
         _, problems, reviewed = session.finish()
         assert reviewed and not problems
-        return ctx["system_prompt"], support_req["requests"], issue_req["requests"]
+        return ctx["system_prompt"], support_req["requests"]
 
-    original, support, issue = run_submission_and_asymmetric_classifiers()
+    original, support = run_submission_and_support_classifier()
     assert author_prompt(cable)["system_prompt"] == original
     frozen = consumers()
     # Exercise a removable author-only edit without making its wording a permanent test requirement.
     loader = ChoiceLoader([DictLoader({"research/author_system.j2": "隔离演练：直接写判断。"}), prompts._ENV.loader])
     with monkeypatch.context() as isolated:
         isolated.setattr(prompts, "_ENV", prompts._ENV.overlay(loader=loader))
-        changed, new_support, new_issue = run_submission_and_asymmetric_classifiers()
+        changed, new_support = run_submission_and_support_classifier()
         assert changed == author_prompt(cable)["system_prompt"] != original
-        assert (new_support, new_issue) == (support, issue)
+        assert new_support == support
         assert consumers() == frozen
     assert author_prompt(cable)["system_prompt"] == original
     assert consumers() == frozen

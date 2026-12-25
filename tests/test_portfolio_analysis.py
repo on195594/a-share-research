@@ -498,6 +498,7 @@ def test_public_sources_respect_financial_company_and_etf(monkeypatch):
         assert code != '515800'
         data = frames(CAPTURES['000858'])
         data['income']['comp_type'] = '2' if code == '600000' else '1'
+        data['indicator'] = data['deducted']  # Same rows; the capture kept only the projected columns.
         return data
 
     monkeypatch.setattr(sources, 'financials', statements)

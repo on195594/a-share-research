@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, memo, research, research_mcp, research_queries, workspace
-from a_share_research.drafts import open_questions
 from a_share_research.material import Material
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
@@ -197,10 +196,6 @@ def test_frozen_submission_and_review_binding(session):
 
     receipt = session._review({"agree": False, "critique": "扣非口径有误", "issues": [
         {"text": "扣非利润数字取错期间", "evidence": f"[{CORE_PROFIT_LINES}]"}]})
-    assert receipt["status"] == "classify"
-    choice = {"i0_category": memos.issue_answer(fact=0.9)}
-    receipt = session._classify_result({"results": [
-        {"answers": choice, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
     assert receipt["status"] == "rejected" and receipt["stage"] == "review"
     assert session.reviewed_seq == session.draft_seq == 1
 
@@ -212,77 +207,40 @@ def test_frozen_submission_and_review_binding(session):
         session.finish()
 
 
-def test_review_issue_classification_decides_blocking(session):
-    receipt = submit(session, memo_text())
-    session._classify_result({"results": [answers(r) for r in receipt["requests"]]})
-    receipt = session._review({"agree": True, "critique": "基本同意", "issues": [
-        {"text": "中性情景利润可能偏乐观", "evidence": ""}, {"text": "可补充分红政策", "evidence": ""}]})
-    picks = {"i0_category": "judgment", "i1_category": "gap"}
-    answers_ = {k: memos.issue_answer(**{v: 0.8}) for k, v in picks.items()}
-    receipt = session._classify_result({"results": [
-        {"answers": answers_, "stop_reason": "stop", "usage": None, "seconds": 0.1, "identity": {}}]})
-    assert receipt["status"] == "complete"
-    report, problems, reviewed = session.finish()
-    assert reviewed and not any(p["blocking"] for p in problems)
-    assert report["memo"].startswith("## 结论") and report["evidence_index"] and "business" not in report and "financial" not in report
-    assert session.review_audit()["classify_paths"] == ["support:classified", "issues:classified"]
-
-
-def _review_round(session, turn, agree, *categories):
+def _review_round(session, turn, agree, *issues):
     receipt = submit(session, memo_text().replace("暂不建仓", "暂不建仓" + "，再等等" * turn))
     session._classify_result(memos.classified(receipt))
-    receipt = session._review({"agree": agree, "critique": "暂不放行", "issues": [
-        {"text": f"漏掉回购占用的现金{i}", "evidence": ""} for i in range(len(categories))]})
-    return session._classify_result(memos.classified(receipt, *categories))
+    return session._review({"agree": agree, "critique": "基本同意", "issues": [{"text": t, "evidence": ""} for t in issues]})
 
 
-def test_issues_the_reviewer_rejects_over_go_back_once_then_ship_named(session):
-    # Runs 412 and 423 shipped with the reviewer saying no, and the author never saw the omissions or the judgment.
-    first = _review_round(session, 0, False, "omission", "judgment")
+def test_a_review_without_issues_publishes_even_when_the_reviewer_disagrees(session):
+    # Disagreement belongs in the critique the reader sees; only errors to correct go back.
+    assert _review_round(session, 0, False)["status"] == "complete"
+    report, problems, reviewed = session.finish()
+    assert reviewed and not problems
+    assert report["memo"].startswith("## 结论") and report["evidence_index"] and "business" not in report and "financial" not in report
+    assert session.review_audit()["classify_paths"] == ["support:classified"]
+
+
+@pytest.mark.parametrize("agree", [True, False])
+def test_every_issue_the_reviewer_files_goes_back(session, agree):
+    # Runs 412, 423 and 376 shipped errors the reviewer had filed, because a second model called them something else.
+    first = _review_round(session, 0, agree, "漏掉回购占用的现金", "门槛价下调另有原因")
     assert first["status"] == "rejected" and [p["id"] for p in first["problems"]] == ["R1.1", "R1.2"]
-    assert _review_round(session, 1, False, "omission")["status"] == "complete"
-    _, problems, reviewed = session.finish()
-    assert reviewed and [(p["id"], p["type"], p["blocking"]) for p in problems] == [("R2.1", "omission", False)]
+    assert all(p["blocking"] for p in session.finish()[1])
+    assert _review_round(session, 1, agree)["status"] == "complete"
 
 
-def test_an_omission_ships_when_the_reviewer_agrees(session):
-    assert _review_round(session, 0, True, "omission")["status"] == "complete"
-
-
-def test_an_omission_never_fails_the_run(session):
-    for turn in range(2):
-        assert _review_round(session, turn, False, "fact")["status"] == "rejected"
-    assert _review_round(session, 2, False, "omission")["status"] == "complete"
-
-
-def test_an_error_split_between_categories_still_goes_back(session):
-    # The omission is the single likeliest category, but together the three kinds of error are likelier.
-    split = memos.issue_answer(omission=0.4, fact=0.25, basis=0.2, calculation=0.1)
-    assert split["choice"] == "omission" and research_mcp.issue_category(split) == "fact"
-    assert research_mcp.issue_category(memos.issue_answer(omission=0.6, fact=0.2, judgment=0.1)) == "omission"
+def test_the_run_fails_when_two_revisions_leave_an_error(session):
+    assert [_review_round(session, turn, True, "期间取错")["status"] for turn in range(3)] == ["rejected", "rejected", "failed"]
 
 
 def test_classifier_answers_are_kept_with_what_they_were_about(session, conn):
-    assert _review_round(session, 0, True, "gap")["status"] == "complete"
+    assert _review_round(session, 0, True)["status"] == "complete"
     kept = [json.loads(r[0]) for r in conn.execute("SELECT identity FROM calls WHERE run_id=? ORDER BY id", (session.run_id,))]
-    support = {k: v for call in kept if call["purpose"] == "support" for k, v in call["subjects"].items()}
-    assert set(support.values()) == {e.where for e in session.parsed.entries if e.cites} | {e.where for e in session.parsed.uncited}
+    subjects = {k: v for call in kept for k, v in call["subjects"].items()}
+    assert set(subjects.values()) == {e.where for e in session.parsed.entries if e.cites} | {e.where for e in session.parsed.uncited}
     assert all(call["answers"].keys() == call["subjects"].keys() and call["draft_seq"] == 1 for call in kept)
-    assert kept[-1]["subjects"] == {"i0_category": "R1.1"}
-    assert kept[-1]["answers"]["i0_category"]["probabilities"].keys() == set(research_mcp.ISSUE_CATEGORIES)
-
-
-def test_partial_issue_classification_cannot_authorize_publication(session):
-    receipt = submit(session, memo_text())
-    session._classify_result(memos.classified(receipt))
-    issues = [{"text": "中性利润偏高", "evidence": ""}, {"text": "基期有误", "evidence": "[T.revenue]"}]
-    receipt = session._review(memos.APPROVE | {"issues": issues})
-    partial = memos.classified(receipt, "judgment", "basis")
-    del partial["results"][0]["answers"]["i1_category"]
-    result = session._classify_result(partial)
-    assert result["status"] == "rejected"
-    assert [p["problem"] for p in result["problems"]] == [i["text"] for i in issues]
-    assert all(p["blocking"] for p in session.finish()[1])
 
 
 def _restored(conn, monkeypatch, request):
@@ -330,8 +288,7 @@ def test_resume_only_restores_the_frozen_same_run_with_remaining_budget(conn, tm
     db.log_call(conn, run, "author", identity={"pi_version": "1.9.1"})
     first = session._submit({})
     session._classify_result(memos.classified(first))
-    verdict = session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})
-    assert session._classify_result(memos.classified(verdict, "basis"))["status"] == "rejected"
+    assert session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})["status"] == "rejected"
     worker.recover(conn)
     (session.workspace.author / "report.md").write_text("未提交改动")
     (session.workspace.author / "decision.json").write_text("{}")
@@ -399,8 +356,7 @@ def test_pre_submit_and_failed_resume_preserve_identity_budget_and_original_dead
         memos.write(session)
         first = session._submit({})
         session._classify_result(memos.classified(first))
-        verdict = session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})
-        assert session._classify_result(memos.classified(verdict, "basis"))["status"] == "rejected"
+        assert session._review(memos.APPROVE | {"issues": [{"text": "核实口径", "evidence": "[T.op_cash]"}]})["status"] == "rejected"
     original_row = conn.execute("SELECT started_at, identity FROM runs WHERE id=?", (run,)).fetchone()
     original_started_at = original_row["started_at"]
     original_identity = json.loads(original_row["identity"])
@@ -484,24 +440,22 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
         "critique": "首轮旧退回意见。",
         "issues": [
             {"text": "首轮口径问题", "evidence": "[T.revenue]"},
-            {"text": "PRIVATE_JUDGMENT_NOTE", "evidence": "[T.revenue]"},
+            {"text": "PRIVATE_EARLIER_NOTE", "evidence": "[T.revenue]"},
         ],
     })
-    assert session._classify_result(memos.classified(round1, "basis", "judgment"))["status"] == "rejected"
+    assert round1["status"] == "rejected"
 
     revised1 = memos.TEXT.replace("现金流波动", "经营现金流波动")
     memos.write(session, revised1)
     second = session._submit({"responses": [{"issue": "R1.1", "reply": "已核对收入口径。[T.revenue]"}]})
     assert session._classify_result({"results": [answers(r, contradicted=0.95) for r in second["requests"]]})["status"] == "review"
-    round2 = session._review({
+    rejected2 = session._review({
         "agree": False,
         "critique": "现金流期间与合并口径不符。",
         "issues": [
             {"text": "把上年同期现金流写成本期", "evidence": "[T.op_cash]"},
-            {"text": "PRIVATE_GAP_NOTE", "evidence": ""},
         ],
     })
-    rejected2 = session._classify_result(memos.classified(round2, "fact", "gap"))
     assert rejected2["status"] == "rejected"
 
     worker.recover(conn)
@@ -522,7 +476,7 @@ def test_resumed_author_receives_only_last_public_rejection_and_revises_for_fres
         )
         exposed = json.dumps(ctx, ensure_ascii=False) + "\n" + author_files
         for secret in (
-            "PRIVATE_JUDGMENT_NOTE", "PRIVATE_GAP_NOTE", "R1.1", "R1.2", "R2.2",
+            "PRIVATE_EARLIER_NOTE", "R1.1", "R1.2",
             "首轮旧退回意见", "首轮口径问题", research_mcp.DOUBT_TEXTS["contradicted"],
         ):
             assert secret not in exposed
@@ -601,96 +555,26 @@ def test_failed_source_identity_is_recorded_without_overwriting_last_card(conn, 
     assert research_queries.company_card(conn, "600519")["report_id"] == old
 
 
-CAPTURED_OPEN_QUESTIONS = json.loads((Path(__file__).parent / "data/review-open-questions-20261105.json").read_text())
-
-
-@pytest.mark.parametrize("report_id,extra", [
-    ("106", None),
-    ("108", None),
-    ("108", {"type": "omission", "where": "risks[0]"}),
-    ("108", {"type": "omission", "where": "missing"}),
-    ("108", {"type": "omission", "where": "stance"}),
-    ("108", {"type": "omission", "where": "valuation"}),
-])
-def test_reviewed_nonblocking_open_questions_ship(report_id, extra):
-    problems = [p | {"blocking": False} | (extra or {}) for p in CAPTURED_OPEN_QUESTIONS[report_id]["problems"]]
-    assert open_questions(problems, reviewed=True) == problems
-    assert open_questions(problems, reviewed=False) is None
-    if extra:
-        problems[0]["id"] = None
-        assert open_questions(problems, reviewed=True) is None
-
-
-@pytest.mark.parametrize("problems,reviewed", [
-    ([p | {"blocking": False} for p in CAPTURED_OPEN_QUESTIONS["108"]["problems"]], False),
-    ([{"blocking": True} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k != "blocking"}], True),
-    ([{"blocking": None} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k != "blocking"}], True),
-    ([{"id": None, "blocking": False} | {k: v for k, v in CAPTURED_OPEN_QUESTIONS["108"]["problems"][0].items() if k not in ("id", "blocking")}], True),
-    (CAPTURED_OPEN_QUESTIONS["108"]["problems"], True),
-    ([{"where": "risks[0]", "problem": "引文不在所引页"}], False),
-    ([], True),
-])
-def test_non_shippable_open_questions_block(problems, reviewed):
-    assert open_questions(problems, reviewed=reviewed) is None
-
-
-def _execute_open_questions(tmp_path, monkeypatch, problems, *, blocking=None, evidence=""):
+def test_an_uncorrected_error_fails_the_report_without_endorsing_any_of_it(tmp_path, monkeypatch):
     conn = db.migrate_database(tmp_path / "isolated.db")
     run = db.create_run(conn, MOUTAI.code)
     monkeypatch.setattr(research, "gather", lambda code: deepcopy(MOUTAI))
 
     def reviewed(session):
-        issues = [{"text": p["problem"], "evidence": evidence} for p in problems]
-        categories = [blocking if blocking and i == 1 else "omission" if p["type"] == "omission" else "judgment"
-                      for i, p in enumerate(problems)]
-        for turn in range(3 if blocking else 1):
+        for turn in range(3):
             memos.write(session, memos.TEXT.replace("现金流波动", "现金流" + "仍" * turn + "波动"))
-            receipt = session._submit({})
-            assert session._classify_result(memos.classified(receipt))["status"] == "review"
-            verdict = session._review(memos.APPROVE | {"issues": issues})
-            result = session._classify_result(memos.classified(verdict, *categories))
-            assert result["status"] == (("rejected" if turn < 2 else "failed") if blocking else "complete")
+            assert session._classify_result(memos.classified(session._submit({})))["status"] == "review"
+            result = session._review(memos.APPROVE | {"issues": [{"text": "期间取错", "evidence": "[T.revenue]"}]})
+            assert result["status"] == ("rejected" if turn < 2 else "failed")
 
     monkeypatch.setattr(research.runner_process, "run_research", reviewed)
     research.execute(conn, run)
-    row = conn.execute("SELECT r.status, p.passed, p.body FROM runs r JOIN reports p ON p.run_id = r.id").fetchone()
+    status, passed, body = conn.execute("SELECT r.status, p.passed, p.body FROM runs r JOIN reports p ON p.run_id = r.id").fetchone()
+    body = json.loads(body)
     from a_share_research.model_profile import judgment_identity
-    frozen = json.loads(conn.execute("SELECT identity FROM runs WHERE id=?", (run,)).fetchone()[0])
-    assert json.loads(row["body"])["judgment"] == judgment_identity(frozen)
-    conn.close()
-    return row["status"], row["passed"], json.loads(row["body"])
-
-
-@pytest.mark.parametrize("report_id,where", [("106", None), ("108", None), ("108", "memo[2]")])
-def test_open_questions_publish_the_report_with_named_gaps(tmp_path, monkeypatch, report_id, where):
-    problems = deepcopy(CAPTURED_OPEN_QUESTIONS[report_id]["problems"])
-    status, passed, body = _execute_open_questions(tmp_path, monkeypatch, problems, evidence="[T.revenue]" if where else "")
-    assert [q["where"] for q in body["open_questions"]] == [where or "missing"] * len(problems)
-    if where:
-        assert body["evidence_index"][2]["question_ids"] == [q["id"] for q in body["open_questions"]]
-        assert all("question_ids" not in p for i, p in enumerate(body["evidence_index"]) if i != 2)
-    assert (status, passed) == ("done", 1) and "failure" not in body and "problems" not in body
-    assert [q["id"] for q in body["open_questions"]] == [f"R1.{i+1}" for i in range(len(problems))]
-    assert body["gaps"][-len(problems):] == [f"复核认为尚未完成：{p['problem']}" for p in problems]
-    assert [q["type"] for q in body["open_questions"]] == ["question"] * len(problems)
-    from a_share_research import service
-    conn = db.migrate_database(tmp_path / "isolated.db")
-    conn.execute('PRAGMA query_only=ON')
-    before = conn.total_changes
-    card = research_queries.company_card(conn, body["code"][:6])
-    assert card["status"] == "有效" and card["open_questions"] == body["open_questions"]
-    assert research_queries.card_or_none(conn, body["code"][:6])["open_questions"] == body["open_questions"]
-    assert service.report_view(conn, card["report_id"], compact=True)["report"]["open_questions"] == body["open_questions"]
-    assert conn.total_changes == before
-    conn.close()
-
-
-@pytest.mark.parametrize("blocking", ["fact", "basis", "calculation"])
-def test_a_disputed_claim_still_fails_the_report(tmp_path, monkeypatch, blocking):
-    problems = deepcopy(CAPTURED_OPEN_QUESTIONS["108"]["problems"])
-    status, passed, body = _execute_open_questions(tmp_path, monkeypatch, problems, blocking=blocking)
-    assert len(body["review_audit"]["rounds"]) == 3
+    assert body["judgment"] == judgment_identity(json.loads(conn.execute("SELECT identity FROM runs WHERE id=?", (run,)).fetchone()[0]))
+    assert len(body["review_audit"]["rounds"]) == 3 and body["review_audit"]["rounds"][-1]["issues"][0]["where"].startswith("memo[")
     assert body["facts"] == {} and body["facts_reviewed"] is True
-    assert not {"memo", "risks", "checkpoints", "verdict"} & body.keys()
+    assert not {"memo", "risks", "checkpoints", "verdict", "open_questions"} & body.keys()
     assert (status, passed) == ("failed", 0) and body["failure"]["category"] == "substantive_review"
-    assert "open_questions" not in body
+    conn.close()

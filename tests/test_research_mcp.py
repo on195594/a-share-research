@@ -120,9 +120,9 @@ async def test_discovery_calculation_and_failed_cache_unlock(scan_db):
     assert "failure" not in saved.extra and run.failure is None
 
 
-async def settle(client, receipt, *categories):
+async def settle(client, receipt):
     assert receipt["status"] == "classify", receipt
-    return (await client.call_tool("classify_result", memos.classified(receipt, *categories))).structured_content
+    return (await client.call_tool("classify_result", memos.classified(receipt))).structured_content
 
 
 async def submit(client, run, text=memos.TEXT, **fields):
@@ -156,7 +156,7 @@ async def test_same_session_mechanical_review_rebuttal_and_approval_flow(scan_db
             assert (await client.call_tool("review_submit", memos.APPROVE | {"issues": [issue | {"evidence": mark}]})).is_error
         assert not run.review_rounds and not run.reviewed_seq
         receipt = await client.call_tool("review_submit", memos.APPROVE | {"issues": [issue]})
-        blocked = await settle(client, receipt.structured_content, "basis")
+        blocked = receipt.structured_content
         assert blocked["status"] == "rejected" and blocked["problems"][0]["id"] == "R1.1"
         assert (await client.call_tool("submit", {"responses": [{"issue": "R1.1"}]})).is_error
         memos.write(run, memos.TEXT.replace("波动", "较上期波动"))
@@ -282,7 +282,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
 
         receipt = await client.call_tool("review_submit", memos.APPROVE | {
             "issues": [{"text": "现金流期间有误", "evidence": "[T.op_cash]"}]})
-        rev_reject = await settle(client, receipt.structured_content, "fact")
+        rev_reject = receipt.structured_content
         assert rev_reject["status"] == "rejected" and rev_reject["stage"] == "review"
 
         c4 = (await client.call_tool("record_call", {
@@ -292,7 +292,7 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
 
     rows = {r["id"]: r for r in scan_db.execute("SELECT * FROM calls WHERE run_id=?", (run.run_id,))}
     assert {k for k, row in rows.items() if row["step"] != "classify"} == {c1, c2, c3, c4}
-    assert {json.loads(row["identity"])["purpose"] for row in rows.values() if row["step"] == "classify"} == {"support", "issues"}
+    assert {json.loads(row["identity"])["purpose"] for row in rows.values() if row["step"] == "classify"} == {"support"}
     for row in rows.values():
         assert tuple(row.keys()) == ("id", "run_id", "step", "usage", "seconds", "error", "created_at", "identity")
     assert [rows[cid]["step"] for cid in (c1, c2, c3, c4)] == ["author", "author", "review", "author"]

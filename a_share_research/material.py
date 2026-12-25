@@ -271,10 +271,10 @@ def dividend_ttm(dividends: pd.DataFrame, trade_date: str) -> dict:
             continue  # Older conflicts (600989 in 2024) do not touch this window.
         cash = Decimal("0") if pd.isna(row.cash_div_tax) else Decimal(str(row.cash_div_tax))
         shares = Decimal("0") if pd.isna(row.stk_div) else Decimal(str(row.stk_div))
-        event = {"ex_date": ex, "period": pd.Timestamp(row.end_date).date().isoformat(), "cash": cash, "shares": shares}
+        event = {"ex_date": ex, "period": pd.Timestamp(row.end_date).date().isoformat(), "cash": cash, "shares": shares, "periods": set()}
         if ex in events and (events[ex]["cash"], events[ex]["shares"]) != (cash, shares):
             return {"conflict": ex}
-        events.setdefault(ex, event)
+        events.setdefault(ex, event)["periods"].add(event["period"])
     window = [e for e in sorted(events.values(), key=lambda e: e["ex_date"]) if e["cash"] > 0]
     total = Decimal("0")
     for event in window:
@@ -296,8 +296,11 @@ def dividend_row(ttm: dict, trade_date: str) -> dict:
     return row | {"note": "；".join(parts) or "近 12 个月没有已实施的现金分红记录"}
 
 
-def paid_dividend_row(ttm: dict, year: int, trade_date: str) -> dict:
-    """What the first forecast year has already paid out: a buyer at today's price no longer receives it."""
+def paid_dividend_row(ttm: dict, year: int, trade_date: str) -> dict | None:
+    """What the first forecast year has already paid out: a buyer at today's price no longer receives it.
+    Nothing when the source files one payout under two fiscal years (601918), as neither can be ruled out."""
+    if any(len(years := {period[:4] for period in e["periods"]}) > 1 and str(year) in years for e in ttm["events"]):
+        return None
     paid = sum((e["restated"] for e in ttm["events"] if e["period"].startswith(str(year))), Decimal("0"))
     return _table_row("M.dps_paid", f"{year} 年度利润已除权的每股现金分红（税前，现在买入收不到）", "元", {trade_date: paid})
 
@@ -348,12 +351,13 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
             elif key == "dv_ttm":
                 row["basis_meta"] = {"ratio": key, "latest_period": latest, "dividends": dividend_status(ttm, market)}
             table.append(row)
-            if key == "pe_ttm" and "deducted" in fin and (core := core_pe_row(market, fin["deducted"])):
-                table.append(core)
+    # A one-off loss blanks the source's own multiple exactly when this one is worth having.
+    if market and "indicator" in fin and (core := core_pe_row(market, fin["indicator"])):
+        table.append(core)
     if ttm and "value" in ttm:
         table.append(dividend_row(ttm, str(market["trade_date"])))
-        if annual:
-            table.append(paid_dividend_row(ttm, int(annual[-1][:4]) + 1, str(market["trade_date"])))
+        if annual and (paid := paid_dividend_row(ttm, int(annual[-1][:4]) + 1, str(market["trade_date"]))):
+            table.append(paid)
     return table
 
 
@@ -728,43 +732,56 @@ def mdna_pages(doc: Document) -> dict[int, str]:
     return {n: evidence.normalize_page(doc.pages[n - 1]) for n in range(start, end + 1)}
 
 
-def deducted_ttm(deducted: pd.DataFrame) -> pd.DataFrame:
-    """Rolling 12-month deducted profit (元) as the market first learned it: one row per announcement date.
+# Versions or year-earlier bases further apart than this (relative) are different figures, not rounding.
+DEDUCTED_CONFLICT = 0.01
 
-    Each period keeps its first disclosed value, so a later restatement never reaches back into history. A period whose
-    year-earlier figure was never disclosed (common just after listing) has no total, and the last known one stands."""
-    frame = deducted[deducted["profit_dedt"].notna() & deducted["ann_date"].notna()].copy()
+
+def deducted_ttm(indicator: pd.DataFrame) -> pd.DataFrame:
+    """Rolling 12-month deducted profit (元) from each announcement date on, using only figures disclosed by then.
+
+    `ttm` is NaN from the day a new report cannot give a comparable total until a later one can: the older total no longer
+    describes the company, and guessing would put hindsight or mixed bases into the history. That is the case when
+    - TuShare keeps two versions under one announcement date (000858 files a 2026 correction under 2025-08-28);
+    - the year-earlier figure is undisclosed, common just after listing;
+    - the source's own year-on-year rate implies a restated year-earlier base, as after a common-control merger."""
+    frame = indicator[indicator["profit_dedt"].notna() & indicator["ann_date"].notna()].copy()
     for column in ("ann_date", "end_date"):
         frame[column] = pd.to_datetime(frame[column])
-    order = ["ann_date"] + (["update_flag"] if "update_flag" in frame else [])
-    # One announcement can carry two versions; its corrected one is what that day's reader saw last.
-    frame = frame.sort_values(order).drop_duplicates(["end_date", "ann_date"], keep="last").drop_duplicates("end_date")
-    profit = {end.date().isoformat(): float(value) for end, value in zip(frame["end_date"], frame["profit_dedt"])}
-    rows, newest = [], ""
-    for announced, period in sorted(zip(frame["ann_date"], profit)):
-        year_end, same = f"{int(period[:4]) - 1}-12-31", f"{int(period[:4]) - 1}{period[4:]}"
-        if period <= newest:
-            continue  # A late filing of an older period does not replace what was already known.
-        if period.endswith("12-31"):
-            value = profit[period]
-        elif year_end in profit and same in profit:
-            value = profit[period] + profit[year_end] - profit[same]
-        else:
-            continue
-        newest = period
-        rows.append((announced, period, value))
-    return pd.DataFrame(rows, columns=["announced", "period", "ttm"]).drop_duplicates("announced", keep="last")
+    known: dict[str, float] = {}
+    growth: dict[str, float] = {}
+    rows = []
+    for announced, disclosed in frame.groupby("ann_date", sort=True):
+        for end, versions in disclosed.groupby("end_date", sort=True):
+            values = versions["profit_dedt"].astype(float)
+            agreed = values.max() - values.min() <= DEDUCTED_CONFLICT * values.abs().max()
+            period = end.date().isoformat()
+            known[period] = values.iloc[-1] if agreed else float("nan")
+            rate = versions["dt_netprofit_yoy"].iloc[-1] if "dt_netprofit_yoy" in versions else None
+            growth[period] = float(rate) if pd.notna(rate) else float("nan")
+        period = max(known)
+        rows.append((announced, _rolling_total(period, known, growth[period])))
+    return pd.DataFrame(rows, columns=["announced", "ttm"])
+
+
+def _rolling_total(period: str, known: dict[str, float], growth: float) -> float:
+    if period.endswith("12-31"):
+        return known[period]
+    before = int(period[:4]) - 1
+    same = known.get(f"{before}{period[4:]}", float("nan"))
+    total = known[period] + known.get(f"{before}-12-31", float("nan")) - same
+    restated = abs(known[period] - same - growth / 100 * abs(same))  # NaN when the source gives no rate
+    return float("nan") if restated > DEDUCTED_CONFLICT * abs(total) else total
 
 
 CORE_PE_NOTE = "总市值 ÷ 当时已披露的滚动四季扣非归母净利润；与扣非利润配套，不与归母口径的 M.pe_ttm 混用"
 
 
-def _core_pe(history: pd.DataFrame, deducted: pd.DataFrame) -> pd.DataFrame:
-    """The market-value history with its ratio put on deducted profit; loss days come out negative."""
-    if "total_mv" not in history.columns:
-        raise sources.SourceError("TuShare daily_basic 估值历史缺少 total_mv")
+def _core_pe(history: pd.DataFrame, indicator: pd.DataFrame) -> pd.DataFrame:
+    """The market-value history with its ratio put on deducted profit; loss days come out negative, unknown ones empty."""
+    if "total_mv" not in history or "profit_dedt" not in indicator:
+        raise sources.SourceError("TuShare 返回数据缺少 total_mv 或 profit_dedt")
     frame = history.assign(day=pd.to_datetime(history["trade_date"])).sort_values("day")
-    known = deducted_ttm(deducted)
+    known = deducted_ttm(indicator)
     if known.empty:
         raise sources.SourceError("没有可用的扣非归母净利润披露记录")
     profit = pd.merge_asof(frame[["day"]], known, left_on="day", right_on="announced",
@@ -772,13 +789,14 @@ def _core_pe(history: pd.DataFrame, deducted: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(pe_ttm=pd.to_numeric(frame["total_mv"]).to_numpy() * 1e4 / profit)  # TuShare total_mv is 万元
 
 
-def core_pe_row(market: dict, deducted: pd.DataFrame) -> dict | None:
+def core_pe_row(market: dict, indicator: pd.DataFrame) -> dict | None:
     """The closing multiple on deducted profit, or nothing when the last four quarters are a loss or unknown."""
-    known = deducted_ttm(deducted)
-    # Today's multiple must rest on the latest report; an older total would sit beside newer table figures.
-    if pd.isna(market.get("total_mv")) or known.empty or known["period"].iloc[-1] != pd.to_datetime(deducted["end_date"]).max().date().isoformat():
+    if pd.isna(market.get("total_mv")):
         return None
-    value = float(_core_pe(pd.DataFrame([market]), deducted)["pe_ttm"].iloc[0])
+    try:
+        value = float(_core_pe(pd.DataFrame([market]), indicator)["pe_ttm"].iloc[0])
+    except sources.SourceError:
+        return None
     if not 0 < value < float("inf"):
         return None
     return _table_row("M.core_pe_ttm", "市盈率TTM（扣非）", "倍", {market["trade_date"]: value}) | {"note": CORE_PE_NOTE}
@@ -796,15 +814,15 @@ def pe_quantile_rows(valuation_history: pd.DataFrame, code: str, market_date: st
     return _quantile_rows("M.pe_ttm", "归母", sources.pe_quantiles(valuation_history, code, market_date), market_date, retrieved_at)
 
 
-def core_pe_quantile_rows(valuation_history: pd.DataFrame, deducted: pd.DataFrame, code: str, market_date: str,
+def core_pe_quantile_rows(valuation_history: pd.DataFrame, indicator: pd.DataFrame, code: str, market_date: str,
                           *, retrieved_at: str | None = None) -> list[dict]:
     """The same percentiles on deducted profit: a multiple for deducted profit needs a history on that profit."""
     try:
-        reference = sources.pe_quantiles(_core_pe(valuation_history, deducted), code, market_date)
+        reference = sources.pe_quantiles(_core_pe(valuation_history, indicator), code, market_date)
     except sources.SourceError as exc:
         raise sources.SourceError(f"扣非口径历史市盈率未提供，不能用归母口径代替：{exc}") from exc
     reference["source"] |= {"provider": "TuShare daily_basic.total_mv ÷ fina_indicator.profit_dedt",
-                            "method": "first-disclosed rolling profit known on each day; positive daily observations; linear quantile"}
+                            "method": "rolling profit known on each day, blank where bases conflict; positive daily observations; linear quantile"}
     return _quantile_rows("M.core_pe_ttm", "扣非", reference, market_date, retrieved_at)
 
 
@@ -839,7 +857,7 @@ def gather(code: str) -> Material:
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:
-        table.extend(core_pe_quantile_rows(valuation_history, fin["deducted"], code, market_date, retrieved_at=retrieved_at))
+        table.extend(core_pe_quantile_rows(valuation_history, fin["indicator"], code, market_date, retrieved_at=retrieved_at))
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:

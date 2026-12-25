@@ -95,7 +95,7 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
     assert "模型设置" in page.text and "保存时不检查模型和凭据" in page.text and "全部恢复默认" not in page.text
     assert "AI 持仓分析" in page.text and 'id="portfolio-model"' in page.text
     assert "研究作者" in page.text and "公告标题标注" in page.text and 'id="capital-model"' in page.text
-    assert "引文支持分类" in page.text and "复核问题分类" in page.text
+    assert "引文支持分类" in page.text and "复核问题分类" not in page.text
     form = models_form(page) | {
         "author_provider": "openai-codex", "author_model": "candidate-model", "author_reasoning": "high",
         "author_max_tokens": "32000", "portfolio_provider": "openai", "portfolio_model": "independent-model",
@@ -115,7 +115,7 @@ def test_owner_switches_and_resets_models_on_settings_page(server, tmp_path):
         {"portfolio_max_tokens": "0"},
         {"classifier_support_model": " "},
         {"classifier_support_reasoning": "low"},
-        {"classifier_issues_max_tokens": "1000"},
+        {"classifier_support_max_tokens": "1000"},
         {"announcement_label_mode": "unknown"},
     ):
         response = client.post(url + "/connections/models", data=form | bad, headers={"Origin": url})

@@ -1,10 +1,6 @@
 
-# 与上次报告的假设对比（程序按两次的冻结数字计算，随报告页展示）
+# 与上次报告的数字对比（程序比较估值输入、门槛价和同期预测区间，随报告页展示；不含触发条件的文字，也不说明原因）
 {% for c in revisions.changed %}- {{ c.item }}：{{ c.before }} → {{ c.after }}
+{% else %}所比较的数字没有变化。
+{% endfor %}{% for reason in revisions.not_compared %}未比较：{{ reason }}。
 {% endfor %}
-{%- if revisions.hurdle_only %}估值假设未改，门槛价只随行情日、股本和已实施的分红变动。
-{% endif %}
-{%- if revisions.unchanged %}未变：{{ revisions.unchanged | join("、") }}。
-{% endif %}
-{%- if not revisions.compared %}上次或本次没有可比的估值记录，估值假设未对比。
-{% endif %}稿件对前后变化的说法与此不符，就是事实错误。

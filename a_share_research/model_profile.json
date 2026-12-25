@@ -13,8 +13,7 @@
     "announcement_label": "author"
   },
   "classifiers": {
-    "support": {"provider": "openai", "model": "gpt-6-luna"},
-    "issues": {"provider": "openai", "model": "gpt-6-luna"}
+    "support": {"provider": "openai", "model": "gpt-6-luna"}
   },
   "limits": {
     "model_calls": 40,

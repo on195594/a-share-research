@@ -88,7 +88,7 @@ def test_override_follows_db_data_merges_validates_and_preserves_default_hash(tm
     or p["role_for"].update(announcement_label="announcement_label", author="announcement_label"),
     lambda p: p["role_for"].update(announcement_label="capital"),
     lambda p: p["role_for"].update(explore="author"),
-    lambda p: p["classifiers"].pop("issues"),
+    lambda p: p["classifiers"].pop("support"),
     lambda p: p["rationale"].pop("model_calls"),
     lambda p: p["rationale"].update(unknown_limit="undeclared"),
 ])
@@ -206,7 +206,6 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     pytest.param({"reviewer": {"reasoning": "medium"}, "portfolio": {"reasoning": "low"}}, id="legacy"),
     pytest.param({"announcement_label": {"provider": "openai", "model": "gpt-4.1-mini", "reasoning": "low", "max_tokens": 8000}}, id="announcement-label-only"),
     pytest.param({"classifiers": {"support": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="support-classifier-only"),
-    pytest.param({"classifiers": {"issues": {"provider": "openrouter", "model": "~liquid/d1-latest"}}}, id="issues-classifier-only"),
 ])
 def test_web_cli_and_node_read_same_profile(tmp_path, server, capsys, overrides, runner_installed):
     root = Path(__file__).resolve().parents[1]
@@ -314,7 +313,7 @@ def test_runner_model_resolution_error_and_missing_credentials_reach_task_error(
     for detail, expected_text in (
         ("Cannot resolve author model openai/missing in pi catalog", "openai/missing"),
         ("Cannot resolve support classifier model openai/gpt-4o in pi catalog", "support classifier"),
-        ("No configured credentials for issues classifier (openai/gpt-6-luna)", "issues classifier"),
+        ("No configured credentials for support classifier (openai/gpt-6-luna)", "support classifier"),
         ("No configured credentials for announcement_label (openai/gpt-4o-mini)", "announcement_label"),
     ):
         with pytest.raises(runner_process.RunnerError) as exc:
@@ -476,20 +475,19 @@ def test_cli_overrides_survive_partial_web_saves_and_purpose_revokes(server, mon
 
     target = _override_file()
     cli_support = {"provider": "openrouter", "model": "~liquid/d1-latest"}
-    cli_issues = {"provider": "openrouter", "model": "baseten/bison-1"}
     cli_label = PROFILE.roles["author"].model_dump() | {"provider": "openai", "model": "gpt-4o", "reasoning": "low"}
     candidate = tmp_path / "cli.json"
     candidate.write_text(json.dumps({
         "announcement_label": cli_label,
-        "classifiers": {"support": cli_support, "issues": cli_issues},
+        "classifiers": {"support": cli_support},
     }), encoding="utf-8")
     monkeypatch.setattr(runner_process, "check_profile", lambda _: {"ok": True})
     runner_process.main(["--apply", str(candidate)])
     assert target.read_bytes() == candidate.read_bytes()
 
     form = _models_form(client)
-    assert (form["announcement_label_model"], form["classifier_support_model"], form["classifier_issues_model"]) == (
-        cli_label["model"], cli_support["model"], cli_issues["model"])
+    assert (form["announcement_label_model"], form["classifier_support_model"]) == (
+        cli_label["model"], cli_support["model"])
     form["portfolio_model"] = "web-portfolio-v1"
     assert client.post("/connections/models", data=form, headers=origin).status_code == 303
 
@@ -498,7 +496,6 @@ def test_cli_overrides_survive_partial_web_saves_and_purpose_revokes(server, mon
             assert profile.stage_model("announcement_label").model_dump() == cli_label
         assert profile.classifiers["support"] == (model_profile.ClassifierModel(**cli_support) if support
                                                   else PROFILE.classifiers["support"])
-        assert profile.classifiers["issues"].model_dump() == cli_issues
 
     active = model_profile.load_active()
     assert active.profile.roles["portfolio"].model == "web-portfolio-v1"
@@ -548,14 +545,13 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
         "announcement_label": base | {"provider": "label-prov"},
         "classifiers": {
             "support": {"provider": "support-prov", "model": "s1"},
-            "issues": {"provider": "issues-prov", "model": "i1"},
         },
     }), encoding="utf-8")
     active = model_profile.load_active()
 
     all_keys = (
         "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "CAPITAL_PROV_API_KEY",
-        "PORTFOLIO_PROV_API_KEY", "LABEL_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
+        "PORTFOLIO_PROV_API_KEY", "LABEL_PROV_API_KEY", "SUPPORT_PROV_API_KEY",
     )
     for key in (*all_keys, "TUSHARE_TOKEN", "SESSION_SECRET"):
         monkeypatch.setenv(key, f"synthetic-{key.lower()}")
@@ -577,7 +573,7 @@ def test_env_credential_scoping_isolates_providers_by_task_purpose(monkeypatch):
 
     runner_process.run_research(SimpleNamespace(run_id=1, session_dir="sessions", deadline=10.0, active_profile=active))
     assert captured_envs.pop() == {
-        "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY", "ISSUES_PROV_API_KEY",
+        "OPENAI_CODEX_API_KEY", "REVIEWER_PROV_API_KEY", "SUPPORT_PROV_API_KEY",
     }
 
     runner_process.run_fast(SimpleNamespace(task_id=1, stage="capital_decide", deadline=10.0, active_profile=active))

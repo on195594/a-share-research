@@ -69,7 +69,7 @@ CONTROLS = ('market.date', 'market.close', 'material.document', 'material.financ
             'question.request', 'question.answered', 'holdings.snapshot', 'prior.report')
 CONDITIONS = (
     'code', 'instructions', 'methods', 'input', 'author', 'reviewer',
-    'classifier.support', 'classifier.issues', 'tools', 'budget', 'run_seconds', 'model_call_seconds', 'pi_version',
+    'classifier.support', 'tools', 'budget', 'run_seconds', 'model_call_seconds', 'pi_version',
 )
 
 
@@ -262,7 +262,7 @@ def _execution(conn, run, extra, config, identity) -> tuple[dict, str | None]:
             if 'pi_version' in call or identity.get('pi_version'):
                 seen.setdefault('pi_version', []).append(call.get('pi_version'))
             purpose = call.get('purpose')
-            if purpose in ('support', 'issues'):
+            if purpose == 'support':
                 # Old calls stored the model directly. A new failed call with actual=null is not an observation.
                 actual = call.get('actual', call) or {}
                 spec = {k: actual.get(k) for k in ('provider', 'model')}
