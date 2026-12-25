@@ -18,6 +18,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 from a_share_research import db, gate, research_queries
+from a_share_research.account import LedgerError
 from a_share_research.account import cycle_store, ledger, position_store
 from a_share_research.account.cycle_models import CycleBaselineInitRequest, CyclePolicyBaseline
 from a_share_research.account.positions import Cycle, PositiveId
@@ -66,6 +67,56 @@ def initialize_cycle_baseline(conn, principal, account_id: str, cycle_id: str,
         return cycle_store.initialize_baseline(conn, account_id, cycle_id, baseline, request.evidence_hashes,
                                                expected_account_version=request.expected_account_version,
                                                expected_version=request.expected_version, actor_key_id=principal.key_id)
+
+
+def register_new_baselines(conn, principal, account_id: str, receipt_id: int, industry_cache: Path) -> dict:
+    """Give each stock cycle opened by a ledger buy its industry framework, so a posting leaves no holding without
+    stop lines. An unknown industry stays pending: a baseline can never be overwritten. The posting already
+    committed, so a failure here leaves the gap and never reports the posting as failed."""
+    from a_share_research import market
+
+    def opened():
+        return [f for f in cycle_facts(conn, account_id)
+                if f.cycle.exit_date is None and f.cycle.code != domain.BENCHMARK and f.events
+                and f.events[0].before_shares == 0 and f.events[0].event.kind == 'buy']
+
+    account_id = cycle_store.account_key(account_id)
+    reported, pending = set(), []
+    try:
+        industries = market.read_industry_map(industry_cache, refresh=True).value or {}
+        for facts in opened():
+            cycle = facts.cycle
+            batch_id, evidence_hashes = conn.execute(
+                "SELECT b.id, b.request ->> '$.evidence_hashes' FROM account_journal j"
+                " JOIN account_batches b ON b.id=j.batch_id WHERE j.account_id=? AND j.business_id=?",
+                (account_id, facts.events[0].business_id)).fetchone()
+            if facts.analysis.policy_baseline is None:
+                framework, confident = domain.infer_framework(industries.get(cycle.code))
+                if not confident:
+                    pending.append(cycle.code)
+                    continue
+                version, = conn.execute('SELECT version FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+                try:
+                    initialize_cycle_baseline(conn, principal, account_id, cycle.cycle_id, CycleBaselineInitRequest(
+                        expected_account_version=version, evidence_hashes=json.loads(evidence_hashes),
+                        framework=framework, framework_confident=True))
+                except (registry.PolicyError, LedgerError, sqlite3.Error) as exc:
+                    log.error('Framework registration failed (%s)', type(exc).__name__)
+                    pending.append(cycle.code)
+                    continue
+            elif batch_id != receipt_id:
+                continue
+            reported.add(cycle.cycle_id)
+        frameworks = []
+        for facts in opened():
+            if facts.cycle.cycle_id in reported:
+                risk_basis = engine.cycle_risk_basis(facts)
+                frameworks.append({'code': facts.cycle.code, 'framework': facts.analysis.policy_baseline.framework,
+                                   'stop_lines': [str(risk_basis.stop_loss_15), str(risk_basis.stop_loss_20)]})
+    except (registry.PolicyError, LedgerError, sqlite3.Error, ValueError) as exc:
+        log.error('Framework registration unavailable (%s)', type(exc).__name__)
+        return {}
+    return {key: value for key, value in (('frameworks', frameworks), ('framework_pending', pending)) if value}
 
 
 def cycle_facts(conn, account_id: str) -> list[engine.CycleFacts]:

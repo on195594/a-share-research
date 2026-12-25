@@ -574,6 +574,16 @@ def holding_quote(code: str, quote: PriceQuote | None, current: datetime,
                                 fallback=True, halted_today=halted_today, corporate_actions=corporate_actions)
 
 
+def read_industry_map(industry_cache: Path, *, refresh: bool) -> MarketDataResult[dict[str, str]]:
+    """The cached whole-market industry labels; `refresh` renews an expired cache when a token is configured."""
+    from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
+
+    provider = TushareFundamentalsProvider(cache_path=industry_cache)
+    if refresh and os.environ.get('TUSHARE_TOKEN'):
+        provider.fetch_industry_map()
+    return provider.read_cached_industry_map()
+
+
 # Holdings plus same-industry members; at most three Sina requests.
 _MONITOR_SYMBOL_LIMIT = 3 * SINA_BATCH_SIZE
 
@@ -588,12 +598,7 @@ def fetch_monitor_price_quotes(codes: list[str], industry_cache: Path, *, quote_
     if len(codes) > _MONITOR_SYMBOL_LIMIT:
         return dict.fromkeys(codes), None
 
-    from a_share_research.core.providers.tushare_fundamentals import TushareFundamentalsProvider
-
-    provider = TushareFundamentalsProvider(cache_path=industry_cache)
-    if refresh_industry and os.environ.get('TUSHARE_TOKEN'):
-        provider.fetch_industry_map()
-    industry_result = provider.read_cached_industry_map()
+    industry_result = read_industry_map(industry_cache, refresh=refresh_industry)
     industry_map = industry_result.value if industry_result.status == "ok" and industry_result.value is not None else {}
     requested_industries = {industry_map[code] for code in codes if code in industry_map}
     members = {code: industry for code, industry in industry_map.items() if industry in requested_industries}

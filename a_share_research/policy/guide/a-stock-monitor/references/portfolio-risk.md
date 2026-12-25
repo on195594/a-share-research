@@ -41,6 +41,7 @@
   - 先对照 `account_state`、`account_positions`、`account_events`，`occurred_at` 带时区，可附决策 `report_id`。
   - 现金分红记 `dividend`，送转记 `adjustment`。除权时在 `batch.position_distributions` 按事件下标填一次每股除权现金，含送转时挂在 `adjustment` 上，程序据此调整 `reference_cost`。
   - 更正用作废加替代流水，以 `posted` 回执为准。
+  - 新开仓由程序按行业登记框架：回执的 `frameworks` 报给用户，`framework_pending` 按“缺框架”处理。
   - 分红核对成功且无漏记时，推进该周期的核对日期。
 - **周期分析**（`account_cycle_analysis_update`）：
   - 以 `account_cycle_analysis_current` 的 `data.version` 作 `expected_version`，附证据哈希与原因，用户确认后提交。
