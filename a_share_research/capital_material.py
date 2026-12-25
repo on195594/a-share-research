@@ -346,10 +346,8 @@ def worst_case(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[ca
                 for leg in ruling['legs'] if leg['index'] in accepted and leg['status'] == 'rejected']
     before, after = base['comparison']['proposed'], ruling['comparison']['proposed']
 
-    def clears(plan: dict[str, Any]) -> bool:
-        return plan['comparable'] and plan['expected_net_diff_yuan'] > plan['drift_3pp_yuan']
-
-    if not problems and clears(before) and not clears(after):
+    # A plan that moves the sleeve is never classified as better: counted at 0%, it would always look worth less.
+    if not problems and before['tradeoff'] == '改善超过误差' != after['tradeoff']:
         problems.append(dict(code=None, reason_code='edge_lost', detail=(
             f"扣费后预期差额降到 {after['expected_net_diff_yuan']:.0f} 元，"
             f"不再超过误差 {after['drift_3pp_yuan']:.0f} 元。")))

@@ -1270,6 +1270,12 @@ def test_edge_must_outlast_the_worst_price(ready_account):
         base = capital_material.rule(snapshot, parameters, capital_material.scenario_legs(legs), cards={'601899': card})
         result = capital_material.worst_case(snapshot, parameters, legs, base, {'601899': card})
         assert [p['reason_code'] for p in result['problems']] == reasons
+    # The sleeve counts at 0%, so the same shrinking edge says nothing once the plan moves it.
+    legs.append(capital_recommendations.ProposedLeg(side='buy', code='515800', shares=100))
+    base = capital_material.rule(snapshot, parameters, capital_material.scenario_legs(legs), cards={'601899': card})
+    assert base['comparison']['proposed']['expected_net_diff_yuan'] > base['comparison']['proposed']['drift_3pp_yuan']
+    result = capital_material.worst_case(snapshot, parameters, legs, base, {'601899': card})
+    assert result['expected_net_diff_yuan'] < base['comparison']['proposed']['drift_3pp_yuan'] and result['problems'] == []
 
 
 def test_owner_sees_order_prices_beside_the_worst_outcome(ready_account, monkeypatch, web_module, owner_request):
