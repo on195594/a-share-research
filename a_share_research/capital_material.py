@@ -231,14 +231,31 @@ def _evaluate_ruling(adjudication: portfolio_scenario.Adjudication,
         unknowns=unknowns))
 
 
-def _keep_plan(snapshot: Snapshot) -> dict[str, Any]:
+def _market_exposure(snapshot: Snapshot, parameters: Mapping[str, Any],
+                     plan: portfolio_scenario.Adjudication) -> dict[str, float | None]:
+    """How much of the account moves with the market, and the even fall in it that stops all buying.
+
+    Stop risk counts the benchmark sleeve at zero, so moving cash into it would otherwise look free.
+    """
+    invested = plan.total_assets_after - plan.cash_after
+    drawdown = snapshot.pool_drawdown + snapshot.total_assets - plan.total_assets_after
+    room = max(Decimal(0), Decimal(str(parameters['drawdown_halt_amount'])) - drawdown)
+    return dict(market_exposure_pct=_rounded(invested * 100 / plan.total_assets_after),
+                fall_to_halt_pct=_rounded(room * 100 / invested) if room < invested else None)
+
+
+def _keep_plan(snapshot: Snapshot, exposure: dict[str, float | None]) -> dict[str, Any]:
     return _classified(dict.fromkeys(_NET_FIELDS, 0.0) | dict(
-        cash_yuan=_rounded(snapshot.cash), total_assets_yuan=_rounded(snapshot.total_assets),
+        **exposure, cash_yuan=_rounded(snapshot.cash), total_assets_yuan=_rounded(snapshot.total_assets),
         known_cost_yuan=0.0, drift_3pp_yuan=0.0))
 
 
-def _position_changes(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication) -> dict[str, dict]:
-    """Size per stock is net; fee drag uses gross turnover, including split or offsetting fills."""
+def _position_changes(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication,
+                      cards: Mapping[str, dict[str, Any] | None]) -> dict[str, dict]:
+    """Size per stock is net; fee drag uses gross turnover, including split or offsetting fills.
+
+    Each stock also gets its own benchmark breakeven, so a weak trade cannot hide behind a strong one in the plan total.
+    """
     fills = defaultdict(list)
     for leg in adjudication.legs:
         if leg.executed_shares and leg.settlement is not None:
@@ -251,11 +268,18 @@ def _position_changes(snapshot: Snapshot, adjudication: portfolio_scenario.Adjud
         turnover = sum(leg.settlement.market_value for leg in legs)
         fees = sum(leg.settlement.fees for leg in legs)
         cost = sum(leg.settlement.known_cost for leg in legs)
+        breakeven = None
+        valued, horizons, _ = _valid_valuation_cards([code], cards)
+        if valued and delta:
+            net_mv, horizon = delta * close, horizons[code]
+            gain = _compound_gain(net_mv, Decimal(str(valued[code]['expected_return'])), horizon)
+            breakeven = float(round(_benchmark_breakeven_annual_return(gain - cost, -net_mv, horizon), 4))
         changes[code] = dict(before_shares=start, target_shares=start + delta,
                              net_value_yuan=_rounded(delta * close),
                              net_assets_pct=round(float(delta * close * 100 / snapshot.total_assets), 4),
                              fees_pct=round(float(fees * 100 / turnover), 4),
-                             known_cost_pct=round(float(cost * 100 / turnover), 4))
+                             known_cost_pct=round(float(cost * 100 / turnover), 4),
+                             benchmark_breakeven_annual_return=breakeven)
     return changes
 
 
@@ -264,12 +288,12 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
                  cards: Mapping[str, dict[str, Any] | None]) -> dict[str, Any]:
     executed_sells = [leg for leg in adjudication.legs if leg.side == 'sell' and leg.executed_shares > 0]
     kind = _plan_kind(adjudication)
-    initial_risk = _adjudicate(snapshot, parameters, []).total_stop_risk_pct
+    initial = _adjudicate(snapshot, parameters, [])
 
     def evaluate(plan: portfolio_scenario.Adjudication, kind: PlanKind, horizon: Decimal | None = None) -> dict:
         return _evaluate_ruling(plan, cards, kind=kind, horizon_override=horizon) | dict(
-            position_changes=_position_changes(snapshot, plan),
-            stop_risk_change_pp=round(float(plan.total_stop_risk_pct - initial_risk), 4))
+            position_changes=_position_changes(snapshot, plan, cards), **_market_exposure(snapshot, parameters, plan),
+            stop_risk_change_pp=round(float(plan.total_stop_risk_pct - initial.total_stop_risk_pct), 4))
 
     proposed = evaluate(adjudication, kind)
     sell_to_cash = None
@@ -286,8 +310,8 @@ def compare_plan(snapshot: Snapshot, parameters: dict[str, Any],
             buy_vs_sell_to_cash_yuan = float(Decimal(str(proposed['expected_net_diff_yuan']))
                                              - Decimal(str(sell_to_cash['expected_net_diff_yuan'])))
     return dict(
-        basis=_basis(parameters), keep=_keep_plan(snapshot), sell_to_cash=sell_to_cash,
-        proposed=proposed, buy_vs_sell_to_cash_yuan=buy_vs_sell_to_cash_yuan,
+        basis=_basis(parameters), keep=_keep_plan(snapshot, _market_exposure(snapshot, parameters, initial)),
+        sell_to_cash=sell_to_cash, proposed=proposed, buy_vs_sell_to_cash_yuan=buy_vs_sell_to_cash_yuan,
     )
 
 
@@ -520,6 +544,7 @@ def prepare_session(
             policy_constraints=_policy_constraints(
                 parameters, halted=risk.drawdown_halted(snapshot.pool_drawdown, parameters)),
             position_references=dict(portfolio_risk_pct=round(current['total_stop_risk_pct'], 2),
+                                     **_market_exposure(snapshot, parameters, _adjudicate(snapshot, parameters, [])),
                                      reference_reductions=current['reductions']),
             monitor=_monitor(snapshot.monitor),
             csi800_total_return_pct=snapshot.csi800_total_return_pct, market_breadth=snapshot.market_breadth,

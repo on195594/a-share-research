@@ -43,6 +43,11 @@
   <ul class="decision-effects" aria-label="裁决后的变化">
     <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
     <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
+    {% if plan and plan.market_exposure_pct is defined %}
+    {% set keep = recommendation.comparison.keep %}
+    <li>股票和 ETF 合计仓位 {{ moved(keep.market_exposure_pct, plan.market_exposure_pct, '.1f', '%') }}</li>
+    {% if plan.fall_to_halt_pct is not none %}<li>持仓一起再跌多少触及停买线 {{ moved(keep.fall_to_halt_pct, plan.fall_to_halt_pct, '.1f', '%') }}</li>{% endif %}
+    {% endif %}
     {% if plan and plan.comparable and plan.horizon_years %}
     <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，现金和 ETF 按零收益计，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
     {% endif %}
@@ -67,6 +72,12 @@
     {% endfor %}
     {{ reasoned(change.reason_vs_keep) }}
     <dl class="change-reasons">
+      {% for leg in change.legs if plan and leg.code in plan.position_changes and leg.status != 'rejected' %}
+      {% set even = plan.position_changes[leg.code].benchmark_breakeven_annual_return %}
+      {% if even is defined and even is not none %}
+      <div><dt>与 ETF 比</dt><dd>{{ '卖出' if leg.side == 'sell' else '买入' }}{{ leg.name or leg.code }}，ETF 年化{{ '高于' if leg.side == 'sell' else '低于' }} <span class="num">{{ (even * 100) | decimal_format('.1f') }}%</span> 才划算</dd></div>
+      {% endif %}
+      {% endfor %}
       <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
       <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
       {% for leg in change.legs if leg.latest_check is defined %}

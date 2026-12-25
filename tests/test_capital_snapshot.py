@@ -517,6 +517,39 @@ def test_benchmark_breakeven_annual_return_derivation_and_inapplicable_cases():
     assert not unvalued['comparable'] and unvalued['benchmark_breakeven_annual_return'] is None
 
 
+def test_each_trade_is_priced_against_the_benchmark_on_its_own():
+    parameters, _, snapshot, cards = sleeve_snapshot()
+    rich = replace(snapshot, cash=Decimal(10000))
+    # The plan total is carried by the buy; the sale of the same plan still shows what the ETF must earn.
+    plan = capital_material.rule(rich, parameters, [
+        Leg('sell', '600981', 100), Leg('buy', '000982', 300, 'A通用'), Leg('buy', '515800', 100)], cards=cards,
+    )['comparison']['proposed']
+    moves = plan['position_changes']
+    # Costs raise the bar for leaving a stock and lower it for entering one.
+    assert moves['600981']['benchmark_breakeven_annual_return'] > 0.04
+    assert 0.09 < moves['000982']['benchmark_breakeven_annual_return'] < 0.1085
+    assert moves['515800']['benchmark_breakeven_annual_return'] is None
+    unvalued = capital_material.rule(rich, parameters, [Leg('sell', '600981', 100)], cards={'600981': None})
+    assert unvalued['comparison']['proposed']['position_changes']['600981']['benchmark_breakeven_annual_return'] is None
+
+
+def test_moving_cash_into_the_benchmark_shows_its_market_risk():
+    parameters, _, snapshot, cards = sleeve_snapshot()
+    snapshot = replace(snapshot, cash=Decimal(10000), total_assets=snapshot.total_assets - snapshot.cash + 10000,
+                       pool_drawdown=Decimal(500))
+    parameters = parameters | {'drawdown_halt_amount': 1500}
+    comparison = capital_material.rule(snapshot, parameters, [Leg('buy', '515800', 5000)], cards=cards)['comparison']
+    keep, plan = comparison['keep'], comparison['proposed']
+    assert plan['stop_risk_change_pp'] == pytest.approx(0, abs=0.01)  # Stop risk alone would call this free.
+    assert plan['market_exposure_pct'] > keep['market_exposure_pct'] and plan['fall_to_halt_pct'] < keep['fall_to_halt_pct']
+    invested = snapshot.total_assets - snapshot.cash
+    assert keep['fall_to_halt_pct'] == pytest.approx(float(1000 * 100 / invested), abs=0.01)
+    # A fall that cannot reach the line is unknown to it, and a halted account has no room left.
+    far = capital_material.rule(snapshot, parameters | {'drawdown_halt_amount': 10**6}, [Leg('sell', '515800', 100)], cards=cards)
+    halted = capital_material.rule(snapshot, parameters | {'drawdown_halt_amount': 500}, [Leg('sell', '515800', 100)], cards=cards)
+    assert far['comparison']['keep']['fall_to_halt_pct'] is None and halted['comparison']['keep']['fall_to_halt_pct'] == 0
+
+
 def test_current_monitor_applicability_across_freeze_overview_and_holdings(account, tmp_path, monkeypatch):
     from a_share_research.account import cycle_store
     from support.account_analysis import open_alert, request as analysis_request

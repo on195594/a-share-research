@@ -21,10 +21,10 @@
 <p class="small muted">部分标的缺有效估值，扣费后预期差额未知 · {{ plan_cash(p) }} · 已知成本 <span class="num">{{ p.known_cost_yuan | decimal_format(',.2f') }}</span> 元</p>
 {% endif %}
 {% if p.position_changes is defined and p.position_changes %}
-<p class="small">组合止损风险变动 {{ p.stop_risk_change_pp | decimal_format('+.2f') }} 个百分点</p>
+<p class="small">组合止损风险变动 {{ p.stop_risk_change_pp | decimal_format('+.2f') }} 个百分点（不含 ETF）{% if p.market_exposure_pct is defined %} · 股票和 ETF 合计仓位 {{ p.market_exposure_pct | decimal_format('.1f') }}%{% if p.fall_to_halt_pct is not none %}，一起再跌 {{ p.fall_to_halt_pct | decimal_format('.1f') }}% 触及停买线{% endif %}{% endif %}</p>
 <ul class="list small muted">
 {% for code, move in p.position_changes.items() %}
-  <li>{{ code }} · {{ move.before_shares }} → {{ move.target_shares }} 股 · 净变动占总资产 {{ move.net_assets_pct | decimal_format('+.2f') }}% · 费税占成交额 {{ move.fees_pct | decimal_format('.2f') }}%（含滑点 {{ move.known_cost_pct | decimal_format('.2f') }}%）</li>
+  <li>{{ code }} · {{ move.before_shares }} → {{ move.target_shares }} 股 · 净变动占总资产 {{ move.net_assets_pct | decimal_format('+.2f') }}% · 费税占成交额 {{ move.fees_pct | decimal_format('.2f') }}%（含滑点 {{ move.known_cost_pct | decimal_format('.2f') }}%）{% if move.benchmark_breakeven_annual_return is defined and move.benchmark_breakeven_annual_return is not none %} · ETF 年化{{ '低于' if move.target_shares > move.before_shares else '高于' }} {{ (move.benchmark_breakeven_annual_return * 100) | decimal_format('.1f') }}% 才划算{% endif %}</li>
 {% endfor %}
 </ul>
 {% endif %}

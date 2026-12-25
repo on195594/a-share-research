@@ -1293,3 +1293,4 @@ def test_owner_sees_order_prices_beside_the_worst_outcome(ready_account, monkeyp
     for html in (web_module.home(owner_request('/')).body.decode(),
                  web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()):
         assert '高于 29.68 不买' in html and '跌到 27.8 或以下先停手' in html
+        assert '股票和 ETF 合计仓位' in html and '才划算' in html
