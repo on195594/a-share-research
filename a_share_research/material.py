@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import NamedTuple
 
 import pandas as pd
 
@@ -160,13 +161,19 @@ def latest_statements(fin):
             for name, frame in fin.items()}
 
 
-def _unreconciled_periods(frame: pd.DataFrame) -> dict[str, str]:
-    """A later correction in the same financial year makes older versions uncertain, not zero."""
+def _correction_dates(frame: pd.DataFrame) -> dict[str, str]:
+    """The last day each financial year was corrected, for statement rows indexed by period."""
     corrections = {}
     for period, row in frame.iterrows():
         announced, actual = row.get("ann_date"), row.get("f_ann_date")
         if pd.notna(announced) and pd.notna(actual) and str(actual) > str(announced):
             corrections[period[:4]] = max(corrections.get(period[:4], ""), str(actual))
+    return corrections
+
+
+def _unreconciled_periods(frame: pd.DataFrame) -> dict[str, str]:
+    """A later correction in the same financial year makes older versions uncertain, not zero."""
+    corrections = _correction_dates(frame)
     return {period: corrections[period[:4]] for period, row in frame.iterrows()
             if period[:4] in corrections and
             (str(row["f_ann_date"]) if pd.notna(row.get("f_ann_date")) else str(row.get("ann_date", "")))
@@ -347,7 +354,7 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
                 row["basis_meta"] = {"ratio": key, "latest_period": latest, "dividends": dividend_status(ttm, market)}
             table.append(row)
     # A one-off loss blanks the source's own multiple exactly when this one is worth having.
-    if market and "indicator" in fin and (core := core_pe_row(market, fin["indicator"])):
+    if market and "indicator" in fin and (core := core_pe_row(market, fin["indicator"], fin["income"])):
         table.append(core)
     if ttm and "value" in ttm:
         table.append(dividend_row(ttm, str(market["trade_date"])))
@@ -729,54 +736,124 @@ def mdna_pages(doc: Document) -> dict[int, str]:
 
 # Versions or year-earlier bases further apart than this (relative) are different figures, not rounding.
 DEDUCTED_CONFLICT = 0.01
+# Percentage points between a disclosed growth rate (two decimals) and the one its two profits imply.
+GROWTH_ROUNDING = 0.01
 
 
-def deducted_ttm(indicator: pd.DataFrame) -> pd.DataFrame:
-    """Rolling 12-month deducted profit (元) from each announcement date on, using only figures disclosed by then.
+class DeductedVersion(NamedTuple):
+    day: str  # from which the figure counts
+    period: str
+    profit: float
+    growth: float  # year-on-year rate the source files with it, NaN when absent
+    proven: bool  # False: known to exist by `day`, but not which version it is
+
+
+def _iso_dates(frame: pd.DataFrame, *columns: str) -> pd.DataFrame:
+    return frame.assign(**{c: pd.to_datetime(frame[c]).dt.strftime("%Y-%m-%d") for c in columns if c in frame})
+
+
+def _deducted_versions(indicator: pd.DataFrame, income: pd.DataFrame) -> list[DeductedVersion]:
+    """Date each deducted figure. Indicators keep the first announcement date on corrected figures (000858), so in a year
+    the income statement was corrected that date proves nothing. There a row belongs to the income version whose profit
+    gives the attributable growth filed in the same row; with no single match it counts only from the correction, unproven."""
+    corrections = _correction_dates(income.set_index("end_date"))
+    released: dict[str, list[tuple[str, float]]] = {}
+    for row in income.to_dict("records"):
+        if pd.notna(row["n_income_attr_p"]):
+            day = row["f_ann_date"] if pd.notna(row["f_ann_date"]) else row["ann_date"]
+            released.setdefault(row["end_date"], []).append((day, float(row["n_income_attr_p"])))
+    versions = []
+    filed = indicator.reindex(columns=["ann_date", "end_date", "profit_dedt", "dt_netprofit_yoy", "netprofit_yoy"])
+    for announced, period, *figures in filed[filed["profit_dedt"].notna()].itertuples(index=False):
+        profit, growth, attributable = (float(v) if pd.notna(v) else float("nan") for v in figures)
+        corrected = corrections.get(period[:4], "")
+        if announced >= corrected:
+            versions.append(DeductedVersion(announced, period, profit, growth, True))
+            continue
+        matches = {day for day, value in released.get(period, []) for _, base in released.get(_year_earlier(period), [])
+                   if base and abs((value - base) / abs(base) * 100 - attributable) <= GROWTH_ROUNDING}
+        day = max(announced, matches.pop()) if len(matches) == 1 else None
+        if day is not None:
+            versions.append(DeductedVersion(day, period, profit, growth, True))
+        if day is None or day < corrected:
+            versions.append(DeductedVersion(corrected, period, profit, growth, False))
+    return versions
+
+
+def _year_earlier(period: str) -> str:
+    return f"{int(period[:4]) - 1}{period[4:]}"
+
+
+def deducted_ttm(indicator: pd.DataFrame, income: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Rolling 12-month deducted profit (元) from each announcement date on, using only figures provably disclosed by then.
 
     `ttm` is NaN from the day a new report cannot give a comparable total until a later one can: the older total no longer
     describes the company, and guessing would put hindsight or mixed bases into the history. That is the case when
-    - TuShare keeps two versions under one announcement date (000858 files a 2026 correction under 2025-08-28);
+    - a report is out but its deducted profit is not on file, or cannot be shown to be the version published that day;
+    - the source keeps different figures under one date and nothing tells them apart;
     - the year-earlier figure is undisclosed, common just after listing;
-    - the source's own year-on-year rate implies a restated year-earlier base, as after a common-control merger."""
-    frame = indicator[indicator["profit_dedt"].notna() & indicator["ann_date"].notna()].copy()
-    for column in ("ann_date", "end_date"):
-        frame[column] = pd.to_datetime(frame[column])
-    known: dict[str, float] = {}
-    growth: dict[str, float] = {}
-    rows = []
-    for announced, disclosed in frame.groupby("ann_date", sort=True):
-        for end, versions in disclosed.groupby("end_date", sort=True):
-            values = versions["profit_dedt"].astype(float)
-            agreed = values.max() - values.min() <= DEDUCTED_CONFLICT * values.abs().max()
-            period = end.date().isoformat()
-            known[period] = values.iloc[-1] if agreed else float("nan")
-            rate = versions["dt_netprofit_yoy"].iloc[-1] if "dt_netprofit_yoy" in versions else None
-            growth[period] = float(rate) if pd.notna(rate) else float("nan")
-        period = max(known)
-        rows.append((announced, _rolling_total(period, known, growth[period])))
+    - no year-earlier figure on file gives the disclosed growth, or there are several and no growth to choose by."""
+    indicator = _iso_dates(indicator[indicator["ann_date"].notna()], "ann_date", "end_date")
+    if income is None:
+        income = pd.DataFrame(columns=["ann_date", "f_ann_date", "end_date", "n_income_attr_p"])
+    elif "report_type" in income:
+        income = income[income["report_type"].astype(str) == "1"]
+    income = _iso_dates(income[income["ann_date"].notna()], "ann_date", "f_ann_date", "end_date")
+    versions = _deducted_versions(indicator, income)
+    disclosed = {(row["ann_date"], row["end_date"]) for frame in (indicator, income) for row in frame.to_dict("records")}
+    days = sorted({day for day, _ in disclosed} | {v.day for v in versions})
+    rows = [(pd.Timestamp(day), _rolling_total(max(period for announced, period in disclosed if announced <= day),
+                                               [v for v in versions if v.day <= day])) for day in days]
     return pd.DataFrame(rows, columns=["announced", "ttm"])
 
 
-def _rolling_total(period: str, known: dict[str, float], growth: float) -> float:
-    if period.endswith("12-31"):
-        return known[period]
-    before = int(period[:4]) - 1
-    same = known.get(f"{before}{period[4:]}", float("nan"))
-    total = known[period] + known.get(f"{before}-12-31", float("nan")) - same
-    restated = abs(known[period] - same - growth / 100 * abs(same))  # NaN when the source gives no rate
-    return float("nan") if restated > DEDUCTED_CONFLICT * abs(total) else total
+def _current(period: str, known: list[DeductedVersion]) -> list[DeductedVersion]:
+    """The latest version of a period; several when one date carries several, unproven ones only when nothing better exists."""
+    filed = [v for v in known if v.period == period]
+    latest = [v for v in filed if v.day == max(f.day for f in filed)]
+    return [v for v in latest if v.proven] or latest
+
+
+def _agreed(versions: list[DeductedVersion]) -> float:
+    profits = [v.profit for v in versions]
+    if not profits or max(profits) - min(profits) > DEDUCTED_CONFLICT * max(map(abs, profits)):
+        return float("nan")
+    return min(profits)  # Rounding apart; any fixed pick keeps the result independent of row order.
+
+
+def _settled(versions: list[DeductedVersion]) -> float:
+    return _agreed(versions) if all(v.proven for v in versions) else float("nan")
+
+
+def _rolling_total(period: str, known: list[DeductedVersion]) -> float:
+    current = _current(period, known)
+    profit = _settled(current)
+    if period.endswith("12-31") or pd.isna(profit):
+        return profit
+    before = _year_earlier(period)
+    carried = profit + _settled(_current(f"{before[:4]}-12-31", known))
+    bases, growth = _current(before, known), [v.growth for v in current if pd.notna(v.growth)]
+    if not growth:
+        # Any other figure ever filed for the base is evidence of a restatement this report does not settle.
+        return carried - _settled(bases) if pd.notna(_agreed([v for v in known if v.period == before])) else float("nan")
+
+    def gap(base: float) -> float:
+        return max(abs(profit - base - rate / 100 * abs(base)) for rate in growth)
+    # A disclosed growth settles which base it was measured on, but says nothing about a correction made after it.
+    fitting = [(gap(v.profit), v.profit) for v in bases if v.proven or current[0].day >= v.day]
+    fitting = [(error, base) for error, base in fitting if error <= DEDUCTED_CONFLICT * abs(carried - base)]
+    return carried - min(fitting)[1] if fitting else float("nan")
 
 
 CORE_PE_NOTE = "总市值 ÷ 当时已披露的滚动四季扣非归母净利润；与扣非利润配套，不与归母口径的 M.pe_ttm 混用"
 
 
-def _core_pe(history: pd.DataFrame, indicator: pd.DataFrame) -> pd.DataFrame:
+def _core_pe(history: pd.DataFrame, indicator: pd.DataFrame, income: pd.DataFrame | None = None) -> pd.DataFrame:
     """The market-value history with its ratio put on deducted profit; loss days come out negative, unknown ones empty."""
     if "total_mv" not in history or "profit_dedt" not in indicator:
         raise sources.SourceError("TuShare 返回数据缺少 total_mv 或 profit_dedt")
     frame = history.assign(day=pd.to_datetime(history["trade_date"])).sort_values("day")
-    known = deducted_ttm(indicator)
+    known = deducted_ttm(indicator, income)
     if known.empty:
         raise sources.SourceError("没有可用的扣非归母净利润披露记录")
     profit = pd.merge_asof(frame[["day"]], known, left_on="day", right_on="announced",
@@ -784,12 +861,12 @@ def _core_pe(history: pd.DataFrame, indicator: pd.DataFrame) -> pd.DataFrame:
     return frame.assign(pe_ttm=pd.to_numeric(frame["total_mv"]).to_numpy() * 1e4 / profit)  # TuShare total_mv is 万元
 
 
-def core_pe_row(market: dict, indicator: pd.DataFrame) -> dict | None:
+def core_pe_row(market: dict, indicator: pd.DataFrame, income: pd.DataFrame | None = None) -> dict | None:
     """The closing multiple on deducted profit, or nothing when the last four quarters are a loss or unknown."""
     if pd.isna(market.get("total_mv")):
         return None
     try:
-        value = float(_core_pe(pd.DataFrame([market]), indicator)["pe_ttm"].iloc[0])
+        value = float(_core_pe(pd.DataFrame([market]), indicator, income)["pe_ttm"].iloc[0])
     except sources.SourceError:
         return None
     if not 0 < value < float("inf"):
@@ -810,14 +887,14 @@ def pe_quantile_rows(valuation_history: pd.DataFrame, code: str, market_date: st
 
 
 def core_pe_quantile_rows(valuation_history: pd.DataFrame, indicator: pd.DataFrame, code: str, market_date: str,
-                          *, retrieved_at: str | None = None) -> list[dict]:
+                          *, income: pd.DataFrame | None = None, retrieved_at: str | None = None) -> list[dict]:
     """The same percentiles on deducted profit: a multiple for deducted profit needs a history on that profit."""
     try:
-        reference = sources.pe_quantiles(_core_pe(valuation_history, indicator), code, market_date)
+        reference = sources.pe_quantiles(_core_pe(valuation_history, indicator, income), code, market_date)
     except sources.SourceError as exc:
         raise sources.SourceError(f"扣非口径历史市盈率未提供，不能用归母口径代替：{exc}") from exc
     reference["source"] |= {"provider": "TuShare daily_basic.total_mv ÷ fina_indicator.profit_dedt",
-                            "method": "rolling profit known on each day, blank where bases conflict; positive daily observations; linear quantile"}
+                            "method": "rolling profit provably known on each day, blank where versions or bases are unproven; positive daily observations; linear quantile"}
     return _quantile_rows("M.core_pe_ttm", "扣非", reference, market_date, retrieved_at)
 
 
@@ -852,7 +929,8 @@ def gather(code: str) -> Material:
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:
-        table.extend(core_pe_quantile_rows(valuation_history, fin["indicator"], code, market_date, retrieved_at=retrieved_at))
+        table.extend(core_pe_quantile_rows(valuation_history, fin["indicator"], code, market_date,
+                                           income=fin["income"], retrieved_at=retrieved_at))
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:

@@ -194,7 +194,8 @@ class Evidence:
             except sources.SourceError as exc:
                 gaps.append(str(exc))
             try:
-                rows.extend(material.core_pe_quantile_rows(valuation_history, fin['indicator'], code, str(market_row['trade_date'])))
+                rows.extend(material.core_pe_quantile_rows(valuation_history, fin['indicator'], code, str(market_row['trade_date']),
+                                                           income=fin['income']))
             except sources.SourceError as exc:
                 gaps.append(str(exc))
         result: dict = dict(source='TuShare 定期财务报表与日估值' if market_row else 'TuShare 定期财务报表',

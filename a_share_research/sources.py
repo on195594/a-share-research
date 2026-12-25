@@ -370,22 +370,30 @@ def _valuation_sample(frame: pd.DataFrame, code: str, market_date: str, column: 
     start = (end.replace(year=end.year - years, day=28) if end.month == 2 and end.day == 29
              else end.replace(year=end.year - years))
     dates = pd.to_datetime(frame["trade_date"], errors="raise").dt.date
-    selected = frame.loc[(dates >= start) & (dates <= end)].copy()
-    # One observation per trading day; duplicated rows must not inflate coverage.
-    selected = selected.drop_duplicates("trade_date")
-    values = pd.to_numeric(selected[column], errors="raise")
-    values = values[values.notna() & (values > 0) & (values < float("inf"))]
+    ratios = pd.to_numeric(frame[column], errors="raise")
+    selected = frame.assign(trade_date=dates, **{column: ratios}).loc[(dates >= start) & (dates <= end)]
+    # One observation per trading day, whatever the row order; a blank duplicate gives way to a figure.
+    selected = selected.sort_values(["trade_date", column], ignore_index=True).drop_duplicates("trade_date")
+    ratios = selected[column]
+    values = ratios[(ratios > 0) & (ratios < float("inf"))]
     if len(values) < 250:
-        raise SourceError(f"近 {years} 年正值 {label} 仅 {len(values)} 个交易日，少于 250 个，未提供历史 {name} 分位参照")
+        losses = int((ratios < 0).sum())
+        raise SourceError(f"近 {years} 年正值 {label} 仅 {len(values)} 个交易日，少于 250 个（窗口内行情 {len(ratios)} 天，"
+                          f"负值 {losses} 天，无数值 {len(ratios) - len(values) - losses} 天），未提供历史 {name} 分位参照")
     return start, values, selected
 
 
 def pe_quantiles(frame: pd.DataFrame, code: str, market_date: str) -> dict:
     """Five-year positive daily PE observations, with linear sample quantiles."""
-    start, values, _ = _valuation_sample(frame, code, market_date, "pe_ttm", 5)
+    start, values, selected = _valuation_sample(frame, code, market_date, "pe_ttm", 5)
+    losses = int((selected["pe_ttm"] < 0).sum())
+    valid_days = selected.loc[values.index, "trade_date"]
     return {**{f"p{p}": float(values.quantile(p / 100, interpolation="linear")) for p in (30, 50, 70)},
             "n": len(values), "source": {"provider": "TuShare daily_basic.pe_ttm", "code": code,
             "start_date": str(start), "end_date": market_date, "samples": len(values),
+            # Losses are left out on purpose, blanks for want of a figure; daily_basic itself also leaves a loss blank.
+            "trading_days": len(selected), "loss_days": losses, "missing_days": len(selected) - len(values) - losses,
+            "first_valid_date": str(valid_days.min()), "last_valid_date": str(valid_days.max()),
             "method": "positive daily observations; linear quantile"}}
 
 

@@ -1,6 +1,8 @@
 """Multiples and payouts on the basis the scenarios use: deducted profit as first disclosed, dividends still to come."""
+import json
 from copy import deepcopy
 from decimal import Decimal
+from pathlib import Path
 
 import pandas as pd
 import pytest
@@ -60,6 +62,111 @@ def test_a_restated_or_missing_year_earlier_figure_gives_no_total_and_no_multipl
     assert material.core_pe_row(market, deducted(*BASE[2:])) is None  # Just listed: no first quarter a year earlier.
     row = material.core_pe_row(market, deducted(*BASE))
     assert row is not None and row["values"] == {"2025-05-06": "18.18"}
+
+
+WULIANGYE = json.loads((Path(__file__).parent / "data" / "financial-series-captures.json").read_text())["companies"]["000858"]["financials"]
+# (deducted, attributable) year-on-year rates of the same fina_indicator rows, which that capture did not keep.
+RATES = {("2025-03-31", 4417458056.53): (-68.53, -68.5563), ("2025-06-30", 4611552206.91): (-75.65, -75.7365),
+         ("2025-06-30", 19479643890.31): (2.86, 2.2832), ("2025-09-30", 6458238128.8): (-73.99, -74.0299),
+         ("2026-03-31", 8036134136.04): (81.92, 82.5678), ("2026-06-30", 8483289707.34): (83.96, 89.2999),
+         ("2026-09-30", 9440688403.06): (46.18, 49.9818)}
+# What the reports of 2025-04-26 and 2025-10-31 first printed; TuShare has overwritten both.
+ORIGINALS = [("2025-04-26", "2025-03-31", 14861410760.60, 5.86, 5.80), ("2025-10-31", "2025-09-30", 21494962886.91, -13.44, -13.72)]
+HINDSIGHT = (221.207243, 174.146978, 133.676155)
+
+
+def wuliangye(rates=True, originals=()):
+    indicator = pd.DataFrame(WULIANGYE["deducted"])
+    if rates:
+        found = [RATES.get((end, profit), (None, None)) for end, profit in zip(indicator["end_date"], indicator["profit_dedt"])]
+        indicator[["dt_netprofit_yoy", "netprofit_yoy"]] = pd.DataFrame(found, dtype=float)
+    columns = ["ann_date", "end_date", "profit_dedt", "dt_netprofit_yoy", "netprofit_yoy"]
+    return pd.concat([indicator, pd.DataFrame(list(originals), columns=columns)], ignore_index=True) if originals else indicator
+
+
+def by_day(indicator, income=None):
+    known = material.deducted_ttm(indicator, income)
+    return {str(day.date()): None if pd.isna(v) else round(v / 1e8, 6) for day, v in zip(known["announced"], known["ttm"])}
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    # Q1 and Q3 are on file only as corrected; the first half still has the row first published.
+    ({}, [None, 322.827895, None, 124.34312]),
+    # Originals recovered from the reports are used on their own day; the correction still waits for 2026-04-30.
+    ({"originals": ORIGINALS}, [325.646771, 322.827895, 284.043402, 124.34312]),
+    # Without growth rates nothing shows which version a row is, nor which base 2026 was compared with.
+    ({"rates": False}, [None, None, None, None])])
+def test_a_correction_never_reaches_back_to_the_date_it_is_filed_under(case, expected):
+    income, indicator = pd.DataFrame(WULIANGYE["income"]), wuliangye(**case)
+    series = by_day(indicator, income)
+    assert [series[day] for day in ("2025-04-26", "2025-08-28", "2025-10-31", "2026-04-30")] == expected
+    assert not {v for day, v in series.items() if day < "2026-04-30"} & set(HINDSIGHT)
+    for seed in range(5):
+        assert by_day(indicator.sample(frac=1, random_state=seed), income.sample(frac=1, random_state=seed + 5)) == series
+    prices = history(260, "2025-10-31").assign(ts_code="000858.SZ")
+    pe = material._core_pe(prices, indicator, income).set_index("trade_date")["pe_ttm"]
+    assert pd.isna(pe["2026-04-29"]) == (expected[2] is None) and pd.isna(pe["2026-04-30"]) == (expected[3] is None)
+
+
+def test_a_restated_base_is_used_only_when_the_disclosed_growth_confirms_it():
+    # 000657: the third quarter of 2025 reports +407.52% on a 2024 base restated from 1.741 to 1.538 (亿元).
+    rows = [("2024-10-26", "2024-09-30", 174113940.12), ("2025-04-25", "2024-12-31", 162411681.14),
+            ("2025-10-27", "2025-09-30", 780769573.90)]
+    base = ("2025-10-27", "2024-09-30", 153840917.65)
+
+    def total(rows, *rates):
+        frame = deducted(*rows).assign(dt_netprofit_yoy=pd.Series(rates, dtype=float))
+        results = {by_day(frame.sample(frac=1, random_state=seed))["2025-10-27"] for seed in range(5)}
+        assert len(results) == 1
+        return results.pop()
+    assert total(rows, None, None, 407.52) is None
+    assert total([*rows, base], None, None, 407.52, None) == round((780769573.90 + 162411681.14 - 153840917.65) / 1e8, 6)
+    assert total([*rows, base], None, None, None, None) is None
+    # One profit filed twice: a rounded rate agrees with the exact one, a contradictory rate settles nothing.
+    assert total([*rows, base, rows[2]], None, None, 407.52, None, 407.5174) == 7.893403
+    assert total([*rows, base, rows[2]], None, None, 407.52, None, 348.42) is None
+
+
+def test_a_report_without_its_profit_ends_the_old_total_and_a_blank_duplicate_does_not():
+    blank = ("2025-08-20", "2025-06-30", None)
+    assert totals([*BASE, blank]) == {"2024-04-20": None, "2025-04-20": 110.0, "2025-08-20": None}
+    pe = material._core_pe(history(), deducted(*BASE, blank)).set_index("trade_date")["pe_ttm"]
+    assert pe["2025-08-19"] > 0 and pe["2025-08-20":].isna().all()
+    # The income statement alone shows the report is out when the indicator table lags.
+    income = pd.DataFrame([{"ann_date": "2025-08-20", "f_ann_date": "2025-08-20", "end_date": "2025-06-30", "n_income_attr_p": 60e8}])
+    assert by_day(deducted(*BASE), income)["2025-08-20"] is None
+    half = [("2024-08-20", "2024-06-30", 45e8), ("2025-08-20", "2025-06-30", 60e8)]
+    for rows in ([*BASE, *half, blank], [*BASE, blank, *half]):
+        assert totals(rows)["2025-08-20"] == 115.0
+
+
+def test_the_sample_needs_250_distinct_days_and_tells_losses_from_missing_evidence():
+    day = history(250)["trade_date"].iloc[-1]
+    source = material.core_pe_quantile_rows(history(250), deducted(*BASE), CODE, day)[0]["source"]
+    assert (source["trading_days"], source["samples"], source["loss_days"], source["missing_days"]) == (250, 250, 0, 0)
+    assert (source["first_valid_date"], source["last_valid_date"]) == ("2025-04-21", day)
+    short = history(249)
+    with pytest.raises(sources.SourceError, match="仅 249 个交易日，少于 250"):
+        material.core_pe_quantile_rows(pd.concat([short, short]), deducted(*BASE), CODE, day)
+    # A year of losses, ten days without a total, then profits: each is counted for what it is.
+    rows = [("2023-04-20", "2022-12-31", -5e8), ("2024-04-08", "2024-03-31", 20e8), ("2024-04-22", "2023-12-31", 80e8),
+            ("2024-04-22", "2023-03-31", 10e8), ("2025-04-20", "2024-12-31", 100e8)]
+    source = material.core_pe_quantile_rows(history(600, "2023-04-20"), deducted(*rows), CODE, "2025-08-06")[0]["source"]
+    assert source["trading_days"] == source["samples"] + source["loss_days"] + source["missing_days"] == 600
+    assert (source["loss_days"], source["missing_days"], source["first_valid_date"]) == (252, 10, "2024-04-22")
+    frame = history(251).assign(pe_ttm=[None, *[float(n) for n in range(1, 251)]])
+    clash = pd.concat([frame, frame.assign(pe_ttm=None), frame], ignore_index=True)
+    result = sources.pe_quantiles(clash, CODE, frame["trade_date"].iloc[-1])
+    assert result["n"] == 250 and result == sources.pe_quantiles(clash[::-1], CODE, frame["trade_date"].iloc[-1])
+
+
+def test_the_history_never_moves_the_price():
+    results = []
+    for reference in (None, {"p30": 5.0, "p50": 6.0, "p70": 7.0}, {"p30": 50.0, "p50": 60.0, "p70": 70.0}):
+        result = valuation.compute(assumptions(), BODY["table"], BODY["market_date"], pe_reference=reference)
+        assert result.pop("pe_reference", None) == reference
+        results.append(result)
+    assert results[0]["v2"]["support_below"] > 0 and results[0] == results[1] == results[2]
 
 
 def test_percentiles_name_their_basis_and_a_loss_history_is_a_gap_not_the_other_basis():
