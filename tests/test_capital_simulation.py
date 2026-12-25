@@ -232,3 +232,56 @@ def test_buy_stop_keeps_the_ratio_it_was_ruled_under(monkeypatch, frozen, stop):
     monkeypatch.setattr('a_share_research.policy.framework_catalog.DEFAULT_STOP_LOSS_PCT', (D('.6'), D('.5')))
     out = step(state, FIRST, quote(10, 10), b=quote(10, 10))
     assert D(out['paths']['adopt']['positions'][B]['stop']) == D(stop)
+
+
+def order_state(side, *, cash=0, **prices):
+    state = rotation([(A, side, 100)], cash=cash)
+    state['result']['legs'][0]['order'] = {k: str(v) for k, v in prices.items()}
+    return state
+
+
+def bar(opened, high, low, close, *, adj=1):
+    return sim.Quote(D(str(opened)), D(str(close)), D(str(adj)), D(100), D(1), D(1), False, D(str(high)), D(str(low)))
+
+
+BUY = dict(limit_price=10, worst_price='10.2', review_price=9)
+SELL = dict(limit_price=10, worst_price='9.8')
+
+
+@pytest.mark.parametrize(('side', 'prices', 'day', 'price', 'reason'), [
+    ('buy', BUY, bar('9.9', 10, '9.8', 10), '9.9', None),        # Opens better than the order.
+    ('buy', BUY, bar('10.1', '10.3', '9.9', '10.3'), '10', None),  # Trades through it later.
+    ('buy', BUY, bar('10.1', '10.3', 10, '10.1'), '10.1', None),  # A mere touch is no fill; chased at the close.
+    ('buy', BUY, bar('10.5', 11, '10.4', '10.6'), None, '高于最高追价'),
+    ('buy', BUY, bar('8.8', 11, '8.7', 10), None, '跌到复核价，暂停买入'),
+    ('sell', SELL, bar('10.3', '10.4', 10, 10), '10.3', None),
+    ('sell', SELL, bar('9.9', '10.1', '9.7', '9.7'), '10', None),
+    ('sell', SELL, bar('9.7', '9.9', '9.5', '9.6'), None, '低于最低接受价'),
+    ('sell', dict(limit_price=10), bar('9.7', '9.9', '9.5', '9.6'), '9.6', None),  # A risk sale has no floor.
+])
+def test_priced_orders_fill_only_inside_their_limits(side, prices, day, price, reason):
+    out = step(order_state(side, cash=2000, **prices), FIRST, day)
+    leg, = out['result']['legs']
+    assert (leg['status'], leg.get('price'), leg['reason']) == ('filled' if price else 'pending', price, reason)
+    if price is None:
+        out = step(out, SECOND, day)
+        assert out['result']['legs'][0]['status'] == 'unfilled' and out['result']['finished']
+
+
+def test_slippage_never_carries_a_fill_past_the_order():
+    out = step(order_state('buy', cash=2000, **BUY), FIRST, bar(10, 10, 10, 10), bps=10)
+    assert out['result']['legs'][0]['price'] == '10'
+
+
+def test_intraday_sale_funds_a_buy_only_at_the_close():
+    state = rotation([(A, 'sell', 100), (B, 'buy', 100)])
+    sell, buy = state['result']['legs']
+    sell['order'] = {k: str(v) for k, v in SELL.items()}
+    buy['order'] = dict(limit_price='9.5', worst_price='9.7', review_price='9')
+    out = step(state, FIRST, bar('9.9', '10.1', '9.7', '9.9'), b=bar('9.4', '9.8', '9.2', '9.6'))
+    assert [leg['price'] for leg in out['result']['legs']] == ['10', '9.6']
+
+
+def test_ex_date_moves_an_unfilled_order_with_the_reference_price():
+    out = step(order_state('sell', **SELL), FIRST, bar('5.1', '5.2', 5, 5, adj=2))
+    assert out['result']['legs'][0]['price'] == '5.1'

@@ -676,7 +676,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
                     '闲置现金模拟自动停放 515800，实盘未买入部分',
                     '第二档价格自动模拟止损',
                     '复权分红不含红利税',
-                    '次日开盘价滑点与盘中实际成交价差',
+                    '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差',
                 ],
             ),
             'execution_basis_gap_reason': None,
@@ -693,7 +693,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     young_html = render_template('nav.html', view=None, scores=young, error=None, start='', end='', session=None)
     young_text = BeautifulSoup(young_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '满 3 个月' not in young_text and '最早一次才过 4 天' in young_text
-    for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '次日开盘价滑点与盘中实际成交价差'):
+    for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差'):
         assert gap_name in followed_text
 
 
@@ -781,7 +781,7 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
             '闲置现金模拟自动停放 515800，实盘未买入部分',
             '第二档价格自动模拟止损',
             '复权分红不含红利税',
-            '次日开盘价滑点与盘中实际成交价差',
+            '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差',
         ],
     )
     assert activity['execution_basis_gap_reason'] is None

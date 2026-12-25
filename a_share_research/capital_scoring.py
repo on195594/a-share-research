@@ -141,7 +141,8 @@ def _advance(conn, row, through, trading_days, session):
     if last == origin:
         holdings = snap['holdings']
         baseline = session(origin)
-        state['factors'] = {code: str(baseline.factor(code)) for code in holdings}
+        state['factors'] = {code: str(baseline.factor(code)) for code in holdings.keys() | {
+            leg['code'] for leg in state['result']['legs'] if 'order' in leg}}
         breached = {c for c, h in holdings.items() if c != capital_simulation.BENCHMARK
                     and Decimal(h['close']) <= Decimal(h['stop_loss_20'])}
         if breached:

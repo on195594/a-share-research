@@ -3,8 +3,12 @@
   "change.funding_source": "资金来源",
   "change.destination": "资金去向",
   "change.reason_vs_keep": "首句单独显示在首页，只读这一句也要明白为何胜过不动；随后写关键依据及来源、最有力的反面理由。费用、情景金额和止损风险由宿主另列，不复述",
-  "change.invalidating_evidence": "有效期内可核对的一条事实，出现就不执行",
+  "change.invalidating_evidence": "有效期内可核对的一条事实，出现就不执行。价格条件写进 order，不写这里",
   "change.valid_until": "方案有效期",
+  "order.limit_price": "开盘前挂出的限价。买入在收盘价附近，压低挂价省下的钱通常抵不过踏空",
+  "order.worst_price": "当天没成交时，买入最高追到、卖出最低接受的价格，越过就不成交。默认离收盘价约 1.5%，按近期波幅和估值余量调整。卖出是为止损或降风险、跌了也要卖时省略",
+  "order.review_price": "仅买入填：跌到此价或以下先停手，查有无坏消息",
+  "order.basis": "一句话说明这几个价格的依据",
   "alternative.verdict": "一句未采纳的原因，不复述金额",
   "proposal.review_responses": "逐项复查结论（维持、减仓或退出）及依据，与交易腿一致",
   "proposal.keep_reason": "维持时须填写。首句单独显示在首页：为何现在不动；随后写最值得等的机会和它缺什么（没有就略）"

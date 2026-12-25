@@ -1,4 +1,4 @@
-{% from "_capital_ruling.html" import leg_title, window %}
+{% from "_capital_ruling.html" import leg_order, leg_title, window, worst_case %}
 {% set task = view.task %}
 {% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
 {% set whole = applicability and applicability.status == 'current' %}
@@ -33,7 +33,8 @@
   <ul class="decision-calls">
     {% for change in changes %}
     <li>
-      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>{% endfor %}</div>
+      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>{{ leg_order(leg) }}{% endfor %}
+        {% if change.legs | selectattr('order', 'defined') | map(attribute='side') | unique | list | length > 1 %}<p class="small">卖出成交后再买。</p>{% endif %}</div>
       {{ window(change) }}
     </li>
     {% endfor %}
@@ -46,6 +47,7 @@
     <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，现金和 ETF 按零收益计，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
     {% endif %}
   </ul>
+  {{ worst_case(recommendation) }}
   {% endif %}
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>

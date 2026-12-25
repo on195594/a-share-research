@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from decimal import Decimal, ROUND_HALF_UP
 
 # Boards an account can lack permission for; the main boards (including ChiNext) are not modelled.
 RESTRICTABLE = ("STAR", "BSE")
@@ -29,6 +30,21 @@ def exchange_fund(code: str) -> bool:
 
 def minimum(code: str) -> int:
     return 200 if board(code) == "STAR" else LOT
+
+
+def tick(code: str) -> Decimal:
+    return Decimal("0.001") if exchange_fund(code) else Decimal("0.01")
+
+
+def daily_limits(code: str, close: Decimal) -> tuple[Decimal, Decimal]:
+    """Next session's lowest and highest order price, absent an ex-date. ST names are not told apart."""
+    if board(code) == "BSE":
+        band = Decimal("0.3")
+    else:
+        band = Decimal("0.2") if code.startswith(("688", "300", "301", "588")) else Decimal("0.1")
+    low, high = (((close * (1 + sign * band)) / tick(code)).quantize(Decimal(1), ROUND_HALF_UP) * tick(code)
+                 for sign in (-1, 1))
+    return low, high
 
 
 def whole_lots(code: str, shares: int) -> int:

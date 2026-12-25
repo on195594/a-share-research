@@ -488,6 +488,7 @@ class CapitalRecommendationItem(TypedDict):
     cash_after: float | str
     total_stop_risk_pct: float | str
     policy_notice: str | None
+    worst_case: dict | None
     comparison: dict | None
     alternatives: list[dict]
     unknowns: list[str]

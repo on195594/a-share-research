@@ -90,6 +90,9 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
     snapshot, proposal, ruling = (json.loads(row[k]) for k in ('snapshot', 'proposal', 'ruling'))
     names = _capital_names(conn, row['account_id'], snapshot.get('evidence_refs', {}))
     legs = _ruled_legs(ruling['legs'], names)
+    for index, requested in enumerate(leg for change in proposal['changes'] for leg in change['legs']):
+        if 'order' in requested:
+            legs[index]['order'] = requested['order']
     for leg in legs.values():
         if ref := leg.get('add_trigger_reference'):
             latest = research_cards.add_trigger_check_summary(research_queries.card_checks(conn, ref['report_id']))
@@ -164,7 +167,7 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,
         holdings=sorted(holdings, key=lambda h: h['action'] == 'keep'),
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
-        policy_notice=_policy_notice(conn, snapshot),
+        policy_notice=_policy_notice(conn, snapshot), worst_case=ruling.get('worst_case'),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
         trade_notice=trade_notice, applicability=applicability, versus_previous=previous)
     for key in ('review_items', 'citable_evidence', 'previous_decision', 'evidence_refs'):
@@ -193,7 +196,7 @@ _KNOWN_BASIS_DIFFERENCES = (
     '闲置现金模拟自动停放 515800，实盘未买入部分',
     '第二档价格自动模拟止损',
     '复权分红不含红利税',
-    '次日开盘价滑点与盘中实际成交价差',
+    '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差',
 )
 
 

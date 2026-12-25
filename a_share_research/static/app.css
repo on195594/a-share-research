@@ -392,13 +392,15 @@ form.inline { display: inline; margin: 0; }
 .decision-call .num, .capital-change h3 .num { display: inline-block; }
 .decision-call .flag { font-size: var(--text-heading); }
 .decision-call .code { display: inline-flex; align-items: center; min-height: 44px; font-size: var(--text-sm); font-weight: 400; }
+.leg-order { margin: 0 0 10px; }
+.leg-order p { margin: 0; }
 .decision-call small, .capital-change h3 small { display: inline-block; }
 .decision-note { margin: 4px 0 0; }
 .decision-effects { display: flex; flex-wrap: wrap; gap: 2px 24px; margin: 8px 0 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .decision-effects .num { font-weight: 650; }
 /* Deep blue marks advice that still applies; nothing else on the page wears it. */
 .live .decision-head { background: #103A5E; color: #fff; }
-.live .decision-head :is(.decision-meta p, .decision-effects, small, .code, .date) { color: #cfdfef; }
+.live .decision-head :is(.decision-meta p, .decision-effects, small, .code, .date, .muted) { color: #cfdfef; }
 .live .decision-head :is(a, .decision-effects .num) { color: #fff; }
 .live .decision-head a { text-decoration-color: #ffffff80; }
 .live .decision-head .trade-side { color: #a9d3f5; }

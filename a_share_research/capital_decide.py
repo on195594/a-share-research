@@ -14,7 +14,6 @@ from a_share_research import (
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.policy import account_view
-from a_share_research.policy.portfolio_scenario import Leg
 from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
@@ -31,12 +30,13 @@ AUDIT = tool('record_call', 'runner-only：记录一次实际模型请求；仅�
 AUDIT_SCHEMA = Draft202012Validator(AUDIT.input_schema)
 
 
-ProposalInput = capital_recommendations.Proposal[capital_recommendations.RequestedLeg]
+ProposalInput = capital_recommendations.Proposal[capital_recommendations.PricedLeg, capital_recommendations.RequestedLeg]
 _PROPOSAL_WORDING = tool_wording("capital/tools/proposal.fields.json", {
     "proposal": (ProposalInput, ("review_responses", "keep_reason")),
     "holding": (capital_recommendations.HoldingDecision, ("reason",)),
-    "change": (capital_recommendations.Change[capital_recommendations.RequestedLeg], (
+    "change": (capital_recommendations.Change[capital_recommendations.PricedLeg], (
         "funding_source", "destination", "reason_vs_keep", "invalidating_evidence", "valid_until")),
+    "order": (capital_recommendations.Order, ("limit_price", "worst_price", "review_price", "basis")),
     "alternative": (capital_recommendations.Alternative[capital_recommendations.RequestedLeg], ("verdict",)),
 })
 _PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
@@ -142,8 +142,8 @@ class CapitalSession:
         return leg
 
     def _rule(self, proposals):
-        legs = [Leg(**leg.model_dump()) for leg in proposals]
-        return capital_material.rule(self.snapshot, self.parameters, legs, cards=self.cards)
+        return capital_material.rule(self.snapshot, self.parameters, capital_material.scenario_legs(proposals),
+                                     cards=self.cards)
 
     def _research_report(self, arguments):
         """The report this session froze, not one published since."""
@@ -213,7 +213,10 @@ class CapitalSession:
             return receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
-        ruling = self._rule(leg for change in parsed.changes for leg in change.legs)
+        legs = [leg for change in parsed.changes for leg in change.legs]
+        ruling = self._rule(legs)
+        if legs:
+            ruling['worst_case'] = capital_material.worst_case(self.snapshot, self.parameters, legs, ruling, self.cards)
         if parsed.alternatives:
             # Only host-computed legs and comparisons are published for each alternative.
             alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
@@ -232,6 +235,9 @@ class CapitalSession:
             if problems and self.attempt < self.limit:
                 self.problem = '；'.join(p['detail'] for p in problems)
                 return receipt({'legs': problems}, error=True)
+            if legs and (unsafe := ruling['worst_case']['problems']) and self.attempt < self.limit:
+                self.problem = '；'.join(p['detail'] for p in unsafe)
+                return receipt({'worst_case': unsafe}, error=True)
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
                                                   snapshot=snapshot, proposal=proposal, ruling=ruling,
                                                   candidate_codes=self.candidate_codes, close_day=self.close_day,

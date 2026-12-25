@@ -2,12 +2,12 @@
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, localcontext
 import sqlite3
 from typing import Any, Literal
 
-from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, cycle_review, db,
+from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, cycle_review, db, market,
                               ready_set, report, research_queries, reviewing, stance, valuation)
 from a_share_research.account import ledger
 from a_share_research.capital_recommendations import Snapshot
@@ -310,6 +310,72 @@ def rule(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[portfoli
     return valuation.json_numbers(result)
 
 
+def _repriced(card: dict[str, Any] | None, close: Decimal, price: Decimal) -> dict[str, Any] | None:
+    """The same frozen exit values bought at another price."""
+    if card is None or price == close or not card.get('horizon_years'):
+        return card
+    factor = float(close / price) ** (1 / card['horizon_years'])
+    return card | {key: (1 + rate) * factor - 1 for name in _RETURNS
+                   if (rate := card.get(key := f'{name}_return')) is not None}
+
+
+def worst_case(snapshot: Snapshot, parameters: dict[str, Any], legs: Sequence[capital_recommendations.ProposedLeg],
+               base: dict[str, Any], cards: Mapping[str, dict[str, Any] | None]) -> dict[str, Any]:
+    """Rule the plan again with every order filled at the worst price it allows.
+
+    The market is marked there too, and the prices are final, so no slippage is added. A sale without a floor is
+    taken at the limit-down price.
+    """
+    closes = {code: h.close for code, h in snapshot.holdings.items()} | snapshot.candidate_closes
+    prices = closes.copy()
+    for leg in sorted(legs, key=lambda leg: leg.side == 'buy'):
+        if leg.order is not None:
+            worst = leg.order.worst_price
+            prices[leg.code] = (boards.daily_limits(leg.code, closes[leg.code])[0] if worst is None
+                                else Decimal(str(worst)))
+    change = sum(((prices[code] - h.close) * h.shares for code, h in snapshot.holdings.items()), Decimal(0))
+    moved = replace(
+        snapshot, holdings={code: replace(h, close=prices[code]) for code, h in snapshot.holdings.items()},
+        candidate_closes={code: prices[code] for code in snapshot.candidate_closes},
+        total_assets=snapshot.total_assets + change, pool_drawdown=snapshot.pool_drawdown - change)
+    ruling = rule(moved, parameters | {'slippage_bps': 0}, scenario_legs(legs),
+                  cards={code: _repriced(card, closes[code], prices[code]) if code in closes else card
+                         for code, card in cards.items()})
+    accepted = {leg['index'] for leg in base['legs'] if leg['status'] != 'rejected'}
+    problems = [dict(code=leg['code'], reason_code=leg['reason_code'], detail=leg['detail'])
+                for leg in ruling['legs'] if leg['index'] in accepted and leg['status'] == 'rejected']
+    before, after = base['comparison']['proposed'], ruling['comparison']['proposed']
+
+    def clears(plan: dict[str, Any]) -> bool:
+        return plan['comparable'] and plan['expected_net_diff_yuan'] > plan['drift_3pp_yuan']
+
+    if not problems and clears(before) and not clears(after):
+        problems.append(dict(code=None, reason_code='edge_lost', detail=(
+            f"扣费后预期差额降到 {after['expected_net_diff_yuan']:.0f} 元，"
+            f"不再超过误差 {after['drift_3pp_yuan']:.0f} 元。")))
+    return dict(cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
+                expected_net_diff_yuan=after['expected_net_diff_yuan'], problems=problems)
+
+
+def scenario_legs(legs: Iterable[capital_recommendations.ProposedLeg]) -> list[portfolio_scenario.Leg]:
+    return [portfolio_scenario.Leg(leg.side, leg.code, leg.shares, leg.framework) for leg in legs]
+
+
+def _price_context(closes: Mapping[str, Decimal], close_day: date) -> dict[str, dict[str, Any]]:
+    """Next session's order limits and the usual daily swing, for setting order prices."""
+    provider = market.market_data_provider()
+    context = {}
+    for code, close in sorted(closes.items()):
+        low, high = boards.daily_limits(code, close)
+        bars = provider.fetch_daily_bars(code, (close_day - timedelta(days=45)).isoformat(), close_day.isoformat())
+        swing = None
+        if bars.status == 'ok' and bars.value is not None and not bars.value.empty:
+            recent = bars.value.tail(20)
+            swing = round(float(((recent['high'] - recent['low']) / recent['close']).median()) * 100, 2)
+        context[code] = dict(limits=[float(low), float(high)], median_daily_range_pct=swing)
+    return context
+
+
 def _monitor(monitor: models.MonitorSnapshot | None) -> dict[str, Any]:
     if monitor is None:
         return dict(note='当期监控缺失或与快照失配，待复查项仅覆盖按收盘价核对的价格止损。')
@@ -462,4 +528,7 @@ def prepare_session(
             replaces=capital_execution.replacing(conn, snapshot.account_scope, close_day),
             past_reviews=cycle_review.for_decision(conn, ledger.bound_account(conn)['account_id'],
                                                    set(held) | {row['code'] for row in companies}))
-        return snapshot, parameters, material, held | cards
+    material['order_prices'] = _price_context(
+        {code: closes[code] for code in sorted(set(held) | set(cards) | {BENCHMARK}) if code in closes},
+        snapshot.close_day)
+    return snapshot, parameters, material, held | cards

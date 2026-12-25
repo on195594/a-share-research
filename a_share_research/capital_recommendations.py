@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, Field, TypeAdapter, field_validator, model_validator
 
 from a_share_research import db, gate, research_queries, stance, valuation
+from a_share_research.core import boards
 from a_share_research.core.trading_costs import Side
 from a_share_research.account.reconciliation import Code
 from a_share_research.account.positions import PositiveId as Quantity
@@ -117,8 +118,21 @@ class RequestedLeg(Fields):
     shares: Quantity
 
 
+class Order(Fields):
+    """Prices the owner can place. Records frozen before prices existed have none."""
+    limit_price: FiniteThreshold
+    worst_price: FiniteThreshold | None = None  # A sale without one goes ahead at any price.
+    review_price: FiniteThreshold | None = None  # Buys only: at or below it, look for news first.
+    basis: Text
+
+
+class PricedLeg(RequestedLeg):
+    order: Order
+
+
 class ProposedLeg(RequestedLeg):
     framework: Text | None = None
+    order: Order | None = None
 
 
 class Change[T: RequestedLeg](Fields):
@@ -315,6 +329,7 @@ class ExecutableLeg:
     second_stop_ratio: str | None  # None on sells, the benchmark and rulings saved before the ratio was frozen.
     valid_until: str
     cash_delta: Decimal
+    order: Mapping[str, Any] | None = None
 
 
 def joined_executions(
@@ -363,6 +378,7 @@ def executable_legs(record: Mapping[str, Any]) -> list[ExecutableLeg]:
             second_stop_ratio=None if (ratio := ruled.get('second_stop_ratio')) is None else str(ratio),
             valid_until=valid_until,
             cash_delta=Decimal(str(ruled['cash_delta'])),
+            order=proposal_leg.get('order'),
         ))
     return legs
 
@@ -432,13 +448,13 @@ LATEST_PER_CLOSE_DAY = (
 )
 
 
-class Proposal[T: RequestedLeg = ProposedLeg](Fields):
+class Proposal[T: RequestedLeg = ProposedLeg, A: RequestedLeg = ProposedLeg](Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]
     changes: list[Change[T]]
     review_responses: dict[str, Text] = Field(default_factory=dict)
     keep_reason: Text | None = None
-    alternatives: list[Alternative[T]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
+    alternatives: list[Alternative[A]] = Field(default_factory=list, max_length=MAX_ALTERNATIVES)
 
 
 class ProposalError(ValueError):
@@ -468,6 +484,24 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
                 raise ProposalError(f'{path} 是新开仓必填字段')
 
 
+def _validate_order(leg: ProposedLeg, order: Order, close: Decimal, path: str) -> None:
+    """An order must be placeable next session, and its prices must be in the order the owner meets them."""
+    low, high = boards.daily_limits(leg.code, close)
+    prices = {name: Decimal(str(value)) for name in ('limit_price', 'worst_price', 'review_price')
+              if (value := getattr(order, name)) is not None}
+    for name, price in prices.items():
+        if price % boards.tick(leg.code):
+            raise ProposalError(f'{path}.{name} 须为 {boards.tick(leg.code)} 元的整数倍')
+        if not low <= price <= high:
+            raise ProposalError(f'{path}.{name} 须在次日涨跌停价 {low}–{high} 元内')
+    limit, worst, review = prices['limit_price'], prices.get('worst_price'), prices.get('review_price')
+    if leg.side == 'buy':
+        if worst is None or review is None or not review < limit <= worst:
+            raise ProposalError(f'{path} 买入须给全三个价格，且 review_price < limit_price ≤ worst_price')
+    elif review is not None or (worst is not None and worst > limit):
+        raise ProposalError(f'{path} 卖出不填 review_price，worst_price 不得高于 limit_price')
+
+
 def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Collection[str],
                       *, frameworks: Mapping[str, str | None] | None = None) -> Proposal:
     """Validate the selected holdings and legs against the frozen material and opening frameworks."""
@@ -491,6 +525,10 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.changes[{i}].legs')
+        for j, leg in enumerate(change.legs):
+            if leg.order is not None:
+                close = snapshot.holdings[leg.code].close if leg.code in held else snapshot.candidate_closes[leg.code]
+                _validate_order(leg, leg.order, close, f'proposal.changes[{i}].legs[{j}].order')
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.alternatives[{i}].legs')

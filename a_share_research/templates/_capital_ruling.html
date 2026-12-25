@@ -42,13 +42,31 @@
 <a class="code" href="/stock/{{ leg.code }}">{{ leg.code }}</a>
 {% if leg.status == 'adjusted' %}<small class="flag">已调整，原申请 {{ leg.requested_shares }} 股</small>{% endif %}
 {%- endmacro %}
+{# Records frozen before orders carried prices have none. #}
+{% macro leg_order(leg) %}
+{% if leg.order and leg.status != 'rejected' %}
+{% set o = leg.order %}
+<div class="leg-order">
+  <p>挂单 <strong class="num">{{ o.limit_price }}</strong>{% if leg.side == 'buy' %} · 最高追到 <strong class="num">{{ o.worst_price }}</strong>{% elif o.worst_price %} · 最低接受 <strong class="num">{{ o.worst_price }}</strong>{% endif %}</p>
+  <p class="small">{% if leg.side == 'buy' %}高于 {{ o.worst_price }} 不买，当晚重算；跌到 {{ o.review_price }} 或以下先停手，查有没有坏消息。{% elif o.worst_price %}低于 {{ o.worst_price }} 不卖，当晚重算。{% else %}跌了也要卖，没成交就尽快按现价处理。{% endif %}</p>
+  <p class="small muted">{{ o.basis }}</p>
+</div>
+{% endif %}
+{% endmacro %}
+{% macro worst_case(recommendation) %}
+{% set worst = recommendation.worst_case %}
+{% if worst %}
+{% for item in worst.problems %}<p class="flag">按最差价成交时不成立 · {{ item.detail }}</p>{% endfor %}
+{% if not worst.problems %}<p class="small muted">全部按最差价成交，剩余现金 {{ worst.cash_after | decimal_format(',.0f') }} 元，组合止损风险 {{ worst.total_stop_risk_pct | decimal_format('.1f') }}%{% if worst.expected_net_diff_yuan is not none %}，扣费后预期比不动 {{ worst.expected_net_diff_yuan | decimal_format('+,.0f') }} 元{% endif %}。</p>{% endif %}
+{% endif %}
+{% endmacro %}
 {% macro window(change) -%}
 <span class="date">有效至 <time datetime="{{ change.valid_until }}">{{ change.valid_until }}</time></span>{% if change.expired %} · <strong class="flag">已过有效期</strong>{% endif %}
 {%- endmacro %}
 {# ``holdings`` carries the author's reason for each held stock; a ruling that left the stock unchanged lists it as kept instead. #}
 {% macro capital_change(change, holdings, historical=false, titled=true, dated=true) %}
 <div class="capital-change">
-  {% if titled %}{% for leg in change.legs %}<h3>{{ leg_title(leg) }}</h3>{% endfor %}{% endif %}
+  {% if titled %}{% for leg in change.legs %}<h3>{{ leg_title(leg) }}</h3>{{ leg_order(leg) }}{% endfor %}{% endif %}
   {% if historical and dated %}<p class="small muted">{{ window(change) }}</p>{% endif %}
   {% for leg in change.legs if leg.status != 'executable' %}
   <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
@@ -93,6 +111,7 @@
   <div><dt>裁决后现金</dt><dd>{{ recommendation.cash_after | decimal_format(',.2f') }}<small>元</small></dd></div>
   <div><dt>裁决后组合止损风险</dt><dd>{{ recommendation.total_stop_risk_pct | decimal_format('.2f') }}<small>%</small></dd></div>
 </dl>
+{{ worst_case(recommendation) }}
 {% endif %}
 {{ ruling_notes(recommendation, '当时的建议') }}
 {% endmacro %}

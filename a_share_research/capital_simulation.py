@@ -27,6 +27,8 @@ class Quote:
     down_limit: Decimal | None
     previous_adj: Decimal | None
     limit_down_locked: bool
+    high: Decimal | None = None
+    low: Decimal | None = None
 
     def blocked(self, side: trading_costs.Side) -> str | None:
         if self.open is None:
@@ -62,6 +64,9 @@ class Portfolio:
 _PATH = TypeAdapter(Portfolio)
 
 
+_ORDER_PRICES = ('limit_price', 'worst_price', 'review_price')
+
+
 def _mark(day: str, adopt: Decimal, hold: Decimal) -> dict:
     return dict(date=day, adopt_assets=str(adopt), hold_assets=str(hold), difference=str(adopt - hold))
 
@@ -77,6 +82,7 @@ def start(record: dict, close_day: str) -> dict:
              framework=leg.framework, second_stop_ratio=leg.second_stop_ratio,
              committed_cash=str(-leg.cash_delta) if leg.side == 'buy' else '0',
              valid_until=leg.valid_until, status='pending', reason=None)
+        | ({} if leg.order is None else dict(order={k: str(v) for k in _ORDER_PRICES if (v := leg.order.get(k)) is not None}))
         for leg in capital_recommendations.executable_legs(record)
     ]
     assets = Decimal(snapshot['total_assets']).quantize(CENT)
@@ -193,18 +199,20 @@ class _Session:
         self.quotes, self.slippage, self.result = quotes, slippage, result
 
     def trade(self, code: str, side: trading_costs.Side, shares: int, source: str,
-              second_stop: Decimal | None = None) -> dict[str, Any]:
+              second_stop: Decimal | None = None, at: Decimal | None = None) -> dict[str, Any]:
+        """Fill at the slipped open, or at the exact price ``at``."""
         q = self.quotes[code]
         if q.open is None or q.close is None:
             raise ValueError(f'{code} 缺少开盘价或收盘价，无法模拟成交')
-        fill = trading_costs.settle(side, code, shares, q.open, self.slippage)
+        reference = q.open if at is None else at
+        fill = trading_costs.settle(side, code, shares, reference, self.slippage if at is None else Decimal(0))
         price, delta = fill.fill_price, fill.cash_delta
         self.path.cash += delta
         if side == 'sell':
             p = self.path.positions[code]
             units = p.units * shares / p.shares
             # Realize the monthly marks' reinvested distributions on the disposed fraction.
-            self.path.realized_adjustment += (units - shares) * q.open
+            self.path.realized_adjustment += (units - shares) * reference
             p.shares -= shares
             p.units -= units
             if not p.shares:
@@ -230,20 +238,21 @@ class _Session:
         self.result['trades'].append(trade)
         return trade
 
-    def release_benchmark(self, need: Decimal) -> None:
-        """Sell the fewest benchmark lots whose net proceeds cover a cash shortfall."""
+    def release_benchmark(self, need: Decimal, *, late: bool = False) -> None:
+        """Sell the fewest benchmark lots whose net proceeds cover a cash shortfall, after the open at its close."""
         if need <= 0 or BENCHMARK not in self.path.positions or self.quotes[BENCHMARK].blocked('sell'):
             return
-        open_price = self.quotes[BENCHMARK].open
-        if open_price is None:
+        reference = self.quotes[BENCHMARK].close if late else self.quotes[BENCHMARK].open
+        if reference is None:
             return
-        price = trading_costs.fill_price('sell', open_price, self.slippage)
+        price = trading_costs.fill_price('sell', reference, self.slippage)
+        at = price if late else None
         shares = self.path.positions[BENCHMARK].shares
         if (sale := trading_costs.covering_sale(BENCHMARK, need, shares, price)) is not None:
-            self.trade(BENCHMARK, 'sell', sale, 'benchmark')
+            self.trade(BENCHMARK, 'sell', sale, 'benchmark', at=at)
         elif self.path.cash < 0:
             # Withdrawals are external facts even when the entire benchmark sleeve is insufficient.
-            self.trade(BENCHMARK, 'sell', shares, 'benchmark')
+            self.trade(BENCHMARK, 'sell', shares, 'benchmark', at=at)
 
     def stops(self):
         for code, p in list(self.path.positions.items()):
@@ -259,27 +268,77 @@ class _Session:
             if leg['reason'] is None:
                 leg['reason'] = '有效期内无交易日'
             return
+        q = self.quotes[leg['code']]
+        reason, at = q.blocked(leg['side']), None
+        if reason is None and 'order' in leg:
+            reason, at = self._order_price(leg, q.open)
+        self._fill(leg, reason, at)
+        if leg['status'] == 'pending' and self.day == leg['valid_until'] and 'order' not in leg:
+            leg['status'] = 'unfilled'
+
+    def _order_price(self, leg, reference, *, chase: bool = False) -> tuple[str | None, Decimal | None]:
+        """What an order does at this market price: why it waits, or its slipped fill inside the order's own limit."""
+        order, side = leg['order'], leg['side']
+        bound = Decimal(order['limit_price'])
+        if side == 'buy' and reference <= Decimal(order['review_price']):
+            return '跌到复核价，暂停买入', None
+        if chase:
+            bound = Decimal(order['worst_price']) if 'worst_price' in order else None
+        price = trading_costs.fill_price(side, reference, self.slippage)
+        if bound is None:
+            return None, price
+        if side == 'buy':
+            return ('高于最高追价' if chase else '未到挂单价', None) if reference > bound else (None, min(price, bound))
+        return ('低于最低接受价' if chase else '未到挂单价', None) if reference < bound else (None, max(price, bound))
+
+    def work_orders(self, legs) -> None:
+        """Follow unfilled orders after the open: a touch fills at the limit, then the close is the last chance.
+
+        Daily bars do not order events within a session. Buys are tried on a touch before sales, so they never spend
+        money a sale had not raised yet; at the close sales come first. A buy that opens at its review price is left
+        for the owner to check that day.
+        """
+        open_orders = [leg for leg in legs if 'order' in leg and leg['status'] == 'pending' and self.day <= leg['valid_until']]
+        live = [leg for leg in open_orders if self.quotes[leg['code']].open is not None
+                and not (leg['side'] == 'buy' and self.quotes[leg['code']].open <= Decimal(leg['order']['review_price']))]
+        for leg in sorted(live, key=lambda leg: leg['side'] == 'sell'):
+            q, limit = self.quotes[leg['code']], Decimal(leg['order']['limit_price'])
+            if q.high is None or q.low is None:
+                raise ValueError(f"{leg['code']} 缺少最高价或最低价，无法模拟挂单")
+            # Trading only at the limit does not prove this order's place in the queue was reached.
+            if q.low < limit if leg['side'] == 'buy' else q.high > limit:
+                self._fill(leg, None, limit, late=True)
+        for leg in sorted(live, key=lambda leg: leg['side'] == 'buy'):
+            if leg['status'] != 'pending':
+                continue
+            q = self.quotes[leg['code']]
+            locked = q.close >= q.up_limit if leg['side'] == 'buy' else q.close <= q.down_limit
+            reason, at = ('收盘涨跌停，未能成交', None) if locked else self._order_price(leg, q.close, chase=True)
+            self._fill(leg, reason, at, late=True)
+        for leg in open_orders:
+            if leg['status'] == 'pending' and self.day == leg['valid_until']:
+                leg['status'] = 'unfilled'
+
+    def _fill(self, leg, reason: str | None, at: Decimal | None, *, late: bool = False) -> None:
         side, code, shares = leg['side'], leg['code'], leg['shares']
         q = self.quotes[code]
-        reason = q.blocked(side)
         if reason is None and side == 'sell':
             if code not in self.path.positions or self.path.positions[code].shares < shares:
                 reason = '止损减仓后可卖股数不足'
         if reason is None and side == 'buy':
             assert q.open is not None  # blocked() rejects a suspended open.
-            cost = -trading_costs.settle('buy', code, shares, q.open, self.slippage).cash_delta
+            cost = -trading_costs.settle('buy', code, shares, q.open if at is None else at,
+                                         self.slippage if at is None else Decimal(0)).cash_delta
             if code != BENCHMARK:
-                self.release_benchmark(cost - self.path.cash)
+                self.release_benchmark(cost - self.path.cash, late=late)
             if self.path.cash < cost:
                 reason = '现金不足'
         leg['reason'] = reason
         if reason is None:
-            trade = self.trade(code, side, shares, 'recommendation', _second_stop(leg))
+            trade = self.trade(code, side, shares, 'recommendation', _second_stop(leg), at=at)
             leg.update(status='filled', **{k: trade[k] for k in ('date', 'price', 'cash_delta')})
             if self.result['first_fill'] is None:
                 self.result['first_fill'] = self.day
-        elif self.day == leg['valid_until']:
-            leg['status'] = 'unfilled'
 
     def park(self, reserved: Decimal) -> None:
         q = self.quotes[BENCHMARK]
@@ -308,6 +367,12 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
             slippage_bps: Decimal, limit_down_count: int | None) -> dict:
     """Apply one subsequent exchange session, in order, to a previously committed state."""
     result = deepcopy(state['result'])
+    for leg in result['legs']:
+        # The exchange shifts its reference price on an ex-date, and so must an order priced before it.
+        if leg['status'] == 'pending' and 'order' in leg and day <= leg['valid_until']:
+            q = quotes[leg['code']]
+            if q.adj is not None and q.previous_adj is not None and q.adj != q.previous_adj:
+                leg['order'] = {k: str(Decimal(v) * q.previous_adj / q.adj) for k, v in leg['order'].items()}
     paths = {}
     for name, raw in state['paths'].items():
         path = _PATH.validate_python(raw)
@@ -330,6 +395,8 @@ def advance(state: dict, day: str, quotes: dict[str, Quote], flow_at_open: Decim
                 auction.recommendation(leg)
         auction.release_benchmark(-path.cash)
         auction.park(_reserved(result['legs']) if name == 'adopt' else Decimal(0))
+        if name == 'adopt':
+            auction.work_orders(result['legs'])
         path.cash += flow_after_open
         for code, p in path.positions.items():
             _signal(p, quotes[code], limit_down_count)

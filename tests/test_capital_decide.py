@@ -20,6 +20,7 @@ from a_share_research import (
 )
 from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot as AccountSnapshot
+from a_share_research.core import boards
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from support.batches import groups
@@ -113,6 +114,26 @@ def limit_attempts(monkeypatch, attempts):
     monkeypatch.setattr(capital_decide.model_profile, 'load_active', lambda: frozen)
 
 
+def ordered(session, proposal):
+    """Add placeable prices to change legs written without them."""
+    if not proposal.get('changes'):
+        return proposal
+    snapshot = session.snapshot
+    closes = {code: h.close for code, h in snapshot.holdings.items()} | snapshot.candidate_closes
+
+    def priced(leg):
+        close = closes.get(leg['code'])
+        if 'order' in leg or close is None:
+            return leg
+        step = boards.tick(leg['code'])
+        order = dict(limit_price=float(close), basis='收盘价附近')
+        order |= (dict(worst_price=float(close + step), review_price=float(boards.daily_limits(leg['code'], close)[0])) if leg['side'] == 'buy'
+                  else dict(worst_price=float(close - step)))
+        return leg | dict(order=order)
+
+    return proposal | dict(changes=[c | dict(legs=[priced(leg) for leg in c['legs']]) for c in proposal['changes']])
+
+
 def scripted(monkeypatch, proposals, *, attempts=6):
     feedback = []
     limit_attempts(monkeypatch, attempts)
@@ -141,6 +162,7 @@ def scripted(monkeypatch, proposals, *, attempts=6):
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
                 tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
                 for n, proposal in enumerate(proposals, 1):
+                    proposal = ordered(session, proposal)
                     call = dict(step='capital_decide', messages=messages, tools=tools, response=proposal,
                                 error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse')
                     audit = await client.call_tool('record_call', call)
@@ -225,7 +247,9 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     final = capital_recommendations.get(ctx.connection, replies[-1].structured_content['recommendation_id'])
     assert final is not None
     change, = corrected['changes']
-    bound = change['legs'][0] | dict(framework='C资源')
+    leg, = final['proposal']['changes'][0]['legs']
+    assert leg['order']['limit_price'] == 29.25
+    bound = change['legs'][0] | dict(framework='C资源', order=leg['order'])
     assert final['proposal'] == corrected | dict(changes=[change | dict(legs=[bound])])
     assert not ctx.connection.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
     leg, = final['ruling']['legs']
@@ -237,7 +261,7 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     calls = json.loads(calls)
     # The newest call carries the whole conversation; earlier ones keep only their own answer and cost.
     assert [('messages' in call, 'tools' in call) for call in calls] == [(False, False)] * (len(calls) - 1) + [(True, True)]
-    assert calls[-1]['messages'][3]['content'] == feedback and calls[0]['response'] == initial
+    assert calls[-1]['messages'][3]['content'] == feedback and calls[0]['response']['decision'] == initial['decision']
 
 
 def test_legacy_followup_remains_readable_but_cannot_be_dispatched(account):
@@ -683,13 +707,13 @@ def pending_change(ready_account, monkeypatch):
     assert worker.run_once(conn, 'fast')
 
     class Quotes:
-        close = 11
+        close = 29.5
 
         def query(self, api, **params):
-            frames = dict(daily=[dict(ts_code='601899.SH', open=10, high=11, close=self.close),
-                                 dict(ts_code='600993.SH', open=20, high=21, close=21)],
-                          fund_daily=[dict(ts_code='515800.SH', open=1, high=1, close=1)],
-                          stk_limit=[dict(ts_code='601899.SH', up_limit=12, down_limit=8),
+            frames = dict(daily=[dict(ts_code='601899.SH', open=29, high=29.6, low=28.9, close=self.close),
+                                 dict(ts_code='600993.SH', open=20, high=21, low=20, close=21)],
+                          fund_daily=[dict(ts_code='515800.SH', open=1, high=1, low=1, close=1)],
+                          stk_limit=[dict(ts_code='601899.SH', up_limit=32.18, down_limit=26.33),
                                      dict(ts_code='600993.SH', up_limit=24, down_limit=16)],
                           etf_limit=[dict(ts_code='515800.SH', up_limit=1.1, down_limit=.9)],
                           adj_factor=[dict(ts_code='601899.SH', adj_factor=1), dict(ts_code='600993.SH', adj_factor=1)],
@@ -800,14 +824,14 @@ def test_keep_advances_prior_change_and_missing_close_retries_only_that_score(pe
     assert last == '2026-11-27' and 'close' in error and error in caplog.text
     assert conn.execute('SELECT count(*) FROM capital_simulations').fetchone()[0] == 1
 
-    quotes.close = 11
+    quotes.close = 29.5
     capital_scoring.advance_all(conn, '2026-11-30')
     def result():
         saved, error = conn.execute('SELECT result,error FROM capital_simulations').fetchone()
         assert error is None
         return json.loads(saved)
     original = result()
-    assert original['first_fill'] == '2026-11-30' and original['legs'][0]['price'] == '10.010'
+    assert original['first_fill'] == '2026-11-30' and original['legs'][0]['price'] == '29.029'
     leg, = original['legs']
     assert 'peers' not in leg and 'selection' not in leg
     writes = conn.total_changes
@@ -836,7 +860,7 @@ def test_idle_scoring_retries_missing_close_after_cooldown(pending_change, monke
     assert worker.run_once(conn, 'fast') is False
     last, error = conn.execute('SELECT last_date,error FROM capital_simulations').fetchone()
     assert last == '2026-11-27' and 'close' in error
-    quotes.close = 11
+    quotes.close = 29.5
     # Cooldown is scoped per database: a backup copy advances immediately while reopened original stays idle.
     with closing(db.migrate_database(tmp_path / 'copy.db')) as copy:
         conn.backup(copy)
@@ -1069,6 +1093,7 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                         reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
                     )],
                 )
+                infeasible = ordered(session, infeasible)
                 for n in (1, 2, 3):
                     if n > 1:
                         assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': n}
@@ -1197,3 +1222,68 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     capital_scoring.tick(conn, close_day='2026-11-30', force=True)
     assert [tuple(r) for r in conn.execute("SELECT recommendation_id, last_date FROM capital_simulations")] == [(1, '2026-11-27')]
     assert overview.capital_scores(conn, 'real')['rows'] == []
+
+
+def priced_buy(shares, **order):
+    proposal = buy(shares)
+    proposal['changes'][0]['legs'][0]['order'] = dict(
+        limit_price=29.25, worst_price=29.68, review_price=27.8, basis='日内波幅约 2.5%') | order
+    return proposal
+
+
+@pytest.mark.parametrize('order,problem', [
+    (dict(worst_price=29.0), 'review_price < limit_price'),
+    (dict(review_price=29.25), 'review_price < limit_price'),
+    (dict(limit_price=29.255), '整数倍'),
+    (dict(worst_price=32.19), '涨跌停价'),
+])
+def test_unplaceable_order_returns_to_the_author(ready_account, monkeypatch, order, problem):
+    ctx, _ = ready_account
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [priced_buy(100, **order), priced_buy(100)])
+    assert worker.run_once(ctx.connection, 'fast')
+    assert replies[0].is_error and problem in replies[0].structured_content['error'] and not replies[1].is_error
+
+
+def test_plan_must_stay_affordable_at_its_worst_prices(account, monkeypatch):
+    ctx, _ = account
+    invoke(ctx, 'capital_decision_request', {})
+    # 1,400 units cost 14,014 at the close but 15,400 at the top of this order; the account holds 15,000.
+    dear, fair = (priced_buy(1400, limit_price=10, worst_price=worst, review_price=9.5) for worst in (11, 10.15))
+    for proposal in (dear, fair):
+        proposal['changes'][0]['legs'][0]['code'] = '515800'
+    replies = scripted(monkeypatch, [dear, fair])
+    assert worker.run_once(ctx.connection, 'fast')
+    problem, = replies[0].structured_content['worst_case']
+    assert problem['reason_code'] == 'insufficient_cash' and not replies[1].is_error
+
+
+def test_edge_must_outlast_the_worst_price(ready_account):
+    ctx, _ = ready_account
+    snapshot, parameters, _, cards = capital_material.prepare_session(ctx.connection)
+    # A 2.4-year holding whose 5% edge over cash is worth more than the 3-point drift at the close only.
+    card = cards['601899'] | dict(horizon_years=2.4) | {f'{k}_return': 0.05 for k in
+                                                      ('expected', 'conservative', 'neutral', 'optimistic')}
+    for worst, reasons in ((29.26, []), (31.0, ['edge_lost'])):
+        leg = priced_buy(100, worst_price=worst)['changes'][0]['legs'][0]
+        legs = [capital_recommendations.ProposedLeg(**leg, framework='C资源')]
+        base = capital_material.rule(snapshot, parameters, capital_material.scenario_legs(legs), cards={'601899': card})
+        result = capital_material.worst_case(snapshot, parameters, legs, base, {'601899': card})
+        assert [p['reason_code'] for p in result['problems']] == reasons
+
+
+def test_owner_sees_order_prices_beside_the_worst_outcome(ready_account, monkeypatch, web_module, owner_request):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [priced_buy(100)])
+    assert worker.run_once(conn, 'fast')
+    record = capital_recommendations.get(conn, 1)
+    worst, base = record['ruling']['worst_case'], record['ruling']
+    assert worst['problems'] == [] and worst['cash_after'] < base['cash_after']
+    assert worst['expected_net_diff_yuan'] < base['comparison']['proposed']['expected_net_diff_yuan']
+    leg, = overview.capital_recommendation(conn, 'real')['recommendation']['changes'][0]['legs']
+    assert leg['order'] == dict(limit_price=29.25, worst_price=29.68, review_price=27.8, basis='日内波幅约 2.5%')
+    for html in (web_module.home(owner_request('/')).body.decode(),
+                 web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()):
+        assert '高于 29.68 不买' in html and '跌到 27.8 或以下先停手' in html

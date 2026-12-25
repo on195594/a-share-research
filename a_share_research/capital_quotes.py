@@ -26,11 +26,11 @@ class Session:
 
     @cached_property
     def stocks(self):
-        return self._table('daily', 'ts_code,open,high,close')
+        return self._table('daily', 'ts_code,open,high,low,close')
 
     @cached_property
     def fund_bars(self):
-        return self._table('fund_daily', 'ts_code,open,high,close', ts_code=_symbol(capital_simulation.BENCHMARK))
+        return self._table('fund_daily', 'ts_code,open,high,low,close', ts_code=_symbol(capital_simulation.BENCHMARK))
 
     @cached_property
     def limits(self):
@@ -81,8 +81,9 @@ class Session:
             limits = self.fund_limits if code == capital_simulation.BENCHMARK else self.limits
             up = _number(limits, symbol, 'up_limit', self.day)
             down = _number(limits, symbol, 'down_limit', self.day)
-            locked = _number(bars, symbol, 'high', self.day) <= down
+            high = _number(bars, symbol, 'high', self.day)
             # A previously unheld candidate enters at today's factor.
             previous = Decimal(previous_factors[code]) if code in previous_factors else adj
-            result[code] = capital_simulation.Quote(opening, close, adj, up, down, previous, locked)
+            result[code] = capital_simulation.Quote(opening, close, adj, up, down, previous, high <= down,
+                                                  high, _number(bars, symbol, 'low', self.day))
         return result

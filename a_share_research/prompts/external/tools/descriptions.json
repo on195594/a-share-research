@@ -29,7 +29,7 @@
   "research_search": "按公司或内容检索已有报告，返回匹配段落摘要和链接",
   "capital_decision_request": "为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务",
   "capital_scores": "读取开户以来各资金决定的模拟记分明细与按期限累计的宿主及 AI 合计",
-  "capital_recommendation": "查询绑定账户的收盘建议与当时裁决，省略编号取最新一条；先看 applicability，政策失配、无法核实、账本变化或到期时不得沿用原裁决",
+  "capital_recommendation": "查询绑定账户的收盘建议与当时裁决，省略编号取最新一条；先看 applicability，政策失配、无法核实、账本变化或到期时不得沿用原裁决。交易腿的 order 是挂单价、最差可接受价（卖出缺省表示跌了也卖）和买入复核价，旧建议没有",
   "research_request": "提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检；把进度页交给用户，本轮不轮询",
   "research_status": "按任务编号或原凭据的请求编号查询研究状态，compact=false 展开诊断与预算",
   "research_card": "读取指定公司论点卡",
