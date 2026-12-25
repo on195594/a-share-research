@@ -7,8 +7,9 @@ from decimal import Decimal, localcontext
 import sqlite3
 from typing import Any, Literal
 
-from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, db, ready_set,
-                              report, research_queries, stance, valuation)
+from a_share_research import (capital_execution, capital_recommendations, capital_snapshot, cycle_review, db,
+                              ready_set, report, research_queries, stance, valuation)
+from a_share_research.account import ledger
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards
 from a_share_research.policy import domain, models, portfolio_scenario, research_cards, risk
@@ -439,5 +440,7 @@ def prepare_session(
                                      reference_reductions=current['reductions']),
             monitor=_monitor(snapshot.monitor),
             csi800_total_return_pct=snapshot.csi800_total_return_pct, market_breadth=snapshot.market_breadth,
-            history=capital_execution.recent(conn, snapshot))
+            history=capital_execution.recent(conn, snapshot),
+            past_reviews=cycle_review.for_decision(conn, ledger.bound_account(conn)['account_id'],
+                                                   set(held) | {row['code'] for row in companies}))
         return snapshot, parameters, material, held | cards

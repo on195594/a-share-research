@@ -279,6 +279,11 @@ class CloseHistory:
     def closes(self, code: str, start: date, end: date) -> Closes:
         return self._closes(self.provider.fetch_daily_bars(code, start.isoformat(), end.isoformat()), code)
 
+    def factors(self, code: str, start: date, end: date) -> Closes:
+        """Adjustment factors by day; a total return over two closes multiplies each by its factor."""
+        return self._closes(self.provider.fetch_adjustment_factors(code, start.isoformat(), end.isoformat()),
+                            f'{code} 复权因子')
+
     def closes_through(self, code: str, end: date) -> Closes:
         """Fetch unadjusted daily closes through `end`, falling back to full history when recent bars are empty."""
         for start in (end - timedelta(days=400), date(1990, 12, 1)):

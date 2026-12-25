@@ -629,6 +629,19 @@ form.inline { display: inline; margin: 0; }
 .plans details { border-top: 1px dashed var(--line); }
 .plans summary { min-height: 44px; padding: 10px 14px; color: var(--muted); font-size: var(--text-sm); }
 .own { font-size: var(--text-sm); }
+.closed-cycles { margin: 0; padding: 0; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.closed-cycles > li { margin: 0; padding: 12px 14px; }
+.closed-cycles > li + li { border-top: 1px solid var(--line); }
+.closed-cycles ~ p { margin-top: 8px; }
+.closed-head, .closed-figures { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; }
+.closed-head h3 { margin: 0; font-size: var(--text-body); }
+.closed-figures { margin: 4px 0 0; }
+.closed-lesson { margin-top: 8px; padding-left: 10px; border-left: 3px solid var(--chart-1); }
+.closed-lesson p { margin: 0 0 4px; }
+.closed-cycles dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; margin: 0; }
+.closed-cycles dd { margin: 0; }
+.closed-cycles summary { min-height: 44px; padding-top: 10px; color: var(--muted); font-size: var(--text-sm); }
+.closed-detail { font-size: var(--text-sm); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
   .plan-row { grid-template-columns: auto minmax(0, 1fr) auto; }

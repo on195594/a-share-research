@@ -14,6 +14,7 @@ from a_share_research.core.providers.tushare_common import (
 from a_share_research.core.stock_codes import to_tushare_security_code
 
 DAILY_SOURCE = "tushare.daily"
+FACTOR_SOURCE = "tushare.adj_factor"
 INDEX_DAILY_SOURCE = "tushare.index_daily"
 SUSPEND_SOURCE = "tushare.suspend_d"
 TRADE_CAL_SOURCE = "tushare.trade_cal"
@@ -43,6 +44,22 @@ class TushareMarketDataProvider(TushareProviderBase):
              "suspend_type": "S", "fields": "trade_date,suspend_type,suspend_timing"},
             {"trade_date", "suspend_type", "suspend_timing"},
             allow_empty=True, normalize=_whole_day_suspensions,
+        )
+
+    def fetch_adjustment_factors(self, code: str, start_date: str, end_date: str) -> FrameResult:
+        """Cumulative adjustment factors as `date`/`close` rows, one per trading day."""
+        try:
+            ts_code = to_tushare_security_code(code)
+            start, end = date_range(start_date, end_date)
+        except (ValueError, OverflowError) as exc:
+            return invalid_argument_result(FACTOR_SOURCE, exc)
+        return self._request_frame(
+            FACTOR_SOURCE, "fund_adj" if boards.exchange_fund(code) else "adj_factor",
+            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
+             "fields": "trade_date,adj_factor"},
+            {"trade_date", "adj_factor"},
+            normalize=lambda raw: _normalize_requested_bars(
+                replace(raw, value=raw.value.rename(columns={"adj_factor": "close"})), "index_bars", start, end),
         )
 
     def fetch_trading_calendar(self, start_date: str, end_date: str) -> FrameResult:

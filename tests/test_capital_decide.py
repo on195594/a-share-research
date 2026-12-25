@@ -15,11 +15,11 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_material, capital_recommendations, capital_scoring, contract,
-    db, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
+    cycle_review, db, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
 from a_share_research.account import evidence, ledger, position_store
-from a_share_research.account.reconciliation import Opening
+from a_share_research.account.reconciliation import Event, Opening, Snapshot as AccountSnapshot
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import registry
 from support.batches import groups
@@ -300,6 +300,30 @@ def test_idle_cash_may_go_to_the_benchmark_before_any_is_held(account, monkeypat
     assert (task['status'], task['error']) == ('done', None)
     leg, = capital_recommendations.get(ctx.connection, task['recommendation_id'])['ruling']['legs']
     assert (leg['code'], leg['executed_shares'], leg['status']) == ('515800', 500, 'executable')
+
+
+def test_author_sees_past_clearance_reviews(ready_account):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    directory = ctx.database.parent / 'account-evidence'
+    sha = evidence.store(directory, b'fictional round trip')
+    for version, kind, hour, cash in ((0, 'buy', 10, '14000'), (1, 'sell', 11, '15000')):
+        receipt = ledger.submit(conn, ctx.principal, 'fictional-asset-book', ledger.Batch(
+            expected_version=version, evidence_hashes=[sha],
+            events=[Event(kind=kind, code='601899', shares=100, price=10, broker_id=kind,
+                          occurred_at=CLOSE.replace(hour=hour, minute=30))],
+            snapshot=AccountSnapshot(positions={'601899': 100} if kind == 'buy' else {}, cash=cash,
+                                     market_values={'601899': 1000} if kind == 'buy' else {}, total_assets=15000),
+        ), directory)
+        assert receipt['status'] == 'posted', receipt
+    cycle = position_store.state(conn, ctx.principal, 'fictional-asset-book')['projection']['cycles'][-1]
+    assert capital_material.prepare_session(conn)[2]['past_reviews'] == []
+    with db.transaction(conn):
+        cycle_review.save(conn, 'fictional-asset-book', cycle['cycle_id'], cycle_review.Review(
+            thesis_outcome='未验证', process='当日进出', outcome='持平'), expected_version=0,
+            actor_key_id=ctx.principal.key_id)
+    past, = capital_material.prepare_session(conn)[2]['past_reviews']
+    assert (past['code'], past['process']) == ('601899', '当日进出')
 
 
 def test_author_reads_the_frozen_report_and_only_companies_in_the_material(ready_account, monkeypatch):

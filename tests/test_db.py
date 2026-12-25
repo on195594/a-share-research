@@ -73,7 +73,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 31
+        assert len(db.REQUIRED_TABLES) == 32
         load(conn)
         before = _content(conn)
     with closing(db.migrate_database(path)) as conn:

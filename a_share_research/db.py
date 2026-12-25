@@ -18,7 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -26,7 +26,7 @@ REQUIRED_TABLES = frozenset({
     "sessions", "remembered_devices", "device_sessions", "api_keys",
     "oauth_clients", "oauth_codes", "oauth_tokens", "account_books",
     "account_batches", "account_journal", "account_voids", "account_observations",
-    "account_analysis_history", "policy_versions",
+    "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_simulations",
 })
@@ -511,8 +511,25 @@ def _index_scan_label_calls(conn: sqlite3.Connection) -> None:
         id, requested_at, started_at, finished_at, CAST(json_extract(summary, '$.label_calls') AS TEXT))""")
 
 
+def _add_cycle_reviews(conn: sqlite3.Connection) -> None:
+    """v48: the owner's review of each closed holding cycle, corrected only by appending a version."""
+    conn.execute("""CREATE TABLE account_cycle_reviews (
+        account_id TEXT NOT NULL REFERENCES account_books(account_id),
+        cycle_id TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK(version > 0),
+        company_key TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        actor_key_id INTEGER,
+        created_at TEXT NOT NULL,
+        review TEXT NOT NULL,
+        PRIMARY KEY(account_id, cycle_id, version))""")
+    for action in ('UPDATE', 'DELETE'):
+        conn.execute(f"""CREATE TRIGGER account_cycle_reviews_no_{action.lower()} BEFORE {action} ON account_cycle_reviews
+            BEGIN SELECT RAISE(ABORT,'cycle reviews are append-only'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _add_analysis_question, _index_scan_observations, _index_scan_label_calls)
+    _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews)
 
 
 def now() -> str:
@@ -598,6 +615,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT groups,h1_meta FROM batches",
                   "SELECT is_bound,account_scope,cost_basis,cost_projection FROM account_books",
                   "SELECT account_id,cycle_id,version,snapshot FROM account_analysis_history",
+                  "SELECT account_id,cycle_id,version,review FROM account_cycle_reviews",
                   "SELECT capture_context FROM policy_evaluations",
                   "SELECT role,kind,client,revoked_at,token_hash FROM api_keys",
                   "SELECT scope,close_day,ledger_version FROM capital_decision_tasks",

@@ -15,7 +15,7 @@ from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_type
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
 from pydantic.json_schema import GenerateJsonSchema
 
-from a_share_research import api_keys, batches, db, overview, portfolio_analysis, reading, research_queries, scans, service
+from a_share_research import api_keys, batches, cycle_review, db, overview, portfolio_analysis, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
 from a_share_research.core import trading_costs
@@ -198,6 +198,15 @@ class CycleAnalysisHistory(CycleAnalysis):
     limit: int = Field(default=100, ge=1, le=1000)
 
 
+class CycleReviewRead(Account):
+    cycle_id: Text | None = None
+
+
+class CycleReviewSave(CycleAnalysis):
+    expected_version: int = Field(ge=0)
+    review: cycle_review.Review
+
+
 class EvidenceUpload(Arguments):
     content_base64: str = Field(max_length=28 * 1024 * 1024)
 
@@ -213,6 +222,14 @@ _OPEN = ConfigDict(extra='allow')
 def _payload(data: type) -> type[Payload]:
     name = f"{data.__name__.removesuffix('Data')}Payload"
     return create_model(name, __base__=Payload, __config__=ConfigDict(from_attributes=True), data=(data, ...))
+
+
+@with_config(_OPEN)
+class CycleReviewData(TypedDict):
+    """The list of closed cycles, or one cycle's dossier when cycle_id was given."""
+    basis: str
+    gaps: list[str]
+    cycles: NotRequired[list[dict]]
 
 
 @with_config(_OPEN)
@@ -878,6 +895,25 @@ def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
                                                actor_key_id=ctx.principal.key_id))
 
 
+def _cycle_review(ctx: Context, args: CycleReviewRead) -> Payload:
+    from a_share_research.market import CloseHistory
+
+    today = datetime.now(db.SHANGHAI).date()
+    if args.cycle_id is None:
+        return Payload(data=cycle_review.overview(ctx.connection, args.bound_id, CloseHistory(), today=today))
+    return Payload(data=cycle_review.dossier(ctx.connection, args.bound_id, args.cycle_id, CloseHistory(), today=today))
+
+
+def _cycle_review_save(ctx: Context, args: CycleReviewSave) -> Payload:
+    with db.transaction(ctx.connection):
+        ledger.authorize(ctx.connection, ctx.principal)
+        if account_view.bound_account_id(ctx.connection) != args.bound_id:
+            raise ToolError('conflict', '账户绑定已变化', 409)
+        return Payload(data=cycle_review.save(ctx.connection, args.bound_id, args.cycle_id, args.review,
+                                              expected_version=args.expected_version,
+                                              actor_key_id=ctx.principal.key_id))
+
+
 def _evidence_directory(ctx: Context) -> Path:
     return ctx.database.resolve().parent / 'account-evidence'
 
@@ -951,6 +987,8 @@ _TOOLS = (
               c.connection, a.bound_id, a.cycle_id, after_version=a.after_version, limit=a.limit))),
     _tool('account_cycle_analysis_update', CycleAnalysisUpdate, Payload,
           _cycle_update, access='write'),
+    _tool('account_cycle_review', CycleReviewRead, CycleReviewData, _cycle_review, collects=True),
+    _tool('account_cycle_review_save', CycleReviewSave, Payload, _cycle_review_save, access='write'),
     _tool('account_positions', Account, AccountPositionsData,
           partial(_authorized_read, position_store.state)),
     _tool('account_current', Arguments, AccountCurrentData, partial(_authorized_read, account_view.current)),

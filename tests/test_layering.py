@@ -14,7 +14,7 @@ RUNNER_SHARED = {"model_profile.py", "runner_mcp.py", "runner_process.py", "fast
 PORTFOLIO = {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}
 JUDGMENTS = {
     "overview.py", "holdings_context.py", "service.py", "scans.py", "reading.py", "research_queries.py", "research.py",
-    "research_mcp.py", "research_tools.py", "announcement_labels.py",
+    "research_mcp.py", "research_tools.py", "announcement_labels.py", "cycle_review.py",
 }
 RESEARCH_CORE = {
     "formats.py", "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py",
@@ -97,6 +97,8 @@ def test_core_domain_isolation(graph):
             assert not (found := policy | capital | reached & JUDGMENTS), f"{path} transitively imports {sorted(found)}"
         if path in RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED | {"research_queries.py"}:
             assert not (found := policy | capital), f"{path} transitively imports {sorted(found)}"
+        if path in RESEARCH_CORE | RESEARCH_MODELS | RUNNER_SHARED | {"research_queries.py", "holdings_context.py"}:
+            assert "cycle_review.py" not in reached, f"{path} must not see the owner's trade outcomes"
         if path in PORTFOLIO:
             assert not (found := policy | capital | reached & JUDGMENTS), f"{path} transitively imports {sorted(found)}"
         for target in targets:

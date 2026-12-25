@@ -16,6 +16,8 @@
   "account_cycle_analysis_current": "读取指定账户与周期的最新分析状态",
   "account_cycle_analysis_history": "读取指定账户周期的不可变分析历史，保留已作废周期",
   "account_cycle_analysis_update": "追加指定账户周期的论点、L3、预警与Tier状态；用户确认后才调用",
+  "account_cycle_review": "读取清仓复盘。省略 cycle_id 列出已清仓周期、持仓与清仓后表现和是否已复盘；给出 cycle_id 返回档案：成交、当时可见的研究与资金建议、论点、预警和历次复盘。null 表示当时没有记录，不要事后补成当时的依据",
+  "account_cycle_review_save": "追加一个已清仓周期的复盘。先读档案并问用户当时为什么买卖，把草稿给用户确认后才调用。过程与结果分开评价；教训最多一条并写明适用与不适用条件，没有可推广的就省略。改正或撤销教训时以当前版本号追加新版本",
   "account_positions": "读取新账本成本和周期投影；现金流仅自期初累计",
   "account_current": "读取绑定账本的在仓公司代码与来源",
   "account_evidence": "上传截图或交割单原件，返回内容 SHA-256 供入账引用；同一内容重复上传返回同一哈希",

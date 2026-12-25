@@ -38,6 +38,14 @@ RESEARCH_BLIND = f"{RESEARCH_ORIGINAL} AND NOT ({HOLDINGS_AWARE})"
 BLIND_FORMAL_REPORT = f"{RESEARCH_BLIND} AND r.passed = 1 AND u.status = 'done'"
 
 
+def blind_report_at(company: str, moment: str) -> str:
+    """SQL for the id of the newest formal blind report of `company` that could be read at `moment`."""
+    return (f"SELECT r.id FROM reports r JOIN runs u ON u.id = r.run_id"
+            f" WHERE r.company_key = {company} AND {BLIND_FORMAL_REPORT}"
+            f" AND r.created_at <= {moment} AND (u.finished_at IS NULL OR u.finished_at <= {moment})"
+            f" ORDER BY r.created_at DESC, r.id DESC LIMIT 1")
+
+
 def active_research_codes(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute("SELECT DISTINCT company_key FROM runs WHERE kind='research' AND status IN ('queued','running')")
     return {row[0] for row in rows}

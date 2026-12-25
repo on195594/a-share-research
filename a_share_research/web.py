@@ -418,7 +418,7 @@ async def account_nav(request: Request):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
-    context = dict(view=None, error=None)
+    context = dict(view=None, error=None, closed=None, closed_error=None)
     if not _holdings_actions(request):
         context["error"] = "Web 账户读取未启用"
     else:
@@ -426,6 +426,10 @@ async def account_nav(request: Request):
             context["view"] = await web_account.invoke(request, "account_nav", {})
         except ToolError as exc:
             context["error"] = str(exc)
+        try:
+            context["closed"] = await web_account.invoke(request, "account_cycle_review", {})
+        except ToolError as exc:
+            context["closed_error"] = str(exc)
     with db.transaction(conn, immediate=False):
         scope = overview.bound_scope(conn)
         scores = overview.capital_scores(conn, scope, nav_view=context["view"])

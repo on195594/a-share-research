@@ -154,5 +154,36 @@
   {% endif %}
   {% else %}<p class="muted">尚无改变建议。</p>{% endif %}
 </section>
+{% if closed_error %}<p class="notice caution" role="alert">{{ closed_error }}</p>{% endif %}
+{% if closed and closed.cycles %}
+<section class="policy-section" aria-labelledby="closed-title">
+  <h2 id="closed-title">清仓复盘</h2>
+  <ul class="closed-cycles">
+  {% for c in closed.cycles %}
+  <li>
+    <div class="closed-head"><h3><a href="/stock/{{ c.code }}">{{ c.name or c.code }}</a></h3>
+      <span class="small muted"><span class="date">{{ c.buy_date }}</span> 至 <span class="date">{{ c.exit_date }}</span> · {{ c.holding_days }} 天</span>
+      <span class="small {{ 'muted' if c.review else 'flag' }}">{{ '逻辑' ~ c.review.thesis_outcome if c.review else '待复盘' }}</span></div>
+    <p class="closed-figures small">
+      {%- if c.performance %}<span>持仓 <strong class="num">{{ c.performance.holding_return|decimal_format('+.2%') }}</strong>
+        {%- if c.performance.benchmark_return is not none %} · 同期基准 <span class="num">{{ c.performance.benchmark_return|decimal_format('+.2%') }}</span>{% endif %}</span>{% endif %}
+      {%- for m in c.after_exit %}<span>清仓后 {{ m.months }} 个月
+        {%- if m.excess is not none %} 股价 <span class="num">{{ m.stock_return|decimal_format('+.2%') }}</span> · 基准 <span class="num">{{ m.benchmark_return|decimal_format('+.2%') }}</span>
+        {%- else %} <span class="muted date">{{ m.due }}</span>{% endif %}</span>{% endfor %}</p>
+    {% if c.review %}
+    {% set r = c.review %}
+    {% if r.lesson %}<div class="closed-lesson"><p>{{ r.lesson.text }}</p>
+      <dl class="small muted"><dt>适用</dt><dd>{{ r.lesson.applies_when }}</dd><dt>不适用</dt><dd>{{ r.lesson.not_when }}</dd></dl></div>{% endif %}
+    <details><summary>过程与结果</summary>
+      <dl class="closed-detail"><dt>过程</dt><dd>{{ r.process }}</dd><dt>结果</dt><dd>{{ r.outcome }}</dd>
+        {% if r.owner_recollection %}<dt>事后回忆</dt><dd>{{ r.owner_recollection }}</dd>{% endif %}</dl>
+    </details>
+    {% endif %}
+  </li>
+  {% endfor %}
+  </ul>
+  {% for gap in closed.gaps %}<p class="small muted">{{ gap }}</p>{% endfor %}
+</section>
+{% endif %}
 </div>
 {% endblock %}
