@@ -16,7 +16,7 @@ from mcp.server import Server
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel, Field, PositiveInt, ValidationError, field_validator
 
-from a_share_research import agenda, db, forecasts, memo, report, stance, valuation
+from a_share_research import agenda, db, forecasts, memo, report, revisions, stance, valuation
 from a_share_research.checking import check
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.evidence import EvidenceError, citation_errors
@@ -264,9 +264,15 @@ def review_prompt(material: Material, submission: Submission, *, draft: dict, do
     summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
     return {"system_prompt": render_prompt("research/review_system.j2"),
             "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
-                                    summary=summary, doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
+                                    summary=summary, revisions=_draft_revisions(draft, summary, material), doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
                                     responses=responses or [], holdings=_holdings_status(material),
                                     searches=material.extra.get("announcement_searches") or [])}
+
+
+def _draft_revisions(draft: dict, summary: dict | None, material: Material) -> revisions.Revisions | None:
+    if not (prior := material.extra.get("prior")):
+        return None
+    return revisions.compare(prior, revisions.terms(draft, (summary or {}).get("hurdle_price")), material.table)
 
 
 def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:

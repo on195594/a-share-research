@@ -1,0 +1,10 @@
+
+# 与上次报告的假设对比（程序按两次的冻结数字计算，随报告页展示）
+{% for c in revisions.changed %}- {{ c.item }}：{{ c.before }} → {{ c.after }}
+{% endfor %}
+{%- if revisions.hurdle_only %}估值假设未改，门槛价只随行情日、股本和已实施的分红变动。
+{% endif %}
+{%- if revisions.unchanged %}未变：{{ revisions.unchanged | join("、") }}。
+{% endif %}
+{%- if not revisions.compared %}上次或本次没有可比的估值记录，估值假设未对比。
+{% endif %}稿件对前后变化的说法与此不符，就是事实错误。

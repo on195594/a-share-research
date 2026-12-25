@@ -16,6 +16,7 @@
 {{ decision }}
 
 {% if summary %}{% include "research/program_valuation.j2" %}{% endif %}
+{%- if revisions %}{% include "research/revisions.j2" %}{% endif %}
 {%- include "research/review_doubts.j2" %}
 {%- if holdings %}
 

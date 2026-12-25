@@ -546,6 +546,7 @@ class ResearchReportData(TypedDict):
     input_mode: NotRequired[str]
     view: NotRequired[str]
     continuation: NotRequired[dict | None]
+    revisions: NotRequired[dict]
 
 
 @with_config(_OPEN)

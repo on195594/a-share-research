@@ -12,7 +12,7 @@ from pathlib import Path
 from a_share_research import eval_report
 from a_share_research import report as report_body
 from a_share_research import (
-    db, disclosure_checks, evidence, facts, market, model_profile, research_queries, runner_process,
+    db, disclosure_checks, evidence, facts, market, model_profile, research_queries, revisions, runner_process,
     sources, stance as stances, valuation,
 )
 from a_share_research.core import stock_codes
@@ -75,7 +75,8 @@ def _corrected_agenda(conn, body: report_body.Report) -> dict | None:
     if row is None:
         return None
     item = _agenda(conn, row)
-    item.pop("valuation", None)
+    for key in ("valuation", "not_priced", "forecasts"):
+        item.pop(key, None)
     return {"note": "prior_status 的 ref 指这里的旧条目（上一份报告），不是 claims_to_recheck 里的 risks 或 checkpoints", **item}
 
 
@@ -86,27 +87,6 @@ def _baseline_window(row, body: report_body.Report) -> dict:
     ]}
 
 
-def _prior_valuation(body: report_body.Report) -> dict | None:
-    """What the last report assumed, so a changed view can say what it changed from."""
-    value = body.get("valuation")
-    support_below = stances.hurdle_price(body)
-    if value is None or "not_priced" in value or support_below is None or support_below <= 0:
-        return None
-    scenarios = value.get("scenarios")
-    inputs = ("basis", "years", "payout_pct")
-    fields = ("profit", "exit_pe", "probability")
-    if scenarios is None or any(k not in value for k in inputs):
-        return None
-    anchored = {}
-    for name in valuation.SCENARIOS:
-        scenario = scenarios.get(name)
-        if scenario is None or any(k not in scenario for k in fields):
-            return None
-        anchored[name] = {k: scenario[k] for k in fields}
-    return {**{k: value[k] for k in inputs}, "scenarios": anchored,
-            "hurdle_price": round(float(support_below), 4)}
-
-
 def _agenda(conn, row) -> dict:
     body = report_body.load_report_body(row["body"], conn)
     researched = row["created_at"][:10]
@@ -114,9 +94,7 @@ def _agenda(conn, row) -> dict:
            "market_date": body.get("market_date"),
            "risks": [item["text"] for item in body["risks"]],
            "checkpoints": [item["text"] for item in body["checkpoints"]]}
-    if value := _prior_valuation(body):
-        out["valuation"] = value
-    return out
+    return out | revisions.terms(body)
 
 
 def _prior_report(conn, code: str, run_id: int, *, holdings: bool = False, parent_id: int | None = None) -> dict | None:

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
 
 from a_share_research import report as report_body
-from a_share_research import charts, db, research_queries, stance as stances
+from a_share_research import charts, db, research_queries, revisions, stance as stances
 from a_share_research import disclosure_checks
 from a_share_research.core import stock_codes
 
@@ -409,6 +409,17 @@ def prior_agenda(conn, body: report_body.Report) -> list[dict]:
                                  'previous_label': f"{'旧风险' if name == 'risks' else '旧检查点'}第 {int(index) + 1} 条",
                                  'previous_url': links.get(entry['ref']) or item_link(report_id, entry['ref'])})
     return resolved
+
+
+def assumption_revisions(conn, body: report_body.Report) -> dict | None:
+    """What this report changed in its assumptions since the report it follows, both read as frozen."""
+    if not body['prior']:
+        return None
+    report_id = body['prior']['report_id']
+    previous = _report_fields(conn, [report_id], ('valuation', 'valuation_calc', 'checkpoints')).get(report_id)
+    if previous is None:
+        return None
+    return {'report_id': report_id, **revisions.compare(revisions.terms(previous), revisions.terms(body), body['table'])}
 
 
 def recent_report(conn, code: str):

@@ -668,6 +668,7 @@ def report_page(request: Request, report_id: int):
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
                   fin=fin,
                   prior_agenda=reading.prior_agenda(conn, body) if row['passed'] else [],
+                  revisions=reading.assumption_revisions(conn, body) if row['passed'] else None,
                   followups=reading.followups(conn, row['code'], report_id),
                   usage=reading.run_usage(conn, row["run_id"]))
 

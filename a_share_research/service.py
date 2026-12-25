@@ -346,6 +346,8 @@ def report_view(conn: sqlite3.Connection, report_id: int, *, compact: bool = Fal
                           "announcement_searches": diagnostic["announcement_searches"],
                           "limits": "覆盖已读取的披露和财务数据；公告检索范围单独列出，历史结果不自动刷新。"}
     result["diagnostics"] = diagnostic
+    if row["passed"] and (changes := reading.assumption_revisions(conn, body)):
+        result["revisions"] = changes
     if compact:
         result["view"] = "compact"
         result["budget"] = run_budget(conn, row["run_id"])
