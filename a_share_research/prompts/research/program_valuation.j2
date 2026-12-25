@@ -1,4 +1,5 @@
 
 # 程序估值测算（按本稿 valuation 计算，通过复核后随结论在报告页展示）
 {{ summary | tojson }}
-hurdle_price 是期望回报门槛价，即“等价格”所等的价格；报告页会直接展示它，正文可以不重复。正文写出的价格与回报数字引用 valuation 工具生成的 C.n。
+{% if "paid_dividends_pct_of_neutral_two_years" in summary %}paid_dividends_pct_of_neutral_two_years 是首个预测年度已除权分红占中性前两年利润的百分比，买入者收不到，payout_pct 不应包含。
+{% endif %}hurdle_price 是期望回报门槛价，即“等价格”所等的价格；报告页会直接展示它，正文可以不重复。正文写出的价格与回报数字引用 valuation 工具生成的 C.n。

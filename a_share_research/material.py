@@ -296,6 +296,12 @@ def dividend_row(ttm: dict, trade_date: str) -> dict:
     return row | {"note": "；".join(parts) or "近 12 个月没有已实施的现金分红记录"}
 
 
+def paid_dividend_row(ttm: dict, year: int, trade_date: str) -> dict:
+    """What the first forecast year has already paid out: a buyer at today's price no longer receives it."""
+    paid = sum((e["restated"] for e in ttm["events"] if e["period"].startswith(str(year))), Decimal("0"))
+    return _table_row("M.dps_paid", f"{year} 年度利润已除权的每股现金分红（税前，现在买入收不到）", "元", {trade_date: paid})
+
+
 def _table_row(key, label, unit, values):
     """Keep display and exact strings derived from the same period-indexed measurements."""
     return {"id": key, "label": label, "unit": unit, "values": {p: f"{v:.2f}" for p, v in values.items()},
@@ -342,8 +348,12 @@ def financial_table(fin: dict[str, pd.DataFrame], market: dict, dividends: pd.Da
             elif key == "dv_ttm":
                 row["basis_meta"] = {"ratio": key, "latest_period": latest, "dividends": dividend_status(ttm, market)}
             table.append(row)
+            if key == "pe_ttm" and "deducted" in fin and (core := core_pe_row(market, fin["deducted"])):
+                table.append(core)
     if ttm and "value" in ttm:
         table.append(dividend_row(ttm, str(market["trade_date"])))
+        if annual:
+            table.append(paid_dividend_row(ttm, int(annual[-1][:4]) + 1, str(market["trade_date"])))
     return table
 
 
@@ -718,15 +728,84 @@ def mdna_pages(doc: Document) -> dict[int, str]:
     return {n: evidence.normalize_page(doc.pages[n - 1]) for n in range(start, end + 1)}
 
 
+def deducted_ttm(deducted: pd.DataFrame) -> pd.DataFrame:
+    """Rolling 12-month deducted profit (元) as the market first learned it: one row per announcement date.
+
+    Each period keeps its first disclosed value, so a later restatement never reaches back into history. A period whose
+    year-earlier figure was never disclosed (common just after listing) has no total, and the last known one stands."""
+    frame = deducted[deducted["profit_dedt"].notna() & deducted["ann_date"].notna()].copy()
+    for column in ("ann_date", "end_date"):
+        frame[column] = pd.to_datetime(frame[column])
+    order = ["ann_date"] + (["update_flag"] if "update_flag" in frame else [])
+    # One announcement can carry two versions; its corrected one is what that day's reader saw last.
+    frame = frame.sort_values(order).drop_duplicates(["end_date", "ann_date"], keep="last").drop_duplicates("end_date")
+    profit = {end.date().isoformat(): float(value) for end, value in zip(frame["end_date"], frame["profit_dedt"])}
+    rows, newest = [], ""
+    for announced, period in sorted(zip(frame["ann_date"], profit)):
+        year_end, same = f"{int(period[:4]) - 1}-12-31", f"{int(period[:4]) - 1}{period[4:]}"
+        if period <= newest:
+            continue  # A late filing of an older period does not replace what was already known.
+        if period.endswith("12-31"):
+            value = profit[period]
+        elif year_end in profit and same in profit:
+            value = profit[period] + profit[year_end] - profit[same]
+        else:
+            continue
+        newest = period
+        rows.append((announced, period, value))
+    return pd.DataFrame(rows, columns=["announced", "period", "ttm"]).drop_duplicates("announced", keep="last")
+
+
+CORE_PE_NOTE = "总市值 ÷ 当时已披露的滚动四季扣非归母净利润；与扣非利润配套，不与归母口径的 M.pe_ttm 混用"
+
+
+def _core_pe(history: pd.DataFrame, deducted: pd.DataFrame) -> pd.DataFrame:
+    """The market-value history with its ratio put on deducted profit; loss days come out negative."""
+    if "total_mv" not in history.columns:
+        raise sources.SourceError("TuShare daily_basic 估值历史缺少 total_mv")
+    frame = history.assign(day=pd.to_datetime(history["trade_date"])).sort_values("day")
+    known = deducted_ttm(deducted)
+    if known.empty:
+        raise sources.SourceError("没有可用的扣非归母净利润披露记录")
+    profit = pd.merge_asof(frame[["day"]], known, left_on="day", right_on="announced",
+                           tolerance=pd.Timedelta(days=366))["ttm"].to_numpy()
+    return frame.assign(pe_ttm=pd.to_numeric(frame["total_mv"]).to_numpy() * 1e4 / profit)  # TuShare total_mv is 万元
+
+
+def core_pe_row(market: dict, deducted: pd.DataFrame) -> dict | None:
+    """The closing multiple on deducted profit, or nothing when the last four quarters are a loss or unknown."""
+    known = deducted_ttm(deducted)
+    # Today's multiple must rest on the latest report; an older total would sit beside newer table figures.
+    if pd.isna(market.get("total_mv")) or known.empty or known["period"].iloc[-1] != pd.to_datetime(deducted["end_date"]).max().date().isoformat():
+        return None
+    value = float(_core_pe(pd.DataFrame([market]), deducted)["pe_ttm"].iloc[0])
+    if not 0 < value < float("inf"):
+        return None
+    return _table_row("M.core_pe_ttm", "市盈率TTM（扣非）", "倍", {market["trade_date"]: value}) | {"note": CORE_PE_NOTE}
+
+
+def _quantile_rows(prefix: str, label: str, reference: dict, market_date: str, retrieved_at: str | None) -> list[dict]:
+    source = {**reference["source"], **({"retrieved_at": retrieved_at} if retrieved_at is not None else {})}
+    return [_table_row(f"{prefix}_5y_p{p}", f"近 5 年 PE TTM（{label}）{p}% 分位", "倍", {market_date: reference[f"p{p}"]})
+            | {"source": source} for p in (30, 50, 70)]
+
+
 def pe_quantile_rows(valuation_history: pd.DataFrame, code: str, market_date: str,
                      *, retrieved_at: str | None = None) -> list[dict]:
     """Build 5-year PE TTM 30/50/70 percentile rows matching financial_table format."""
-    reference = sources.pe_quantiles(valuation_history, code, market_date)
-    source = {**reference["source"], **({"retrieved_at": retrieved_at} if retrieved_at is not None else {})}
-    return [
-        _table_row(f"M.pe_ttm_5y_p{p}", f"近 5 年 PE TTM {p}% 分位", "倍", {market_date: reference[f"p{p}"]}) | {"source": source}
-        for p in (30, 50, 70)
-    ]
+    return _quantile_rows("M.pe_ttm", "归母", sources.pe_quantiles(valuation_history, code, market_date), market_date, retrieved_at)
+
+
+def core_pe_quantile_rows(valuation_history: pd.DataFrame, deducted: pd.DataFrame, code: str, market_date: str,
+                          *, retrieved_at: str | None = None) -> list[dict]:
+    """The same percentiles on deducted profit: a multiple for deducted profit needs a history on that profit."""
+    try:
+        reference = sources.pe_quantiles(_core_pe(valuation_history, deducted), code, market_date)
+    except sources.SourceError as exc:
+        raise sources.SourceError(f"扣非口径历史市盈率未提供，不能用归母口径代替：{exc}") from exc
+    reference["source"] |= {"provider": "TuShare daily_basic.total_mv ÷ fina_indicator.profit_dedt",
+                            "method": "first-disclosed rolling profit known on each day; positive daily observations; linear quantile"}
+    return _quantile_rows("M.core_pe_ttm", "扣非", reference, market_date, retrieved_at)
 
 
 def gather(code: str) -> Material:
@@ -757,6 +836,10 @@ def gather(code: str) -> Material:
     market_date = str(market["trade_date"])
     try:
         table.extend(pe_quantile_rows(valuation_history, code, market_date, retrieved_at=retrieved_at))
+    except sources.SourceError as exc:
+        gaps.add(str(exc))
+    try:
+        table.extend(core_pe_quantile_rows(valuation_history, fin["deducted"], code, market_date, retrieved_at=retrieved_at))
     except sources.SourceError as exc:
         gaps.add(str(exc))
     try:

@@ -193,6 +193,10 @@ class Evidence:
                 rows.extend(material.pe_quantile_rows(valuation_history, code, str(market_row['trade_date'])))
             except sources.SourceError as exc:
                 gaps.append(str(exc))
+            try:
+                rows.extend(material.core_pe_quantile_rows(valuation_history, fin['deducted'], code, str(market_row['trade_date'])))
+            except sources.SourceError as exc:
+                gaps.append(str(exc))
         result: dict = dict(source='TuShare 定期财务报表与日估值' if market_row else 'TuShare 定期财务报表',
                             code=code, rows=rows)
         if market_row:

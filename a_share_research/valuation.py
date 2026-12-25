@@ -292,6 +292,7 @@ def _compute(value, table, market_date, pe_reference, consensus):
         for i, year in enumerate(target_years)
         if (stats := comparison.get("years", {}).get(str(year))) and finite_number(stats.get("median")) not in (None, 0)
     }
+    paid = _paid_dividends(table, market_date, target_years[0], cap / close, neutral)
     assumptions = ["假设股本不变，不计增发、回购或摊薄；利润与市值单位亿元，价格单位元。",
                    "退出日为终点年度次年4月30日；持有期按实际天数除以365.25计算。",
                    "累计分红只计前两年利润乘派息率；终点年分红在退出后，不计入；不考虑分红再投资、税费与交易费用。",
@@ -312,7 +313,18 @@ def _compute(value, table, market_date, pe_reference, consensus):
             # Multiples of a non-positive base have no meaning; leave them empty as with cagr.
             "bridge": {"profit_change": p3 / base if base > 0 else None,
                        "pe_change": pe / (cap / base) if base > 0 else None, "dividend_share": dividends / cap},
-            "pe_reference": pe_reference, "consensus": comparison, "assumptions": assumptions}
+            "pe_reference": pe_reference, "consensus": comparison, "assumptions": assumptions,
+            **({"paid_dividends": paid} if paid else {})}
+
+
+def _paid_dividends(table, market_date, year, shares, neutral) -> dict | None:
+    """The first year's payout already gone ex, against the profit payout_pct is taken from. A fact, not a price input."""
+    row = next((r for r in table if r["id"] == "M.dps_paid"), None)
+    per_share = finite_number(row["exact_values"].get(market_date)) if row else None
+    profits = sum(finite_number(p) for p in neutral["profit"][:2])
+    if not per_share or profits <= 0:
+        return None
+    return {"year": year, "per_share": per_share, "share_of_neutral": per_share * shares / profits}
 
 
 def consensus(rows: list[dict], years: list[int], as_of: str, *, coverage=None) -> dict:
@@ -418,6 +430,13 @@ def program_rows(priced: dict, table: list[dict], market_date: str) -> list[dict
                        "values": {"result": str(ratio.quantize(Decimal("0.01")))}, "exact_values": {"result": str(ratio)},
                        "calculation": common | {"metric": "implied_vs_peak",
                                                 "formula": f"隐含利润 ÷ T.{calc['basis']}[{implied['history_peak_year']}-12-31] × 100"}})
+    if paid := calc.get("paid_dividends"):
+        share = Decimal(str(paid["share_of_neutral"])) * 100
+        result.append({"id": f"C.{n + len(result) + 1}", "unit": "%",
+                       "label": f"{paid['year']} 年度已除权分红 ÷ 中性前两年利润（现在买入收不到，payout_pct 不应包含）",
+                       "values": {"result": str(share.quantize(Decimal("0.01")))}, "exact_values": {"result": str(share)},
+                       "calculation": common | {"metric": "paid_dividends",
+                                                "formula": "M.dps_paid × (总市值 ÷ 收盘价) ÷ 中性前两年利润之和 × 100"}})
     return result
 
 
@@ -432,4 +451,6 @@ def program_summary(value, table: list[dict], market_date: str) -> dict | None:
     v2 = calc["v2"]
     return {"rule": RULE_V2, "close": calc["close"], "hurdle_price": round(v2["support_below"], 2),
             "expected_annual_return_pct": round(v2["annual_return"] * 100, 2), "zone": v2["zone"],
-            "stretched_price": round(v2["stretched_above"], 2), "conservative_support_price": round(calc["zones"]["support_below"], 2)}
+            "stretched_price": round(v2["stretched_above"], 2), "conservative_support_price": round(calc["zones"]["support_below"], 2),
+            **({"paid_dividends_pct_of_neutral_two_years": round(paid["share_of_neutral"] * 100, 2)}
+               if (paid := calc.get("paid_dividends")) else {})}

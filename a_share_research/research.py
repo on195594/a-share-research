@@ -223,10 +223,13 @@ def calculate_valuation(value: dict, material: Material) -> dict:
             if response.get("reason"):
                 comparison["reason"] = response["reason"]
     try:
+        # Percentiles on the other profit basis are not a reference for this one, so a missing match stays missing.
+        basis = value.get("basis")
+        prefix = "M.core_pe_ttm" if basis == "core_profit" else "M.pe_ttm"
         refs = {key: pe for key in ("p30", "p50", "p70")
                 if (pe := next((row["values"].get(material.market_date) for row in material.table
-                                if row["id"] == f"M.pe_ttm_5y_{key}"), None)) is not None}
-        reference = {k: float(v) for k, v in refs.items()} if len(refs) == 3 else None
+                                if row["id"] == f"{prefix}_5y_{key}"), None)) is not None}
+        reference = {k: float(v) for k, v in refs.items()} | {"basis": basis} if len(refs) == 3 else None
         return valuation.compute(value, material.table, material.market_date, pe_reference=reference, consensus=comparison)
     except valuation.CalculationError as exc:
         log.warning("valuation %s failed: %s", material.code, exc)
