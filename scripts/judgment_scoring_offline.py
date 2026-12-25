@@ -443,11 +443,14 @@ def capital_review(database: str) -> dict:
             "SELECT id, close_day, status FROM capital_decision_tasks WHERE scope=? AND status!='done' ORDER BY id DESC",
             (book[0],))]
         for row in conn.execute(f"""
-            SELECT r.id, r.close_day, r.snapshot, r.proposal, r.ruling FROM capital_recommendations r
-            WHERE r.account_scope=? AND {capital.LATEST_PER_CLOSE_DAY} ORDER BY r.close_day DESC
+            SELECT r.id, r.close_day, r.snapshot, r.proposal, r.ruling, c.corrects_id, c.reason AS correction_reason
+            FROM capital_recommendations r LEFT JOIN capital_corrections c ON c.recommendation_id=r.id
+            WHERE r.account_scope=? AND {capital.SCORED_PER_CLOSE_DAY} ORDER BY r.close_day DESC, r.id DESC
         """, (book[0],)):
             snapshot, proposal, ruling = (json.loads(row[key]) for key in ("snapshot", "proposal", "ruling"))
             ref = dict(id=row["id"], close_day=row["close_day"], path=f"/capital/{row['id']}")
+            if row["corrects_id"]:
+                ref |= dict(corrects_id=row["corrects_id"], correction_reason=row["correction_reason"])
             if "review_items" not in snapshot:
                 legacy.append(ref)
                 continue

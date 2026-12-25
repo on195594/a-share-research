@@ -15,7 +15,7 @@ from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_type
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
 from pydantic.json_schema import GenerateJsonSchema
 
-from a_share_research import api_keys, batches, cycle_review, db, overview, portfolio_analysis, reading, research_queries, scans, service
+from a_share_research import api_keys, batches, capital_decide, cycle_review, db, overview, portfolio_analysis, reading, research_queries, scans, service
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
 from a_share_research.core import trading_costs
@@ -46,6 +46,12 @@ class Report(Arguments):
 
 class CapitalRecommendation(Arguments):
     recommendation_id: int | None = Field(default=None, gt=0)
+
+
+class CapitalCorrection(Arguments):
+    recommendation_id: int = Field(gt=0)
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+    proposal: capital_decide.ProposalInput
 
 
 class ResearchSearch(Arguments):
@@ -467,7 +473,7 @@ class CapitalTaskStatus(TypedDict):
 
 
 class CapitalApplicability(TypedDict):
-    status: Literal['current', 'partially_expired', 'expired', 'ledger_changed', 'policy_changed', 'policy_unavailable']
+    status: Literal['current', 'superseded', 'partially_expired', 'expired', 'ledger_changed', 'policy_changed', 'policy_unavailable']
     reason: str | None
 
 
@@ -495,6 +501,8 @@ class CapitalRecommendationItem(TypedDict):
     trade_notice: str | None
     applicability: CapitalApplicability
     versus_previous: dict | None
+    superseded_by: int | None
+    correction: dict | None
 
 
 @with_config(_OPEN)
@@ -748,7 +756,8 @@ class Tool[Args: BaseModel]:
 
     def describe(self) -> dict:
         role = _NESTED_ROLES.get(self.name, self.name)
-        generator = schema_for(_ARGUMENT_WORDING[role]) if role in _ARGUMENT_WORDING else GenerateJsonSchema
+        generator = (capital_decide.PROPOSAL_SCHEMA if self.arguments is CapitalCorrection else
+                     schema_for(_ARGUMENT_WORDING[role]) if role in _ARGUMENT_WORDING else GenerateJsonSchema)
         return dict(name=self.name, version=1, description=_DESCRIPTIONS[self.name],
                     input_schema=self.arguments.model_json_schema(schema_generator=generator),
                     output_schema=self.result.model_json_schema(),
@@ -1018,6 +1027,10 @@ _TOOLS = (
           lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
     _tool('capital_decision_request', Arguments, Payload,
           lambda c, a: Payload(data=service.request_capital_decision(c.connection, c.principal)),
+          access='write', collects=True),
+    _tool('capital_decision_correct', CapitalCorrection, Payload,
+          lambda c, a: Payload(data=capital_decide.correct(
+              c.connection, c.principal, a.recommendation_id, a.reason, a.proposal.model_dump(exclude_unset=True))),
           access='write', collects=True),
     _tool('capital_scores', Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
     _tool('capital_recommendation', CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),

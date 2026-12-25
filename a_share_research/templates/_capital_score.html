@@ -1,5 +1,5 @@
 {% set horizons = [('3m', '3 个月'), ('6m', '6 个月（主期限）'), ('12m', '12 个月')] %}
-{% set execution_labels = {'executed': '已执行', 'partial': '部分执行', 'unexecuted': '未执行', 'pending': '有效期内待执行', 'no_trade': '无可执行交易', 'unknown': '未知'} %}
+{% set execution_labels = {'executed': '已执行', 'partial': '部分执行', 'unexecuted': '未执行', 'pending': '有效期内待执行', 'no_trade': '无可执行交易', 'corrected': '已更正', 'unknown': '未知'} %}
 
 {% macro execution(item, explain=true) -%}
   {{ execution_labels[item.status] }}

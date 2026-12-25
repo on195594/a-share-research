@@ -18,12 +18,12 @@
 {% elif not company.later_reports and not company.disclosures %}<p class="small muted">此后没有新报告或披露。</p>{% endif %}
 {% endmacro %}
 {% macro company(item) %}{% if item.name %}{{ item.name }} {% endif %}{% if item.code %}<a class="code" href="/stock/{{ item.code }}">{{ item.code }}</a>{% endif %}{% endmacro %}
-{% macro evidence_trail(trail) %}
+{% macro evidence_trail(trail, corrected) %}
 {% set topics = {'prices': '日线行情', 'benchmark': '中证800全收益', 'industry': '行业对照', 'financials': '财务报表与估值', 'announcements': '披露目录'} %}
 {% set tools = {'research_report': '研究报告', 'disclosure_page': '披露原文'} %}
 <details class="card-fold" id="evidence-trail">
   <summary>AI 取证过程{% if trail %} · 研究 {{ trail.reports | length }} 份 · 原文 {{ trail.disclosures | length }} 份 · 试算 {{ trail.evaluations | length }} 次{% endif %}</summary>
-  {% if not trail %}<p class="small muted">这份建议缺少过程记录。</p>
+  {% if not trail %}<p class="small muted">{{ '这份决定由你更正，不是 AI 生成，没有取证过程。' if corrected else '这份建议缺少过程记录。' }}</p>
   {% else %}
   <p class="small muted">{% if trail.model %}模型 <bdi>{{ trail.model }}</bdi> · {% endif %}调用 {{ trail.calls }} 次。只列 AI 主动查阅的内容，随任务附带的账本、研究摘要和待复查项不在此列。</p>
   {% if not trail.reports and not trail.disclosures and not trail.data %}<p>没有另行查阅研究报告、披露原文或公开数据，只依据随任务附带的材料。</p>{% endif %}
@@ -52,6 +52,8 @@
 <div class="overview">
   <p><a class="link" href="/account/nav#score-title">返回建议与执行</a></p>
   <h1 class="page-title">{{ recommendation.close_day }} 资金建议</h1>
+  {% if recommendation.superseded_by %}<p class="notice caution">{{ recommendation.applicability.reason }} <a href="/capital/{{ recommendation.superseded_by }}">看 #{{ recommendation.superseded_by }}</a></p>{% endif %}
+  {% if recommendation.correction %}<p class="notice">你更正了 <a href="/capital/{{ recommendation.correction.corrects_id }}">#{{ recommendation.correction.corrects_id }}</a>：{{ recommendation.correction.reason }}</p>{% endif %}
   <dl class="stat-cards capital-results">
     <div><dt>实盘执行</dt><dd>{{ execution(view.execution) }}</dd>
       {% if view.latest_trade_date %}<dd class="small muted">账本最近成交 {{ view.latest_trade_date }}</dd>{% endif %}</div>
@@ -69,7 +71,7 @@
     {% if recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
     {{ ruling(recommendation, recommendation.changes) }}
     {{ review_items(view.remaining_review_items) }}
-    {{ evidence_trail(view.trail) }}
+    {{ evidence_trail(view.trail, recommendation.correction) }}
   </section>
   <section class="policy-section">
     <h2>报告与披露</h2>

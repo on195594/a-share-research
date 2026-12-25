@@ -60,7 +60,7 @@ def advice_review(scores: dict) -> dict:
     groups: dict[int, list[dict]] = {}
     for row, bar in zip(scores['rows'], bars, strict=True):
         groups.setdefault(row['group'], []).append(row | dict(bar=bar))
-    blocks: dict[str, dict] = {origin: dict(entries=[], total=0, better=0, days=0) for origin in ('ai', 'host')}
+    blocks: dict[str, dict] = {origin: dict(entries=[], total=0, better=0, days=0) for origin in ('ai', 'owner', 'host')}
     for rows in groups.values():
         # Rows arrive newest first, so the change that opened the group is the last one.
         *later, first = rows

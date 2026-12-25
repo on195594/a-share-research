@@ -18,7 +18,7 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 49
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -28,7 +28,7 @@ REQUIRED_TABLES = frozenset({
     "account_batches", "account_journal", "account_voids", "account_observations",
     "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
-    "capital_simulations",
+    "capital_corrections", "capital_simulations",
 })
 
 BASELINE_SCHEMA = """
@@ -528,8 +528,23 @@ def _add_cycle_reviews(conn: sqlite3.Connection) -> None:
             BEGIN SELECT RAISE(ABORT,'cycle reviews are append-only'); END""")
 
 
+def _add_capital_corrections(conn: sqlite3.Connection) -> None:
+    """v49: the owner's correction of a frozen decision. Both decisions stay as they were; this links them and says why."""
+    conn.execute("""CREATE TABLE capital_corrections (
+        recommendation_id INTEGER PRIMARY KEY REFERENCES capital_recommendations(id),
+        corrects_id INTEGER NOT NULL UNIQUE REFERENCES capital_recommendations(id),
+        reason TEXT NOT NULL CHECK(length(trim(reason)) > 0),
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        created_at TEXT NOT NULL,
+        CHECK(corrects_id < recommendation_id))""")
+    for action in ('UPDATE', 'DELETE'):
+        conn.execute(f"""CREATE TRIGGER capital_corrections_no_{action.lower()} BEFORE {action} ON capital_corrections
+            BEGIN SELECT RAISE(ABORT,'capital corrections are append-only'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
-    _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews)
+    _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews,
+    _add_capital_corrections)
 
 
 def now() -> str:

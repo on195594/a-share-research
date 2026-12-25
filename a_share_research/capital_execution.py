@@ -23,18 +23,27 @@ def _matching_legs(legs: list[dict], changes: list[dict]) -> list[dict]:
     return executable
 
 
-def changes(conn: sqlite3.Connection, account_scope: str | None) -> Iterator[tuple[sqlite3.Row, dict]]:
-    """Group identical execution windows, independent of simulation scoring and selection."""
+def changes(conn: sqlite3.Connection, account_scope: str | None, *,
+            corrected: bool = False) -> Iterator[tuple[sqlite3.Row, dict]]:
+    """Group identical execution windows, independent of simulation scoring and selection.
+
+    ``corrected`` adds the decisions the owner replaced. They are scored, but no trade may be matched to them.
+    """
+    eligible = (capital_recommendations.SCORED_PER_CLOSE_DAY if corrected
+                else capital_recommendations.LATEST_PER_CLOSE_DAY)
     seen_trades = {}
     for row in conn.execute(f"""
         SELECT r.id, r.close_day, r.snapshot ->> '$.as_of' AS as_of,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.origin' AS origin_json,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
-               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error
+               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error,
+               c.corrects_id, c.reason AS correction_reason, by.recommendation_id AS corrected_by
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        LEFT JOIN capital_corrections c ON c.recommendation_id=r.id
+        LEFT JOIN capital_corrections by ON by.corrects_id=r.id
         WHERE r.account_scope=? AND r.proposal ->> '$.decision'='change'
-          AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+          AND {eligible}
         ORDER BY r.close_day, r.id
     """, (account_scope,)):
         legs = json.loads(row['legs'])
@@ -48,11 +57,12 @@ def changes(conn: sqlite3.Connection, account_scope: str | None) -> Iterator[tup
             trades.append((position, leg['shares']))
         selection_key = tuple(sorted(picks))
         trade_key = tuple(sorted(trades))
-        trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id']))
-        if trade_key and trade_repeat is None:
+        live = row['corrected_by'] is None
+        trade_repeat, root_id = seen_trades.get(trade_key, (None, row['id'])) if live else (None, row['id'])
+        if live and trade_key and trade_repeat is None:
             seen_trades[trade_key] = (row['close_day'], root_id)
         yield row, dict(id=row['id'], root_id=root_id, close_day=row['close_day'],
-                        as_of=research_queries.aware_shanghai(row['as_of']), repeat_of=trade_repeat,
+                        as_of=research_queries.aware_shanghai(row['as_of']), repeat_of=trade_repeat, corrected_by=row['corrected_by'],
                         executable_legs=executable, selection_key=selection_key, holdings=holdings, legs=legs)
 
 

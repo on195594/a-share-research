@@ -24,7 +24,7 @@ _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON
     LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
     WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
       AND r.close_day<=?
-      AND {capital_recommendations.LATEST_PER_CLOSE_DAY}
+      AND {capital_recommendations.SCORED_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
 _ACCOUNT_ID = "coalesce(s.account_id, a.account_id)"
 

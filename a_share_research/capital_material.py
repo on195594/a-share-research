@@ -502,7 +502,7 @@ def _companies(
 
 
 def prepare_session(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection, *, order_prices: bool = True,
 ) -> tuple[capital_snapshot.FrozenSnapshot, dict[str, Any], dict[str, Any], dict[str, dict[str, Any] | None]]:
     """Freeze the account, then list what is known. What to read next is the decision author's choice."""
     codes = research_queries.blind_card_codes(conn)
@@ -551,7 +551,8 @@ def prepare_session(
             replaces=capital_execution.replacing(conn, snapshot.account_scope, close_day),
             past_reviews=cycle_review.for_decision(conn, ledger.bound_account(conn)['account_id'],
                                                    set(held) | {row['code'] for row in companies}))
-    material['order_prices'] = _price_context(
-        {code: closes[code] for code in sorted(set(held) | set(cards) | {BENCHMARK}) if code in closes},
-        snapshot.close_day)
+    if order_prices:
+        material['order_prices'] = _price_context(
+            {code: closes[code] for code in sorted(set(held) | set(cards) | {BENCHMARK}) if code in closes},
+            snapshot.close_day)
     return snapshot, parameters, material, held | cards

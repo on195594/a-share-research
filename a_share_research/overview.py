@@ -6,6 +6,7 @@ from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import sqlite3
+from typing import get_args
 
 from a_share_research import (
     capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
@@ -68,10 +69,15 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
     row = conn.execute("""
         SELECT r.id, r.request_id, r.close_day, r.created_at,
                r.snapshot, r.proposal, r.ruling,
-               s.result AS simulation, s.error AS simulation_error,
+               s.result AS simulation, s.error AS simulation_error, c.corrects_id, c.reason AS correction_reason,
+               (SELECT max(id) FROM capital_recommendations newer
+                WHERE newer.account_scope=r.account_scope AND newer.close_day=r.close_day AND newer.id>r.id) AS newer_id,
+               by.recommendation_id AS corrected_by, by.reason AS corrected_reason,
                (SELECT account_id FROM account_books
                 WHERE is_bound=1 AND account_scope=r.account_scope) AS account_id
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
+        LEFT JOIN capital_corrections c ON c.recommendation_id=r.id
+        LEFT JOIN capital_corrections by ON by.corrects_id=r.id
         WHERE r.account_scope=? AND (? IS NULL OR r.id=?)
         ORDER BY r.id DESC LIMIT 1
     """, (account_scope, recommendation_id, recommendation_id)).fetchone()
@@ -150,7 +156,11 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         trade_notice = '快照后账本有新入账变动，本建议未计入，下次资金决定按最新账本计算'
     else:
         trade_notice = None
-    if ledger_updated:
+    if row['corrected_by']:
+        applicability = dict(status='superseded', reason=f"已被 #{row['corrected_by']} 更正：{row['corrected_reason']}")
+    elif row['newer_id']:
+        applicability = dict(status='superseded', reason=f"已被同一收盘日的 #{row['newer_id']} 取代。")
+    elif ledger_updated:
         applicability = dict(status='ledger_changed', reason=trade_notice)
     elif changes and all(change['expired'] for change in changes):
         applicability = dict(status='expired', reason='这份建议的所有改变都已过有效期。')
@@ -169,7 +179,9 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         cash_after=ruling['cash_after'], total_stop_risk_pct=ruling['total_stop_risk_pct'],
         policy_notice=_policy_notice(conn, snapshot), worst_case=ruling.get('worst_case'),
         comparison=comparison, alternatives=alternatives, unknowns=unknowns,
-        trade_notice=trade_notice, applicability=applicability, versus_previous=previous)
+        trade_notice=trade_notice, applicability=applicability, versus_previous=previous,
+        superseded_by=row['corrected_by'] or row['newer_id'],
+        correction=None if row['corrects_id'] is None else dict(corrects_id=row['corrects_id'], reason=row['correction_reason']))
     for key in ('review_items', 'citable_evidence', 'previous_decision', 'evidence_refs'):
         if key in snapshot:
             result['recommendation'][key] = snapshot[key]
@@ -274,20 +286,21 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     Changes the owner left unexecuted are alternatives for one sum of money; adding each day's simulated
     difference would count the same holdings switch several times. Owner trade matching (including extended
     windows) also requires identical executable quantities. Historical selection and book totals do not.
+    A decision the owner corrected keeps its own result under its author, and the correction is credited to the owner.
     """
     rows, records = [], []
     seen_selection, books, anchors = set(), {}, {}
-    totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
-    weighted_totals = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
-    bases = {'host': defaultdict(Decimal), 'ai': defaultdict(Decimal)}
-    for row, rec in capital_execution.changes(conn, account_scope):
+    credits = get_args(capital_recommendations.Credit)
+    totals, weighted_totals, bases = ({credit: defaultdict(Decimal) for credit in credits} for _ in range(3))
+    for row, rec in capital_execution.changes(conn, account_scope, corrected=True):
         legs, holdings = rec['legs'], rec['holdings']
         ruling_for_origin = (
             {'origin': json.loads(row['origin_json'])}
             if row['origin_json'] is not None
             else {'legs': legs, 'reductions': json.loads(row['reductions'] or '{}')}
         )
-        origin = capital_recommendations.recommendation_origin(ruling_for_origin)
+        origin: capital_recommendations.Credit = (
+            'owner' if row['corrects_id'] else capital_recommendations.recommendation_origin(ruling_for_origin))
         executable, selection_key = rec['executable_legs'], rec['selection_key']
         simulation = json.loads(row['result']) if row['result'] is not None else None
         selection_repeat = selection_key in seen_selection
@@ -319,14 +332,19 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         counted = bool(executable and simulation is not None and repeat_of is None and same_book_as is None)
         rows.append(dict(id=row['id'], group=group, counted=counted, close_day=row['close_day'], legs=legs,
                          status=status, simulation=simulation, error=row['error'],
-                         origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection))
+                         origin=origin, repeat_of=repeat_of, same_book_as=same_book_as, selection=selection,
+                         corrected_by=row['corrected_by'],
+                         correction=None if row['corrects_id'] is None else dict(
+                             corrects_id=row['corrects_id'], reason=row['correction_reason'])))
         records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation))
-    matches = capital_execution.match(conn, account_scope, records)
-    owner_activity = _owner_activity(matches, records, nav_view)
+    live = [rec for rec in records if rec['corrected_by'] is None]
+    matches = capital_execution.match(conn, account_scope, live)
+    owner_activity = _owner_activity(matches, live, nav_view)
     execution_counts = Counter()
     execution_totals = defaultdict(lambda: defaultdict(Decimal))
     for item, rec in zip(rows, records, strict=True):
-        execution = matches.summary(rec)
+        execution = (matches.summary(rec) if rec['corrected_by'] is None or not rec['executable_legs'] else
+                     dict(status='corrected', reason=f"已被 #{rec['corrected_by']} 更正，未参与成交匹配"))
         item['execution'] = execution | dict(repeat_of=rec['repeat_of'])
         item['fills'] = matches.fills(rec)
         outcome = execution['status']
@@ -347,8 +365,12 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
             if base_assets > 0:
                 weighted_totals[origin][horizon] += diff
                 bases[origin][horizon] += base_assets
+    by_id = {item['id']: item for item in rows}
+    for item in rows:
+        if item['correction']:
+            item['correction'] |= _correction_gain(item, by_id.get(item['correction']['corrects_id']))
     weighted_mean_pct = {}
-    for origin in ('host', 'ai'):
+    for origin in credits:
         means = {
             horizon: weighted_totals[origin][horizon] / bases[origin][horizon] * 100
             for horizon in weighted_totals[origin]
@@ -363,6 +385,19 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                 selection=[item for row in rows for item in row['selection']],
                 owner_activity=owner_activity, execution_counts=dict(execution_counts),
                 execution_totals={key: dict(amounts) for key, amounts in execution_totals.items()})
+
+
+def _correction_gain(item: dict, original: dict | None) -> dict:
+    """What the correction added to the decision it replaced. Both start from one book, so equal dates compare directly."""
+    old, new = (row and row['simulation'] for row in (original, item))
+    if not old or not new:
+        return dict(latest=None, terms={})
+
+    def gain(before, after):
+        return Decimal(after['adopt_assets']) - Decimal(before['adopt_assets']) if before['date'] == after['date'] else None
+
+    terms = {key: gain(old['checkpoints'][key], mark) for key, mark in new['checkpoints'].items() if key in old['checkpoints']}
+    return dict(latest=gain(old['mark'], new['mark']), terms={k: v for k, v in terms.items() if v is not None})
 
 
 def _capital_research(conn, recommendation, decision_at):

@@ -252,6 +252,8 @@ def book_key(snapshot: Mapping[str, Any]) -> tuple:
 
 
 Origin = Literal['host', 'ai']
+# Who a result is credited to. A correction is the owner's, whatever its frozen ruling derived.
+Credit = Literal['host', 'ai', 'owner']
 
 
 def executed_by_side(ruling_legs: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], int]:
@@ -446,6 +448,25 @@ LATEST_PER_CLOSE_DAY = (
     "AND newer.close_day=r.close_day "
     "AND newer.id>r.id)"
 )
+# Scoring also keeps what the owner corrected: only a rerun on a newer ledger ends an earlier decision's result.
+SCORED_PER_CLOSE_DAY = (
+    "NOT EXISTS (SELECT 1 FROM capital_recommendations newer "
+    "WHERE newer.account_scope=r.account_scope "
+    "AND newer.close_day=r.close_day "
+    "AND newer.id>r.id "
+    "AND newer.id NOT IN (SELECT recommendation_id FROM capital_corrections))"
+)
+
+
+def record_correction(conn: sqlite3.Connection, recommendation_id: int, corrects_id: int, reason: str, *,
+                      created_by: int) -> None:
+    """Link a replacement to the decision it corrects, inside the caller's write transaction."""
+    pair = conn.execute('SELECT account_scope, close_day FROM capital_recommendations WHERE id IN (?,?)',
+                        (recommendation_id, corrects_id)).fetchall()
+    if len(pair) != 2 or tuple(pair[0]) != tuple(pair[1]):
+        raise ValueError('更正须对应同一资金范围、同一收盘日的两份决定')
+    conn.execute('INSERT INTO capital_corrections(recommendation_id,corrects_id,reason,created_by,created_at) '
+                 'VALUES (?,?,?,?,?)', (recommendation_id, corrects_id, reason, created_by, db.now()))
 
 
 class Proposal[T: RequestedLeg = ProposedLeg, A: RequestedLeg = ProposedLeg](Fields):

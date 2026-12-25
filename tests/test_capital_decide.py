@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 import json
+import sqlite3
 
 import anyio
 import pytest
@@ -14,7 +15,8 @@ from mcp.shared.memory import create_client_server_memory_streams
 from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import (
-    api_keys, candidates, capital_decide, capital_execution, capital_material, capital_recommendations, capital_scoring, contract,
+    api_keys, candidates, capital_decide, capital_execution, capital_material, capital_recommendations, capital_scoring,
+    capital_simulation, contract,
     cycle_review, db, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
@@ -28,6 +30,7 @@ from support.policy import bind_empty_ledger, initialize_open_baselines
 from a_share_research.core.providers.sina_quotes import PriceQuote
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
+from support.templates import render as render_template
 
 CLOSE = datetime.fromisoformat('2026-11-27T16:47:00+08:00')
 MONDAY = CLOSE + timedelta(days=3)
@@ -1294,3 +1297,128 @@ def test_owner_sees_order_prices_beside_the_worst_outcome(ready_account, monkeyp
                  web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()):
         assert '高于 29.68 不买' in html and '跌到 27.8 或以下先停手' in html
         assert '股票和 ETF 合计仓位' in html and '才划算' in html
+
+
+def owner_correction(units=200, **order):
+    """Replace the stock purchase with the benchmark ETF."""
+    proposal = priced_buy(units, **dict(limit_price=10, worst_price=10.1, review_price=9.5) | order)
+    proposal['changes'][0]['legs'][0]['code'] = '515800'
+    return dict(recommendation_id=1, reason='不该追这只个股', proposal=proposal)
+
+
+def test_owner_correction_replaces_the_advice_and_keeps_both_results(ready_account, monkeypatch, web_module, owner_request):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [priced_buy(100)])
+    assert worker.run_once(conn, 'fast')
+    frozen = tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations WHERE id=1').fetchone())
+
+    receipt = invoke(ctx, 'capital_decision_correct', owner_correction())['data']
+    assert receipt == dict(recommendation_id=2, corrects_id=1)
+    assert invoke(ctx, 'capital_decision_correct', owner_correction())['data'] == receipt
+    assert tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations WHERE id=1').fetchone()) == frozen
+    for statement in ('UPDATE capital_corrections SET reason=reason', 'DELETE FROM capital_corrections'):
+        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+            conn.execute(statement)
+    # Asking for this close again answers with the correction instead of running the model.
+    assert invoke(ctx, 'capital_decision_request', {})['data']['recommendation_id'] == 2
+
+    newest = overview.capital_recommendation(conn, 'real')['recommendation']
+    assert newest['id'] == 2 and newest['applicability']['status'] == 'current'
+    assert newest['correction'] == dict(corrects_id=1, reason='不该追这只个股') and newest['superseded_by'] is None
+    old = overview.capital_recommendation(conn, 'real', 1)['recommendation']
+    assert old['applicability'] == dict(status='superseded', reason='已被 #2 更正：不该追这只个股') and old['superseded_by'] == 2
+
+    # On Monday the stock rises after filling and the ETF stays flat, so the correction gave up a gain.
+    monkeypatch.setattr(db, 'now', lambda: MONDAY.isoformat())
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {
+        d for d in (CLOSE.date(), MONDAY.date()) if start <= d <= end})
+
+    class Session:
+        limit_down_count = 0
+
+        def __init__(self, client, day):
+            pass
+
+        def factor(self, code):
+            return Decimal(1)
+
+        def quotes(self, codes, factors):
+            def quote(opened, close):
+                return capital_simulation.Quote(opened, close, Decimal(1), opened * 2, Decimal(1), Decimal(1), False,
+                                                high=close, low=opened)
+            return {code: quote(Decimal(10), Decimal(10)) if code == '515800' else quote(Decimal('29.25'), Decimal('30.25'))
+                    for code in codes}
+
+    monkeypatch.setattr(market, 'client', lambda: None)
+    monkeypatch.setattr(capital_scoring.capital_quotes, 'Session', Session)
+    capital_scoring.tick(conn, close_day=MONDAY.date().isoformat(), force=True)
+    assert [tuple(r) for r in conn.execute('SELECT recommendation_id, last_date, error FROM capital_simulations')] == [
+        (1, '2026-11-30', None), (2, '2026-11-30', None)]
+
+    scores = overview.capital_scores(conn, 'real')
+    fixed, original = scores['rows']
+    assert (fixed['origin'], original['origin']) == ('owner', 'ai') and fixed['counted'] and original['counted']
+    assert scores['totals'].keys() == {'ai', 'owner'}
+    # Only the correction asks the ledger, which has no trade yet.
+    assert original['execution']['status'] == 'corrected' and fixed['execution']['reason'] == '首份改变建议后缺少已入账成交记录'
+    marks = [Decimal(row['simulation']['mark']['adopt_assets']) for row in (fixed, original)]
+    assert fixed['correction']['latest'] == marks[0] - marks[1] < 0
+
+    page = web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()
+    assert '已被 #2 更正：不该追这只个股' in page and 'href="/capital/2"' in page
+    page = web_module.capital_detail(owner_request('/capital/2'), 2).body.decode()
+    assert '你更正了' in page and '不是 AI 生成' in page
+    page = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
+    assert '你的更正' in page and '至今比原建议' in page and '结果继续计' in page
+
+
+@pytest.mark.parametrize('case,problem', [
+    ('stale', '只能更正最新的资金决定 #2'), ('missing', '没有找到'), ('running', '正在生成'), ('posted', '重新发起资金决定'),
+    ('later', '只能更正最近收盘日'), ('unaffordable', '缺'), ('unplaceable', '涨跌停价'), ('blank', 'reason')])
+def test_correction_is_refused_without_leaving_a_record(ready_account, monkeypatch, case, problem):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [priced_buy(100)])
+    assert worker.run_once(conn, 'fast')
+    request = owner_correction()
+    if case == 'stale':
+        invoke(ctx, 'capital_decision_correct', request)
+        request = owner_correction(300)
+    elif case == 'missing':
+        request['recommendation_id'] = 9
+    elif case == 'running':
+        conn.execute("UPDATE capital_decision_tasks SET status='running'")
+    elif case == 'posted':
+        freeze = capital_material.capital_snapshot.freeze
+        monkeypatch.setattr(capital_material.capital_snapshot, 'freeze',
+                            lambda *a, **kw: replace(freeze(*a, **kw), posted_batch_id=99))
+    elif case == 'later':
+        freeze = capital_material.capital_snapshot.freeze
+        monkeypatch.setattr(capital_material.capital_snapshot, 'freeze',
+                            lambda *a, **kw: replace(freeze(*a, **kw), close_day=MONDAY.date()))
+    elif case == 'unaffordable':
+        request = owner_correction(1500)
+    elif case == 'unplaceable':
+        request = owner_correction(worst_price=99.0)
+    else:
+        request['reason'] = '  '
+    before = conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0]
+    with pytest.raises(ToolError, match=problem):
+        invoke(ctx, 'capital_decision_correct', request)
+    assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == before
+    assert conn.execute('SELECT count(*) FROM capital_corrections').fetchone()[0] == before - 1
+
+
+def test_correction_waits_for_the_close_of_a_trading_day(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [priced_buy(100)])
+    assert worker.run_once(ctx.connection, 'fast')
+    monkeypatch.setattr(db, 'now', lambda: MONDAY.replace(hour=10).isoformat())
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date(), MONDAY.date()})
+    with pytest.raises(ToolError):
+        invoke(ctx, 'capital_decision_correct', owner_correction())
+    assert ctx.connection.execute('SELECT count(*) FROM capital_corrections').fetchone()[0] == 0

@@ -13,7 +13,8 @@ from a_share_research import (
     portfolio_evidence, report, research_queries, reviewing, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
-from a_share_research.policy import account_view
+from a_share_research.errors import RequestError
+from a_share_research.policy import account_view, registry as policies
 from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
@@ -39,7 +40,7 @@ _PROPOSAL_WORDING = tool_wording("capital/tools/proposal.fields.json", {
     "order": (capital_recommendations.Order, ("limit_price", "worst_price", "review_price", "basis")),
     "alternative": (capital_recommendations.Alternative[capital_recommendations.RequestedLeg], ("verdict",)),
 })
-_PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
+PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
 
 
 class EvaluateLegsInput(capital_recommendations.Fields):
@@ -76,7 +77,7 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
     Optional fields are declared without their null branch: strict decoding fills every optional field, and pi
     drops a null only where the schema does not allow it, so frozen proposals keep omitting unused fields.
     """
-    schema = strict_tool_schema(ProposalInput, omit_optional_nulls=True, schema_generator=_PROPOSAL_SCHEMA)
+    schema = strict_tool_schema(ProposalInput, omit_optional_nulls=True, schema_generator=PROPOSAL_SCHEMA)
     holdings = schema['properties']['holdings']
     decision, = holdings.pop('patternProperties').values()
     codes = sorted(held)
@@ -91,7 +92,52 @@ def proposal_schema(held: Iterable[str], review_ids: Iterable[str] = ()) -> dict
     return schema
 
 
-class CapitalSession:
+class FrozenMaterial:
+    """One frozen account and its research: the only path from a proposal to a ruling, whoever wrote the proposal."""
+
+    def __init__(self, snapshot, parameters, material, cards: dict[str, dict | None]):
+        self.snapshot, self.parameters, self.cards = snapshot, parameters, cards
+        self.frameworks = {c['code']: c['framework'] for c in material['companies']}
+        self.companies = set(self.frameworks)
+        self.candidate_codes = self.companies | snapshot.candidate_closes.keys()
+
+    def _bind_leg(self, leg: dict) -> dict:
+        # A rejected earlier buy does not open a position. Bind every opening attempt independently.
+        if leg['side'] == 'buy' and leg['code'] not in self.snapshot.holdings:
+            return leg | {'framework': self.frameworks.get(leg['code'])}
+        return leg
+
+    def _rule(self, proposals):
+        return capital_material.rule(self.snapshot, self.parameters, capital_material.scenario_legs(proposals),
+                                     cards=self.cards)
+
+    def _parse(self, proposal):
+        proposal = ProposalInput.model_validate(proposal).model_dump(exclude_unset=True)
+        for group in proposal['changes'] + proposal.get('alternatives', []):
+            group['legs'] = [self._bind_leg(leg) for leg in group['legs']]
+        return proposal, capital_recommendations.validate_proposal(
+            proposal, self.snapshot, self.candidate_codes, frameworks=self.frameworks)
+
+    def _adjudicate(self, parsed) -> dict:
+        legs = [leg for change in parsed.changes for leg in change.legs]
+        ruling = self._rule(legs)
+        if legs:
+            ruling['worst_case'] = capital_material.worst_case(self.snapshot, self.parameters, legs, ruling, self.cards)
+        if parsed.alternatives:
+            # Only host-computed legs and comparisons are published for each alternative.
+            alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
+            ruling['alternatives'] = [{k: v for k, v in value.items() if k in ('legs', 'comparison')}
+                                      for value in alternatives]
+        return ruling
+
+    def _recheck(self, conn) -> None:
+        """Inside the publishing transaction: nothing the ruling rests on may have moved."""
+        if account_view.account_watermarks(conn) != self.snapshot.watermarks:
+            raise ValueError('冻结后绑定账户、账本或持仓资料已变化，已中止提交')
+        account_view.effective_policy(conn, expected_id=self.snapshot.activation_id)
+
+
+class CapitalSession(FrozenMaterial):
     stage: model_profile.Stage = STAGE
 
     def __init__(self, conn, task, snapshot, parameters, material, *,
@@ -99,11 +145,8 @@ class CapitalSession:
         self.conn, self.task_id = conn, task['id']
         self.request_id, self.created_by = task['request_id'], task['created_by']
         self.close_day, self.ledger_version = task['close_day'], task['ledger_version']
-        self.frameworks = {c['code']: c['framework'] for c in material['companies']}
-        self.snapshot, self.parameters, self.cards = snapshot, parameters, cards
-        companies = {c['code'] for c in material['companies']}
-        self.candidate_codes = companies | snapshot.candidate_closes.keys()
-        self.evidence = portfolio_evidence.Evidence(companies | snapshot.holdings.keys(), snapshot.as_of)
+        super().__init__(snapshot, parameters, material, cards)
+        self.evidence = portfolio_evidence.Evidence(self.companies | snapshot.holdings.keys(), snapshot.as_of)
         self.active_profile = active_profile
         self.system_prompt = render_capital_system_prompt()
         self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
@@ -134,16 +177,6 @@ class CapitalSession:
         self.attempt += 1
         self.last_error_kind = call['error_kind']
         return receipt({'attempt': self.attempt})
-
-    def _bind_leg(self, leg: dict) -> dict:
-        # A rejected earlier buy does not open a position. Bind every opening attempt independently.
-        if leg['side'] == 'buy' and leg['code'] not in self.snapshot.holdings:
-            return leg | {'framework': self.frameworks.get(leg['code'])}
-        return leg
-
-    def _rule(self, proposals):
-        return capital_material.rule(self.snapshot, self.parameters, capital_material.scenario_legs(proposals),
-                                     cards=self.cards)
 
     def _research_report(self, arguments):
         """The report this session froze, not one published since."""
@@ -198,13 +231,7 @@ class CapitalSession:
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
-            proposal = ProposalInput.model_validate(proposal).model_dump(exclude_unset=True)
-            for group in proposal['changes'] + proposal.get('alternatives', []):
-                group['legs'] = [self._bind_leg(leg) for leg in group['legs']]
-            parsed = capital_recommendations.validate_proposal(
-                proposal, self.snapshot, self.candidate_codes, frameworks=self.frameworks,
-            )
-            return self._freeze(proposal, parsed)
+            return self._freeze(*self._parse(proposal))
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
             return receipt({'error': self.problem}, error=True)
@@ -213,15 +240,7 @@ class CapitalSession:
             return receipt({'error': self.problem}, error=True)
 
     def _freeze(self, proposal, parsed):
-        legs = [leg for change in parsed.changes for leg in change.legs]
-        ruling = self._rule(legs)
-        if legs:
-            ruling['worst_case'] = capital_material.worst_case(self.snapshot, self.parameters, legs, ruling, self.cards)
-        if parsed.alternatives:
-            # Only host-computed legs and comparisons are published for each alternative.
-            alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
-            ruling['alternatives'] = [{k: v for k, v in value.items() if k in ('legs', 'comparison')}
-                                      for value in alternatives]
+        ruling = self._adjudicate(parsed)
         problems = [{k: leg[k] for k in ('index', 'code', 'reason_code', 'detail')}
                     for leg in ruling['legs'] if leg['status'] != 'executable']
         snapshot = self.snapshot
@@ -229,13 +248,11 @@ class CapitalSession:
             if not self.conn.execute("SELECT 1 FROM capital_decision_tasks WHERE id=? AND status='running'",
                                      (self.task_id,)).fetchone():
                 raise ValueError('资金决定任务已不在执行中，已中止提交')
-            if account_view.account_watermarks(self.conn) != snapshot.watermarks:
-                raise ValueError('冻结后绑定账户、账本或持仓资料已变化，已中止提交')
-            account_view.effective_policy(self.conn, expected_id=snapshot.activation_id)
+            self._recheck(self.conn)
             if problems and self.attempt < self.limit:
                 self.problem = '；'.join(p['detail'] for p in problems)
                 return receipt({'legs': problems}, error=True)
-            if legs and (unsafe := ruling['worst_case']['problems']) and self.attempt < self.limit:
+            if parsed.changes and (unsafe := ruling['worst_case']['problems']) and self.attempt < self.limit:
                 self.problem = '；'.join(p['detail'] for p in unsafe)
                 return receipt({'worst_case': unsafe}, error=True)
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,
@@ -256,6 +273,64 @@ class CapitalSession:
                                         for t in (portfolio_evidence.PUBLIC, portfolio_evidence.PAGE)),
                                       (EVALUATE_LEGS, self._evaluate_legs), (submit, self._submit)],
                              internal=[(AUDIT, self._record)])
+
+
+def correct(conn, principal, recommendation_id: int, reason: str, proposal: dict) -> dict:
+    """Append the owner's replacement for the newest decision of the latest close; the original stays and keeps scoring.
+
+    Freezing already refuses a trading day before its close, so a correction can never be written with the next
+    session's prices in view.
+    """
+    policies.authorize(conn, principal)
+    request_id = 'capital-correction:' + gate.digest(dict(
+        corrects=recommendation_id, reason=reason, proposal=proposal))
+    if saved := conn.execute('SELECT id FROM capital_recommendations WHERE request_id=?', (request_id,)).fetchone():
+        return dict(recommendation_id=saved['id'], corrects_id=recommendation_id)
+    original = capital_recommendations.get(conn, recommendation_id)
+    scope = conn.execute('SELECT account_scope FROM account_books WHERE is_bound=1').fetchone()
+    if original is None or scope is None or original['account_scope'] != scope[0]:
+        raise RequestError('没有找到这份资金建议', 404)
+
+    def require_newest() -> None:
+        newest, = conn.execute('SELECT max(id) FROM capital_recommendations WHERE account_scope=?', (scope[0],)).fetchone()
+        if newest != recommendation_id:
+            raise RequestError(f'只能更正最新的资金决定 #{newest}', 409)
+        if conn.execute("SELECT 1 FROM capital_decision_tasks WHERE scope=? AND status IN ('queued','running')",
+                        (scope[0],)).fetchone():
+            raise RequestError('资金决定正在生成，完成后再更正', 409)
+
+    require_newest()
+    snapshot, parameters, material, cards = capital_material.prepare_session(conn, order_prices=False)
+    if material['close_day'] != original['close_day']:
+        raise RequestError(f"只能更正最近收盘日 {material['close_day']} 的资金决定", 409)
+    if snapshot.posted_batch_id != original['snapshot'].get('posted_batch_id'):
+        raise RequestError('账本已有新入账，请重新发起资金决定，不用更正', 409)
+    frozen = FrozenMaterial(snapshot, parameters, material, cards)
+    try:
+        proposal, parsed = frozen._parse(proposal)
+    except ValidationError as exc:
+        raise RequestError(validation_message(exc.errors(include_input=False))) from exc
+    except capital_recommendations.ProposalError as exc:
+        raise RequestError(str(exc)) from exc
+    ruling = frozen._adjudicate(parsed)
+    problems = ([leg['detail'] for leg in ruling['legs'] if leg['status'] != 'executable']
+                or [p['detail'] for p in ruling.get('worst_case', {}).get('problems', ())])
+    if problems:
+        raise RequestError('；'.join(problems))
+    with db.transaction(conn):
+        policies.authorize(conn, principal)
+        require_newest()
+        frozen._recheck(conn)
+        record = capital_recommendations.save(
+            conn, request_id=request_id, created_by=principal.key_id, snapshot=snapshot, proposal=proposal, ruling=ruling,
+            candidate_codes=frozen.candidate_codes, close_day=original['close_day'], parsed=parsed)
+        capital_recommendations.record_correction(conn, record['id'], recommendation_id, reason, created_by=principal.key_id)
+        # The close day's newest task answers repeat requests, so it must name the correction. No model was called.
+        conn.execute("""INSERT INTO capital_decision_tasks
+            (request_id,scope,close_day,created_by,created_at,status,recommendation_id,calls)
+            VALUES(?,?,?,?,?,'done',?,'[]')""",
+            (request_id, scope[0], original['close_day'], principal.key_id, db.now(), record['id']))
+    return dict(recommendation_id=record['id'], corrects_id=recommendation_id)
 
 
 def recover(conn) -> None:

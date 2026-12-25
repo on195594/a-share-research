@@ -7,7 +7,7 @@
   {%- set points = p.excess_percentage_points|float -%}
   num{{ ' pos' if points > 0 else (' flag' if points < 0 else '') }}
 {%- endmacro %}
-{% set done_labels = {'executed': '做了', 'partial': '做了部分', 'unexecuted': '没做', 'pending': '待执行', 'no_trade': '无可执行', 'unknown': '未知'} %}
+{% set done_labels = {'executed': '做了', 'partial': '做了部分', 'unexecuted': '没做', 'pending': '待执行', 'corrected': '已更正', 'no_trade': '无可执行', 'unknown': '未知'} %}
 {% macro trade(leg) %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}{% endmacro %}
 {% macro advice_row(row, zero, shared_date) %}
 {% set status = row.execution.status %}
@@ -28,6 +28,12 @@
     </svg>
   </div>
   {% set notes = [] %}
+  {% if row.corrected_by %}{% set _ = notes.append('已由 #' ~ row.corrected_by ~ ' 更正，结果继续计') %}{% endif %}
+  {% if row.correction %}{% set fix = row.correction %}
+  {% set _ = notes.append('更正 #' ~ fix.corrects_id ~ '：' ~ fix.reason) %}
+  {% if fix.latest is not none %}{% set _ = notes.append('至今比原建议 ' ~ fix.latest|decimal_format('+,.2f') ~ ' 元') %}{% endif %}
+  {% for key, value in fix.terms.items() %}{% set _ = notes.append('满 ' ~ key[:-1] ~ ' 个月比原建议 ' ~ value|decimal_format('+,.2f') ~ ' 元') %}{% endfor %}
+  {% endif %}
   {% if row.repeat_of %}{% set _ = notes.append('与 ' ~ row.repeat_of ~ ' 相同') %}{% endif %}
   {% for key, value in row.term_shares|dictsort if key in ('3m', '6m', '12m') %}{% set _ = notes.append('满 ' ~ key[:-1] ~ ' 个月 ' ~ value|decimal_format('+.2f') ~ '%') %}{% endfor %}
   {% if mark and mark.date != shared_date %}{% set _ = notes.append('结果截至 ' ~ mark.date) %}{% endif %}
@@ -132,7 +138,7 @@
   {% if activity.missing_reason and scores.rows %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>{% endif %}
   {% if scores.rows or review.own %}
   <div class="plans">
-    {% for origin, label in [('ai', 'AI 建议'), ('host', '规则减仓')] if review.blocks[origin].entries %}
+    {% for origin, label in [('ai', 'AI 建议'), ('owner', '你的更正'), ('host', '规则减仓')] if review.blocks[origin].entries %}
     {% set entries = review.blocks[origin].entries %}
     <div class="plan-head"><h3>{{ label }}</h3>
       <svg class="chart plan-axis" aria-hidden="true"><text x="{{ review.zero }}%" y="50%" dx="-8" dy="4" text-anchor="end">不动更好</text><text x="{{ review.zero }}%" y="50%" dx="8" dy="4">照做更好</text></svg></div>
