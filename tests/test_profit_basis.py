@@ -8,8 +8,10 @@ import pandas as pd
 import pytest
 
 from a_share_research import material, research, sources, valuation
+from a_share_research.workspace import evidence_files
 from support.reports import MATERIAL
-from support.valuation import BODY, assumptions
+from support.templates import render as render_template
+from support.valuation import BODY, RECORD, assumptions
 
 CODE = "600519"
 
@@ -108,6 +110,26 @@ def test_a_correction_never_reaches_back_to_the_date_it_is_filed_under(case, exp
     assert pd.isna(pe["2026-04-29"]) == (expected[2] is None) and pd.isna(pe["2026-04-30"]) == (expected[3] is None)
 
 
+def test_a_year_earlier_figure_filed_later_proves_nothing_about_the_past():
+    # Against this 2026 base the first-quarter income of 2025 would give the growth filed beside the corrected figure.
+    late = {**next(r for r in WULIANGYE["income"] if r["end_date"] == "2024-03-31"), "ann_date": "2026-04-30",
+            "f_ann_date": "2026-04-30", "n_income_attr_p": 14860265752.48 / (1 - 0.685563)}
+    series = by_day(wuliangye(), pd.DataFrame([*WULIANGYE["income"], late]))
+    assert series["2025-04-26"] is None and series["2025-08-28"] == 322.827895
+
+
+def test_every_correction_of_a_year_ends_the_figures_before_it():
+    def row(announced, actual, end, profit):
+        return {"ann_date": announced, "f_ann_date": actual, "end_date": end, "n_income_attr_p": profit}
+    income = [row("2024-04-20", "2024-04-20", "2024-03-31", 20e8), row("2025-04-20", "2025-04-20", "2025-03-31", 30e8),
+              row("2025-04-20", "2025-06-02", "2025-03-31", 27e8)]
+    indicator = deducted(*BASE).assign(netprofit_yoy=[None, None, None, 50.0])
+    once = by_day(indicator, pd.DataFrame(income))
+    twice = by_day(indicator, pd.DataFrame([*income, row("2025-04-20", "2025-07-02", "2025-03-31", 25e8)]))
+    assert once == {"2024-04-20": None, "2025-04-20": 110.0, "2025-06-02": None}
+    assert twice == {**once, "2025-07-02": None}
+
+
 def test_a_restated_base_is_used_only_when_the_disclosed_growth_confirms_it():
     # 000657: the third quarter of 2025 reports +407.52% on a 2024 base restated from 1.741 to 1.538 (亿元).
     rows = [("2024-10-26", "2024-09-30", 174113940.12), ("2025-04-25", "2024-12-31", 162411681.14),
@@ -158,6 +180,30 @@ def test_the_sample_needs_250_distinct_days_and_tells_losses_from_missing_eviden
     clash = pd.concat([frame, frame.assign(pe_ttm=None), frame], ignore_index=True)
     result = sources.pe_quantiles(clash, CODE, frame["trade_date"].iloc[-1])
     assert result["n"] == 250 and result == sources.pe_quantiles(clash[::-1], CODE, frame["trade_date"].iloc[-1])
+
+
+def test_authors_and_readers_see_what_the_percentiles_leave_out(monkeypatch):
+    case, day = deepcopy(MATERIAL), history(600)["trade_date"].iloc[-1]
+    # The last report is of 2026-04-20: after 366 days without another its total no longer stands.
+    case.table = material.core_pe_quantile_rows(history(600), deducted(*BASE, ("2026-04-20", "2025-12-31", 120e8)), CODE, day)
+    note = case.table[0]["note"]
+    assert "窗口内行情 600 天" in note and "剔除亏损 0 天" in note and "当时利润无法核实 77 天" in note
+    assert note in "\n".join(evidence_files(case).values())
+    reference = {"p30": 1.0, "p50": 2.0, "p70": 3.0, "basis": "core_profit"}
+    monkeypatch.setattr(sources, "report_rc_window", lambda *a, **k: (_ for _ in ()).throw(sources.ReportRCUnavailable("离线")))
+    monkeypatch.setattr(valuation, "compute", lambda *a, pe_reference, **k: pe_reference)
+    case.market_date = day
+    frozen = research.calculate_valuation({"basis": "core_profit"}, case)
+    assert frozen["sample"] == note
+    monkeypatch.undo()
+    value = assumptions()
+    body = deepcopy(BODY) | {"valuation": value, "valuation_calc": valuation.compute(
+        value, BODY["table"], BODY["market_date"], pe_reference=reference | {"sample": note})}
+    page = render_template("report.html", report=RECORD | {"body": body}, body=body, feedback=None, feedback_label="", replay_of=None,
+                           rows={r["id"]: r for r in body["table"]}, price=None, followups=[], comparison={}, market=case.table, fin=[])
+    assert page.count(note) == 2 and "当时利润无法核实的日子" in page
+    # daily_basic leaves losses blank, so its own history cannot tell the two apart.
+    assert "数据源留空（含亏损） 0 天" in material.pe_quantile_rows(history(600), CODE, day)[0]["note"]
 
 
 def test_the_history_never_moves_the_price():

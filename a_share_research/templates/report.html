@@ -245,7 +245,7 @@
       {% for r in grid.cells %}<div><dt>{{ '近 12 月每股分红' if r.id == 'M.dps_ttm' else r.label }}</dt><dd class="num">{{ r["values"].values() | first }}<small>{{ r.unit }}</small></dd></div>{% endfor %}
       {% for label, bands in [('归母', grid.pe_bands), ('扣非', grid.core_bands)] if bands %}<div class="pe-bands"><dt>近 5 年 PE TTM（{{ label }}）30/50/70 分位</dt><dd class="num">{% for r in bands %}{{ r["values"].values() | first }}{{ ' / ' if not loop.last }}{% endfor %}<small>{{ bands[0].unit }}</small></dd></div>{% endfor %}
     </dl>
-    <p class="muted small">行情为 {{ body.market_date }} 收盘。{% if grid.cells | selectattr('id', 'equalto', 'M.dps_ttm') | first %}每股分红为近 12 个月已实施的税前现金分红，按除权日计，折算到当前股本。{% endif %}</p>
+    <p class="muted small">行情为 {{ body.market_date }} 收盘。{% if grid.cells | selectattr('id', 'equalto', 'M.dps_ttm') | first %}每股分红为近 12 个月已实施的税前现金分红，按除权日计，折算到当前股本。{% endif %}{% for label, bands in [('归母', grid.pe_bands), ('扣非', grid.core_bands)] if bands and bands[0].note %}{{ label }}分位：{{ bands[0].note }}。{% endfor %}</p>
     {% endif %}
     {% if vitals %}{{ vitals_panel(vitals, "财务体征 · " ~ (vitals.span_title or "近 8 期")) }}{% endif %}
     {% if figures %}

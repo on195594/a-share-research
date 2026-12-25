@@ -161,19 +161,19 @@ def latest_statements(fin):
             for name, frame in fin.items()}
 
 
-def _correction_dates(frame: pd.DataFrame) -> dict[str, str]:
-    """The last day each financial year was corrected, for statement rows indexed by period."""
-    corrections = {}
+def _correction_dates(frame: pd.DataFrame) -> dict[str, set[str]]:
+    """The days each financial year was corrected, for statement rows indexed by period."""
+    corrections: dict[str, set[str]] = {}
     for period, row in frame.iterrows():
         announced, actual = row.get("ann_date"), row.get("f_ann_date")
         if pd.notna(announced) and pd.notna(actual) and str(actual) > str(announced):
-            corrections[period[:4]] = max(corrections.get(period[:4], ""), str(actual))
+            corrections.setdefault(period[:4], set()).add(str(actual))
     return corrections
 
 
 def _unreconciled_periods(frame: pd.DataFrame) -> dict[str, str]:
     """A later correction in the same financial year makes older versions uncertain, not zero."""
-    corrections = _correction_dates(frame)
+    corrections = {year: max(days) for year, days in _correction_dates(frame).items()}
     return {period: corrections[period[:4]] for period, row in frame.iterrows()
             if period[:4] in corrections and
             (str(row["f_ann_date"]) if pd.notna(row.get("f_ann_date")) else str(row.get("ann_date", "")))
@@ -734,7 +734,8 @@ def mdna_pages(doc: Document) -> dict[int, str]:
     return {n: evidence.normalize_page(doc.pages[n - 1]) for n in range(start, end + 1)}
 
 
-# Versions or year-earlier bases further apart than this (relative) are different figures, not rounding.
+# Two versions this close (relative) count as one figure. A year-earlier base may miss the disclosed growth by this share of
+# the rolling total: that bounds its effect on the multiple near 1%, it does not prove the base was never restated.
 DEDUCTED_CONFLICT = 0.01
 # Percentage points between a disclosed growth rate (two decimals) and the one its two profits imply.
 GROWTH_ROUNDING = 0.01
@@ -745,18 +746,18 @@ class DeductedVersion(NamedTuple):
     period: str
     profit: float
     growth: float  # year-on-year rate the source files with it, NaN when absent
-    proven: bool  # False: known to exist by `day`, but not which version it is
+    proven: bool  # False: on file by `day`, but nothing shows when it was first published
 
 
 def _iso_dates(frame: pd.DataFrame, *columns: str) -> pd.DataFrame:
     return frame.assign(**{c: pd.to_datetime(frame[c]).dt.strftime("%Y-%m-%d") for c in columns if c in frame})
 
 
-def _deducted_versions(indicator: pd.DataFrame, income: pd.DataFrame) -> list[DeductedVersion]:
+def _deducted_versions(indicator: pd.DataFrame, income: pd.DataFrame,
+                       corrections: dict[str, set[str]]) -> list[DeductedVersion]:
     """Date each deducted figure. Indicators keep the first announcement date on corrected figures (000858), so in a year
     the income statement was corrected that date proves nothing. There a row belongs to the income version whose profit
-    gives the attributable growth filed in the same row; with no single match it counts only from the correction, unproven."""
-    corrections = _correction_dates(income.set_index("end_date"))
+    gives the attributable growth filed in the same row; with no single match it counts only from the last correction, unproven."""
     released: dict[str, list[tuple[str, float]]] = {}
     for row in income.to_dict("records"):
         if pd.notna(row["n_income_attr_p"]):
@@ -766,17 +767,14 @@ def _deducted_versions(indicator: pd.DataFrame, income: pd.DataFrame) -> list[De
     filed = indicator.reindex(columns=["ann_date", "end_date", "profit_dedt", "dt_netprofit_yoy", "netprofit_yoy"])
     for announced, period, *figures in filed[filed["profit_dedt"].notna()].itertuples(index=False):
         profit, growth, attributable = (float(v) if pd.notna(v) else float("nan") for v in figures)
-        corrected = corrections.get(period[:4], "")
+        corrected = max(corrections.get(period[:4], ()), default="")
         if announced >= corrected:
             versions.append(DeductedVersion(announced, period, profit, growth, True))
             continue
-        matches = {day for day, value in released.get(period, []) for _, base in released.get(_year_earlier(period), [])
-                   if base and abs((value - base) / abs(base) * 100 - attributable) <= GROWTH_ROUNDING}
-        day = max(announced, matches.pop()) if len(matches) == 1 else None
-        if day is not None:
-            versions.append(DeductedVersion(day, period, profit, growth, True))
-        if day is None or day < corrected:
-            versions.append(DeductedVersion(corrected, period, profit, growth, False))
+        matches = {day for day, value in released.get(period, []) for base_day, base in released.get(_year_earlier(period), [])
+                   if base_day <= day and base and abs((value - base) / abs(base) * 100 - attributable) <= GROWTH_ROUNDING}
+        proven = len(matches) == 1
+        versions.append(DeductedVersion(max(announced, matches.pop()) if proven else corrected, period, profit, growth, proven))
     return versions
 
 
@@ -799,11 +797,15 @@ def deducted_ttm(indicator: pd.DataFrame, income: pd.DataFrame | None = None) ->
     elif "report_type" in income:
         income = income[income["report_type"].astype(str) == "1"]
     income = _iso_dates(income[income["ann_date"].notna()], "ann_date", "f_ann_date", "end_date")
-    versions = _deducted_versions(indicator, income)
+    corrections = _correction_dates(income.set_index("end_date"))
+    versions = _deducted_versions(indicator, income, corrections)
     disclosed = {(row["ann_date"], row["end_date"]) for frame in (indicator, income) for row in frame.to_dict("records")}
-    days = sorted({day for day, _ in disclosed} | {v.day for v in versions})
-    rows = [(pd.Timestamp(day), _rolling_total(max(period for announced, period in disclosed if announced <= day),
-                                               [v for v in versions if v.day <= day])) for day in days]
+    rows = []
+    for day in sorted({day for day, _ in disclosed} | {v.day for v in versions}.union(*corrections.values())):
+        # A correction ends the standing of every figure its year had before it.
+        corrected = {year: max((d for d in days if d <= day), default="") for year, days in corrections.items()}
+        known = [v._replace(proven=v.proven and v.day >= corrected.get(v.period[:4], "")) for v in versions if v.day <= day]
+        rows.append((pd.Timestamp(day), _rolling_total(max(p for announced, p in disclosed if announced <= day), known, corrected)))
     return pd.DataFrame(rows, columns=["announced", "ttm"])
 
 
@@ -825,7 +827,7 @@ def _settled(versions: list[DeductedVersion]) -> float:
     return _agreed(versions) if all(v.proven for v in versions) else float("nan")
 
 
-def _rolling_total(period: str, known: list[DeductedVersion]) -> float:
+def _rolling_total(period: str, known: list[DeductedVersion], corrected: dict[str, str]) -> float:
     current = _current(period, known)
     profit = _settled(current)
     if period.endswith("12-31") or pd.isna(profit):
@@ -840,7 +842,7 @@ def _rolling_total(period: str, known: list[DeductedVersion]) -> float:
     def gap(base: float) -> float:
         return max(abs(profit - base - rate / 100 * abs(base)) for rate in growth)
     # A disclosed growth settles which base it was measured on, but says nothing about a correction made after it.
-    fitting = [(gap(v.profit), v.profit) for v in bases if v.proven or current[0].day >= v.day]
+    fitting = [(gap(v.profit), v.profit) for v in bases if v.proven or current[0].day >= corrected[before[:4]]]
     fitting = [(error, base) for error, base in fitting if error <= DEDUCTED_CONFLICT * abs(carried - base)]
     return carried - min(fitting)[1] if fitting else float("nan")
 
@@ -876,8 +878,12 @@ def core_pe_row(market: dict, indicator: pd.DataFrame, income: pd.DataFrame | No
 
 def _quantile_rows(prefix: str, label: str, reference: dict, market_date: str, retrieved_at: str | None) -> list[dict]:
     source = {**reference["source"], **({"retrieved_at": retrieved_at} if retrieved_at is not None else {})}
+    blank = "当时利润无法核实" if prefix == "M.core_pe_ttm" else "数据源留空（含亏损）"
+    note = (f"窗口内行情 {source['trading_days']} 天，只取正值 {source['samples']} 天"
+            f"（{source['first_valid_date']} 至 {source['last_valid_date']}），剔除亏损 {source['loss_days']} 天、"
+            f"{blank} {source['missing_days']} 天")
     return [_table_row(f"{prefix}_5y_p{p}", f"近 5 年 PE TTM（{label}）{p}% 分位", "倍", {market_date: reference[f"p{p}"]})
-            | {"source": source} for p in (30, 50, 70)]
+            | {"note": note, "source": source} for p in (30, 50, 70)]
 
 
 def pe_quantile_rows(valuation_history: pd.DataFrame, code: str, market_date: str,
