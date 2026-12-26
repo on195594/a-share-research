@@ -39,6 +39,13 @@ def reword_stop_lines(stdout):
     return re.sub(r'现价[\d.]+ 已跌破第.档止损[\d.]+', lambda m: ARCHIVED_BREACH_WORDING[m[0]], stdout)
 
 
+def reword_checkpoint(prompt):
+    """Archived prompts capped the first purchase; the checkpoint is now a pacing reference with the same threshold."""
+    detail = re.sub(r'动作上限为首批（.*?）；加仓检查点：(.*?)（参考，不阻止首批）；.*?未披露不视为未达到。',
+                    r'加仓检查点（分批参考）：\1，未披露不视为未达到。', prompt['detail'])
+    return prompt | {'detail': detail}
+
+
 def assert_values(current, archived):
     """Compare nested evidence including list cardinality; allow float-to-Decimal arithmetic roundoff only."""
     if isinstance(archived, dict):
@@ -118,7 +125,7 @@ def assert_snapshot(current, recorded):
             assert_values(row[key], expected[key])
         assert_values({k: row['tier'][k] for k in expected['tier']}, expected['tier'])
     assert_values(view['research'], recorded['research'])
-    assert_values(view['review_prompts'], recorded['review_prompts'])
+    assert_values(view['review_prompts'], [reword_checkpoint(p) for p in recorded['review_prompts']])
 
 
 def assert_card_comparisons(research, card_result):

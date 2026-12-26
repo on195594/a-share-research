@@ -209,7 +209,8 @@ def test_legacy_card_and_new_warnings_preserve_gates():
     for key in set(before) - {'research', 'review_prompts'}:
         assert before[key] == after[key], key
     assert [x['kind'] for x in before['review_prompts']] == [x['kind'] for x in after['review_prompts']]
-    assert 'tranches[0]' in _caution_opportunity(after)['detail']
+    detail = _caution_opportunity(after)['detail']
+    assert '加仓检查点（分批参考）' in detail and '上限' not in detail
     for change in ({'verdict': '需要谨慎'}, {'status': '待复核'}):
         assert not any(x['kind'] == 'research_opportunity' for x in _assemble_caution(new | change)['review_prompts'])
     _, ps, _ = research_cards.summarize({'status': 'ok', 'cards': [new], 'missing': []}, [new['code']], date(2026, 11, 5))

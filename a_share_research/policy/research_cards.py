@@ -75,7 +75,6 @@ def opportunity_reason(row: dict, snapshot_date: date) -> str | None:
     return None
 
 
-AddTriggerMode = Literal["opening_buy", "holding_add"]
 AddTriggerStatus = Literal["met", "missed", "undetermined", "check_failed", "pending"]
 
 
@@ -88,12 +87,10 @@ class AddTriggerCheck(TypedDict):
 
 
 class AddTriggerReference(TypedDict):
-    mode: AddTriggerMode
     trigger: dict[str, Any]
     check: AddTriggerCheck
     note: str
     report_id: int
-    held_shares: NotRequired[int]
     first_tranche_shares: NotRequired[int]
     risk_budget_max_shares: NotRequired[int]
 
@@ -132,8 +129,8 @@ def add_trigger_check_summary(
 
 
 CHECK_STATUS_LABELS: dict[AddTriggerStatus, str] = {
-    "met": "已披露达标，后续批次仍须更新有效研究确认",
-    "missed": "已披露未达标，政策指南建议复核是否减仓而非作为加仓依据",
+    "met": "已披露达标",
+    "missed": "已披露未达标",
     "undetermined": "披露已见但暂无法判定",
     "check_failed": "披露核对采集失败，状态待核实",
     "pending": "目标期尚未核对到披露（未披露不视为未达到）",
@@ -141,31 +138,20 @@ CHECK_STATUS_LABELS: dict[AddTriggerStatus, str] = {
 
 
 def add_trigger_reference(trigger: Mapping[str, Any], check: AddTriggerCheck, *,
-                          report_id: int, held_shares: int | None = None) -> AddTriggerReference:
+                          report_id: int) -> AddTriggerReference:
     """Freeze decision-time evidence separately from any later disclosure."""
-    mode: AddTriggerMode = "opening_buy" if held_shares is None else "holding_add"
-    guidance = ("按政策定仓指南，检查点不阻止首批开仓，不足一手不提前下一批" if held_shares is None else
-                "add_ready 仅表示收盘价达当前盲研卡价格门槛，不得重复以首批名义追加")
-    ref: AddTriggerReference = {
-        "mode": mode, "report_id": report_id, "trigger": dict(trigger), "check": check,
-        "note": (f"冻结检查点：{format_add_trigger(trigger)}（{CHECK_STATUS_LABELS[check['status']]}）。"
-                 f"{guidance}；后续批次待披露达标且更新有效研究确认。仅供参考，不改变现行价格资格与宿主硬裁决。"),
+    return {
+        "report_id": report_id, "trigger": dict(trigger), "check": check,
+        "note": (f"研究设定的加仓检查点：{format_add_trigger(trigger)}（{CHECK_STATUS_LABELS[check['status']]}）。"
+                 "分批节奏的参考，不是裁决条件。"),
     }
-    if held_shares is not None:
-        ref["held_shares"] = held_shares
-    return ref
 
 
 def _checkpoint_detail(row: dict) -> str:
     trigger = row["stance_add_trigger"]
     if trigger is None:
         return ""
-    return (
-        f"动作上限为首批（position-size tranches[0]，不足一手则为 0）；加仓检查点："
-        f"{format_add_trigger(trigger)}（参考，不阻止首批）；"
-        "目标期间披露达到阈值且更新的有效研究确认后，才按立场加后续批次；未达到则复核是否减仓；"
-        "未披露不视为未达到。"
-    )
+    return f"加仓检查点（分批参考）：{format_add_trigger(trigger)}，未披露不视为未达到。"
 
 
 def _caution_detail(card: dict) -> str:

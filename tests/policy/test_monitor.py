@@ -483,6 +483,16 @@ def test_weekend_prior_close_restores_risk_view_without_clean_gate():
     snap = models.MonitorSnapshot.model_validate(payload)
     sizing = position_size.size(snap, '600900', Decimal(50), 'A')
     assert sizing['max_shares'] > 0 and sizing['portfolio_value'] == 1_000_000
+    # A held stock is sized by the framework its cycle froze, whatever the caller believes.
+    held = position_size.size(snap, '600036', Decimal(100), None)
+    assert held == position_size.size(snap, '600036', Decimal(100), 'A') and held['framework'] == 'A通用'
+    with pytest.raises(ValueError, match='建仓时冻结的框架是 A通用'):
+        position_size.size(snap, '600036', Decimal(100), 'F')
+    with pytest.raises(ValueError, match='须提供 framework'):
+        position_size.size(snap, '600900', Decimal(50), None)
+    watched = models.MonitorSnapshot.model_validate(_session_snapshot(_friday_quote(100), l3_status='watch'))
+    with pytest.raises(ValueError, match='观察期'):
+        position_size.size(watched, '600036', Decimal(100), None)
     scenario = portfolio_scenario.compare(snap, {'600036': 100}, fees=Decimal(5))
     assert scenario['after']['total_stop_risk'] == pytest.approx(400 * 20)
 

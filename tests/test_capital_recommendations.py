@@ -81,7 +81,8 @@ def test_frozen_record_idempotency_and_immutability(account, monkeypatch):
     assert 'origin' not in result  # save() does not mutate caller's ruling dict
     assert first['snapshot'] == dict(
         as_of='2026-11-27T15:00:00+08:00', account_scope='fixture-pool', cash='5000', total_assets='13000',
-        holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False, close='20')},
+        holdings={'600981': dict(shares=400, sellable_shares=300, stop_loss_20='18', framework='A', suspended=False,
+                                 l3_watch=False, close='20')},
         candidate_closes={'000982': '10.25'}, pool_high_water='13150', pool_drawdown='150',
         identity=snapshot.identity, activation_id=snapshot.activation_id, evidence_refs=snapshot.evidence_refs)
     assert 'content_hash' not in first

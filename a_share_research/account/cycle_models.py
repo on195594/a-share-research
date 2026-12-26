@@ -125,6 +125,10 @@ class CycleAnalysisState(Value):
     alerts: list[CycleAlert] = Field(default_factory=list)
     tier: TierState = Field(default_factory=TierState)
 
+    @property
+    def l3_watch(self) -> bool:
+        return any(c.is_active and c.status == 'watch' for c in self.l3_conditions)
+
 
 class CycleBaselineInitRequest(Value):
     expected_account_version: Version

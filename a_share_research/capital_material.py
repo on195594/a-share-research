@@ -415,8 +415,7 @@ def frozen_report_ids(summary: dict) -> list[int]:
     return ids
 
 
-def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date, *,
-             held_shares: int | None = None) -> dict[str, Any]:
+def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[str, Any]:
     card = row['card']
     fields = ('market_date', 'gaps', 'review_audit')
     projection = research_queries.report_fields_sql(fields, column='body')
@@ -453,7 +452,7 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date, *,
     if row['stance_add_trigger'] is not None:
         check = research_cards.add_trigger_check_summary(card.get('checks'), card.get('check_failure'))
         summary['add_trigger_reference'] = research_cards.add_trigger_reference(
-            row['stance_add_trigger'], check, report_id=card['report_id'], held_shares=held_shares)
+            row['stance_add_trigger'], check, report_id=card['report_id'])
     return summary
 
 
@@ -514,10 +513,10 @@ def prepare_session(
         history.closes = {code: dict(last_close=float(close), last_close_date=close_day) for code, close in closes.items()}
         held: dict[str, dict[str, Any] | None] = {}
         held_report_ids = []
-        for code, holding in sorted(snapshot.holdings.items()):
+        for code in sorted(snapshot.holdings):
             card = research_queries.card_or_none(conn, code, history=history)
             held[code] = None if card is None else _summary(
-                conn, research_cards.project_card(code, card), snapshot.as_of.date(), held_shares=holding.shares)
+                conn, research_cards.project_card(code, card), snapshot.as_of.date())
             if summary := held[code]:
                 held_report_ids.extend(frozen_report_ids(summary))
         companies, cards, report_ids = _companies(

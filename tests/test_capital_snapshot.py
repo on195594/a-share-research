@@ -236,6 +236,21 @@ def test_reviews_use_frozen_closes_and_only_reminded_monitor_signals(account, tm
         ('R3', ['600994', 'relative_underperformance'])]
     assert '触及第二档' in snapshot.review_items[0].text
 
+    # The quiet reminder still binds: how often the owner is told and whether risk may grow are separate rules.
+    recorded = policy_service.cycle_facts
+
+    def watched(*args):
+        cycles = recorded(*args)
+        for cycle in cycles:
+            cycle.analysis.l3_conditions[:] = facts.analysis.l3_conditions
+        return cycles
+
+    monkeypatch.setattr(policy_service, 'cycle_facts', watched)
+    snapshot, _, material, _ = capital_material.prepare_session(conn)
+    assert material['account']['holdings']['600994']['l3_watch'] is True
+    ruled = capital_material.rule(snapshot, PARAMETERS, [Leg('buy', '600994', 100)])
+    assert ruled['legs'][0]['reason_code'] == 'l3_watch'
+
 
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):
     monkeypatch.setattr(market, 'last_close', lambda code, current, quote_day=None, **options: None)

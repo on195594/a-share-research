@@ -397,7 +397,8 @@ def evaluate_stop_alert(conn, principal, database, request_id, expected_activati
 class PositionProposal(Value):
     code: Code
     price: Annotated[Money, Field(gt=0)]
-    framework: Literal['A', 'B', 'C', 'D', 'E', 'F']
+    framework: Annotated[Literal['A', 'B', 'C', 'D', 'E', 'F'] | None, Field(
+        description='已有持仓省略，沿用建仓时冻结的框架；新开仓必填')] = None
     cash: Annotated[Money, Field(ge=0)] | None = None
 
 

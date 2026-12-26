@@ -216,6 +216,15 @@ def test_buy_requires_both_post_trade_risk_limits(frozen, legs, reason):
     assert '上限' in last['detail']
 
 
+def test_watched_holding_may_be_sold_but_not_added_to(frozen):
+    buy = [Leg('sell', '600981', 200), Leg('buy', '000981', 100)]
+    assert _adjudicate(**frozen, legs=buy)['legs'][1]['status'] == 'executable'
+    frozen['holdings']['000981'] = replace(frozen['holdings']['000981'], l3_watch=True)
+    _, added = _adjudicate(**frozen, legs=buy)['legs']
+    assert (added['reason_code'], added['executed_shares']) == ('l3_watch', 0)
+    assert _adjudicate(**frozen, legs=[Leg('sell', '000981', 100)])['legs'][0]['status'] == 'executable'
+
+
 def test_suspended_holding_retains_risk_at_last_valid_close(frozen):
     frozen['holdings']['600981'] = replace(frozen['holdings']['600981'], sellable_shares=0)
     result = _adjudicate(**frozen, legs=[Leg('sell', '600981', 100)])

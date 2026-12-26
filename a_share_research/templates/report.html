@@ -99,7 +99,7 @@
         {% if sd.boundary %}<p class="small stance-boundary"><strong>边界立场</strong> · 报告收盘价与期望回报门槛价相差不足 5%，同样材料重跑可能得出相反立场，记分单列，不作判断力证据。</p>{% endif %}
         {% endif %}
         {% if sd.add_trigger %}
-        <p class="small stance-trigger">加仓检查点（参考，不阻止首批）：{{ trigger(sd.add_trigger, rows) }}。达到才加后续批次；未达到则复核是否减仓。</p>
+        <p class="small stance-trigger">加仓检查点（分批参考）：{{ trigger(sd.add_trigger, rows) }}。</p>
         {% endif %}
         <details class="block" id="stance" tabindex="-1"{% if sd.flip_distance is number and sd.flip_distance | abs <= 0.02 %} open{% endif %}>
           <summary><span>立场依据{% if sd.flip_distance is number %} · 退出市值假设调整约 <span class="num">{{ '%.1f' | format(sd.flip_distance | abs * 100) }}%</span> 触及门槛{% endif %}</span></summary>
