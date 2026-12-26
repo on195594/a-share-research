@@ -709,5 +709,3 @@ def check_unrecorded_dividends(cycles: Sequence[CycleFacts], histories: Mapping[
             checked_through[cycle.cycle_id] = checked_day
     return models.DividendCheckResult(checked=len(stocks), findings=findings, failures=failures,
                                       checked_through=checked_through)
-
-
