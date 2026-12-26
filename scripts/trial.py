@@ -60,15 +60,19 @@ def _forget_close(conn, scope: str, close_day: str) -> None:
     """Take this close's decisions out of the copy, so a repeat sees what the first decision saw."""
     from a_share_research import db
 
-    guard = "capital_recommendations_no_delete"
-    restore, = conn.execute("SELECT sql FROM sqlite_master WHERE name=?", (guard,)).fetchone()
+    guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE name IN "
+                          "('capital_recommendations_no_delete', 'capital_corrections_no_delete')").fetchall()
     with db.transaction(conn):
-        conn.execute(f"DROP TRIGGER {guard}")
+        for name, _ in guards:
+            conn.execute(f"DROP TRIGGER {name}")
         chosen = "SELECT id FROM capital_recommendations WHERE account_scope=? AND close_day=?"
+        # A correction always belongs to the close of the decision it replaced.
+        conn.execute(f"DELETE FROM capital_corrections WHERE recommendation_id IN ({chosen})", (scope, close_day))
         conn.execute(f"DELETE FROM capital_simulations WHERE recommendation_id IN ({chosen})", (scope, close_day))
         conn.execute("DELETE FROM capital_decision_tasks WHERE scope=? AND close_day=?", (scope, close_day))
         conn.execute("DELETE FROM capital_recommendations WHERE account_scope=? AND close_day=?", (scope, close_day))
-        conn.execute(restore)
+        for _, restore in guards:
+            conn.execute(restore)
 
 
 def _research(conn, code: str, *, independent: bool = False) -> dict:
