@@ -12,8 +12,8 @@ class FrameworkRouting:
     portfolio_label: str
     industry_keywords: tuple[str, ...]
     stop_loss_pct: tuple[Decimal, Decimal] | None
-    # Industries that take this framework's stop width only; valuation exits, Tier steps and C/D
-    # accumulation stay on A通用 (owner decision 2026-12-05).
+    # Industries that take this framework's stop width only; valuation reviews
+    # stay on A通用 (owner decision 2026-12-05).
     stop_only_keywords: tuple[str, ...] = ()
 
 
@@ -50,9 +50,8 @@ FRAMEWORK_ROUTING = {
     ),
 }
 
-# (daily_basic column, window in years) of the percentile read by each framework's valuation exit and Tier 2.
-# The third item is the valuation exit's sell line: a holding above it is reported for review (F's exit also
-# needs revenue growth below 15%).
+# (daily_basic column, window in years) of the percentile read by each framework's valuation review.
+# The third item is its line: a holding above it is reported for review (F also needs revenue growth below 15%).
 VALUATION_PERCENTILES: dict[str, tuple[Literal["pe_ttm", "pb", "ps_ttm"], int, int]] = {
     "A通用": ("pe_ttm", 5, 85), "B银行": ("pb", 10, 70), "F科技": ("ps_ttm", 5, 80)}
 
@@ -76,7 +75,7 @@ def infer_framework(industry: str | None) -> tuple[str, bool]:
 
 
 def valuation_framework(framework: str | None, industry: str | None) -> str | None:
-    """The framework whose valuation exits, Tier steps and C/D accumulation apply to a holding."""
+    """The framework whose valuation review applies to a holding."""
     label = FRAMEWORK_ALIASES.get(framework or "")
     for routing in FRAMEWORK_ROUTING.values():
         if routing.portfolio_label == label and industry and any(

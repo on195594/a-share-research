@@ -490,9 +490,10 @@ def test_weekend_prior_close_restores_risk_view_without_clean_gate():
         position_size.size(snap, '600036', Decimal(100), 'F')
     with pytest.raises(ValueError, match='须提供 framework'):
         position_size.size(snap, '600900', Decimal(50), None)
-    watched = models.MonitorSnapshot.model_validate(_session_snapshot(_friday_quote(100), l3_status='watch'))
-    with pytest.raises(ValueError, match='观察期'):
-        position_size.size(watched, '600036', Decimal(100), None)
+    for status in ('watch', 'triggered'):
+        paused = models.MonitorSnapshot.model_validate(_session_snapshot(_friday_quote(100), l3_status=status))
+        with pytest.raises(ValueError, match='暂停加仓'):
+            position_size.size(paused, '600036', Decimal(100), None)
     scenario = portfolio_scenario.compare(snap, {'600036': 100}, fees=Decimal(5))
     assert scenario['after']['total_stop_risk'] == pytest.approx(400 * 20)
 

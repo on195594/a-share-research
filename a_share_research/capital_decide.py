@@ -21,7 +21,6 @@ from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 log = logging.getLogger(__name__)
 STAGE = 'capital_decide'
 INSTRUCTION_TEMPLATE = 'capital/system.j2'
-MAX_EVALUATIONS = 12
 AUDIT = tool('record_call', 'runner-only：记录一次实际模型请求；仅供 runner 使用。', {
     'step': {'enum': [STAGE]},
     'messages': {'type': 'array'}, 'tools': {'type': 'array'},
@@ -155,7 +154,6 @@ class CapitalSession(FrozenMaterial):
         self.material = material | {'model_calls_limit': self.limit}
         self.deadline = time.monotonic() + limits.run_seconds
         self.attempt = 0
-        self.evaluations = 0
         self.finished = False
         self.problem = '未收到有效资金建议'
         self.failure: Exception | None = None
@@ -210,9 +208,6 @@ class CapitalSession(FrozenMaterial):
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
         if self.attempt >= self.limit:
             return receipt({'error': '这是最后一次模型调用，结果已来不及使用，未试算'}, error=True)
-        if self.evaluations >= MAX_EVALUATIONS:
-            return receipt({'error': f'{MAX_EVALUATIONS} 次试算已用完，未试算'}, error=True)
-        self.evaluations += 1
         try:
             requested = EvaluateLegsInput.model_validate(arguments)
             legs = [capital_recommendations.ProposedLeg(**self._bind_leg(leg.model_dump())) for leg in requested.legs]

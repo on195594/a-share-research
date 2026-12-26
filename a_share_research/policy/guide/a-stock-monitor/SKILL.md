@@ -19,7 +19,7 @@ license: Proprietary
 | 触发 | 资料 |
 |---|---|
 | `research_thesis_review`、异动、公告、止损与 P3、预警、L3、读报告与发起研究 | `references/daily-monitoring-and-l3.md` |
-| `review_prompts`、`valuation_exit_review`、`tier_review_due`、估值或技术复查、C/D 试探加仓、止盈与补仓、12 个月复查 | `references/valuation-and-annual-review.md` |
+| `review_prompts`、`valuation_exit_review`、`tier_review_due`、估值或技术复查、加仓、12 个月复查 | `references/valuation-and-annual-review.md` |
 | `risk_budget_exceeded`、集中度、组合复盘、换仓、定仓、卖出试算、对账与状态写入 | `references/portfolio-risk.md` |
 
 只问持仓时，用 `account_positions`、`account_state` 或 `account_portfolio_overview`，如实列出缺口。用户想试算卖出时，先确认是假设计算还是减仓复核。
@@ -36,10 +36,10 @@ license: Proprietary
 | 4 | ROE 达到黄色预警 | 开黄色预警 |
 | 5 | 触及第二档止损且 `p3.action_eligible=true` | 目标减仓 50%；C 框架按其前置核查结果 |
 | 6 | 触及第一档止损 | 重做研究并完整复查，不直接交易 |
-| 7 | 估值卖出信号 | 按估值规则提出交易 |
-| 8 | Tier 1 或 Tier 2 | 按分档比例提出交易 |
+| 7 | 越过估值复查线 | 复查今后回报与下行，判断持有、减仓或退出 |
+| 8 | `tier_review_due` | 复查估值与仓位，浮盈本身不是卖出理由 |
 | 9 | 两项以上技术信号 | 只复查 |
-| 10 | 加仓资格与证据齐备 | 可提出加仓；分母须已知，单股与组合风险均在预算内，且未处于回撤熔断，该股也不在 `l3_watch` 观察期 |
+| 10 | 加仓资格与证据齐备 | 可提出加仓；分母须已知，单股与组合风险均在预算内，且未处于回撤熔断，该股没有 `watch` 或 `triggered` 的 L3 |
 
 ## 交付
 
@@ -50,4 +50,4 @@ license: Proprietary
 3. **研究提醒**：逐条转述 `review_prompts`，没有写“无”。
 4. **风险与缺口**：分开写持有逻辑、现价增量价值和风险占用，`account.concentration` 非空时一并提示。缺口注明责任方、影响和复核日。`l3_watch` 的 `next_review` 在 7 天内或已到期才列入。
 5. **下一步**：待办，以及出现什么可观察的条件会改变判断。
-6. **待确认写入**：列出完整载荷等用户确认，没有写“无”。有待确认写入时任务整体标 `blocked`，快照的 `action_status` 照旧。
+6. **写入**：已自主提交的列出内容和证据；须确认的列出完整载荷，没有写“无”。有待确认写入时任务整体标 `blocked`，快照的 `action_status` 照旧。

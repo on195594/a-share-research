@@ -34,7 +34,7 @@
 
 写入前的凭证核对与用户确认按各写入工具的说明。
 
-- **三种成本分开用**：券商截图成本核对截图盈亏，交易现金流成本算真实回报，`reference_cost` 算止损与 Tier 目标价（对账完成前只展示来源）。
+- **三种成本分开用**：券商截图成本核对截图盈亏，交易现金流成本算真实回报，`reference_cost` 算止损与涨幅提醒（对账完成前只展示来源）。
 - **资产观察**（`account_observe`）：先存原图，再填 `observed_at` 与截图明确标出的带时区 `portfolio_value_as_of`。
 - **成交入账**（`account_submit`）：
   - 已发生的真实成交经确认后照实入账，再刷新风险状态。
@@ -44,6 +44,6 @@
   - 新开仓由程序按行业登记框架：回执的 `frameworks` 报给用户，`framework_pending` 按“缺框架”处理。
   - 分红核对成功且无漏记时，推进该周期的核对日期。
 - **周期分析**（`account_cycle_analysis_update`）：
-  - 以 `account_cycle_analysis_current` 的 `data.version` 作 `expected_version`，附证据哈希与原因，用户确认后提交。
+  - 以 `account_cycle_analysis_current` 的 `data.version` 作 `expected_version`，附证据哈希与原因，哪些须用户确认按工具说明。
   - 框架与止损参数在建仓时冻结，后续修订沿用。
   - P3 延迟确认后开 `red / holding_deterioration` 预警，`reason_code` 为 `price_stop2_liquidity_defer`，`evidence` 写 JSON 对象，含首次 `defer_started_at`（精确到分钟、带时区）、`original_price`、`original_stop_loss_20` 与 `market_snapshot`，复评时保持首次时间。

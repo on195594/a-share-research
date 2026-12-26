@@ -22,6 +22,8 @@ ReviewDue = Annotated[str, AfterValidator(_review_due)]
 Version = Annotated[StrictInt, Field(ge=0)]
 Cadence = Literal['quarterly', 'semiannual', 'annual', 'event', 'unspecified']
 L3Status = Literal['pending', 'not_triggered', 'watch', 'triggered']
+# A thesis condition under observation or already met: the holding may be kept or sold, not added to.
+ADDS_PAUSED_BY: tuple[L3Status, ...] = ('watch', 'triggered')
 TierStatus = Literal['pending', 'completed']
 AlertLevel = Literal['yellow', 'red']
 AlertCategory = Literal['holding_deterioration', 'entry_valuation', 'unverified']
@@ -126,8 +128,8 @@ class CycleAnalysisState(Value):
     tier: TierState = Field(default_factory=TierState)
 
     @property
-    def l3_watch(self) -> bool:
-        return any(c.is_active and c.status == 'watch' for c in self.l3_conditions)
+    def adds_paused(self) -> bool:
+        return any(c.is_active and c.status in ADDS_PAUSED_BY for c in self.l3_conditions)
 
 
 class CycleBaselineInitRequest(Value):

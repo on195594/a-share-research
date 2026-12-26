@@ -23,7 +23,7 @@ class Holding:
     stop_loss_20: Decimal | None  # None only for the benchmark sleeve
     framework: str | None
     suspended: bool | None = field(default=False, kw_only=True)  # None: valuation only, tradability unconfirmed.
-    l3_watch: bool = field(default=False, kw_only=True)  # A thesis condition is under observation; no added shares.
+    adds_paused: bool = field(default=False, kw_only=True)  # An L3 thesis condition is watched or triggered.
 
 
 @dataclass(frozen=True)
@@ -156,8 +156,8 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
         if leg.side == "buy":
             if not boards.advisable(code, risk_policy.get("untradable_boards")):
                 return 0, "untradable_board", f"{code} 属于{boards.LABELS[boards.board(code)]}，账户无买入权限。", None
-            if code in holdings and holdings[code].l3_watch:
-                return 0, "l3_watch", f"{code} 有持仓论点条件在观察期，暂停加仓。", None
+            if code in holdings and holdings[code].adds_paused:
+                return 0, "adds_paused", f"{code} 有持仓论点条件在观察期或已触发，暂停加仓。", None
             if risk.drawdown_halted(pool_drawdown, risk_policy):
                 drawdown_limit = money(risk_policy["drawdown_halt_amount"])
                 return 0, "drawdown_halt", f"资金池回落 {pool_drawdown:.2f} 元，已达 {drawdown_limit:g} 元停买线。", None

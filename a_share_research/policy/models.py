@@ -133,7 +133,7 @@ class TierReviewEscalation(_Signal):
     def render_zh(self) -> str:
         if self.gap_action:
             return DataGap(code=self.code, field='tier', action_code=self.gap_action).render_zh()
-        return '第一档目标价已到，复核第 4 步'
+        return '现价已达参考成本 1.25 倍，复查估值与仓位'
 
 
 ValuationMetric = Literal['pe_ttm', 'pb', 'ps_ttm']

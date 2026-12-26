@@ -1021,7 +1021,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(funded_acc
     assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
 
 
-def test_evaluate_legs_read_only_validation_cap_and_last_attempt_keeps_the_ruling(funded_account, monkeypatch):
+def test_evaluate_legs_read_only_validation_and_last_attempt_keeps_the_ruling(funded_account, monkeypatch):
     ctx = funded_account(
         extra_codes=('600992',),
         extra_pool=[dict(code='600992.SH', name='无行业')],
@@ -1073,13 +1073,6 @@ def test_evaluate_legs_read_only_validation_cap_and_last_attempt_keeps_the_rulin
                 ]:
                     err = await client.call_tool('evaluate_legs', bad_args)
                     assert err.is_error and snippet in err.structured_content['error']
-                assert session.attempt == 1
-
-                for _ in range(capital_decide.MAX_EVALUATIONS - 9):
-                    ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                    assert not ok.is_error
-                capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                assert capped.is_error and '试算已用完' in capped.structured_content['error']
                 assert session.attempt == 1
 
                 infeasible = dict(

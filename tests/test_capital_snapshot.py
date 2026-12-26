@@ -247,9 +247,9 @@ def test_reviews_use_frozen_closes_and_only_reminded_monitor_signals(account, tm
 
     monkeypatch.setattr(policy_service, 'cycle_facts', watched)
     snapshot, _, material, _ = capital_material.prepare_session(conn)
-    assert material['account']['holdings']['600994']['l3_watch'] is True
+    assert material['account']['holdings']['600994']['adds_paused'] is True
     ruled = capital_material.rule(snapshot, PARAMETERS, [Leg('buy', '600994', 100)])
-    assert ruled['legs'][0]['reason_code'] == 'l3_watch'
+    assert ruled['legs'][0]['reason_code'] == 'adds_paused'
 
 
 def test_missing_suspended_close_prevents_freeze(account, monkeypatch):

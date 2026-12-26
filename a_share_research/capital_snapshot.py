@@ -163,7 +163,7 @@ def freeze(conn: sqlite3.Connection, *, candidate_codes: tuple[str, ...] = ()) -
             if not benchmark and (baseline is None or basis.stop_loss_20 is None):
                 raise ValueError(f'{code} 的持仓投影缺少框架或第二档参考止损线')
             holdings[code] = PricedHolding(shares=shares, sellable_shares=shares if quote.suspended is False else 0,
-                                           suspended=quote.suspended, l3_watch=facts.analysis.l3_watch, close=Decimal(str(quote.price)),
+                                           suspended=quote.suspended, adds_paused=facts.analysis.adds_paused, close=Decimal(str(quote.price)),
                                            framework=None if benchmark else baseline.framework,
                                            stop_loss_15=None if benchmark else basis.stop_loss_15,
                                            stop_loss_20=None if benchmark else basis.stop_loss_20,

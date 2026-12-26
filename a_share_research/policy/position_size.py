@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+from a_share_research.account.cycle_models import ADDS_PAUSED_BY
 from a_share_research.account.reconciliation import money
 from a_share_research.core import boards
 from a_share_research.policy import domain
@@ -33,8 +34,8 @@ def size(snapshot: MonitorSnapshot, code: str, price: Decimal, framework: str | 
     if account.total_stop_risk is None:
         raise ValueError("快照组合止损风险不完整，无法确定剩余组合预算")
     holding = next((h for h in snapshot.holdings if h.code == code), None)
-    if any(e.code == code and e.reason_code == "l3_watch" for e in snapshot.escalations):
-        raise ValueError(f"{code} 有持仓论点条件在观察期，暂停加仓，不定仓")
+    if holding and any(c["status"] in ADDS_PAUSED_BY for c in holding.l3["conditions"]):
+        raise ValueError(f"{code} 有持仓论点条件在观察期或已触发，暂停加仓，不定仓")
     # The cycle froze its framework at the opening buy; the ruling prices added shares by it too.
     frozen = holding.framework if holding else None
     label = domain.FRAMEWORK_ALIASES[framework] if framework else frozen
