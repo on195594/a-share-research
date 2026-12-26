@@ -15,7 +15,7 @@ import time
 import pandas as pd
 
 from a_share_research import (
-    companies, db, disclosure_checks, market, material, ready_set, research_queries, scans, sources,
+    companies, db, disclosure_checks, market, material, ready_set, research_queries, sources,
 )
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
@@ -63,13 +63,16 @@ AMOUNT_CHANGE = re.compile(r'较|比|(?:增加|减少|增长|下降|改善|减�
 AMOUNT_RISE = re.compile(r'增加|增长|上升|改善|减亏')
 AMOUNT_FALL = re.compile(r'减少|下降|增亏')
 AMOUNT_LOSS = re.compile(r'亏损|损失')
-DEDUCTED_YOY = re.compile(_DEDUCTED + r'[^。；]{0,40}?(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)[约为了]?\s*'
+# A comma may only lead straight into the comparison; another clause brings its own metric (…，营业收入同比下降20%).
+DEDUCTED_YOY = re.compile(_DEDUCTED + r'(?:[^。；，,]|(?<=\d),(?=\d)|[，,](?=\s*(?:同比|[与较比]))){0,40}?'
+                          r'(?:同比|[比较]上年同期)(增长|增加|上升|上涨|下降|减少|变动)[约为了]?\s*'
                           + _NUM + r'%(?:\s*' + _TO + _NUM + r'%)?')
 # A loss immediately qualifying the same percentage (not a loss attributed to another metric or period).
 YOY_THEN_LOSS = re.compile(r'\s*[，,]?\s*(?:但|预计|仍|本期|将|为)*亏损[约为：:\s]*' + _AMOUNT)
 # 比上年同期 and 与上年同期相比 compare against last year without naming it as the period of a figure.
 PRIOR_PERIOD = re.compile(r'(?<![比较与])(?:上年同期|去年同期|上年|去年|上期)|(?<![比较与年])同期')
 CURRENT_PERIOD = re.compile(r'本期|本报告期|报告期内|当期|本年|预计')
+FORECAST_TITLE = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
 # Unquantified one-off gains named as a main or large driver of the profit change; a loss is no gain.
 ONE_OFF_DRIVER = re.compile(r'(?:资产处置|处置[^。；]{0,6}(?:资产|股权|子公司|土地)|(?:股权|资产|土地)转让|转让[^。；]{0,8}股权'
                             r'|土地收储|拆迁补偿|搬迁补偿|政府补助|公允价值变动|执行款|债务重组|业绩补偿)(?![^。；，]{0,4}损失)')
@@ -776,7 +779,7 @@ def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None
         log.warning("event_discovery cninfo lookup %s %s failed: %s", best["code"], best["announced"], market.redact_error(exc))
         return []
     matches = [doc for doc in docs if doc.url and doc.announced == best["announced"]
-               and scans.FORECAST.search(doc.title)
+               and FORECAST_TITLE.search(doc.title)
                and material.estimate_source(doc.title) == best["source"] and period_of(doc.title) == best["period"]]
     if not matches:
         return []

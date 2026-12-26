@@ -27,6 +27,9 @@ ANNOUNCEMENT_PAGE_SIZE = 30
 # 150 rows hold the busiest 180-day catalog seen (300750: 107); 300 would cost ~71k prompt chars per search.
 ANNOUNCEMENT_MAX_PAGES = 5
 PERIODIC_CATEGORY = "category_ndbg_szsh;category_bndbg_szsh;category_sjdbg_szsh;category_yjdbg_szsh;"
+# Cninfo's own form codes on each row: annual, half-year, first- and third-quarter reports; forecasts and flash reports.
+PERIODIC_TYPES = frozenset(("010301", "010303", "010305", "010307"))
+FORECAST_TYPE = "012111"
 PERIODIC_SKIP_WORDS = ("摘要", "英文", "English", "取消", "更正公告")
 PDF_PATH = re.compile(r"finalpage/\d{4}-\d{2}-\d{2}/\d+\.PDF", re.IGNORECASE)
 TITLE_RE = re.compile(r"([0-9]{4})\s*年?\s*(半年度报告|年度报告|第?[一三]季度报告)")

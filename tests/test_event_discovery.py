@@ -406,6 +406,10 @@ def test_forecast_stated_growth_must_support_positive_current_deducted_profit():
     assert not selected("扣除非经常性损益后的净利润预计亏损：-200万元，同比增长71.03%。")
     pool["002849"].update(years=["2024"], profit_dedt=[1000 * 1e4])
     assert selected(yoy)
+    # Another metric's change in the next clause is not the deducted one, whichever mark separates them.
+    for mark in "，。":
+        assert selected(f"扣除非经常性损益后的净利润为1500万元{mark}营业收入同比下降20%。")
+    assert not selected("扣除非经常性损益后的净利润为800万元，同比下降20%。")
     assert not selected(yoy.rstrip("。") + "，但仍亏损200万元。")
     assert not selected(yoy + "扣除非经常性损益后的净利润亏损200万元。")
     assert not selected(yoy + "非经常性损益为1亿元。")

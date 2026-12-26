@@ -143,7 +143,7 @@ def replay_disclosure(conn):
     db.update_run(conn, run, status='done', finished_at='2026-01-01T18:00:00+08:00')
     # Announcement identity/company variant of the captured directory, used only
     # to put a forecast event in the pending queue. Disclosure facts stay untouched.
-    original = next(i for i in ANNOUNCEMENTS if scans.FORECAST.search(i['raw']['announcementTitle']))
+    original = next(i for i in ANNOUNCEMENTS if '012111' in i['raw']['announcementType'])
     announcement = deepcopy(original)
     announcement['code'] = code
     announcement['raw']['secCode'] = code

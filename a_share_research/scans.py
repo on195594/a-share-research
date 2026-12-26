@@ -1,6 +1,7 @@
 """Narrow disclosure discovery and K2 review scheduling; no account or notification writes."""
 
 from collections import Counter, defaultdict
+from collections.abc import Set
 from contextlib import nullcontext
 from datetime import date, timedelta
 from decimal import Decimal
@@ -12,7 +13,7 @@ import re
 from a_share_research import report as report_body
 from a_share_research import (
     announcement_labels, companies, db, disclosure_checks, market, model_profile, research_queries,
-    stance, valuation,
+    sources, stance, valuation,
 )
 from a_share_research.core import stock_codes
 from a_share_research.report import RESOLVED, event_context
@@ -22,22 +23,20 @@ from a_share_research.research_queries import (
 )
 
 log = logging.getLogger(__name__)
-FORECAST = re.compile('业绩预告|业绩快报|业绩修正|业绩预亏|业绩预减|业绩预盈|业绩预增')
-PERIODIC = re.compile('年度报告|季度报告|年报|半年报|季报')
 EXTREMES = {'测算支持区', '测算透支区'}
 
 
-def classify(title: str, label: str) -> tuple[str, int] | None:
-    """Combine the model's title label with exact disclosure-form names that route to frozen-forecast checks."""
+def classify(title: str, types: Set[str], label: str) -> tuple[str, int] | None:
+    """Combine the model's title label with cninfo's form codes, which route to frozen-forecast checks."""
     severity = announcement_labels.SEVERITY[label]
     # A reply about a periodic report (年报问询函的回复) is about the inquiry, not a new disclosure.
     if severity == 3 or label == 'inquiry_reply':
         return 'major_risk', severity
     # A forecast or report that also names an impairment keeps its disclosure check against frozen forecasts.
-    if FORECAST.search(title):
+    if sources.FORECAST_TYPE in types:
         return 'forecast', 2
-    # Corrections have their own announcement identity and must remain discoverable.
-    if PERIODIC.search(title) and not any(word in title for word in ('摘要', '英文', 'English', '取消', '说明会')):
+    # The form also covers abridged and translated copies. Corrections have their own identity and must remain discoverable.
+    if types & sources.PERIODIC_TYPES and not any(word in title for word in ('摘要', '英文', 'English', '取消')):
         return 'periodic', 2
     return ('major_risk', severity) if severity else None
 
@@ -234,11 +233,9 @@ class MarketSources:
     label_titles = staticmethod(announcement_labels.label)
 
     def announcements(self, code, days):
-        from a_share_research import sources
         return sources._query_announcements(code, days, '', '', 100)
 
     def valuation(self, code):
-        from a_share_research import sources
         return sources.valuation(code)
 
     def trade_days(self, start, end):
@@ -246,7 +243,7 @@ class MarketSources:
         return market.trade_days(market.client(), start.replace('-', ''), end.replace('-', ''))
 
     def disclosures(self, code: str, periods: list[str]) -> dict:
-        from a_share_research import market, material, sources
+        from a_share_research import market, material
         pro = market.client()
         ts_code = stock_codes.to_tushare_stock_code(code)
         result = {name: [row for period in periods for row in market.query(
@@ -269,7 +266,6 @@ class MarketSources:
         return result
 
     def report_rc_window(self, as_of):
-        from a_share_research import sources
         return sources.report_rc_window(as_of, include_rows=False)
 
 
@@ -278,11 +274,12 @@ def announcement_title(raw: dict) -> str:
 
 
 def normalize_announcements(rows: list[dict], code: str, labels: dict[str, str]) -> list[dict]:
-    from a_share_research import sources
     result = []
     for raw in rows:
         title = announcement_title(raw)
-        classification = classify(title, labels[title])
+        if not (types := raw.get('announcementType')):
+            raise companies.SourceError('公告缺少巨潮类型，不能确认是否为定期报告')
+        classification = classify(title, set(types.split('||')), labels[title])
         doc = sources.announcement_document(raw, code)
         if doc is None:
             if raw.get('secCode') != code:

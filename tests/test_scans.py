@@ -296,6 +296,26 @@ def test_dispatch_reserves_a_slot_for_a_new_major_risk(conn, tmp_path, slots, ca
     assert {e['code'] for e in result['summary']['backlog']} == set([*ordinary, risk_code]) - set(expected)
 
 
+# Titles and form codes as cninfo returned them on 2026-12-26.
+@pytest.mark.parametrize(('title', 'types', 'label', 'expected'), [
+    ('2026年第三季度报告', '01010501||01010503||010113||010307', 'none', ('periodic', 2)),
+    ('长江电力2025年度业绩快报公告', '01010503||010113||012111', 'none', ('forecast', 2)),
+    ('长江电力2025年度业绩快报公告', '01010503||010113||012111', 'impairment', ('forecast', 2)),
+    ('2026年半年度报告摘要', '01010503||010113||010303', 'none', None),
+    ('年报信息披露重大差错责任追究制度（2026年10月）', '01010503||010112||013199', 'none', None),
+    ('关于延期披露2025年度报告及2026年第一季度报告的公告', '01010503||010112||012399', 'none', None),
+    ('道通科技关于2025年年度报告信息披露监管问询函的回复公告', '01010503||010123||012399', 'inquiry_reply', ('major_risk', 2)),
+])
+def test_disclosure_form_comes_from_cninfo_not_from_words_in_the_title(title, types, label, expected):
+    assert scans.classify(title, set(types.split('||')), label) == expected
+
+
+def test_announcement_without_a_form_code_stops_the_company():
+    raw = ANNOUNCEMENTS[0]['raw'] | {'announcementType': None}
+    with pytest.raises(companies.SourceError, match='巨潮类型'):
+        scans.normalize_announcements([raw], '600900', NO_RISK)
+
+
 def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
     card = research_queries.company_card(conn, '603606')
     before = card | {'current': {'current_zone': '中性区'}}
