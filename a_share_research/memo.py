@@ -145,15 +145,12 @@ class MemoParser:
         self.problems: list[dict] = []
 
     def entry(self, where: str, raw: str) -> Entry | None:
-        """A checked sentence; prose with neither a marker nor a figure only goes to the needs-a-source question."""
+        """A checked sentence; one without a marker goes to the needs-a-source question."""
         text, cites, errors = parse_marks(raw, self.material)
         self.problems += [{"where": where, "problem": e, "excerpt": raw[:120]} for e in errors]
         item = Entry(where, text, raw, cites)
-        if not cites and not evidence.checked_numbers(text):
-            self.uncited.append(item)
-            return None
-        self.entries.append(item)
-        return item
+        (self.entries if cites else self.uncited).append(item)
+        return item if cites or evidence.checked_numbers(text) else None
 
     def item(self, where: str, raw: str) -> Entry:
         """A list item or section published as one entry, checked and classified sentence by sentence:

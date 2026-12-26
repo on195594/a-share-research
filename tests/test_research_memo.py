@@ -155,14 +155,22 @@ def failed_classifier() -> dict:
     return {"answers": None, "stop_reason": "error", "error": "down", "usage": None, "seconds": 0.1, "identity": {}}
 
 
+def test_uncited_figure_cannot_borrow_its_neighbours_citation(session):
+    # 262.07 is in the lines the item cites, but as net profit, so the number check alone lets this sentence through.
+    claim = "新增订单 262.07 亿元。"
+    receipt = submit(session, memo_text().replace("\n\n## 检查点", f"{claim}\n\n## 检查点"))
+    receipt = session._classify_result({"results": [answers(r, uncited=0.9) for r in receipt["requests"]]})
+    assert any(claim in line and research_mcp.DOUBT_TEXTS["uncited"] in line for line in receipt["prompt"].splitlines())
+
+
 def test_classifier_failure_turns_every_sentence_into_a_doubt(session, conn):
-    # The checkpoint restates the draft's own forecast bound: a figure without a citation that passes the checks
-    # but is never put to the classifier.
+    # The checkpoint restates the draft's own forecast bound: a figure without a citation that passes the checks.
     prose, own_figure = "公司已完成核心网改造。", "本次预测下限为 5000 亿元。"
     text = memo_text().replace("## 经营\n", f"## 经营\n{prose}\n")
     receipt = submit(session, text.rstrip("\n") + own_figure + "\n")
     assert receipt["status"] == "classify"
-    assert own_figure not in json.dumps(receipt["requests"], ensure_ascii=False)
+    asked = [s for r in receipt["requests"] for s in r["context"]["state"].get("sentences", {}).values()]
+    assert {prose, own_figure} <= set(asked)
     receipt = session._classify_result({"results": [failed_classifier() for _ in receipt["requests"]]})
     assert receipt["status"] == "review"
     assert session.classify_paths == ["support:error_all_doubtful"]

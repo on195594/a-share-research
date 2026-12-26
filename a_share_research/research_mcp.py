@@ -429,7 +429,7 @@ class ResearchSession:
 
     @staticmethod
     def _excerpts(parsed: memo.Parsed) -> list[dict]:
-        raws = {e.where: e.raw for e in parsed.entries}
+        raws = {e.where: e.raw for e in (*parsed.uncited, *parsed.entries)}
         return [p | ({"excerpt": raws[p["where"]][:160]} if "excerpt" not in p and p.get("where") in raws else {})
                 for p in parsed.problems]
 
@@ -453,7 +453,7 @@ class ResearchSession:
             return {"status": "rejected", "stage": "check", "problems": _public(self.problems),
                     "program_valuation": _valuation_summary(parsed.draft, self.material)}
         self.problems = []
-        cited = {f"c{i}": e for i, e in enumerate(e for e in parsed.entries if e.cites)}
+        cited = {f"c{i}": e for i, e in enumerate(parsed.entries)}
         uncited = {f"u{i}": e for i, e in enumerate(parsed.uncited)}
         if not cited and not uncited:
             return self._start_review(submission, parsed, [])
@@ -463,8 +463,7 @@ class ResearchSession:
     def _support_result(self, asked: _SupportSentences, answers) -> dict:
         submission, parsed = self._review_input()
         if answers is None or not _support_answered(answers, asked.cited, asked.uncited):
-            # No sentence may disappear when classification fails or returns partial answers. The parsed memo also
-            # holds figures without a citation, which were never sent to the classifier.
+            # No sentence may disappear when classification fails or returns partial answers.
             self.classify_paths.append("support:error_all_doubtful")
             return self._start_review(submission, parsed, [
                 {"where": e.where, "sentence": e.text, "reason": "unverified",
