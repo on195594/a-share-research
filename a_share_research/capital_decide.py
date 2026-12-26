@@ -249,10 +249,10 @@ class CapitalSession(FrozenMaterial):
                                      (self.task_id,)).fetchone():
                 raise ValueError('资金决定任务已不在执行中，已中止提交')
             self._recheck(self.conn)
-            if problems and self.attempt < self.limit:
+            if problems:
                 self.problem = '；'.join(p['detail'] for p in problems)
                 return receipt({'legs': problems}, error=True)
-            if parsed.changes and (unsafe := ruling['worst_case']['problems']) and self.attempt < self.limit:
+            if parsed.changes and (unsafe := ruling['worst_case']['problems']):
                 self.problem = '；'.join(p['detail'] for p in unsafe)
                 return receipt({'worst_case': unsafe}, error=True)
             record = capital_recommendations.save(self.conn, request_id=self.request_id, created_by=self.created_by,

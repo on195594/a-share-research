@@ -3,7 +3,7 @@
 {% block body_attrs %} class="page-medium home"{% endblock %}
 {% set recommendation = view.recommendation %}
 {% set applicability = recommendation.applicability if recommendation else none %}
-{% set live = applicability and applicability.status in ('current', 'partially_expired') %}
+{% set live = applicability and applicability.status == 'current' %}
 {% macro fmt(value, spec, suffix='') %}{{ value|decimal_format(spec) ~ suffix if value is defined and value is not none else '—' }}{% endmacro %}
 {% macro yuan(value) %}{% if value is defined and value is not none %}{{ fmt(value, ',.0f') }}<small>元</small>{% else %}未记录{% endif %}{% endmacro %}
 {% macro pending_item(item) %}

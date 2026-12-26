@@ -100,7 +100,7 @@ def pending_groups(view: dict) -> list[dict]:
             add(row['who'] or '组合', row['text'], urgent=urgent, notes=row.get('decision_notes', ()))
     # Items the ruling answered that no current alert repeats, as when the monitor is missing or out of date.
     recommendation = view.get('recommendation')
-    if recommendation and recommendation['applicability']['status'] in ('current', 'partially_expired'):
+    if recommendation and recommendation['applicability']['status'] == 'current':
         for item in view.get('remaining_review_items', ()):
             add(names.get(item['code'], item['code'] or '组合'), item['text'], notes=[item],
                 urgent=item['reason_code'] in ('price_stop_1', 'price_stop_2'))

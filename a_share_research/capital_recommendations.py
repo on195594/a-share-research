@@ -1,5 +1,6 @@
 """Pre-trade capital recommendations and their frozen host inputs and ruling."""
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -482,11 +483,18 @@ class ProposalError(ValueError):
     """A decision author can correct this field and resubmit."""
 
 
+def _one_leg_per_code(legs: Iterable[ProposedLeg], path: str) -> None:
+    """An order's prices belong to its security, so the worst-price ruling needs them to be unique in a plan."""
+    if repeated := sorted(code for code, count in Counter(leg.code for leg in legs).items() if count > 1):
+        raise ProposalError(f'{path} 同一证券只能有一条交易腿，请合并 {repeated}')
+
+
 def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
                   frameworks: Mapping[str, str | None] | None = None,
                   path_prefix: str = 'legs') -> None:
     """Check that each leg names a researched or held company and opens under the framework of its industry."""
     allowed = set(held) | set(candidate_codes)
+    _one_leg_per_code(legs, path_prefix)
     for j, leg in enumerate(legs):
         code_path = f'{path_prefix}[{j}].code'
         if leg.code not in allowed:
@@ -541,6 +549,7 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
     if parsed.decision == 'keep':
         if parsed.keep_reason is None:
             raise ProposalError('proposal.keep_reason 须说明维持理由')
+    _one_leg_per_code((leg for change in parsed.changes for leg in change.legs), 'proposal.changes')
     for i, change in enumerate(parsed.changes):
         if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')

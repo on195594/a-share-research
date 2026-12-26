@@ -162,14 +162,15 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         applicability = dict(status='superseded', reason=f"已被同一收盘日的 #{row['newer_id']} 取代。")
     elif ledger_updated:
         applicability = dict(status='ledger_changed', reason=trade_notice)
-    elif changes and all(change['expired'] for change in changes):
-        applicability = dict(status='expired', reason='这份建议的所有改变都已过有效期。')
+    elif any(change['expired'] for change in changes):
+        # The changes were ruled as one plan, so a later one may rest on money or risk an expired one was to free.
+        applicability = dict(status='expired', reason=(
+            '这份建议已过有效期。' if all(change['expired'] for change in changes)
+            else '部分改变已过有效期，其余改变未单独裁决，不能照做。'))
     elif not snapshot.get('identity') or not snapshot.get('activation_id') or activation is None:
         applicability = dict(status='policy_unavailable', reason='无法核实原建议与当前生效政策，请先核对政策。')
     elif activation['id'] != snapshot['activation_id'] or activation['identity'] != snapshot['identity']:
         applicability = dict(status='policy_changed', reason='建议生成后政策已切换或重新启用，原裁决仅供复盘。')
-    elif any(change['expired'] for change in changes):
-        applicability = dict(status='partially_expired', reason='部分改变已过有效期。')
     else:
         applicability = dict(status='current', reason=None)
     result['recommendation'] = dict(

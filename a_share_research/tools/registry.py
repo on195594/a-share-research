@@ -473,7 +473,7 @@ class CapitalTaskStatus(TypedDict):
 
 
 class CapitalApplicability(TypedDict):
-    status: Literal['current', 'superseded', 'partially_expired', 'expired', 'ledger_changed', 'policy_changed', 'policy_unavailable']
+    status: Literal['current', 'superseded', 'expired', 'ledger_changed', 'policy_changed', 'policy_unavailable']
     reason: str | None
 
 

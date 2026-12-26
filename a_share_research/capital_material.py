@@ -1,5 +1,4 @@
 """Freeze the decision author's evidence and the host's corresponding feasibility inputs."""
-from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -252,25 +251,19 @@ def _keep_plan(snapshot: Snapshot, exposure: dict[str, float | None]) -> dict[st
 
 def _position_changes(snapshot: Snapshot, adjudication: portfolio_scenario.Adjudication,
                       cards: Mapping[str, dict[str, Any] | None]) -> dict[str, dict]:
-    """Size per stock is net; fee drag uses gross turnover, including split or offsetting fills.
-
-    Each stock also gets its own benchmark breakeven, so a weak trade cannot hide behind a strong one in the plan total.
-    """
-    fills = defaultdict(list)
-    for leg in adjudication.legs:
-        if leg.executed_shares and leg.settlement is not None:
-            fills[leg.code].append(leg)
+    """Each stock gets its own benchmark breakeven, so a weak trade cannot hide behind a strong one in the plan total."""
     changes = {}
-    for code, legs in fills.items():
+    for leg in adjudication.legs:
+        if not leg.executed_shares or leg.settlement is None:
+            continue
+        code = leg.code
         start = snapshot.holdings[code].shares if code in snapshot.holdings else 0
-        delta = sum(leg.executed_shares if leg.side == 'buy' else -leg.executed_shares for leg in legs)
+        delta = leg.executed_shares if leg.side == 'buy' else -leg.executed_shares
         close = snapshot.holdings[code].close if code in snapshot.holdings else snapshot.candidate_closes[code]
-        turnover = sum(leg.settlement.market_value for leg in legs)
-        fees = sum(leg.settlement.fees for leg in legs)
-        cost = sum(leg.settlement.known_cost for leg in legs)
+        turnover, fees, cost = leg.settlement.market_value, leg.settlement.fees, leg.settlement.known_cost
         breakeven = None
         valued, horizons, _ = _valid_valuation_cards([code], cards)
-        if valued and delta:
+        if valued:
             net_mv, horizon = delta * close, horizons[code]
             gain = _compound_gain(net_mv, Decimal(str(valued[code]['expected_return'])), horizon)
             breakeven = float(round(_benchmark_breakeven_annual_return(gain - cost, -net_mv, horizon), 4))

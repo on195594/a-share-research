@@ -1,11 +1,10 @@
 {% from "_capital_ruling.html" import leg_order, leg_title, window, worst_case %}
 {% set task = view.task %}
-{% set changes = recommendation.changes | rejectattr('expired') | list if live else [] %}
-{% set whole = applicability and applicability.status == 'current' %}
-{% set plan = recommendation.comparison.proposed if whole and changes and recommendation.comparison else none %}
+{% set changes = recommendation.changes if live else [] %}
+{% set plan = recommendation.comparison.proposed if changes and recommendation.comparison else none %}
 {# The stop risk before the ruling is not frozen with it; the evaluation's figure fits only when priced at the same close. #}
 {% set priced = f.priced_at | shanghai_minute if f and f.priced_at else '' %}
-{% set risk_before = f.stop_risk_pct if whole and priced[:10] == recommendation.close_day and priced[11:] >= '15:00' else none %}
+{% set risk_before = f.stop_risk_pct if live and priced[:10] == recommendation.close_day and priced[11:] >= '15:00' else none %}
 {% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}<span class="num">{{ after | decimal_format(spec) }}{{ unit if unit == '%' }}</span>{% if unit != '%' %} {{ unit }}{% endif %}{% endmacro %}
 {# The author's paragraphs run long: the first sentence states the case, the rest opens in place. #}
 {% macro reasoned(text) %}
@@ -29,7 +28,6 @@
   {% if live and recommendation.decision == 'keep' %}
   <p class="decision-call">维持现状</p>
   {% elif live %}
-  {% if not whole %}<p class="decision-note">{{ applicability.reason }}仅列仍有效的改变。</p>{% endif %}
   <ul class="decision-calls">
     {% for change in changes %}
     <li>
@@ -39,7 +37,6 @@
     </li>
     {% endfor %}
   </ul>
-  {% if whole %}
   <ul class="decision-effects" aria-label="裁决后的变化">
     <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
     <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
@@ -53,7 +50,6 @@
     {% endif %}
   </ul>
   {{ worst_case(recommendation) }}
-  {% endif %}
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>
   <p class="decision-note">{{ applicability.reason }}</p>

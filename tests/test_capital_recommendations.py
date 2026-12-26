@@ -152,9 +152,9 @@ def test_new_positions_keep_the_material_framework(account):
     swapped = rotation()
     swapped['changes'][0]['legs'][1]['framework'] = 'C'
     ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, frameworks={'000982': 'C资源'})
-    # A previous request for the same stock is not proof of execution, even across changes.
+    # One order per security: the worst-price ruling could not tell two prices for the same code apart.
     swapped['changes'].append(rotation()['changes'][0])
-    with pytest.raises(ledger.ProposalError, match=r'changes\[1\]\.legs\[1\]\.framework 须为 C资源'):
+    with pytest.raises(ledger.ProposalError, match=r"请合并 \['000982', '600981'\]"):
         ledger.validate_proposal(swapped, snapshot, snapshot.candidate_closes, frameworks={'000982': 'C资源'})
     with pytest.raises(ledger.ProposalError, match='行业未确认'):
         ledger.validate_proposal(rotation(), snapshot, snapshot.candidate_closes, frameworks={})
@@ -213,7 +213,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     change['valid_until'] = '2026-11-29'
     sell, buy = change['legs']
     change['legs'] = [buy | dict(shares=10000), sell | dict(shares=101)]
-    proposal['changes'].append(change | dict(legs=[sell], valid_until='2026-11-30'))
+    proposal['changes'].append(change | dict(legs=[sell | dict(code='000980')], valid_until='2026-11-30'))
     saved = save_for_close(conn, creator, snapshot, '2026-11-26', proposal)
     # The sale occurred before the snapshot but was posted afterwards, alongside a non-trade.
     trade_time = '2026-11-27T14:00:00+08:00'
@@ -235,7 +235,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert (adjusted['name'], adjusted['requested_shares'], adjusted['executed_shares'], adjusted['status']) == ('甲公司', 101, 100, 'adjusted')
     assert first['expired'] and not second['expired'] and 'detail' not in second['legs'][0]
     assert rec['applicability']['status'] == 'ledger_changed'
-    assert [h['code'] for h in rec['holdings']] == ['600981', '000980']
+    assert {h['code'] for h in rec['holdings']} == {'600981', '000980'}
 
     response = web.home(owner_request('/'))
     assert response.context['view']['recommendation'] == rec
@@ -292,7 +292,7 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
 
 @pytest.mark.parametrize(('deadlines', 'status'), [
     (('2026-11-28', '2026-11-29'), 'expired'),
-    (('2026-11-29', '2026-11-30'), 'partially_expired'),
+    (('2026-11-29', '2026-11-30'), 'expired'),
     (('2026-11-30', '2026-12-01'), 'current'),
 ])
 def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadlines, status):
@@ -308,14 +308,13 @@ def test_home_expiry_of_frozen_changes(bound_snapshot, web, owner_request, deadl
     rec = page.context['view']['recommendation']
     assert rec['applicability']['status'] == status
     panel = BeautifulSoup(page.body, 'html.parser').find('section', attrs={'aria-labelledby': 'decision-title'})
-    # Each visible action carries its own window, even when the two legs expire on different days.
-    assert [t['datetime'] for t in panel.select('.decision-calls time')] == [
-        day for day in deadlines if day >= '2026-11-30']
+    # The purchase may rest on the sale, so once either expires neither is shown as something to do.
+    assert [t['datetime'] for t in panel.select('.decision-calls time')] == (list(deadlines) if status == 'current' else [])
     for fold in panel.find_all('details'):
         fold.decompose()
     visible = panel.get_text(' ', strip=True)
     assert ('降低持仓风险' in visible, '候选股价格合适' in visible, '这份建议已不适用' in visible) == (
-        status == 'current', status != 'expired', status == 'expired')
+        status == 'current', status == 'current', status == 'expired')
     if status == 'current':
         assert 'review_items' not in rec and 'evidence' not in rec['changes'][0]
 

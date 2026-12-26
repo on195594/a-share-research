@@ -267,7 +267,7 @@ def test_independent_confirmation_requires_two_frozen_cards(backup_source):
     ('$.reductions.600981', 'bad', '裁决腿或参考减仓无效，无法校验 origin'),
     ('$.reductions.600981', '', '裁决腿或参考减仓无效，无法校验 origin'),
 ])
-def test_split_sale_origin_integrity(backup_source, path, value, expected):
+def test_sale_origin_integrity(backup_source, path, value, expected):
     from a_share_research import capital_material
     from a_share_research.policy.portfolio_scenario import Leg
 
@@ -275,14 +275,14 @@ def test_split_sale_origin_integrity(backup_source, path, value, expected):
     snapshot, parameters = decision_inputs(conn)
     holding = cap_rec.PricedHolding(500, 500, Decimal('8'), 'A', Decimal('10'))
     snapshot = replace(snapshot, cash=Decimal('5000'), holdings={'600981': holding})
-    legs = [dict(side='sell', code='600981', shares=100) for _ in range(2)]
+    legs = [dict(side='sell', code='600981', shares=200)]
     proposal = dict(decision='change', holdings={'600981': dict(reason='减仓')},
                     changes=[dict(legs=legs, funding_source='600981', destination='现金', reason_vs_keep='降险',
                                   invalidating_evidence='回款改善', valid_until='2026-11-20')])
     ruling = capital_material.rule(snapshot, parameters, [Leg(**leg) for leg in legs])
     assert ruling['reductions']['600981']['required_shares'] == 100
-    assert [leg['executed_shares'] for leg in ruling['legs']] == [100, 100]
-    saved = cap_rec.save(conn, request_id='orig-split', created_by=principal.key_id, snapshot=snapshot,
+    assert [leg['executed_shares'] for leg in ruling['legs']] == [200]
+    saved = cap_rec.save(conn, request_id='orig-sale', created_by=principal.key_id, snapshot=snapshot,
                          proposal=proposal, ruling=ruling, candidate_codes=snapshot.candidate_closes, close_day='2026-11-12')
     assert saved['ruling']['origin'] == 'ai'
 

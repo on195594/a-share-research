@@ -225,22 +225,20 @@ CARD_GAPS = ['缺三季末主要客户的合同到期日、逾期账龄及期后
              '缺应付票据逐月到期额、可提取授信和客户回款排期，无法判断集中到期时的资金余量。']
 
 
-@pytest.mark.parametrize('initial,corrected,problem,last_status', [
-    (buy(700), buy(100), 'insufficient_cash', 'executable'),
-    (buy(700), buy(600), 'insufficient_cash', 'rejected'),
-    (buy(101), buy(100), 'rounded_to_lot', 'executable'),
+@pytest.mark.parametrize('initial,corrected,problem', [
+    (buy(700), buy(100), 'insufficient_cash'),
+    (buy(101), buy(100), 'rounded_to_lot'),
     (dict(buy(100), changes=[dict(buy(100)['changes'][0], legs=[dict(side='buy', code='601899', shares=100, framework='A')])]),
-     buy(100), 'changes.0.legs.0.framework', 'executable'),
-    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research', 'executable'),
-    (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until', 'executable'),
+     buy(100), 'changes.0.legs.0.framework'),
+    (KEEP | dict(research=[dict(code='600991', question='账户持有100股，订单是否续签？')]), buy(100), 'research'),
+    (buy(100, valid_until='2026-11-27'), buy(100), 'valid_until'),
 ])
-def test_submission_correction_and_final_ruling(ready_account, monkeypatch, initial, corrected, problem, last_status):
+def test_submission_correction_and_final_ruling(ready_account, monkeypatch, initial, corrected, problem):
     ctx, _ = ready_account
     first = invoke(ctx, 'capital_decision_request', {})['data']
-    proposals = [initial, *([initial] * 2 if last_status == 'rejected' else []), corrected]
-    replies = scripted(monkeypatch, proposals, attempts=4)
+    replies = scripted(monkeypatch, [initial, corrected], attempts=4)
     assert worker.run_once(ctx.connection, 'fast')
-    assert len(replies) == len(proposals) and replies[0].is_error and not replies[-1].is_error
+    assert len(replies) == 2 and replies[0].is_error and not replies[-1].is_error
     feedback = replies[0].structured_content
     if 'legs' in feedback:
         assert feedback['legs'][0]['reason_code'] == problem
@@ -256,10 +254,7 @@ def test_submission_correction_and_final_ruling(ready_account, monkeypatch, init
     assert final['proposal'] == corrected | dict(changes=[change | dict(legs=[bound])])
     assert not ctx.connection.execute("SELECT 1 FROM runs WHERE intent='capital_followup'").fetchone()
     leg, = final['ruling']['legs']
-    assert leg['status'] == last_status
-    if last_status == 'rejected':
-        assert leg['reason_code'] == 'insufficient_cash' and leg['executed_shares'] == 0
-        assert final['ruling']['cash_after'] == 15000
+    assert leg['status'] == 'executable'
     calls, = ctx.connection.execute('SELECT calls FROM capital_decision_tasks WHERE id=?', (first['task_id'],)).fetchone()
     calls = json.loads(calls)
     # The newest call carries the whole conversation; earlier ones keep only their own answer and cost.
@@ -1026,7 +1021,7 @@ def test_normal_rotation_freezes_executable_with_three_way_comparison(funded_acc
     assert alt['comparison']['proposed'] | dict(horizon_years=None) == comp['sell_to_cash'] | dict(horizon_years=None)
 
 
-def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attempt(funded_account, monkeypatch):
+def test_evaluate_legs_read_only_validation_cap_and_last_attempt_keeps_the_ruling(funded_account, monkeypatch):
     ctx = funded_account(
         extra_codes=('600992',),
         extra_pool=[dict(code='600992.SH', name='无行业')],
@@ -1106,16 +1101,16 @@ def test_evaluate_legs_read_only_validation_cap_and_forced_freeze_on_last_attemp
                 assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': 4}
                 last_eval = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
                 assert last_eval.is_error and '最后一次模型调用' in last_eval.structured_content['error']
-                frozen = await client.call_tool('submit_proposal', infeasible)
-                assert not frozen.is_error and frozen.structured_content['status'] == 'frozen' and session.finished
+                # The last call is held to the same ruling as the first.
+                last = await client.call_tool('submit_proposal', infeasible)
+                assert last.is_error and last.structured_content == rejected.structured_content and not session.finished
             await client_io[1].aclose()
 
     monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: anyio.run(exercise, session))
     assert worker.run_once(conn, 'fast')
-    rec_id = conn.execute('SELECT id FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
-                          ('real',)).fetchone()[0]
-    rec = capital_recommendations.get(conn, rec_id)
-    assert rec['ruling']['legs'][0]['status'] == 'rejected'
+    status, error = conn.execute('SELECT status, error FROM capital_decision_tasks').fetchone()
+    assert status == 'failed' and '601899' in error and '可用' in error
+    assert not conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0]
 
     out_of_universe = dict(
         decision='change',
@@ -1255,6 +1250,11 @@ def test_plan_must_stay_affordable_at_its_worst_prices(account, monkeypatch):
     dear, fair = (priced_buy(1400, limit_price=10, worst_price=worst, review_price=9.5) for worst in (11, 10.15))
     for proposal in (dear, fair):
         proposal['changes'][0]['legs'][0]['code'] = '515800'
+    # Running out of model calls does not make the same plan acceptable; the failed task may be requested again.
+    replies = scripted(monkeypatch, [dear], attempts=1)
+    assert worker.run_once(ctx.connection, 'fast') and replies[0].is_error
+    task = invoke(ctx, 'capital_decision_request', {})['data']
+    assert task['status'] == 'queued' and task['recommendation_id'] is None
     replies = scripted(monkeypatch, [dear, fair])
     assert worker.run_once(ctx.connection, 'fast')
     problem, = replies[0].structured_content['worst_case']
