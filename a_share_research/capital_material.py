@@ -417,7 +417,7 @@ def frozen_report_ids(summary: dict) -> list[int]:
 
 def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[str, Any]:
     card = row['card']
-    fields = ('market_date', 'gaps', 'review_audit')
+    fields = ('market_date', 'gaps', 'review_audit', 'judgment')
     projection = research_queries.report_fields_sql(fields, column='body')
     raw, = conn.execute(f"SELECT {projection} FROM reports WHERE id=?", (card['report_id'],)).fetchone()
     body = report.load_report_body(raw, fields=fields)
@@ -439,7 +439,8 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[s
         'boundary': rolled.get('boundary'), 'flip_distance': round(flip, 4) if flip is not None else None,
         'neutral_to_conservative_5pp_return': round(stress, 4) if stress is not None else None,
         'profit_bands': ((card['valuation_calc'] or {}).get('profit_base') or {}).get('bands'),
-        'report_id': card['report_id'], 'market_date': body.get('market_date'), 'summary': card['summary'],
+        'report_id': card['report_id'], 'contract': (body.get('judgment') or {}).get('contract'),
+        'market_date': body.get('market_date'), 'summary': card['summary'],
         'hurdle_price': stance.hurdle_price(card), 'review_agree': review['agree'] if review else None,
         'risks': card['risks'], 'gaps': body.get('gaps', []), 'open_questions': card['open_questions'],
     }
@@ -449,7 +450,7 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[s
         summary['critique'] = review.get('critique')
     if evidence.status == '已独立二检':
         summary['paired_report'] = {k: evidence.cards[1][k] for k in
-                                    ('report_id', 'market_date', 'verdict', 'stance_action', 'threshold')}
+                                    ('report_id', 'contract', 'market_date', 'verdict', 'stance_action', 'threshold')}
     if row['stance_add_trigger'] is not None:
         check = research_cards.add_trigger_check_summary(card.get('checks'), card.get('check_failure'))
         summary['add_trigger_reference'] = research_cards.add_trigger_reference(
