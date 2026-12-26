@@ -34,7 +34,7 @@ uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute
 
 在线 OAuth 共用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 Pi 文件锁。**禁止复制 `auth.json` 后联网运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录。
 
-[默认模型档](../a_share_research/model_profile.json)随镜像发布，`announcement_label` 默认跟随 `author`。「设置 → 模型设置」和 CLI 共用 `DATA_DIR/models.json`。**CLI 替换整份覆写**，候选文件须包含保留项，放在 worker 可读的私有非生效路径。先预览，核准后应用。
+[默认模型档](../a_share_research/model_profile.json)随镜像发布，`announcement_label` 默认跟随 `author`。「设置 → 模型设置」和 CLI 共用 `DATA_DIR/models.json`。**CLI 替换整份覆写**，候选文件须包含保留项，放在 worker 可读的私有非生效路径。先预览，核对无误即可应用，应用时程序会再做预检。
 
 ```bash
 docker compose exec -T worker python -m a_share_research.model_profile --file /data/candidate.json
@@ -76,7 +76,7 @@ uv run python -m a_share_research.integrity --db /absolute/private/new-recovery/
 
 ## 生产发布
 
-**启停前**核实 `.git/ashare-deploy.lock` 空闲、最新 `release-state.json`、三容器的 `GIT_COMMIT` 和 `State.Running`。回执 `code` 是目标，不是实际版本。重启 worker 前查[队列和后台](../AGENTS.md#验证与交付)。日常维护仅限 `docker compose stop/start/restart`，禁止发布器外 `up`。部分存活先全停，转[故障恢复](#故障恢复)。
+**启停前**核实 `.git/ashare-deploy.lock` 空闲、最新 `release-state.json`、三容器的 `GIT_COMMIT` 和 `State.Running`。回执 `code` 是目标，不是实际版本。重启 worker 前查 `deploy.idle` 和后台（`consensus_backfill`、`event_discovery`、`capital_scoring`）。日常维护仅限 `docker compose stop/start/restart`，禁止发布器外 `up`。部分存活先全停，转[故障恢复](#故障恢复)。
 
 1. `git fetch origin main` 后用线上完整 SHA 执行 `make release-check BASE=<线上SHA>`，逐笔核对会一起上线的提交。
 2. 改配置先私备 `.env`（0600），获准后发布加 `--allow-config`。待入场冻结批次拦截发布时，`--allow-frozen-entry` 每次另批。
