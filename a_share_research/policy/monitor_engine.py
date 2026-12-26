@@ -493,10 +493,12 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
     if not stocks:
         return result.model_copy(update={'status': 'no_holdings'})
     today = now.date()
-    seen = dict(previous_state.levels) if today == previous_state.date else {}
+    alerted = dict(previous_state.levels) if today == previous_state.date else {}
+    held = {facts.cycle.code for facts in stocks}
+    before = previous_state.levels if previous_state.last is None else previous_state.last
+    last = {code: level for code, level in before.items() if code in held}
     alerts, lines = [], []
-    checked = 0
-    triggered = {}
+    readings = {}
     for facts in stocks:
         code = facts.cycle.code
         quote = quotes.get(code)
@@ -505,18 +507,22 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
         stamp = datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=SHANGHAI_TZ)
         if abs(now - stamp) > timedelta(minutes=15):
             continue
-        checked += 1
         basis = cycle_risk_basis(facts)
         first, second = basis.stop_loss_15, basis.stop_loss_20
         price = quote.price
         level = ('stop2' if _stop_breached(price, second) else 'stop1' if _stop_breached(price, first) else
                  'near' if first and price <= first * Decimal('1.03') else None)
-        if level is not None:
-            triggered[code] = level, facts.cycle.name, quote, first, second
-    for code, (level, name, quote, first, second) in triggered.items():
-        if code in seen and _LEVELS.index(level) <= _LEVELS.index(seen[code]):
+        readings[code] = level, facts.cycle.name, quote, first, second
+    for code, (level, name, quote, first, second) in readings.items():
+        # A level already standing at the last check, or alerted today, is not news; recovering first makes it news again.
+        known = [_LEVELS.index(found[code]) for found in (last, alerted) if code in found]
+        last.pop(code, None)
+        if level is None:
             continue
-        seen[code] = level
+        last[code] = level
+        if known and _LEVELS.index(level) <= max(known):
+            continue
+        alerted[code] = level
         price = quote.price
         alerts.append(models.StopAlert(code=code, level=level))
         where = f'（{quote.quote_time}，{quote.source}）'
@@ -527,14 +533,15 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
             stop, label = (second, '第二档') if level == 'stop2' else (first, '第一档')
             lines.append(f'🚨 止损预警 {name}({code}) 现价{price:.2f}，{stop_phrase(label, price, stop)}，'
                          f'止损线{stop:.3f}{where}')
-    if not checked:
+    if not readings:
         return models.StopAlertResult(status='unavailable', text='止损预警：本时段所有持仓行情无效或过期，未能检查\n',
                                       state=previous_state)
+    state = models.StopState(date=today, levels=alerted, last=last)
     if not alerts:
-        return result.model_copy(update={'status': 'no_alerts'})
+        return models.StopAlertResult(status='no_alerts', state=state)
     lines.append('按 a-share 的生效政策复核止损与 L3；预警不等于自动卖出。')
     return models.StopAlertResult(status='alerts', text='\n'.join(lines)+'\n', alerts=alerts,
-                                  state=models.StopState(date=today, levels=seen))
+                                  state=state)
 
 
 def evaluate_holdings_check(cycles: Sequence[CycleFacts], quotes: Mapping[str, PriceQuote | None], *,
@@ -704,285 +711,3 @@ def check_unrecorded_dividends(cycles: Sequence[CycleFacts], histories: Mapping[
                                       checked_through=checked_through)
 
 
-class DailyBriefResult(Value):
-    status: Literal['ready', 'silent']
-    text: str
-    snapshot: models.MonitorSnapshot
-    dividends: models.DividendCheckResult
-
-
-def evaluate_daily_brief(snapshot: models.MonitorSnapshot, dividends: models.DividendCheckResult, *,
-                         today: date) -> DailyBriefResult:
-    extra = [f"{r.code} 疑似漏记分红：登记日{r.item.record_date} 应收{r.item.cash:.2f}元"
-             '（通过 a-share 核对券商流水）' for r in dividends.findings]
-    extra += [f"{r.code} 分红未核对：数据获取失败" for r in dividends.failures]
-    if today < date.fromisoformat(snapshot.as_of[:10]):
-        raise ValueError('简报日期早于监控日期')
-    holdings = {h.cycle_id: h for h in snapshot.holdings}
-    if (dividends.checked != len(holdings) or dividends.checked_through.keys() - holdings.keys()
-            or any(r.cycle_id not in holdings or holdings[r.cycle_id].code != r.code
-                   for r in [*dividends.findings, *dividends.failures])
-            or any(holdings[r.cycle_id].shares != r.current_shares for r in dividends.findings)):
-        raise ValueError('分红核对与本次持仓范围不一致')
-    data = snapshot.model_dump()
-    brief = format_daily_brief(data, extra, today.isoformat())
-    return DailyBriefResult(status='ready' if brief else 'silent', text=brief + '\n' if brief else '',
-                            snapshot=snapshot, dividends=dividends)
-
-
-# Action items need an owner decision today; watch items are context that changes no action.
-_BRIEF_ACTION_LABELS = {"tier_review_due": "Tier 待复核", "quote_gap": "行情缺失或过期", "data_conflict": "数据冲突"}
-_BRIEF_L3_ACTION = {"review": "复核", "reduce": "减仓", "exit": "清仓"}
-_BRIEF_ALERT_STATUS = {"active": "生效中", "pending": "待核实"}
-_BRIEF_P3_STATUS = {"untradeable": "P3 不可交易，暂缓"}
-_BRIEF_P3_INCOMPLETE = {
-    "market_snapshot_incomplete": "市场快照不全",
-    "quote_tradability_missing": "缺可交易性资料",
-    "review_quote_tradability_missing": "缺可交易性资料",
-    "defer_start_invalid": "延迟起点待核实",
-}
-
-
-def _brief_p3_phrase(p3: dict) -> str:
-    """Render the P3 gate, which is evaluated only after a second-stop breach."""
-    status = p3["status"]
-    if status == "clear":
-        return "P3 已通过" if p3["action_eligible"] else "P3 复核已回升，暂不执行"
-    if status == "deferred":
-        return f"P3 暂缓（下次复核 {p3['review_due'][:16].replace('T', ' ')}）"
-    if status == "incomplete":
-        return f"P3 {_BRIEF_P3_INCOMPLETE.get(p3['reason_code'], '证据不足')}，暂缓"
-    return _BRIEF_P3_STATUS[status]
-
-
-def _brief_portfolio_risk(account: dict) -> tuple[Decimal | None, bool]:
-    """Return the portfolio stop-risk percentage and whether it is only a lower bound."""
-    if account["total_stop_risk_pct"] is not None:
-        return account["total_stop_risk_pct"], False
-    lower_bound = account["known_stop_risk_lower_bound"]
-    if lower_bound is None or not account["portfolio_value"]:
-        return None, False
-    return lower_bound / account["portfolio_value"] * 100, True
-
-
-def _brief_signals(snapshot: dict, today: str) -> dict[str | None, dict[str, list[str]]]:
-    """Group every program signal by holding code into Chinese action/watch phrases."""
-    holdings = {item["code"]: item for item in snapshot["holdings"]}
-    account = snapshot["account"]
-    policy = account["risk_policy"]
-    signals: dict[str | None, dict[str, list[str]]] = {}
-
-    def add(code: str | None, kind: str, text: str) -> None:
-        bucket = signals.setdefault(code, {"action": [], "watch": []})[kind]
-        if text not in bucket:
-            bucket.append(text)
-
-    for event in snapshot["escalations"]:
-        code, reason = event["code"], event["reason_code"]
-        item = holdings.get(code)
-        if reason == "price_stop_1":
-            price, stop_2 = item["quote"]["price"], item["stop_loss_20"]
-            text = stop_phrase("第一档", price, item["stop_loss_15"])
-            if stop_2 is not None:
-                text += f"，距第二档 {(price - stop_2) / price:.1%}"
-            add(code, "action", text)
-        elif reason == "price_stop_2":
-            stop_text = stop_phrase("第二档", item["quote"]["price"], item["stop_loss_20"])
-            add(code, "action", f"{stop_text}；{_brief_p3_phrase(item['p3_gate'])}")
-        elif reason == "daily_drop":
-            add(code, "action", f"异常跌幅 {item['quote']['daily_change_pct']:+.2f}%，待查归因")
-        elif reason == "relative_underperformance":
-            add(code, "action", f"跑输行业 {-item['quote']['relative_change_pct']:.1f} 个点，待查归因")
-        elif reason == "valuation_exit_review":
-            add(code, "action", models.ValuationExitEscalation.model_validate(event).render_zh())
-        elif reason == "research_thesis_review":
-            add(code, "action", models.ThesisReviewEscalation.model_validate(event).render_zh())
-        elif reason == "risk_budget_exceeded":
-            if code is None:
-                ratio, is_lb = _brief_portfolio_risk(account)
-                prefix, limit = "组合止损风险下限" if is_lb else "组合止损风险", policy["max_portfolio_risk_pct"]
-            else:
-                ratio, prefix, limit = item["stop_risk_pct"], "单股止损风险", policy["max_position_risk_pct"]
-            add(code, "action", f"{prefix} {ratio:.2f}% / {limit:g}%（超限）")
-        elif reason in _BRIEF_ACTION_LABELS:
-            add(code, "action", _BRIEF_ACTION_LABELS[reason])
-        elif reason == "l3_candidate" and not any(
-            condition["status"] in {"pending", "triggered"} for condition in item["l3"]["conditions"]
-        ):
-            # Without a pending/triggered condition, verification means the record itself is incomplete.
-            add(code, "action", "L3 记录不完整，需补录")
-        # alert_review_due, l3_review_due, l3_watch and per-condition l3_candidate
-        # are rendered from the alerts and conditions below.
-
-    for code, item in holdings.items():
-        for alert in item["alerts"]:
-            reason_text = alert["reason"] or "无说明"
-            if alert["review_due_now"]:
-                if alert["level"] == "red":
-                    text = f"红色预警到期复核（{_BRIEF_ALERT_STATUS[alert['status']]}，复核日 {alert['review_due']}）：{reason_text}"
-                else:
-                    text = f"黄色预警到期复核：{reason_text}"
-                add(code, "action", text)
-            elif alert["level"] == "red":
-                add(code, "watch", f"红色预警（{_BRIEF_ALERT_STATUS[alert['status']]}，复核日 {alert['review_due'] or '未设'}）：{reason_text}")
-
-    horizon = models.l3_notice_horizon(today)
-    for code, item in holdings.items():
-        l3 = item["l3"]
-        groups: dict[tuple[str, str], list[str]] = {}
-        for condition in l3["conditions"]:
-            status, due = condition["status"], condition["next_review"]
-            ref = f"#{condition['id']}"
-            if status == "triggered":
-                # The owner decides from the phone, so a trigger names the action it calls for.
-                ref += f" {_BRIEF_L3_ACTION[condition['action']]}"
-                valid = l3["contract"] == "versioned" and condition["valid_for_action"]
-                key = ("action", "已触发" if valid else "已登记触发，证据或契约待核实")
-            elif due and due <= today:
-                label = {"watch": "到期复核（观察中，冻结新增风险）", "pending": "到期复核（待核实）"}
-                key = ("action", label.get(status, "到期复核"))
-            elif models.l3_quiet(status, due, horizon):
-                continue
-            elif status in ("watch", "pending"):
-                label = "观察中，冻结新增风险" if status == "watch" else "待核实"
-                key = ("watch", label + (f"，{due} 复核" if due else "，未设复核日"))
-            elif not due:
-                key = ("watch", "未触发，未设复核日")
-            elif due <= horizon:
-                key = ("watch", f"未触发，{due} 例行复核")
-            else:
-                continue
-            groups.setdefault(key, []).append(ref)
-        for (kind, label), refs in groups.items():
-            add(code, kind, f"L3 {len(refs)} 条{label}（{'、'.join(refs)}）")
-    return signals
-
-
-def _brief_concentration(item: dict, names: dict[str, str | None]) -> str:
-    """Format one industry concentration warning for the daily brief."""
-    members = "、".join(names.get(code) or code for code in item["codes"])
-    parts = [] if item["stock_value_pct"] is None else [f"占股票市值 {item['stock_value_pct']:.0f}%"]
-    if item["stop_risk_pct"] is not None:
-        parts.append(f"止损风险 {item['stop_risk_pct']:.1f}% / 提示线 {item['stop_risk_limit_pct']:g}%")
-    return f"- 行业集中 {item['industry']}（{members}）：" + "，".join(parts)
-
-
-def _brief_stop_distance(item: dict) -> Decimal | None:
-    price, stop = item["quote"]["price"], item["stop_loss_15"]
-    return (price - stop) / price if price and stop else None
-
-
-def format_daily_brief(snapshot: dict, extra: list[str], today: str) -> str:
-    """Plain-text post-close brief; empty when no holding has a quote for today."""
-    holdings = snapshot["holdings"]
-    if not any(item["quote"]["price"] and item["quote"]["quote_date"] == today for item in holdings):
-        return ""
-    names = {item["code"]: item["name"] for item in holdings}
-    action_lines, watch_lines = [], []
-    for code, found in _brief_signals(snapshot, today).items():
-        label = names.get(code) or code or "组合"
-        target = action_lines if found["action"] else watch_lines
-        target.append(f"- {label}：" + "；".join(found["action"] + found["watch"]))
-    action_lines.extend(f"- {text}" for text in extra)
-
-    gaps = {}
-    for gap in snapshot["data_gaps"]:
-        field = gap["field"]
-        gaps.setdefault(field, set()).add(gap["code"] if field in ("previous_close", "industry_change_pct") else None)
-    gap_parts = [f"{len(gaps[field])} 只缺{label}" for field, label in
-                 (("previous_close", "昨收"), ("industry_change_pct", "同日行业涨跌幅")) if field in gaps]
-    if "industry_change_pct" not in gaps and "industry_context" in gaps:
-        gap_parts.append("缺同日行业对比")
-    if gap_parts:
-        watch_lines.append("- 核查缺口：" + "；".join(gap_parts))
-    # Concentration lines lead the watch list; a snapshot stored before the check has none.
-    watch_lines[:0] = [_brief_concentration(item, names) for item in snapshot["account"].get("concentration", [])]
-
-    lines = [f"📈 持仓盘后简报 {snapshot['as_of'][5:16].replace('T', ' ')}"]
-    if action_lines:
-        lines.append(f"今日需处理 {len(action_lines)} 项：")
-        lines += action_lines
-    # A red alert before its review date raises no escalation, so it keeps the brief open too.
-    elif snapshot["review_status"] != "cleared" or any(
-        alert["level"] == "red" for item in holdings for alert in item["alerts"]
-    ):
-        missing_note = "缺失不视为未触发，" if gap_parts else ""
-        lines.append(f"今日无即时触发项，但仍有待核实或未完成核查项；{missing_note}不覆盖未自动计算的基本面条件")
-    else:
-        lines.append("今日无需处理：程序检查（止损、跌幅、行业偏离、Tier、到期预警与L3、"
-                     "研究论点、风险预算）均未触发；不覆盖未自动计算的基本面条件")
-    if watch_lines:
-        lines.append("留意：")
-        lines += watch_lines
-
-    lines.append("持仓（离第一档止损由近到远）：")
-    def order(item):
-        distance = _brief_stop_distance(item)
-        return distance is None, distance
-
-    for item in sorted(holdings, key=order):
-        quote = item["quote"]
-        price = quote["price"]
-        if not price:
-            lines.append(f"{item['name']} 行情缺失")
-            continue
-        change = quote["daily_change_pct"]
-        weight = item["portfolio_weight_pct"]
-        distance = _brief_stop_distance(item)
-        stop_2 = item["stop_loss_20"]
-        # A reached line reads as in the action lines above: one wording through stop_phrase.
-        stop_text = (
-            stop_phrase("第二档", price, stop_2) if stop_2 is not None and price <= stop_2
-            else "止损线未设" if distance is None
-            else stop_phrase("第一档", price, item["stop_loss_15"]) if distance <= 0
-            else f"距止损 {distance:.1%}"
-        )
-        parts = [item["name"] or item["code"], f"{price:.2f}"]
-        if change is not None:
-            parts.append(f"{change:+.2f}%")
-        if weight is not None:
-            parts.append(f"仓位{weight:.1f}%")
-        parts.append(f"｜{stop_text}")
-        lines.append(" ".join(parts))
-
-    account = snapshot["account"]
-    value = account["portfolio_value"]
-    if value is None:
-        lines.append("总资产尚无保存记录；后续随账户截图更新。")
-    else:
-        weight = account["stock_weight_pct"]
-        as_of = account["portfolio_value_as_of"]
-        recorded = (account.get("portfolio_value_recorded_at") or "")[5:10]
-        scope_note = "，账户范围待核" if account["denominator_scope_status"] == "unknown" else ""
-        source_note = f"{as_of[5:10]} 估值" if as_of else "估值时点待核"
-        if recorded and not as_of:
-            source_note = f"{recorded} 记录，{source_note}"
-        basis = f"总资产 {value:,.0f} 元，{source_note}{scope_note}"
-        if weight is None:
-            parts = [basis]
-        else:
-            label = "股票仓位" if snapshot["valuation_status"] == "exact" else "已取价股票仓位（下限）"
-            parts = [f"{label} {weight:.1f}%（{basis}）"]
-        budget = account["risk_policy"]["max_portfolio_risk_pct"]
-        risk, is_lb = _brief_portfolio_risk(account)
-        if "account_scope" in gaps:
-            # The known lower bound uses an unconfirmed denominator, so no ratio is shown.
-            parts.append("账户范围待核，风险预算暂不可算")
-        elif risk is None:
-            parts.append("止损风险不完整，已知下限不视为完整风险")
-        elif is_lb:
-            parts.append(f"第二档止损风险不完整（下限 {risk:.2f}% / 预算 {budget:g}%）")
-        else:
-            margin = f"超 {risk - budget:.1f}" if risk > budget else f"余 {budget - risk:.1f}"
-            parts.append(f"第二档止损风险 {risk:.1f}% / 预算 {budget:g}%（{margin} 点）")
-        lines.append("组合：" + "；".join(parts))
-
-    # review_due only schedules a re-check; ongoing yellow alerts stay rolled up here.
-    yellow = [(item["name"], alert["review_due"]) for item in holdings for alert in item["alerts"]
-              if alert["level"] != "red" and not alert["review_due_now"]]
-    if yellow:
-        counts = Counter(name for name, due in yellow)
-        soonest = min((due for _, due in yellow if due), default=None)
-        names = "、".join(f"{name} {count}" for name, count in counts.items())
-        lines.append(f"黄色预警 {len(yellow)} 条持续中（{names}）" + (f"，最近复核 {soonest}" if soonest else ""))
-    return "\n".join(lines)

@@ -1,57 +1,16 @@
 """Render scheduled advisor receipts for delivery by Hermes."""
 from collections import Counter
-from datetime import datetime
-from decimal import Decimal
 
-from a_share_research.db import SHANGHAI
 from a_share_research.policy import models
 
 
 REASONS = {"major_risk": "发现风险公告", "pending_review": "有新信息待核实", "review_failed": "自动复核未完成",
            "judgment_changed": "研究更新", "current_zone_changed": "估值位置变化",
            "checkpoint_deviated": "披露偏离预测区间", "add_trigger_missed": "加仓条件未达到"}
-CONCLUSIONS = {
-    "major_risk": "发现风险公告，需要优先核实影响；不等于风险已确认或必须立即卖出。",
-    "review_failed": "自动复核没有完成，暂不能确认新信息的影响；失败不代表风险消失。",
-    "checkpoint_deviated": "披露值偏离原预测区间，需要复核判断及偏离原因。",
-    "add_trigger_missed": "披露值未达到原加仓条件，需要重新核对持仓判断。",
-}
 ZONES = {"测算支持区": "模型认为估值较有吸引力", "中性区": "模型认为估值居中",
          "测算透支区": "模型认为价格偏贵"}
 ACTIONS = {"covered": "已有报告", "queued_review": "已安排研究复核", "deferred": "等待研究复核",
            "no_card": "暂无研究记录", "skipped": "跳过"}
-OPPORTUNITY_NOTE = ("注：机会来自研究立场与按情景概率加权的期望回报，情景尚未记分；"
-                    "建仓前通过 a-share 读取生效政策，按风险预算核对仓位，再由所有者决定是否下单。")
-
-
-def card_line(card: dict | None, *, summary: bool = True) -> str:
-    if not card:
-        return "暂无可用研究，不能据此判断估值"
-    current = card.get("current") or {}
-    pending = card.get("status") != "有效"
-    parts = []
-    if summary:
-        parts.append("有新信息待核实，旧估值区间暂停使用" if pending else
-                     f"研究结论：{card.get('verdict') or '未提供'}")
-    if current.get("last_close") is not None:
-        parts.append(f"{current.get('last_close_date')}收盘{Decimal(str(current['last_close'])):.2f}元")
-    if not pending:
-        if summary:
-            parts.append(ZONES.get(current.get("current_zone") or "", "暂不能判断当前估值位置"))
-        # Pending cards must never resurrect the report-date thresholds.
-        rolling = current.get("valuation") or {}
-        calc = card.get("valuation_calc") or {}
-        z = rolling if rolling.get("support_below") is not None else calc.get("zones") or {}
-        if z.get("support_below") is not None and z.get("stretched_above") is not None:
-            parts.append(f"估值参考：较有吸引力≤{Decimal(str(z['support_below'])):.2f}元，偏贵≥{Decimal(str(z['stretched_above'])):.2f}元")
-    if summary and current.get("note"):
-        parts.append(current["note"])
-    if failure := card.get("check_failure"):
-        parts.append(f"披露机械核对未完成：{failure['reason']}"
-                     f"（报告 #{failure['report_id']}，扫描 #{failure['scan_id']}）")
-    return "；".join(parts)
-
-
 def change_lines(item: dict) -> list[str]:
     if item["reason"] == "judgment_changed":
         if not (change := item.get("change")):
@@ -78,80 +37,68 @@ def change_lines(item: dict) -> list[str]:
     return [f"发生了什么：{item.get('detail') or REASONS.get(item['reason'], item['reason'])}"]
 
 
-def notice_text(item: dict, held_codes: set[str] | None, public_base: str = "") -> str:
-    reason, card = item["reason"], item.get("card")
-    pending = bool(card and card.get("status") != "有效") or reason == "pending_review"
-    zone = ((card or {}).get("current") or {}).get("current_zone")
-    conclusion = CONCLUSIONS.get(reason)
-    if conclusion is None:
-        conclusion = ("新信息尚未核实，旧估值区间暂不能作为决策依据。" if pending else
-                      ZONES.get(zone or "", "研究已更新，当前估值位置尚不明确") + "。")
+def notice_line(item: dict, held_codes: set[str] | None) -> str:
     # Scan/card membership is not evidence of an account position.
-    held = None if held_codes is None else item["code"] in held_codes
-    if held is None:
-        action = "持仓状态未知：先核对账户与上述信息，不据此确认空仓、加仓或执行买卖。"
-    elif held and reason == "add_trigger_missed":
-        action = "你仍持仓：加仓条件未达到，复核是否减仓。"
-    elif held:
-        action = "你仍持仓：优先复核上述风险及既有退出条件。" if reason == "major_risk" else (
-            "你仍持仓：先核对新信息，不据此加仓。" if pending or reason == "review_failed" else
-            "你仍持仓：先看这次变化，不因本提醒立即买卖。")
-    else:
-        action = "当前未持仓：先核实风险，不据此新开仓。" if reason == "major_risk" else (
-            "当前未持仓：无需处理持仓；信息未核实前不据此买入。" if pending or reason == "review_failed" else
-            "当前未持仓：无需处理持仓，也不因本提醒直接买入。")
-    lines = [f"【{REASONS.get(reason, reason)}】{item.get('name') or ''}（{item['code']}）",
-             f"一句话：{conclusion}", *change_lines(item)]
-    prices = card_line(card, summary=False)
-    if prices:
-        lines.append(prices)
-    lines.append(f"对你：{action}")
-    if card and card.get("report_id") is not None:
-        lines.append(f"依据：研究报告#{card['report_id']}")
-    if public_base and item.get("path"):
-        lines.append(f"查看研究：{public_base.rstrip('/')}{item['path']}")
-    return "\n".join(lines)
+    held = '持仓未核实' if held_codes is None else '持仓' if item['code'] in held_codes else '未持仓'
+    detail = ''.join(change_lines(item)).removeprefix('发生了什么：').removeprefix('估值位置：')
+    return f"- {item.get('name') or item['code']}（{item['code']}，{held}）{REASONS.get(item['reason'], item['reason'])}：{detail}"
 
 
-def render_scan(result: dict, held_codes: set[str] | None, public_base: str = "") -> str:
-    scan_id = result.get("scan_id", result.get("id"))
-    lines = []
-    if result["status"] == "failed":
-        lines.append(f"【研究扫描】扫描 #{scan_id} 失败：{result.get('error')}")
-    failures = result["summary"].get("failures", [])
-    if failures:
-        lines.append("【研究扫描】部分代码未扫描成功（不等于无事件）：" + "；".join(
-            f"{f['code'] or '账户范围'} {f.get('stage')}：{f.get('reason')}" for f in failures))
-    checks = result["summary"].get("check_failures", [])
-    if checks:
-        lines.append("【研究扫描】披露核对未完成（机械检查；不等于披露符合预期；下次扫描自动重试）：" + "；".join(
-            f"{f['code']} {f.get('stage', 'disclosure_checks')}：{f.get('reason')}"
-            f"（报告 #{f.get('report_id') or 'pending'}，扫描 #{scan_id}）" for f in checks))
-    gaps = result["summary"].get("coverage_gaps", [])
-    if gaps:
-        lines.append("【研究扫描】距上次成功扫描超过 30 日，以下区间的公告未覆盖，不能视为连续覆盖：" + "；".join(
-            f"{g['code']} {g['uncovered_from']} 至 {g['uncovered_to']}" for g in gaps))
-    notices = result.get("notify", [])
-    lines.extend(notice_text(item, held_codes, public_base) for item in notices)
-    queued = result["summary"].get("queued_runs", [])
-    if lines and queued:
-        lines.append(f"已自动提交 {len(queued)} 家接续复核，完成后的变化会在下次扫描推送。")
-    return "\n\n".join(lines)
+def scan_text(found: list[dict], held_codes: set[str] | None) -> str:
+    """Notices from every scan not delivered yet, holdings first; a later scan replaces an earlier notice of the same kind."""
+    lines, notices, queued = [], {}, 0
+    for scan in found:
+        summary = scan['summary']
+        if scan['status'] == 'failed':
+            lines.append(f"- 公告扫描 #{scan['id']} 失败：{scan.get('error')}")
+        if failures := summary.get('failures'):
+            lines.append('- 部分代码未扫描成功（不等于无事件）：' + '；'.join(
+                f"{f['code'] or '账户范围'} {f.get('reason')}" for f in failures))
+        if checks := summary.get('check_failures'):
+            lines.append('- 披露核对未完成，下次扫描自动重试：' + '；'.join(f"{f['code']} {f.get('reason')}" for f in checks))
+        if gaps := summary.get('coverage_gaps'):
+            lines.append('- 距上次成功扫描超过 30 日，以下区间的公告未覆盖：' + '；'.join(
+                f"{g['code']} {g['uncovered_from']} 至 {g['uncovered_to']}" for g in gaps))
+        notices |= {(item['code'], item['reason']): item for item in scan['notify']}
+        queued += len(summary.get('queued_runs', []))
+    order = sorted(notices.values(), key=lambda n: (n['code'] not in (held_codes or ()), n['reason'] != 'major_risk'))
+    lines.extend(notice_line(item, held_codes) for item in order)
+    if order and queued:
+        lines.append(f'- 已自动提交 {queued} 家接续复核')
+    return '\n'.join(lines)
 
 
-def render_opportunities(prompts: list[dict], public_base: str = "") -> str:
-    if not prompts:
-        return ""
-    lines = []
-    for prompt in prompts:
-        e = prompt["evidence"]
-        line = f"【建仓机会】{prompt['detail']}"
-        if e.get("report_id") is not None:
-            line += f"\n依据：研究报告#{e['report_id']}（{e.get('close_date')}收盘{e.get('close')}元）"
-        if public_base:
-            line += f"\n查看研究：{public_base.rstrip('/')}/stock/{prompt['code']}"
-        lines.append(line)
-    return "\n\n".join([*lines, OPPORTUNITY_NOTE])
+def decision_text(decision: dict, names: dict[str, str], error: str | None) -> str:
+    """The evening's ruling as the owner would place it; the page holds the reasons."""
+    task = decision.get('task')
+    if task is not None:
+        error = f"资金决定失败：{task['error'] or '未记录原因'}" if task['status'] == 'failed' else '资金决定仍在生成，完成后见复盘页'
+    elif error:
+        error = f'资金决定未能发起：{error}'
+    if 'id' not in decision:
+        return '决定：' + (error or '没有资金决定')
+    label = {'keep': '维持，不调仓', 'change': '调仓', 'rejected': '提出调仓，全部被政策拒绝'}[decision['status']]
+    lines = [f"决定：{label}（#{decision['id']}）"]
+    for leg in decision['legs']:
+        price = f"，挂 {leg['order']['limit_price']} 元" if leg.get('order') and leg['executed_shares'] else ''
+        shares = f"{leg['executed_shares']} 股" if leg['executed_shares'] else f"{leg['requested_shares']} 股（已拒绝）"
+        lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}{price}")
+    if error:
+        lines.append(f'- {error}')
+    return '\n'.join(lines)
+
+
+def reminder_text(evaluation: dict, names: dict[str, str], error: str | None) -> str:
+    if evaluation['status'] != 'ready':
+        return f"持仓评估未完成，今晚没有风险提醒，不代表没有风险：{error or '未记录原因'}"
+    if not (reminders := evaluation['reminders']):
+        return '持仓没有需处理的提醒。'
+    lines = [f'需处理 {len(reminders)} 项：']
+    for item in reminders:
+        who = item['name'] or names.get(item['code']) or item['code'] or '组合'
+        streak = f"（{'至少' if item['at_least'] else ''}连续 {item['days']} 个交易日）" if item['days'] > 1 else ''
+        lines.append(f"- {'🚨 ' if item['urgent'] else ''}{who}：{item['text']}{streak}")
+    return '\n'.join(lines)
 
 
 def weekly_monitor_text(result: dict) -> str:
@@ -206,15 +153,3 @@ def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> st
         for prompt in opportunity_costs:
             lines.append(f"- {prompt['detail']}")
     return "\n".join(lines)
-
-
-def scan_text(result, scan, public_base, today):
-    codes = result['held_codes']
-    text = render_scan(scan, set(codes) if codes is not None else None, public_base)
-    if text:
-        requested = datetime.fromisoformat(scan['requested_at']).astimezone(SHANGHAI)
-        if requested.date() != today:
-            text = f'【研究扫描补回】原扫描时间 {requested.isoformat()}；以下为历史回执，不代表今日观察。\n\n' + text
-    opportunities = render_opportunities(result['opportunities'], public_base)
-    holding_note = f"【持仓核对】{result['holding_note']}" if result['holding_note'] else ''
-    return '\n\n'.join(part for part in (text, holding_note, opportunities) if part)

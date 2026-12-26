@@ -86,7 +86,8 @@ CNINFO_SKIP_WORDS = (*sources.PERIODIC_SKIP_WORDS, "说明会")
 CNINFO_MAX_PAGES = 100
 MAX_PERIODIC_FETCHES = 60
 TIME_BUDGET_SECONDS = 45.0
-DISCLOSURE_PRIORITY_HOUR = 20
+# The slow lane stays clear for the closing run's scan, submitted at 21:00.
+DISCLOSURE_PRIORITY_HOURS = (20, 21)
 
 QUARTERS = ("03-31", "06-30", "09-30", "12-31")
 QUARTER_INDEX = {q: i + 1 for i, q in enumerate(QUARTERS)}
@@ -599,7 +600,7 @@ def _periodic_batch(pro, matched, pool, mv_overrides, trade_day, now):
         if code in admitted:
             return
         closed = (closed or len(admitted) >= MAX_PERIODIC_FETCHES or time.monotonic() >= deadline
-                  or (now or datetime.now(db.SHANGHAI)).hour == DISCLOSURE_PRIORITY_HOUR)
+                  or (now or datetime.now(db.SHANGHAI)).hour in DISCLOSURE_PRIORITY_HOURS)
         if closed:
             raise _Deferred
         admitted.add(code)

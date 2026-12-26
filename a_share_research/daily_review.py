@@ -1,7 +1,7 @@
-"""One trading day beside what was on record: the brief's reminders, the owner's trades and that evening's decision.
+"""One trading day beside what was on record: the closing evaluation's reminders, the owner's trades and that evening's decision.
 
-Read-only. Money figures belong to account.nav; a brief keeps what was known at its own time, so an entry posted
-later never matches it.
+Read-only. Money figures belong to account.nav; an evaluation keeps what was known at its own time, so an entry
+posted later never matches it.
 """
 from collections.abc import Sequence
 import json
@@ -13,16 +13,8 @@ from a_share_research.account import position_store
 from a_share_research.policy import account_view, models
 
 
-def _brief_run(conn: sqlite3.Connection, day: str) -> sqlite3.Row | None:
-    return conn.execute("SELECT status, evaluation_id, text, created_at FROM scheduled_runs "
-                        "WHERE job='daily_brief' AND slot=? ORDER BY status IN ('ready','acked') DESC, id DESC LIMIT 1",
-                        (day,)).fetchone()
-
-
-def _snapshot(conn: sqlite3.Connection, run: sqlite3.Row | None) -> models.MonitorSnapshot | None:
-    if run is None or run['status'] not in ('ready', 'acked') or run['evaluation_id'] is None:
-        return None
-    saved = account_view.saved_evaluation(conn, run['evaluation_id'])
+def _snapshot(conn: sqlite3.Connection, day: str) -> models.MonitorSnapshot | None:
+    saved = account_view.closing_evaluation(conn, day)
     return None if saved is None else saved.snapshot
 
 
@@ -37,7 +29,7 @@ def _streaks(conn: sqlite3.Connection, keys: set[tuple], earlier: Sequence[str])
     for day in reversed(earlier):
         if not running:
             break
-        snapshot = _snapshot(conn, _brief_run(conn, day))
+        snapshot = _snapshot(conn, day)
         if snapshot is None:
             return {key: (count, key in running) for key, count in counts.items()}
         running &= _reminder_keys(snapshot)
@@ -46,19 +38,17 @@ def _streaks(conn: sqlite3.Connection, keys: set[tuple], earlier: Sequence[str])
     return {key: (count, False) for key, count in counts.items()}
 
 
-def _brief(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> dict:
-    run = _brief_run(conn, day)
-    if run is None:
-        return dict(status='pending' if day == db.now()[:10] else 'missing')
-    if run['status'] not in ('ready', 'acked'):
-        return dict(status=run['status'])
-    result = dict(status='ready', at=run['created_at'], text=(run['text'] or '').strip(), evaluation_id=None, reminders=None)
-    snapshot = _snapshot(conn, run)
-    if snapshot is None:  # Briefs before 2026-12-11 kept only their text.
-        return result
+def _evaluation(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> dict:
+    # Until 2026-12-25 a post-close brief was delivered; its text stays readable for those days.
+    brief = conn.execute("SELECT text, created_at FROM scheduled_runs WHERE job='daily_brief' AND slot=? AND text!='' "
+                         "AND status IN ('ready','acked') ORDER BY id DESC LIMIT 1", (day,)).fetchone()
+    result: dict[str, Any] = dict(brief=dict(text=brief['text'].strip(), at=brief['created_at']) if brief else None)
+    saved = account_view.closing_evaluation(conn, day)
+    if saved is None or (snapshot := saved.snapshot) is None:
+        return result | dict(status='pending' if day == db.now()[:10] else 'missing')
     groups = models.monitor_attention_groups(snapshot)
     names = {h.code: h.name for h in snapshot.holdings}
-    # Data gaps share the review group; the brief's own text lists them.
+    # Data gaps share the review group; the evaluation page lists them.
     items = dict.fromkeys((item.code, item.reason_code, text, key == 'urgent') for key in ('urgent', 'review')
                           for _, text, group in groups[key] for item in group if not isinstance(item, models.DataGap))
     streaks = _streaks(conn, {(code, reason) for code, reason, _, _ in items}, earlier)
@@ -66,19 +56,22 @@ def _brief(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> dict:
     for code, reason, text, urgent in items:
         days, at_least = streaks[code, reason]
         reminders.append(dict(code=code, name=names.get(code), text=text, urgent=urgent, days=days, at_least=at_least))
-    return result | dict(evaluation_id=run['evaluation_id'], reminders=reminders)
+    reminders += [dict(code=code, name=names.get(code), text=text, urgent=False, days=1, at_least=False)
+                  for code, text in models.dividend_lines(snapshot)]
+    return result | dict(status='ready', at=saved['created_at'], evaluation_id=saved['id'], reminders=reminders)
 
 
 def _decision(conn: sqlite3.Connection, scope: str | None, day: str) -> dict:
     task = capital_recommendations.latest_task(conn, scope, day)
     unfinished = dict(status=task['status'], error=task['error']) if task and task['status'] != 'done' else None
     row = conn.execute("""SELECT id, proposal ->> '$.decision' AS decision, proposal ->> '$.keep_reason' AS keep_reason,
-                                 ruling -> '$.legs' AS legs
+                                 ruling -> '$.legs' AS legs, proposal -> '$.changes' AS changes
                           FROM capital_recommendations WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1""",
                        (scope, day)).fetchone()
     if row is None:
         return dict(status='pending' if day == db.now()[:10] else 'missing', task=unfinished)
-    legs = json.loads(row['legs'])
+    orders = dict(enumerate(leg.get('order') for change in json.loads(row['changes'] or '[]') for leg in change['legs']))
+    legs = [leg | dict(order=orders.get(leg['index'])) for leg in json.loads(row['legs'])]
     status = 'keep' if row['decision'] == 'keep' else (
         'change' if any(leg['executed_shares'] for leg in legs) else 'rejected')
     return dict(status=status, id=row['id'], legs=legs, reason=row['keep_reason'], task=unfinished)
@@ -108,8 +101,8 @@ def read(conn: sqlite3.Connection, scope: str | None, account_id: str, day: str,
         advice = {**_decision(conn, scope, earlier[-1]), 'close_day': earlier[-1]}
         record = next((r for r in records if r['id'] == advice.get('id')), None)
         advice['execution'] = matches.summary(record)['status'] if record else None
-    brief, decision = _brief(conn, day, earlier), _decision(conn, scope, day)
+    evaluation, decision = _evaluation(conn, day, earlier), _decision(conn, scope, day)
     trades = _trades(conn, account_id, day, matched, first)
-    named = [*(advice or {}).get('legs', ()), *decision.get('legs', ()), *trades, *(brief.get('reminders') or ())]
+    named = [*(advice or {}).get('legs', ()), *decision.get('legs', ()), *trades, *evaluation.get('reminders', ())]
     codes = {item['code'] for item in named if item['code']}
-    return dict(brief=brief, advice=advice, decision=decision, trades=trades, codes=codes)
+    return dict(evaluation=evaluation, advice=advice, decision=decision, trades=trades, codes=codes)

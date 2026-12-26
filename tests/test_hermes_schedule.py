@@ -88,10 +88,8 @@ def client(monkeypatch, tmp_path, ashare_cli):
 
 SCRIPTS = {
     'stop_alert': ['a-stock-stop-alert.sh'],
-    'daily_brief': ['a-stock-daily-brief.sh'],
-    'advisor_scan': ['a-share-advisor.sh'],
+    'closing': ['a-share-closing.sh'],
     'advisor_weekly': ['a-share-advisor-weekly.sh'],
-    'capital_decide': ['a-share-capital-decide.sh'],
 }
 
 
@@ -127,7 +125,7 @@ def test_entry_points_preserve_body_after_failed_ack(client, tmp_path, job, ack_
 
 
 @pytest.mark.parametrize('job,slot', [
-    ('stop_alert', '2027-01-01T00:00'), ('daily_brief', '2027-01-01'), ('advisor_scan', '2027-01-01'),
+    ('stop_alert', '2027-01-01T00:00'), ('closing', '2027-01-01'),
     ('advisor_weekly', '2026-W53'),
 ])
 def test_slot_uses_shanghai_and_iso_week(monkeypatch, job, slot):
@@ -141,8 +139,8 @@ def test_slot_uses_shanghai_and_iso_week(monkeypatch, job, slot):
 
 @pytest.mark.parametrize('status,output,code', [('acked', '', 0), ('expired', '时段已过期\n', 0), ('failed', '', 1)])
 def test_finished_receipts_only_ready_can_ack(client, status, output, code):
-    reply(client, 'daily_brief', status, text='时段已过期\n' if status == 'expired' else '', error_code='policy', error='采集失败')
-    run = invoke('daily_brief')
+    reply(client, 'advisor_weekly', status, text='时段已过期\n' if status == 'expired' else '', error_code='policy', error='采集失败')
+    run = invoke('advisor_weekly')
     assert (run.returncode, run.stdout) == (code, output)
     assert ('policy：采集失败' in run.stderr) == (status == 'failed')
     assert len(client.calls) == 1
@@ -155,11 +153,11 @@ def test_flush_completes_before_ack(monkeypatch):
             events.append(('flush', self.getvalue()))
     def call(name, args, *, timeout):
         events.append((name, args))
-        return dict(job='daily_brief', slot='2026-11-20', run_id=41,
+        return dict(job='closing', slot='2026-11-20', run_id=41,
                     status='ready' if name == 'schedule_run' else 'acked', text='正文')
     monkeypatch.setattr(schedule, 'tool', call)
-    schedule.deliver('daily_brief', '2026-11-20', stdout=Output())
-    assert events == [('schedule_run', dict(job='daily_brief', slot='2026-11-20')),
+    schedule.deliver('closing', '2026-11-20', stdout=Output())
+    assert events == [('schedule_run', dict(job='closing', slot='2026-11-20')),
                       ('flush', '正文'), ('schedule_ack', {'run_id': 41})]
 
 
@@ -203,31 +201,32 @@ def test_ack_retries_within_the_run_deadline(monkeypatch):
     def call(name, args, *, timeout):
         attempts.append((now, name))
         if name == 'schedule_run' and now == 220:
-            return dict(run_id=41, job='daily_brief', slot='2026-11-20', status='ready', text='日报')
+            return dict(run_id=41, job='closing', slot='2026-11-20', status='ready', text='日报')
         raise schedule.ToolsError('发布暂停', retryable=True)
     monkeypatch.setattr(schedule, 'tool', call)
     monkeypatch.setattr(schedule, 'time', SimpleNamespace(sleep=sleep, monotonic=lambda: now))
     stream = StringIO()
-    schedule.deliver('daily_brief', '2026-11-20', stdout=stream, deadline=240)
+    schedule.deliver('closing', '2026-11-20', stdout=stream, deadline=240)
     assert attempts[-2:] == [(220, 'schedule_run'), (220, 'schedule_ack')]
     assert stream.getvalue().startswith('日报\n【定时任务失败】运行 #41 送达确认失败')
 
 
-def test_backlog_scan_is_delivered_before_today(monkeypatch):
-    calls = []
-    rows = {'2026-11-19': 'ready', '2026-11-20': 'ready'}
-    def call(name, args, *, timeout):
-        calls.append((name, args))
-        if name == 'schedule_ack':
-            return dict(run_id=args['run_id'], status='acked')
-        slot = '2026-11-19' if len(calls) == 1 else args['slot']
-        return dict(run_id=int(slot[-2:]), job='advisor_scan', slot=slot, status=rows[slot], text=slot + '\n')
-    monkeypatch.setattr(schedule, 'tool', call)
-    stream = StringIO()
-    schedule.deliver('advisor_scan', '2026-11-20', stdout=stream)
-    assert stream.getvalue() == '2026-11-19\n2026-11-20\n'
-    assert calls == [('schedule_run', dict(job='advisor_scan', slot='2026-11-20')), ('schedule_ack', {'run_id': 19}),
-                     ('schedule_run', dict(job='advisor_scan', slot='2026-11-20')), ('schedule_ack', {'run_id': 20})]
+@pytest.mark.parametrize('clock,code', [('21:10', 0), ('22:50', 1)])
+@pytest.mark.parametrize('status', ['running', 'failed'])
+def test_unfinished_closing_is_reported_only_by_the_last_trigger(client, monkeypatch, capsys, status, clock, code):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz):
+            return cls.fromisoformat(f'2026-12-28T{clock}:00+08:00')
+    seconds = [0]
+    monkeypatch.setattr(schedule, 'datetime', Clock)
+    monkeypatch.setattr(schedule, 'time', SimpleNamespace(monotonic=lambda: seconds[0],
+                                                          sleep=lambda s: seconds.__setitem__(0, seconds[0] + s)))
+    reply(client, 'closing', status, error_code='unavailable', error='日历不可用')
+    assert schedule.main(['closing']) == code
+    out = capsys.readouterr()
+    assert out.out == '' and ('仍在进行' if status == 'running' else '日历不可用') in out.err
+    assert seconds[0] <= schedule.ADVISOR_SECONDS and not any(name == 'schedule_ack' for name, _ in client.calls)
 
 
 @pytest.mark.parametrize('remaining,succeeds_on_retry,expected_calls', [
@@ -243,24 +242,24 @@ def test_capture_timeout_reruns_the_slot_once_while_a_call_fits(monkeypatch, rem
         if name == 'schedule_ack':
             return dict(run_id=41, status='acked')
         if calls.count('schedule_run') == 2 and succeeds_on_retry:
-            return dict(run_id=41, job='daily_brief', slot='2026-11-20', status='ready', text='日报\n')
-        return dict(run_id=41, job='daily_brief', slot='2026-11-20', status='failed',
+            return dict(run_id=41, job='closing', slot='2026-11-20', status='ready', text='日报\n')
+        return dict(run_id=41, job='closing', slot='2026-11-20', status='failed',
                     error_code='timeout', error='行情与政策输入采集超时')
     monkeypatch.setattr(schedule, 'tool', call)
     monkeypatch.setattr(schedule, 'time', SimpleNamespace(sleep=lambda s: None, monotonic=lambda: 0))
     stream = StringIO()
     if succeeds_on_retry:
-        schedule.deliver('daily_brief', '2026-11-20', stdout=stream, deadline=remaining)
+        schedule.deliver('closing', '2026-11-20', stdout=stream, deadline=remaining)
         assert stream.getvalue() == '日报\n'
     else:
         with pytest.raises(schedule.ToolsError, match='timeout'):
-            schedule.deliver('daily_brief', '2026-11-20', stdout=stream, deadline=remaining)
+            schedule.deliver('closing', '2026-11-20', stdout=stream, deadline=remaining)
     assert calls == expected_calls
 
 
-def test_failed_monitor_keeps_scan_without_ack(ashare_cli):
-    partial = '【研究扫描补回】部分披露\n【持仓核对】请核对当前持仓\n'
-    args = dict(job='advisor_scan', slot='2026-11-20')
+def test_failed_monitor_keeps_the_digest_without_ack(ashare_cli):
+    partial = '【研究周报】部分内容\n'
+    args = dict(job='advisor_weekly', slot='2026-W47')
     ashare_cli.reply('schedule_run', dict(run_id=7, status='failed', text=partial, error='监控采集失败',
                                          error_code='monitor_error', **args))
     stdout = StringIO()
@@ -272,7 +271,7 @@ def test_failed_monitor_keeps_scan_without_ack(ashare_cli):
 @pytest.fixture
 def installer_repo(tmp_path, monkeypatch):
     monkeypatch.setenv("A_SHARE_ADVISOR_STATE", str(tmp_path / "advisor"))
-    for job in ("stop-alert", "daily-brief", "annual-submit", "annual-status", "capital-decide"):
+    for job in ("stop-alert", "closing", "annual-submit", "annual-status"):
         monkeypatch.setenv("ASHARE_" + job.upper().replace("-", "_") + "_STATE", str(tmp_path / job / "state.json"))
     repo = tmp_path / "repo"
     shutil.copytree(SOURCE, repo / "ops/hermes", ignore=shutil.ignore_patterns("__pycache__"))

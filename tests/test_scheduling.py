@@ -86,9 +86,10 @@ def test_stop_delivered_state_and_replay(context, stop_capture):
     assert after['text'] == '' and stop_capture[-1] == repeated['state']
     assert after['evaluation_id'] is None and after['state'] == repeated['state']
     assert run(ctx, 'stop_alert', a)['status'] == 'expired'  # A ready, undelivered stale alert.
+    # The next day starts from the last delivered reading: yesterday's breach still stands, so it is not sent again.
     clock[0] = '2026-10-23T09:31:00+08:00'
-    run(ctx, 'stop_alert', '2026-10-23T09:30')
-    assert stop_capture[-1] == {'levels': {}}
+    assert run(ctx, 'stop_alert', '2026-10-23T09:30')['text'] == ''
+    assert stop_capture[-1] == {'date': '2026-10-23', 'levels': {}, 'last': {'000963': 'stop1'}}
 
 
 def test_stop_state_is_private_even_with_same_job_and_slot(context, stop_capture):
@@ -135,8 +136,8 @@ def test_concurrent_duplicate_collects_once(context, stop_capture, monkeypatch):
 
 @pytest.mark.parametrize(('job', 'slot'), [
     ('stop_alert', DAY + 'T10:31'), ('stop_alert', DAY + 'T10:3'), ('stop_alert', DAY + 'T10:45'),
-    ('daily_brief', '2026-02-30'), ('daily_brief', '20261022'), ('daily_brief', '2026-10-23'),
-    ('advisor_scan', '2026-10-23'), ('advisor_weekly', '2025-W53'), ('advisor_weekly', '2026-W44'),
+    ('closing', '2026-02-30'), ('closing', '20261022'), ('closing', '2026-10-23'),
+    ('daily_brief', DAY), ('advisor_scan', DAY), ('capital_decide', DAY), ('advisor_weekly', '2025-W53'), ('advisor_weekly', '2026-W44'),
     ('advisor_weekly', '2026-W1'), ('benchmark', '2026-9'), ('benchmark', '2026-11'),
     ('annual_submit', '2026-11'), ('judgment_scoring', '2026-W44'), ('judgment_scoring', '2026-10-19'),
 ])
@@ -149,8 +150,7 @@ def test_invalid_or_future_slots_write_nothing(context, job, slot):
 
 
 @pytest.mark.parametrize(('job', 'slot'), [('stop_alert', DAY + 'T10:20'),
-                                          ('daily_brief', '2026-10-21'), ('advisor_scan', '2026-10-21'),
-                                          ('capital_decide', '2026-10-21')])
+                                          ('closing', '2026-10-21')])
 def test_expired_before_collection(context, job, slot):
     ctx, _ = context
     stale = run(ctx, job, slot)
@@ -215,46 +215,18 @@ def test_interrupted_after_evaluation_recovers_on_current_activation(context, po
 
 
 def test_ack_ownership_and_running_conflict(context):
-    ctx, _ = context
-    scan = run(ctx, 'advisor_scan', DAY)
-    assert scan['status'] == 'running' and scan['scan_id']
+    ctx, clock = context
+    clock[0] = DAY + 'T21:00:00+08:00'
+    waiting = run(ctx, 'closing', DAY)
+    assert waiting['status'] == 'running' and waiting['scan_id']
     with pytest.raises(ToolError) as exc:
-        ack(ctx, scan)
+        ack(ctx, waiting)
     assert exc.value.code == 'conflict'
     token = api_keys.create(ctx.connection, 'different assistant')
     other = Context(ctx.connection, ctx.database, api_keys.authenticate(ctx.connection, token))
     with pytest.raises(ToolError) as exc:
-        ack(other, scan)
+        ack(other, waiting)
     assert exc.value.code == 'not_found'
-    ctx.connection.execute("UPDATE scans SET status='running' WHERE id=?", (scan['scan_id'],))
-    scans.recover(ctx.connection)
-    ready = run(ctx, 'advisor_scan', DAY)
-    assert ready['status'] == 'ready' and 'scan' not in ready['result']
-    assert scans.view(ctx.connection, ready['scan_id'])['status'] == 'failed'
-    with pytest.raises(ToolError) as exc:
-        ack(other, ready)
-    assert exc.value.code == 'not_found'
-    assert ack(ctx, ready)['status'] == 'acked'
-
-
-def test_today_replays_ready_backlog_until_ack(context, policy_setup):
-    ctx, clock = context
-    bundle = policy_setup[-2]
-    bundle.now = datetime.fromisoformat('2026-10-23T16:37:00+08:00')
-    bundle.research_result = dict(status='ok', cards=[], missing=[])
-    old = run(ctx, 'advisor_scan', DAY)
-    clock[0] = '2026-10-23T16:37:00+08:00'
-    waiting = run(ctx, 'advisor_scan', '2026-10-23')
-    assert (waiting['slot'], waiting['status'], waiting['scan_id']) == (DAY, 'running', old['scan_id'])
-    assert ctx.connection.execute('SELECT count(*) FROM scans').fetchone()[0] == 1
-    scans.execute(ctx.connection, old['scan_id'], source=CapturedSources(), at=clock[0])
-    late = run(ctx, 'advisor_scan', '2026-10-23')
-    assert (late['slot'], late['status'], late['scan_id']) == (DAY, 'ready', old['scan_id'])
-    assert run(ctx, 'advisor_scan', '2026-10-23') == late
-    assert ctx.connection.execute('SELECT count(*) FROM scheduled_runs').fetchone()[0] == 1
-    ack(ctx, late)
-    today = run(ctx, 'advisor_scan', '2026-10-23')
-    assert today['slot'] == '2026-10-23' and today['status'] == 'running' and today['scan_id'] != old['scan_id']
 
 
 def test_weekly_filters_current_comparisons_separately(context, policy_setup):
@@ -288,7 +260,7 @@ def test_weekly_filters_current_comparisons_separately(context, policy_setup):
     assert second['result']['opportunity_costs'] == [] and second['state'] == first['state']
 
 
-def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, mcp_app):
+def test_weekly_real_capture_over_mcp_then_later_lookup(context, monkeypatch, mcp_app):
     ctx, clock = context
     monkeypatch.setenv('PUBLIC_BASE_URL', ORIGIN)
     token = api_keys.create(ctx.connection, 'scheduled-mcp')
@@ -302,11 +274,11 @@ def test_daily_real_capture_over_mcp_then_next_day_lookup(context, monkeypatch, 
 
         # The shipping child reads the isolated empty bound ledger and needs no market connection.
         clock[0] = datetime.now(db.SHANGHAI).isoformat(timespec='seconds')
-        slot = clock[0][:10]
-        ready = call('schedule_run', job='daily_brief', slot=slot)
+        slot = datetime.fromisoformat(clock[0]).strftime('%G-W%V')
+        ready = call('schedule_run', job='advisor_weekly', slot=slot)
         assert ready['status'] == 'ready' and ready['evaluation_id']
         clock[0] = (datetime.fromisoformat(clock[0]) + timedelta(days=1)).isoformat()
-        assert call('schedule_run', job='daily_brief', slot=slot) == ready
+        assert call('schedule_run', job='advisor_weekly', slot=slot) == ready
         assert call('schedule_ack', run_id=ready['run_id'])['status'] == 'acked'
 
 
@@ -369,7 +341,7 @@ def test_provider_evidence_preserves_null_cells_without_rounding_and_sanitizes_e
     assert 'secret' not in json.dumps(failed)
 
 
-def test_ledger_daily_capture_keeps_events_and_provider_failure(tmp_path, monkeypatch):
+def test_ledger_monitor_capture_keeps_events_and_provider_failure(tmp_path, monkeypatch):
     from a_share_research import market
     from a_share_research.policy.monitor_engine import DividendHistory
     from support.positions import batch, event, submit
@@ -387,11 +359,10 @@ def test_ledger_daily_capture_keeps_events_and_provider_failure(tmp_path, monkey
         monkeypatch.setattr(policy_service, '_history', unavailable)
         before = list(conn.iterdump())
         capture = policy_service._read_capture(conn, policy_service.watermarks(conn), scoped_parameters(),
-                                               'daily_brief', {})
+                                               'monitor', {})
         capture.now = now
-        value = policy_service._collect(capture, 'daily_brief', path)
-        assert value.research_result is None
+        value = policy_service._collect(capture, 'monitor', path)
         assert any(f.events for f in value.cycles)
-        result = policy_service._calculate('daily_brief', value)
+        result = policy_service._calculate('monitor', value)
         assert result.dividends.failures[0].error_code == 'AUTH_MISSING'
         assert list(conn.iterdump()) == before

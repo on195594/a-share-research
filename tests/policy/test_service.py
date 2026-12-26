@@ -231,7 +231,7 @@ def stub_close(monkeypatch, clock):
         capture.now, capture.quote_day = now, now.date()
         capture.quotes = {'600001': domain.PriceQuote(price=10, quote_date=now.date().isoformat(),
                                                       quote_time='15:00:00', source='sina')}
-        if action == 'daily_brief':
+        if action == 'monitor':
             capture.histories = {'600001': monitor_engine.DividendHistory(rows=[], status='ok',
                                                                           source='tushare.dividend', fetched_at=now)}
         return capture
@@ -347,7 +347,6 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
     path, conn, principal, _, _ = book
     stub_close(monkeypatch, lambda: NOW.replace(hour=16))
     mon1 = service.evaluate_monitor(conn, principal, path, 'mon-1', active['id'])
-    brief = service.evaluate_daily_brief(conn, principal, path, 'brief-1', active['id'])
     hcheck = service.evaluate_holdings_check(conn, principal, path, 'hc-1', active['id'])
     sized = service.position_size(conn, principal, path, 'size-1', active['id'],
                                   monitor_evaluation_id=mon1['id'], proposal=dict(code='600002', price=10, framework='A'))
@@ -355,7 +354,7 @@ def test_monitor_applicability_and_derived_negative_cases(ledger_monitor, monkey
     assert account_view.current_monitor(conn)['id'] == mon1['id']
     assert overview.portfolio_overview(conn)['attention'] is not None
 
-    for idx, non_monitor in enumerate((brief, hcheck, sized)):
+    for idx, non_monitor in enumerate((hcheck, sized)):
         with pytest.raises(registry.PolicyError, match='请先取得当前账本与生效政策的监控回执'):
             service.position_size(conn, principal, path, f'bad-parent-{idx}', active['id'],
                                   monitor_evaluation_id=non_monitor['id'],

@@ -1,7 +1,9 @@
 """Serve one after-close proposal to the worker's structured submission runner."""
 import logging
 import time
+import uuid
 from collections.abc import Iterable
+from datetime import datetime, time as clock_time
 from functools import partial
 
 from jsonschema import Draft202012Validator
@@ -9,12 +11,12 @@ from mcp import types
 from pydantic import Field, ValidationError
 
 from a_share_research import (
-    api_keys, capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
+    api_keys, capital_material, capital_recommendations, capital_scoring, capital_snapshot, db, fast_mcp, gate, market, model_profile,
     portfolio_evidence, report, research_queries, reviewing, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
 from a_share_research.errors import RequestError
-from a_share_research.policy import account_view, registry as policies
+from a_share_research.policy import account_view, registry as policies, service as policy_service
 from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording
 from a_share_research.runner_mcp import RECORD_CALL_META_FIELDS, receipt, tool
 
@@ -277,6 +279,24 @@ class CapitalSession(FrozenMaterial):
                              internal=[(AUDIT, self._record)])
 
 
+def prepare(conn, principal, **options):
+    """Freeze the account beside a full evaluation taken after the latest close, making one when it is missing or stale.
+
+    Without it the author would never see the reminders it must answer, so a failed evaluation stops the decision.
+    """
+    saved = account_view.current_monitor(conn)
+    opened, database = conn.execute("""SELECT opened_at, (SELECT file FROM pragma_database_list WHERE name='main')
+                                       FROM account_books WHERE account_id=?""", (account_view.bound_account_id(conn),)).fetchone()
+    close = max(capital_snapshot.trading_days(opened, datetime.fromisoformat(db.now()), market.CloseHistory()))
+    if saved is None or datetime.fromisoformat(saved.monitoring['as_of']) < datetime.combine(close, clock_time(15), db.SHANGHAI):
+        activation, _ = account_view.effective_policy(conn)
+        policy_service.evaluate_monitor(conn, principal, database, f'capital-evaluation:{uuid.uuid4().hex}', activation['id'])
+    prepared = capital_material.prepare_session(conn, **options)
+    if prepared[0].monitor is None:
+        raise ValueError('持仓评估之后账本或政策又有变化，未作资金决定')
+    return prepared
+
+
 def correct(conn, principal, recommendation_id: int, reason: str, proposal: dict) -> dict:
     """Append the owner's replacement for the newest decision of the latest close; the original stays and keeps scoring.
 
@@ -302,7 +322,7 @@ def correct(conn, principal, recommendation_id: int, reason: str, proposal: dict
             raise RequestError('资金决定正在生成，完成后再更正', 409)
 
     require_newest()
-    snapshot, parameters, material, cards = capital_material.prepare_session(conn, order_prices=False)
+    snapshot, parameters, material, cards = prepare(conn, principal, order_prices=False)
     if material['close_day'] != original['close_day']:
         raise RequestError(f"只能更正最近收盘日 {material['close_day']} 的资金决定", 409)
     if snapshot.posted_batch_id != original['snapshot'].get('posted_batch_id'):
@@ -359,7 +379,10 @@ def run_one(conn) -> bool:
             active_profile = model_profile.load_active()
         except (OSError, ValueError) as exc:
             raise ValueError(f'模型配置无效：{exc}') from exc
-        snapshot, parameters, material, cards = capital_material.prepare_session(conn)
+        principal = api_keys.active_principal(conn, task['created_by'])
+        if principal is None:
+            raise ValueError('发起资金决定的凭据已撤销，任务已中止')
+        snapshot, parameters, material, cards = prepare(conn, principal)
         if snapshot.account_scope != scope or material['close_day'] != resolved_close_day:
             raise ValueError('账户范围或收盘日已变化，无法按原时点冻结建议')
         session = CapitalSession(conn, task, snapshot, parameters, material,

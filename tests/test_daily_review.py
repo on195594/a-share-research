@@ -37,10 +37,11 @@ def test_yesterdays_advice_is_set_against_todays_trades(account, monkeypatch):  
     assert (day['advice']['id'], day['advice']['status'], day['advice']['execution']) == (advice, 'change', 'executed')
     # 100 sold where 60 were advised, and a fund sale nobody advised.
     assert {(t['code'], t['shares'], t['advised']) for t in day['trades']} == {('600001', 100, 60), ('515800', 1000, 0)}
+    assert day['advice']['legs'][0]['order'] is None  # Advice frozen before orders carried prices.
     assert day['codes'] == {'600001', '515800'}
     # A past day without a decision is a hole in the record; today it is still to come.
     assert day['decision']['status'] == 'missing' and read('2026-11-11')['decision']['status'] == 'pending'
-    assert day['brief'] == dict(status='missing')
+    assert day['evaluation'] == dict(status='missing', brief=None)
 
     refused = [dict(leg, index=0, requested_shares=60, executed_shares=0, status='rejected', detail='上限')]
     advise(conn, principal, '2026-11-10', change, refused)
@@ -67,7 +68,6 @@ def test_trades_before_the_first_advice_are_not_called_unadvised(account):  # no
 ])
 def test_a_reminder_counts_consecutive_closes_and_admits_missing_records(monkeypatch, stored, expected):
     raised = {'2026-11-09': {'600001'}, '2026-11-10': {'600001'}} | stored
-    monkeypatch.setattr(daily_review, '_brief_run', lambda conn, day: day)
     monkeypatch.setattr(daily_review, '_snapshot', lambda conn, day: raised.get(day))
     monkeypatch.setattr(models, 'reminded_escalations', lambda codes: [
         SimpleNamespace(code=code, reason_code='price_stop_1') for code in codes])

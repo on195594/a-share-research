@@ -12,13 +12,11 @@ import time
 from zoneinfo import ZoneInfo
 
 
-JOBS = (
-    'stop_alert', 'daily_brief',
-    'advisor_scan', 'advisor_weekly',
-    'annual_submit', 'annual_status', 'capital_decide',
-)
-# The service queues these on a worker; schedule_run returns running until the result is ready.
-POLLED = ('advisor_scan',)
+JOBS = ('stop_alert', 'closing', 'advisor_weekly', 'annual_submit', 'annual_status')
+# The service queues its steps on workers and bounds how long it waits for them, so running is not a failure. Cron
+# triggers it every ten minutes from 21:00; a slot already delivered stays silent and only the last trigger reports.
+POLLED = ('closing',)
+LAST_CLOSING = (22, 50)
 
 
 class ToolsError(ValueError):
@@ -137,7 +135,7 @@ def _call(name, arguments, deadline):
 
 def deliver(job, slot, *, stdout, deadline=None):
     if deadline is None:
-        deadline = time.monotonic() + (ADVISOR_SECONDS if job.startswith('advisor_') or job in POLLED else POLICY_SECONDS)
+        deadline = time.monotonic() + (ADVISOR_SECONDS if job == 'advisor_weekly' or job in POLLED else POLICY_SECONDS)
     last_char = ''
 
     def write(text, *, body=True):
@@ -152,27 +150,21 @@ def deliver(job, slot, *, stdout, deadline=None):
 
     try:
         args = dict(job=job, slot=slot)
-        backlog_error = None
         retried = False
         while True:
             row = _call('schedule_run', args, deadline)
             run_id = row.get('run_id')
-            # The service returns an earlier scan still awaiting its result before today's slot.
-            backlog = job == 'advisor_scan' and isinstance(row.get('slot'), str) and row['slot'] < slot
-            if (row.get('job') != job or (row.get('slot') != slot and not backlog)
-                    or type(run_id) is not int or run_id < 1):
+            if row.get('job') != job or row.get('slot') != slot or type(run_id) is not int or run_id < 1:
                 raise ToolsError('定时运行回执与本次时段不符')
             status = row.get('status')
             if status == 'running':
                 if job not in POLLED:
                     raise ToolsError('该时段正在处理，请稍后用原时段查回')
                 if deadline - time.monotonic() <= 20:
-                    raise ToolsError(f'本轮轮询时限已到，请查回运行 #{run_id}')
+                    raise ToolsError(f'运行 #{run_id} 仍在进行，本轮轮询时限已到')
                 time.sleep(20)
                 continue
             if status == 'acked':
-                if backlog:
-                    continue
                 break
             if status not in ('ready', 'expired', 'failed'):
                 raise ToolsError('定时运行回执状态无效')
@@ -180,20 +172,14 @@ def deliver(job, slot, *, stdout, deadline=None):
             if status == 'ready' or (status == 'failed' and row.get('text')):
                 write(row.get('text'))
             if status == 'failed':
-                error = f"{row['error_code']}：{row['error']}"
-                if not backlog:
-                    # A capture timeout is transient; schedule_run reruns a failed row under a new attempt.
-                    if (row.get('error_code') == 'timeout' and not row.get('text') and not retried
-                            and deadline - time.monotonic() >= RETRY_MIN_SECONDS):
-                        retried = True
-                        continue
-                    raise ToolsError(error)
-                backlog_error = error
-                write(failure_line(error), body=False)
-            elif status == 'expired':
-                if backlog and row.get('error_code'):
-                    backlog_error = row['text']
-                write(row.get('text'), body=(row.get('result') or {}).get('has_body', False))
+                # A capture timeout is transient; schedule_run reruns a failed row under a new attempt.
+                if (row.get('error_code') == 'timeout' and not row.get('text') and not retried
+                        and deadline - time.monotonic() >= RETRY_MIN_SECONDS):
+                    retried = True
+                    continue
+                raise ToolsError(f"{row['error_code']}：{row['error']}")
+            if status == 'expired':
+                write(row.get('text'), body=False)
             else:
                 try:
                     ack = _call('schedule_ack', {'run_id': run_id}, deadline)
@@ -201,10 +187,7 @@ def deliver(job, slot, *, stdout, deadline=None):
                         raise ToolsError('确认回执与本次运行不符')
                 except ToolsError as exc:
                     raise ToolsError(f'运行 #{run_id} 送达确认失败。{exc}') from None
-            if not backlog:
-                break
-        if backlog_error and not last_char:
-            raise ToolsError(backlog_error.rstrip())
+            break
     except (ToolsError, OSError) as exc:
         if not last_char:
             raise
@@ -215,11 +198,11 @@ def deliver(job, slot, *, stdout, deadline=None):
 
 
 def scheduled_main(job):
+    now = datetime.now(ZoneInfo('Asia/Shanghai'))
     try:
         with task_lock(lock_path(job)) as acquired:
             if acquired:
                 deadline = None
-                now = datetime.now(ZoneInfo('Asia/Shanghai'))
                 slot = current_slot(job, now)
                 if job == 'stop_alert':
                     end = datetime.fromisoformat(slot).replace(tzinfo=now.tzinfo) + timedelta(minutes=5)
@@ -229,6 +212,8 @@ def scheduled_main(job):
         return 0
     except ToolsError as exc:
         sys.stderr.write(str(exc) + '\n')
+        if job in POLLED and (now.hour, now.minute) < LAST_CLOSING:
+            return 0
     except OSError:
         sys.stderr.write('定时任务的锁或输出流不可用，请核对执行记录。\n')
     return 1

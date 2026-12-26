@@ -24,7 +24,8 @@ from a_share_research.account import evidence, ledger, position_store
 from a_share_research.account.reconciliation import Event, Opening, Snapshot as AccountSnapshot
 from a_share_research.core import boards
 from a_share_research.core.market_data import MarketDataResult
-from a_share_research.policy import registry
+from a_share_research.policy import account_view, registry, service as policy_service
+from a_share_research.policy.monitor_engine import DividendHistory
 from support.batches import groups
 from support.policy import bind_empty_ledger, initialize_open_baselines
 from a_share_research.core.providers.sina_quotes import PriceQuote
@@ -63,6 +64,14 @@ def buy(shares, valid_until='2026-12-07'):
         invalidating_evidence='下季应收款增幅超过营收', valid_until=valid_until)])
 
 
+@pytest.fixture(autouse=True)
+def offline_evaluation(monkeypatch):
+    """Payouts and halts the holdings evaluation asks for beside the quotes each account stubs."""
+    monkeypatch.setattr(market, 'session_halts', lambda day: set())
+    monkeypatch.setattr(policy_service, '_history', lambda code: DividendHistory(
+        rows=[], status='ok', source='tushare.dividend', fetched_at=datetime.fromisoformat(db.now())))
+
+
 @pytest.fixture
 def account(tmp_path, bind_account, monkeypatch):
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
@@ -89,7 +98,7 @@ def account(tmp_path, bind_account, monkeypatch):
         industries = MarketDataResult({code: '电气设备' for code in ('600991', '600993', '000994')}, 'ok',
                                       'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quote for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None, **options: ({code: quote for code in codes}, industries))
         yield Context(conn, tmp_path / 'app.db', assistant), owner
 
 
@@ -99,7 +108,7 @@ def ready_account(account, monkeypatch):
     publish_confirmed_zijin(ctx.connection)
     fetch = market.fetch_monitor_price_quotes
 
-    def prices(codes, industry_cache, quote_day=None):
+    def prices(codes, industry_cache, quote_day=None, **options):
         quotes, industries = fetch(codes, industry_cache)
         for report in SAMPLES[:2]:
             quotes[report['code'][:6]] = PriceQuote(report['body']['valuation_calc']['close'], CLOSE.date().isoformat(),
@@ -137,7 +146,12 @@ def ordered(session, proposal):
     return proposal | dict(changes=[c | dict(legs=[priced(leg) for leg in c['legs']]) for c in proposal['changes']])
 
 
-def scripted(monkeypatch, proposals, *, attempts=6):
+def answered(session, proposal):
+    """Answer the reminders a proposal leaves out; the evaluation raises some for every holding without a thesis."""
+    return dict(review_responses=dict.fromkeys(session.snapshot.review_ids, '已核对。')) | proposal if session.snapshot.review_ids else proposal
+
+
+def scripted(monkeypatch, proposals, *, attempts=6, answer=True):
     feedback = []
     limit_attempts(monkeypatch, attempts)
 
@@ -165,7 +179,7 @@ def scripted(monkeypatch, proposals, *, attempts=6):
                 messages = [dict(role='system', content=task['system_prompt']), dict(role='user', content=task['prompt'])]
                 tools = [dict(name='submit_proposal', parameters=declared['submit_proposal'])]
                 for n, proposal in enumerate(proposals, 1):
-                    proposal = ordered(session, proposal)
+                    proposal = ordered(session, answered(session, proposal) if answer else proposal)
                     call = dict(step='capital_decide', messages=messages, tools=tools, response=proposal,
                                 error_kind=None, identity={'pi_version': '1.11.0'}, usage=None, seconds=0, stop_reason='toolUse')
                     audit = await client.call_tool('record_call', call)
@@ -187,7 +201,7 @@ def publish_gap_cards(conn, code, gaps):
                                           body=sample['body'] | dict(gaps=gaps)), request=request)
 
 
-def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeypatch):
+def test_keep_freezes_once_across_repeated_requests(account, monkeypatch):
     ctx, owner = account
     conn = ctx.connection
     publish_gap_cards(conn, '600991', CARD_GAPS)
@@ -196,8 +210,6 @@ def test_keep_freezes_once_across_manual_and_scheduled_triggers(account, monkeyp
                            SAMPLES[0]['body'] | dict(gaps=['知仓私有缺口']))
     before = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
     first = invoke(ctx, 'capital_decision_request', {})['data']
-    scheduled = invoke(ctx, 'schedule_run', dict(job='capital_decide', slot='2026-11-27'))['data']
-    assert scheduled['status'] == 'ready' and scheduled['text'] == '' and scheduled['result'] == first
     replies = scripted(monkeypatch, [KEEP])
     assert worker.run_once(ctx.connection, 'fast') and not replies[0].is_error
     monkeypatch.setattr(db, 'now', lambda: (CLOSE + timedelta(days=1)).isoformat())
@@ -736,7 +748,7 @@ def post_transfer(ctx, version, events, void_ids, cash):
     assert posted['status'] == 'posted'
 
 
-def test_first_stop_without_monitor_requires_response_before_freeze(account, monkeypatch, web_module, owner_request):
+def test_decision_evaluates_holdings_itself_and_requires_a_response_to_each_reminder(account, monkeypatch, web_module, owner_request):
     ctx, _ = account
     conn = ctx.connection
     sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
@@ -748,31 +760,33 @@ def test_first_stop_without_monitor_requires_response_before_freeze(account, mon
     initialize_open_baselines(conn, ctx.principal, 'fictional-asset-book', sha)
     invoke(ctx, 'capital_decision_request', {})
     keep = KEEP | dict(holdings={'600990': dict(reason='订单尚未证伪')})
-    responses = {'R1': '维持，回款稳定且未触及第二档。'}
+    # R1 is the stop, R2 the missing thesis.
+    responses = {'R1': '维持，回款稳定且未触及第二档。', 'R2': '补录论点后再看。'}
     replies = scripted(monkeypatch, [keep, keep | dict(review_responses={'R1': '  '}),
-                                     keep | dict(review_responses=responses | {'R2': '减仓'}),
-                                     keep | dict(review_responses=responses)])
+                                     keep | dict(review_responses=responses | {'R3': '减仓'}),
+                                     keep | dict(review_responses=responses)], answer=False)
     assert worker.run_once(conn, 'fast')
     assert [r.is_error for r in replies] == [True, True, True, False]
-    assert 'R1' in replies[0].structured_content['error'] and 'R2' in replies[2].structured_content['error']
+    assert 'R1' in replies[0].structured_content['error'] and 'R3' in replies[2].structured_content['error']
     call = json.loads(conn.execute('SELECT calls FROM capital_decision_tasks').fetchone()[0])[-1]
     schema = call['tools'][0]['parameters']
     assert 'review_responses' in schema['required']
     field = schema['properties']['review_responses']
-    assert field['required'] == list(field['properties']) == ['R1'] and not field['additionalProperties']
+    assert field['required'] == list(field['properties']) == ['R1', 'R2'] and not field['additionalProperties']
     material = json.loads(call['messages'][1]['content'])
-    assert '监控缺失' in material['monitor']['note']
+    assert 'note' not in material['monitor'] and material['monitor']['as_of'].startswith('2026-11-27')
     saved = capital_recommendations.get(conn, replies[-1].structured_content['recommendation_id'])
     snapshot = saved['snapshot']
-    assert not snapshot['evidence_refs']['monitor_evaluation_ids']
+    assert snapshot['evidence_refs']['monitor_evaluation_ids'] == [account_view.current_monitor(conn)['id']]
     assert snapshot['holdings']['600990']['stop_loss_15'] == '10.200'
     assert snapshot['review_items'] == material['account']['review_items']
-    item, = snapshot['review_items']
+    item, thesis = snapshot['review_items']
+    assert (thesis['id'], thesis['reason_code']) == ('R2', 'l3_candidate')
     assert (item['id'], item['code'], item['reason_code']) == ('R1', '600990', 'price_stop_1')
     assert item['dedup_key'] == ['600990', 'price_stop_1'] and '跌破第一档止损' in item['text']
     assert saved['proposal']['review_responses'] == responses
     read = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
-    assert read['review_items'] == [item] and read['review_responses'] == responses
+    assert read['review_items'] == [item, thesis] and read['review_responses'] == responses
     assert read['holdings'][0]['stop_loss_15'] == '10.200'
     assert json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation'] == read
     html = web_module.home(owner_request('/')).body.decode()
@@ -927,7 +941,7 @@ def funded_account(tmp_path, bind_account, monkeypatch):
         }
         industries = MarketDataResult({'601899': '铜', **(extra_industries or {})}, 'ok', 'tushare.stock_basic', CLOSE.isoformat())
         monkeypatch.setattr(market, 'fetch_monitor_price_quotes',
-                            lambda codes, industry_cache, quote_day=None: ({code: quotes.get(code) for code in codes}, industries))
+                            lambda codes, industry_cache, quote_day=None, **options: ({code: quotes.get(code) for code in codes}, industries))
         return Context(conn, tmp_path / 'app.db', assistant), conn
 
     conns = []
@@ -940,6 +954,20 @@ def funded_account(tmp_path, bind_account, monkeypatch):
     yield open_account
     for conn in conns:
         conn.close()
+
+
+def test_no_decision_without_an_evaluation_of_the_holdings(funded_account, monkeypatch):
+    ctx = funded_account(shares=4500, fees=30, cash=2970, market_value=117000, total_assets=119970, price_600990=22.6)
+    conn = ctx.connection
+    invoke(ctx, 'capital_decision_request', {})
+
+    def unavailable(*args):
+        raise registry.PolicyError('行情输入采集失败', 503)
+
+    monkeypatch.setattr(policy_service, '_bounded_collect', unavailable)
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: pytest.fail('no paid call'))
+    assert worker.run_once(conn, 'fast')
+    assert tuple(conn.execute('SELECT status, error FROM capital_decision_tasks').fetchone()) == ('failed', '行情输入采集失败')
 
 
 def test_drawdown_halt_blocks_high_return_buy_and_allows_keep_without_forced_sell(funded_account, monkeypatch):
@@ -1084,7 +1112,7 @@ def test_evaluate_legs_read_only_validation_and_last_attempt_keeps_the_ruling(fu
                         reason_vs_keep='对比', invalidating_evidence='订单下降', valid_until='2026-12-07',
                     )],
                 )
-                infeasible = ordered(session, infeasible)
+                infeasible = ordered(session, answered(session, infeasible))
                 for n in (1, 2, 3):
                     if n > 1:
                         assert (await client.call_tool('record_call', call_payload)).structured_content == {'attempt': n}
@@ -1193,7 +1221,7 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     new_rec = capital_recommendations.get(conn, 2)
     assert old_rec['proposal']['decision'] == 'change'
     assert new_rec['proposal'] == second_proposal | dict(holdings={
-        '600991': dict(action='keep', proposed_action='keep', reason='等待下期回款验证')})
+        '600991': dict(action='keep', proposed_action='keep', reason='等待下期回款验证')}, review_responses={'R1': '已核对。'})
     assert new_rec['snapshot']['posted_batch_id'] == posted['receipt_id']
     assert overview.capital_recommendation(conn, 'real')['recommendation']['trade_notice'] is None
     assert new_rec['request_id'] == task_row['request_id']

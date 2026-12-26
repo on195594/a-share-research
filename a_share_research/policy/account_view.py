@@ -16,20 +16,21 @@ class _Unset:
 
 _UNSET = _Unset()
 
-# The daily brief freezes the same engine's account snapshot; only the full monitor adds research comparisons.
+# The daily brief, retired 2026-12-28, froze the same engine's account snapshot without research comparisons.
 _MONITOR = ('policy.monitor',)
 _VALUED = ('policy.monitor', 'policy.daily_brief')
 
 
-def _saved(conn: sqlite3.Connection, actions: tuple[str, ...], evaluation_id: int | None = None) -> registry.Evaluation | None:
+def _saved(conn: sqlite3.Connection, actions: tuple[str, ...], evaluation_id: int | None = None,
+           between: tuple[str, str] | None = None) -> registry.Evaluation | None:
     row = conn.execute(f"""
         SELECT e.* FROM policy_evaluations e JOIN account_books b
           ON e.capture_context ->> '$.source.account_id' = b.account_id
          AND e.capture_context ->> '$.source.account_scope' = b.account_scope
         WHERE b.is_bound=1 AND e.capture_context ->> '$.request.action' IN ({','.join('?' * len(actions))})
-          AND (? IS NULL OR e.id=?)
+          AND (? IS NULL OR e.id=?) AND (? IS NULL OR e.created_at>=? AND e.created_at<?)
         ORDER BY e.created_at DESC, e.id DESC LIMIT 1
-    """, (*actions, evaluation_id, evaluation_id)).fetchone()
+    """, (*actions, evaluation_id, evaluation_id, *((between[0], *between) if between else (None,) * 3))).fetchone()
     return registry._evaluation(row) if row is not None else None
 
 
@@ -180,6 +181,11 @@ def saved_evaluation(conn: sqlite3.Connection, evaluation_id: int) -> registry.E
 def latest_evaluation(conn: sqlite3.Connection) -> registry.Evaluation | None:
     """The newest valuation of the bound account, monitor or daily brief; raises PolicyError if corrupt."""
     return _saved(conn, _VALUED)
+
+
+def closing_evaluation(conn: sqlite3.Connection, day: str) -> registry.Evaluation | None:
+    """The newest valuation saved after one day's close, so a posting that evening replaces the reading before it."""
+    return _saved(conn, _VALUED, between=(f'{day}T15:00', f'{day}T24'))
 
 
 def current_monitor(

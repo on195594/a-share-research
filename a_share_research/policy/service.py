@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 CAPTURE_TIMEOUT = 25
 # Well inside CAPTURE_TIMEOUT: a slow valuation history must not cost the stop-loss check.
 PERCENTILE_TIMEOUT = 8
+PAYOUT_TIMEOUT = 5
 
 
 def _active(conn, expected_id=None):
@@ -186,6 +187,15 @@ def _history(code: str) -> engine.DividendHistory:
                                       error_type=type(exc).__name__)
 
 
+def _histories(codes: list[str]) -> dict[str, engine.DividendHistory]:
+    """A slow payout source leaves those holdings unchecked; it must not cost the evaluation."""
+    pool = ThreadPoolExecutor(max_workers=min(8, len(codes)))
+    jobs = {code: pool.submit(_history, code) for code in codes}
+    done, _ = wait(jobs.values(), timeout=PAYOUT_TIMEOUT)
+    pool.shutdown(wait=False, cancel_futures=True)
+    return {code: job.result() for code, job in jobs.items() if job in done}
+
+
 def _percentile(code: str, metric: models.ValuationMetric, years: int, day: date) -> models.ValuationPercentile:
     from a_share_research import sources
 
@@ -222,7 +232,7 @@ def _collect(capture: Capture, action: str, database: Path) -> Capture:
     open_cycles = [f for f in capture.cycles if f.cycle.exit_date is None]
     stocks = [f for f in open_cycles if f.cycle.code != domain.BENCHMARK]
     codes = sorted({f.cycle.code for f in stocks})
-    if action in ('monitor', 'daily_brief'):
+    if action == 'monitor':
         from a_share_research.industry import industry_cache_path
 
         all_codes = sorted({f.cycle.code for f in open_cycles})
@@ -248,9 +258,8 @@ def _collect(capture: Capture, action: str, database: Path) -> Capture:
             capture.valuation_percentiles = _percentiles(stocks, found or {}, capture.now.date())
         else:
             quotes = {}
-        if action == 'daily_brief' and codes:
-            with ThreadPoolExecutor(max_workers=min(8, len(codes))) as pool:
-                capture.histories = dict(zip(codes, pool.map(_history, codes), strict=True))
+        if codes:
+            capture.histories = _histories(codes)
     else:
         if action == 'stop_alert' and not domain.is_a_share_trading_hours(capture.now):
             return capture
@@ -306,10 +315,8 @@ def _calculate(action, capture):
         'ledger_cash', 'risk_policy', 'account_scope', 'now', 'quote_day', 'industry_result', 'research_result', 'valuation_quotes',
         'valuation_percentiles')}
     snapshot = engine.evaluate_monitor(capture.cycles, capture.quotes, **inputs)
-    if action == 'daily_brief':
-        dividends = engine.check_unrecorded_dividends(capture.cycles, capture.histories, today=capture.now.date())
-        return engine.evaluate_daily_brief(snapshot, dividends, today=capture.now.date())
-    return snapshot
+    dividends = engine.check_unrecorded_dividends(capture.cycles, capture.histories, today=capture.now.date())
+    return snapshot.model_copy(update={'dividends': dividends})
 
 
 def _existing(conn, principal, request_id, request):
@@ -368,7 +375,7 @@ def _evaluate(conn, principal, database, request_id, expected_id, action, **fiel
             if action == 'stop_alert' and result.status != 'alerts':
                 # Quiet five-minute checks carry nothing worth freezing; the scheduled run keeps their state.
                 return dict(id=None, result=result.model_dump(mode='json'))
-            if isinstance(result, engine.DailyBriefResult):
+            if action == 'monitor':
                 for cycle_id, checked_day in result.dividends.checked_through.items():
                     cycle_store.advance_dividend_watermark(conn, source['account_id'], cycle_id, checked_day,
                                                           expected_version=None, actor_key_id=principal.key_id)
@@ -379,10 +386,6 @@ def _evaluate(conn, principal, database, request_id, expected_id, action, **fiel
 
 def evaluate_monitor(conn, principal, database, request_id, expected_activation_id):
     return _evaluate(conn, principal, database, request_id, expected_activation_id, 'monitor')
-
-
-def evaluate_daily_brief(conn, principal, database, request_id, expected_activation_id):
-    return _evaluate(conn, principal, database, request_id, expected_activation_id, 'daily_brief')
 
 
 def evaluate_holdings_check(conn, principal, database, request_id, expected_activation_id):

@@ -630,20 +630,6 @@ def request_batch(conn, requester: str, request_id: str, *, principal: api_keys.
         return create_batch(conn, key, created_at=stamp, principal=principal)
 
 
-def advisor_scan_slot(conn, principal, slot):
-    """Recover interrupted links before selecting the oldest undelivered scan."""
-    scope = (principal.key_id, 'advisor_scan', slot)
-    conn.execute("""UPDATE scheduled_runs AS r SET scan_id=q.scan_id FROM scan_requests AS q
-                    WHERE r.principal_key_id=? AND r.job=? AND r.slot<=? AND r.scan_id IS NULL
-                    AND r.status NOT IN ('acked','expired') AND q.requester=?
-                    AND q.request_id='schedule:advisor_scan:' || r.slot""",
-                 (*scope, requester(conn, principal)))
-    found = conn.execute(
-        """SELECT slot FROM scheduled_runs WHERE principal_key_id=? AND job=? AND slot<?
-           AND status NOT IN ('acked','expired') AND scan_id IS NOT NULL ORDER BY slot LIMIT 1""", scope).fetchone()
-    return found[0] if found else slot
-
-
 def open_scheduled_run(conn, principal, job, slot, now):
     key = (principal.key_id, job, slot)
     row = conn.execute('SELECT * FROM scheduled_runs WHERE principal_key_id=? AND job=? AND slot=?', key).fetchone()
@@ -667,7 +653,7 @@ def expire_scheduled_run(conn, row):
 def retry_failed_schedule(conn, row):
     return conn.execute("""UPDATE scheduled_runs SET status='running',attempts=attempts+1,
                            activation_id=NULL,evaluation_id=NULL,finished_at=NULL,error_code=NULL,error=NULL,
-                           state=NULL,result=CASE WHEN job='advisor_weekly' THEN result END,text=NULL
+                           state=NULL,result=CASE WHEN job IN ('advisor_weekly','closing') THEN result END,text=NULL
                            WHERE id=? RETURNING *""", (row['id'],)).fetchone()
 
 
@@ -686,13 +672,20 @@ def previous_schedule_state(conn, row):
         levels = get_args(models.StopLevel)
         day = row['slot'][:10]
         delivered = {}
+        # The newest delivered check carries what each holding last read, across days as well.
+        newest = conn.execute(query + ' AND slot<? ORDER BY slot DESC LIMIT 1', (*args, row['slot'])).fetchone()
+        previous = models.StopState.model_validate_json(newest[0]) if newest else models.StopState()
         for (raw,) in conn.execute(query + ' AND slot BETWEEN ? AND ?', (*args, day + 'T00:00', day + 'T23:55')):
             state = models.StopState.model_validate_json(raw)
             if state.date and state.date.isoformat() == day:
                 for code, level in state.levels.items():
                     if code not in delivered or levels.index(level) > levels.index(delivered[code]):
                         delivered[code] = level
-        return {'date': day, 'levels': delivered} if delivered else {}
+        last = previous.levels if previous.last is None else previous.last
+        return models.StopState(date=day, levels=delivered, last=last).model_dump(mode='json') if delivered or last else {}
+    if row['job'] == 'closing':
+        # Opportunities already sent by the evening scan, which this job replaced, are not news either.
+        query = query.replace('job=?', "job IN (?,'advisor_scan')")
     found = conn.execute(query + ' ORDER BY slot DESC LIMIT 1', args).fetchone()
     return json.loads(found[0]) if found else {}
 
@@ -719,18 +712,28 @@ def prepare_scheduled_evaluation(conn, principal, row):
 
 
 def scheduled_scan(conn, principal, row):
+    """The run's own scan once it has finished, submitting it on first call."""
     from a_share_research import scans
 
     scan_id = row['scan_id']
     if scan_id is None:
-        scan_id = scans.submit_request(conn, requester(conn, principal), f"schedule:advisor_scan:{row['slot']}")
+        scan_id = scans.submit_request(conn, requester(conn, principal), f"schedule:closing:{row['slot']}")
         conn.execute('UPDATE scheduled_runs SET scan_id=? WHERE id=?', (scan_id, row['id']))
     return scans.completed_view(conn, scan_id)
 
 
-def save_schedule_result(conn, run_id, result, *, text=None):
-    conn.execute('UPDATE scheduled_runs SET result=?,text=COALESCE(?,text) WHERE id=?',
-                 (gate.canonical(result), text, run_id))
+def undelivered_scans(conn, principal, row) -> list[int]:
+    """Finished scans no delivered message covered, this run's included, so an undelivered evening is not lost."""
+    delivered, = conn.execute("""SELECT max(scan_id) FROM scheduled_runs WHERE principal_key_id=?
+                                 AND job IN ('closing','advisor_scan') AND status='acked'""", (principal.key_id,)).fetchone()
+    if row['scan_id'] is None:
+        return []
+    return [scan for scan, in conn.execute("SELECT id FROM scans WHERE id>? AND id<=? AND status IN ('done','failed') ORDER BY id",
+                                           (row['scan_id'] - 1 if delivered is None else delivered, row['scan_id']))]
+
+
+def save_schedule_result(conn, run_id, result):
+    conn.execute('UPDATE scheduled_runs SET result=? WHERE id=?', (gate.canonical(result), run_id))
 
 
 def finish_scheduled_run(conn, run_id, *, status, evaluation_id, finished_at, error_code, error, state, result, text):

@@ -5,7 +5,7 @@ captures, not newly fabricated financial evidence or claims of live coverage.
 """
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import datetime
+from datetime import date, datetime
 import json
 import sqlite3
 import threading
@@ -13,7 +13,7 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from a_share_research import announcement_labels, api_keys, companies, db, disclosure_checks, overview, reading, research_queries, scans, service, stance, valuation
+from a_share_research import announcement_labels, api_keys, companies, db, disclosure_checks, market, overview, reading, research_queries, scans, service, stance, valuation
 from a_share_research.tools import Context
 from support.batches import groups
 from support.continuation import insert_captured_report, BODY as CAPTURED_BODIES, load
@@ -662,7 +662,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     raw_v1 = json.dumps({'announcement_label': label_v1}).encode('utf-8')
     raw_v2 = json.dumps({'announcement_label': label_v2}).encode('utf-8')
 
-    # 1. Schedule an automatic advisor_scan -> status='queued'; hot-swapping before claim succeeds and takes effect.
+    # 1. Schedule the closing run's scan -> status='queued'; hot-swapping before claim succeeds and takes effect.
     token = api_keys.create(scan_db, 'scan-claim-assistant')
     principal = api_keys.authenticate(scan_db, token)
     owner = api_keys.authenticate(scan_db, api_keys.create(scan_db, 'scan-claim-owner', role='owner'))
@@ -673,7 +673,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     monkeypatch.setattr(db, 'now', lambda: AT)
     model_profile.publish_override_locked(scan_db, raw_v1, target=override)
     ctx = Context(connection=scan_db, principal=principal, database=db_path)
-    scheduled = scheduling.run(ctx, 'advisor_scan', AT[:10])
+    scheduled = scheduling.run(ctx, 'closing', AT[:10])
     assert scheduled['status'] == 'running' and scheduled['scan_id'] is not None
     scan_id = scheduled['scan_id']
     assert scan_db.execute('SELECT status FROM scans WHERE id=?', (scan_id,)).fetchone()[0] == 'queued'
@@ -712,5 +712,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     assert view['summary']['model_profile']['announcement_label'] == label_v2
     assert all(c['identity']['profile_sha256'] == claimed_active.sha256 for c in view['summary']['label_calls'])
     assert any(n['reason'] == 'major_risk' for n in view['notify'])
-    delivered = scheduling.run(ctx, 'advisor_scan', AT[:10])
-    assert delivered['status'] == 'ready' and '发现风险公告' in delivered['text']
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date.fromisoformat('2026-10-29')})
+    delivered = scheduling.run(ctx, 'closing', AT[:10])
+    # AT is no trading day here, so the message carries the disclosures alone.
+    assert delivered['status'] == 'ready' and '发现风险公告' in delivered['text'] and '决定' not in delivered['text']

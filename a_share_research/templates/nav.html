@@ -144,19 +144,19 @@
         {%- if t.advised is not none %} <span class="small muted">{{ '建议之外' if not t.advised else ('按建议' if t.advised == t.shares else t.advised ~ ' 股按建议') }}</span>{% endif %}</li>{% endfor %}</ul>
     {% else %}<p class="muted">当日没有已入账的成交</p>{% endif %}
     </div></li>
-  {% set brief = daily.brief %}
+  {% set seen = daily.evaluation %}
   <li><strong class="todo-who">提醒</strong>
     <div>
-    {% if brief.status == 'ready' %}
-      {% if brief.reminders %}
-      <ul class="facts">{% for item in brief.reminders %}<li{% if item.urgent %} class="flag"{% endif %}>{{ item.name or names.get(item.code) or item.code or '组合' }}：{{ item.text }}
-        {%- if item.days > 1 or item.at_least %} <strong class="nowrap">{{ '至少' if item.at_least }}连续 {{ item.days }} 个交易日</strong>{% endif %}</li>{% endfor %}</ul>
-      {% elif brief.reminders is not none %}<p class="muted">当时没有需要处理的提醒</p>{% endif %}
-      {% if brief.text %}<details class="small"><summary>简报原文 · 记于 {{ brief.at|shanghai_minute }}</summary>
-        <p class="muted">金额是当时账本的记录，之后补记的成交和出入金不在内。</p>
-        <p class="brief-text">{{ brief.text }}</p></details>
-      {% elif brief.reminders is none %}<p class="muted">简报没有内容</p>{% endif %}
-    {% else %}<p class="{{ 'flag' if brief.status in ('failed', 'expired') else 'muted' }}">{{ {'pending': '简报待生成', 'running': '简报生成中', 'failed': '简报生成失败', 'expired': '简报已过期，未生成'}.get(brief.status, '当天没有简报记录') }}</p>{% endif %}
+    {% if seen.status == 'ready' %}
+      {% if seen.reminders %}
+      <ul class="facts">{% for item in seen.reminders %}<li{% if item.urgent %} class="flag"{% endif %}>{{ item.name or names.get(item.code) or item.code or '组合' }}：{{ item.text }}
+        {%- if item.days > 1 %} <strong class="nowrap">{{ '至少' if item.at_least }}连续 {{ item.days }} 个交易日</strong>{% endif %}</li>{% endfor %}</ul>
+      {% else %}<p class="muted">当时没有需要处理的提醒</p>{% endif %}
+      <p class="small"><a href="/policy/evaluations/{{ seen.evaluation_id }}">收盘评估</a> <span class="muted">记于 {{ seen.at|shanghai_minute }}</span></p>
+    {% else %}<p class="muted">{{ '收盘评估待生成' if seen.status == 'pending' else '当天没有收盘评估记录' }}</p>{% endif %}
+    {% if seen.brief %}<details class="small"><summary>当时的简报 · 记于 {{ seen.brief.at|shanghai_minute }}</summary>
+      <p class="muted">金额是当时账本的记录，之后补记的成交和出入金不在内。</p>
+      <p class="brief-text">{{ seen.brief.text }}</p></details>{% endif %}
     </div></li>
   <li><strong class="todo-who">当晚决定</strong>
     <div><p>{{ plan(daily.decision) }}</p>

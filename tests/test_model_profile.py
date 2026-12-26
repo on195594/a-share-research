@@ -147,7 +147,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     clock = [1000.0]
     monkeypatch.setattr(capital_decide.time, "monotonic", lambda: clock[0])
 
-    def prepare_mutating_models(connection):
+    def prepare_mutating_models(connection, principal):
         override.write_text("{broken json", encoding="utf-8")
         # Even if prepare_session() takes longer than run_seconds, the runner deadline starts when prepare_session() finishes.
         clock[0] += active.profile.limits.run_seconds + 600.0
@@ -163,7 +163,7 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
                              session.deadline, context["remaining_ms"]))
         session.finished = True
 
-    monkeypatch.setattr(capital_decide.capital_material, "prepare_session", prepare_mutating_models)
+    monkeypatch.setattr(capital_decide, "prepare", prepare_mutating_models)
     monkeypatch.setattr(capital_decide.runner_process, "run_fast", check_capital)
     monkeypatch.setattr(capital_decide.capital_scoring, "tick", lambda *a, **kw: None)
     assert worker.run_once(conn, 'fast') is True
@@ -174,8 +174,8 @@ def test_research_and_capital_freeze_active_snapshot_and_classify_errors(tmp_pat
     conn.execute("""INSERT INTO capital_decision_tasks(request_id, scope, close_day, created_by, created_at, status, calls)
                     VALUES (?, 'scope', '2026-12-02', ?, ?, 'queued', '[]')""",
                  (capital_recommendations.task_key("scope", "2026-12-02"), owner_key.key_id, db.now()))
-    monkeypatch.setattr(capital_decide.capital_material, "prepare_session",
-                        lambda c: pytest.fail("prepare_session must not run when models.json is already invalid"))
+    monkeypatch.setattr(capital_decide, "prepare",
+                        lambda c, p: pytest.fail("prepare_session must not run when models.json is already invalid"))
     assert worker.run_once(conn, 'fast') is True
     cap_row = conn.execute("SELECT status, error FROM capital_decision_tasks ORDER BY id DESC LIMIT 1").fetchone()
     assert cap_row["status"] == "failed" and "模型配置无效" in cap_row["error"]

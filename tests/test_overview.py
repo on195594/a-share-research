@@ -940,8 +940,8 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
     assert failed_body['gaps'][0] in failed_html
 
 
-def test_home_reads_the_daily_brief_taken_after_a_posting(ledger_monitor, web, owner_request, monkeypatch):
-    """2026-12-24: a 14:31 posting, then the 15:38 brief valued the new book while home still cited the night before."""
+def test_home_still_reads_an_archived_daily_brief(ledger_monitor, web, owner_request, monkeypatch):
+    """Briefs stopped on 2026-12-28; the newest saved valuation may still be one until the next evaluation."""
     (path, conn, principal, directory, sha), _, active, _ = ledger_monitor
     book = (conn, principal, directory, sha)
 
@@ -964,7 +964,13 @@ def test_home_reads_the_daily_brief_taken_after_a_posting(ledger_monitor, web, o
     assert receipt['status'] == 'posted', receipt
     assert overview.portfolio_overview(conn)['attention'] is None
 
-    brief = policy_service.evaluate_daily_brief(conn, principal, path, 'brief', active['id'])
+    taken = policy_service.evaluate_monitor(conn, principal, path, 'evening', active['id'])
+    result, context = taken['result'], taken['capture_context']
+    dividends = result.pop('dividends')
+    context['request']['action'], context['mode'] = 'policy.daily_brief', 'service_daily_brief_capture'
+    brief = conn.execute("""INSERT INTO policy_evaluations(identity,activation_id,created_at,created_by,request_id,input,result,capture_context)
+        SELECT identity,activation_id,created_at,created_by,'brief',input,?,? FROM policy_evaluations WHERE id=? RETURNING id""", (
+        json.dumps(dict(status='ready', text='简报', snapshot=result, dividends=dividends)), json.dumps(context), taken['id'])).fetchone()
     view = overview.home_overview(conn)
     assert (view['policy']['id'], view['policy']['current']) == (brief['id'], True) and view['attention'] is not None
     lines = {h['code']: h['valuation'] for h in view['holdings']}
@@ -973,8 +979,8 @@ def test_home_reads_the_daily_brief_taken_after_a_posting(ledger_monitor, web, o
     assert held['daily_change_pct'] == pytest.approx(10)
     figures = view['figures']
     assert [Decimal(str(figures[k])) for k in ('stock_value', 'fund_value', 'cash', 'total_assets')] == [900, 1100, 9000, 11000]
-    # Sizing and capital decisions need the research comparison a brief does not carry.
-    assert policy_service.account_view.current_monitor(conn) is None and 'research_prompts' not in view
+    # The brief carries no research comparison.
+    assert 'research_prompts' not in view
     page = html(web.home(owner_request('/')))
     assert '指数基金' in page and '止损价' in page and '待下次评估更新' not in page
     assert '需要处理' in html(web.monitor_detail(owner_request(f"/policy/evaluations/{brief['id']}"), brief['id']))

@@ -364,63 +364,6 @@ def trade_candidate(status, same_day, escalations):
     return status == 'complete' and same_day and any(e.candidate == 'trade' for e in escalations)
 
 
-class MonitorSnapshot(Value):
-    as_of: str
-    schema_version: Literal[2] = 2
-    runtime_version: str | None = None
-    data_status: Literal['complete', 'partial', 'stale', 'unavailable', 'conflicted']
-    valuation_status: Literal['exact', 'priced_positions_lower_bound', 'unavailable']
-    review_status: Literal['cleared', 'review_required', 'blocked']
-    action_status: Literal['no_action', 'review_candidate', 'trade_candidate']
-    account: MonitorAccountSummary
-    quote_coverage: QuoteCoverage
-    industry_context: dict = Field(default_factory=dict)
-    holdings: list[MonitorHoldingRow]
-    escalations: list[Escalation] = Field(default_factory=list)
-    data_gaps: list[DataGap] = Field(default_factory=list)
-    stop_reason: Literal['clean_fast_gate'] | None = None
-    requires_user_confirmation: StrictBool
-    research: dict = Field(default_factory=dict)
-    review_prompts: list[dict] = Field(default_factory=list)
-    manifest: dict = Field(default_factory=dict)
-
-    @field_validator('as_of')
-    @classmethod
-    def zoned(cls, value):
-        if datetime.fromisoformat(value).utcoffset() is None:
-            raise ValueError('监控快照须有时区')
-        return value
-
-
-StopLevel = Literal['near', 'stop1', 'stop2']
-
-
-class StopState(Value):
-    date: CalendarDate | None = Field(default=None, exclude_if=lambda v: v is None)
-    levels: dict[Code, StopLevel] = Field(default_factory=dict)
-
-    @field_validator('date', mode='before')
-    @classmethod
-    def calendar_day(cls, value):
-        if type(value) is CalendarDate:
-            return value
-        if isinstance(value, str) and len(value) == 10 and CalendarDate.fromisoformat(value).isoformat() == value:
-            return value
-        raise ValueError('止损预警状态日期须为 YYYY-MM-DD')
-
-
-class StopAlert(Value):
-    code: Code
-    level: StopLevel
-
-
-class StopAlertResult(Value):
-    status: Literal['outside_session', 'no_holdings', 'unavailable', 'no_alerts', 'alerts']
-    text: str = ''
-    state: StopState
-    alerts: list[StopAlert] = Field(default_factory=list)
-
-
 class DividendItem(Value):
     record_date: CalendarDate
     ex_date: CalendarDate | None = None
@@ -460,6 +403,68 @@ class DividendCheckResult(Value):
         if unresolved.intersection(self.checked_through):
             raise ValueError('存在未核实分红的周期不能推进核对日')
         return self
+
+
+class MonitorSnapshot(Value):
+    as_of: str
+    schema_version: Literal[2] = 2
+    runtime_version: str | None = None
+    data_status: Literal['complete', 'partial', 'stale', 'unavailable', 'conflicted']
+    valuation_status: Literal['exact', 'priced_positions_lower_bound', 'unavailable']
+    review_status: Literal['cleared', 'review_required', 'blocked']
+    action_status: Literal['no_action', 'review_candidate', 'trade_candidate']
+    account: MonitorAccountSummary
+    quote_coverage: QuoteCoverage
+    industry_context: dict = Field(default_factory=dict)
+    holdings: list[MonitorHoldingRow]
+    escalations: list[Escalation] = Field(default_factory=list)
+    data_gaps: list[DataGap] = Field(default_factory=list)
+    stop_reason: Literal['clean_fast_gate'] | None = None
+    requires_user_confirmation: StrictBool
+    research: dict = Field(default_factory=dict)
+    review_prompts: list[dict] = Field(default_factory=list)
+    manifest: dict = Field(default_factory=dict)
+    # Absent before 2026-12-28, when only the daily brief checked payouts.
+    dividends: DividendCheckResult | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator('as_of')
+    @classmethod
+    def zoned(cls, value):
+        if datetime.fromisoformat(value).utcoffset() is None:
+            raise ValueError('监控快照须有时区')
+        return value
+
+
+StopLevel = Literal['near', 'stop1', 'stop2']
+
+
+class StopState(Value):
+    """``levels`` is the worst level alerted on ``date``; ``last`` is what each holding read when last checked."""
+    date: CalendarDate | None = Field(default=None, exclude_if=lambda v: v is None)
+    levels: dict[Code, StopLevel] = Field(default_factory=dict)
+    # States saved before 2026-12-28 lack it, so their alerted levels stand in for the last reading.
+    last: dict[Code, StopLevel] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @field_validator('date', mode='before')
+    @classmethod
+    def calendar_day(cls, value):
+        if type(value) is CalendarDate:
+            return value
+        if isinstance(value, str) and len(value) == 10 and CalendarDate.fromisoformat(value).isoformat() == value:
+            return value
+        raise ValueError('止损预警状态日期须为 YYYY-MM-DD')
+
+
+class StopAlert(Value):
+    code: Code
+    level: StopLevel
+
+
+class StopAlertResult(Value):
+    status: Literal['outside_session', 'no_holdings', 'unavailable', 'no_alerts', 'alerts']
+    text: str = ''
+    state: StopState
+    alerts: list[StopAlert] = Field(default_factory=list)
 
 
 class HoldingsCheckResult(Value):
@@ -563,6 +568,15 @@ def _monitor_line_groups(items: Iterable[Escalation | DataGap], names: dict[str,
         codes = list(dict.fromkeys(item.code for item in group if item.code))
         who = '' if own_code and codes == [own_code] else '、'.join(names.get(c, c) for c in codes)
         yield who, text, group
+
+
+def dividend_lines(policy: MonitorSnapshot) -> list[tuple[str, str]]:
+    """Payouts the ledger may have missed, and holdings whose payouts could not be checked."""
+    found = policy.dividends
+    if found is None:
+        return []
+    return ([(r.code, f'疑似漏记分红：登记日 {r.item.record_date}，应收 {r.item.cash:.2f} 元，请核对券商流水') for r in found.findings]
+            + [(r.code, '分红未核对：数据获取失败') for r in found.failures])
 
 
 def monitor_attention(policy: MonitorSnapshot) -> dict:

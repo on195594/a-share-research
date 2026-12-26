@@ -225,7 +225,7 @@ def test_complete_prior_close_and_unconfirmed_scope():
     assert unknown.account.total_stop_risk_pct is None
 
 
-def test_stop_alert_once_per_level_per_day_and_holdings_check():
+def test_stop_alert_speaks_only_when_a_level_is_new_and_holdings_check():
     f = facts(policy=seeded())
 
     def evaluate(price, state, *, now=NOW):
@@ -237,7 +237,22 @@ def test_stop_alert_once_per_level_per_day_and_holdings_check():
     second = evaluate('7.9', first.state)
     assert [a.level for a in first.alerts + second.alerts] == ['stop1', 'stop2']
     assert evaluate('8.4', second.state).status == 'no_alerts'
-    assert evaluate('8.4', second.state, now=NOW + timedelta(days=1)).alerts
+    # A level still standing is not news the next day, nor is a milder one.
+    tomorrow = NOW + timedelta(days=1)
+    standing = evaluate('7.9', second.state, now=tomorrow)
+    assert standing.status == 'no_alerts' and standing.state.last == {CODE: 'stop2'} and standing.state.levels == {}
+    # Recovering first makes the next breach news again, but only once in a day.
+    recovered = evaluate('9.9', standing.state, now=tomorrow)
+    assert recovered.state.last == {}
+    again = evaluate('8.4', recovered.state, now=tomorrow)
+    assert [a.level for a in again.alerts] == ['stop1']
+    wobble = evaluate('9.9', again.state, now=tomorrow)
+    assert evaluate('8.4', wobble.state, now=tomorrow).status == 'no_alerts'
+    assert evaluate('8.4', wobble.state, now=NOW + timedelta(days=4)).alerts
+    # A state saved before readings were kept stands in with what it alerted, so an upgrade repeats nothing.
+    legacy = models.StopState(date=NOW.date(), levels={CODE: 'stop1'})
+    assert evaluate('8.4', legacy, now=tomorrow).status == 'no_alerts'
+    assert [a.level for a in evaluate('7.9', legacy, now=tomorrow).alerts] == ['stop2']
     assert evaluate('8.4', second.state, now=NOW.replace(hour=16)).status == 'outside_session'
     result = engine.evaluate_stop_alert([f], {CODE: quote(stamp=NOW - timedelta(minutes=16))},
                                         now=NOW, previous_state=models.StopState())
@@ -344,12 +359,14 @@ def test_huadong_dividend_entitlement_and_watermark():
     assert not partly.checked_through
     failure = check(None, status='failed')
     assert failure.failures and not failure.checked_through
-    result = models.DividendCheckResult.model_validate_json(result.model_dump_json())
-    brief = engine.evaluate_daily_brief(monitor([f], {CODE: quote('29.50')}), result, today=NOW.date())
-    assert brief.status == 'ready' and '应收280.00元' in brief.text
+    snap = monitor([f], {CODE: quote('29.50')})
+    assert 'dividends' not in snap.model_dump() and models.dividend_lines(snap) == []
+    snap = models.MonitorSnapshot.model_validate_json(snap.model_copy(update=dict(dividends=result)).model_dump_json())
+    assert models.dividend_lines(snap) == [(CODE, '疑似漏记分红：登记日 2026-09-17，应收 280.00 元，请核对券商流水')]
+    assert '未核对' in models.dividend_lines(snap.model_copy(update=dict(dividends=failure)))[0][1]
 
 
-def test_verified_l3_trade_and_watch_signals_drive_review_and_brief():
+def test_verified_l3_trade_and_watch_signals_drive_review():
     state = reviewed()
     buy_case = state.l3_conditions[0].model_copy(update={'status': 'triggered'})
     watch = buy_case.model_copy(update={'id': 12, 'status': 'watch', 'next_review_date': None})
@@ -359,8 +376,6 @@ def test_verified_l3_trade_and_watch_signals_drive_review_and_brief():
     assert snap.action_status == 'trade_candidate' and snap.requires_user_confirmation
     assert [(e.reason_code, e.candidate) for e in snap.escalations] == [
         ('l3_candidate', 'trade'), ('l3_watch', 'review')]
-    report = engine.evaluate_daily_brief(snap, models.DividendCheckResult(checked=1), today=NOW.date())
-    assert '#11 减仓' in report.text and '未设复核日' in report.text
     unverified = buy_case.model_copy(update={'condition_scope': 'non_core'})
     blocked = monitor([facts(analysis=state.model_copy(update={'l3_conditions': [unverified]}))], {CODE: quote()})
     assert blocked.action_status == 'review_candidate'
@@ -553,9 +568,9 @@ def _conc_snapshot(positions, *, industry=None, unpriced=(), **options):
 def test_industry_concentration_thresholds(positions, expected_warn, check_weight_pct, check_risk_pct):
     payload = _conc_snapshot(positions)
     warnings = payload['account']['concentration']
-    brief = engine.format_daily_brief(payload, [], '2026-11-02')
+    watch = models.monitor_attention(models.MonitorSnapshot.model_validate(payload))['watch']
     if not expected_warn:
-        assert warnings == [] and '集中' not in brief
+        assert warnings == [] and watch == []
         return
     [warning] = warnings
     assert warning['kind'] == 'industry' and warning['industry'] == '电气设备'
@@ -565,74 +580,7 @@ def test_industry_concentration_thresholds(positions, expected_warn, check_weigh
     else:
         assert warning['stock_value_pct'] < 45 and warning['stop_risk_limit_pct'] == 4
     assert warning['stop_risk_pct'] == pytest.approx(check_risk_pct)
-    assert '行业集中 电气设备' in brief
-
-
-# --- Daily brief formatting ---
-
-
-def _brief_holding(code, price, quote_date='2026-10-22', l3=None):
-    return {
-        'code': code, 'name': f'fixture-{code}',
-        'quote': {'price': price, 'quote_date': quote_date, 'daily_change_pct': -1.43, 'relative_change_pct': None},
-        'stop_loss_15': 24.824, 'stop_loss_20': 23.364, 'stop_risk_pct': None, 'portfolio_weight_pct': None,
-        'p3_gate': {'status': 'not_applicable', 'reason_code': 'stop_loss_20_not_triggered'},
-        'alerts': [], 'l3': {'contract': 'versioned', 'conditions': l3 or []},
-    }
-
-
-def _brief_snapshot(holdings, escalations=(), review_status='cleared', **account_overrides):
-    account = {
-        'portfolio_value': None, 'stock_weight_pct': None, 'total_stop_risk_pct': None,
-        'known_stop_risk_lower_bound': None, 'risk_policy': {'max_position_risk_pct': 6, 'max_portfolio_risk_pct': 18},
-        'portfolio_value_as_of': None, 'denominator_scope_status': 'provided', **account_overrides,
-    }
-    return {'as_of': '2026-10-22T15:30:05+08:00', 'review_status': review_status, 'valuation_status': 'exact',
-            'account': account, 'holdings': holdings, 'escalations': list(escalations), 'data_gaps': []}
-
-
-def test_brief_lists_stop_distance_triggers_due_l3_and_extras():
-    l3 = [
-        {'id': 35, 'status': 'watch', 'next_review': '2026-10-29'},
-        {'id': 34, 'status': 'not_triggered', 'next_review': '2026-10-28'},
-        {'id': 36, 'status': 'not_triggered', 'next_review': '2027-04-30'},
-        {'id': 37, 'status': 'watch', 'next_review': '2026-10-30'},
-        {'id': 38, 'status': 'pending', 'next_review': '2027-03-31'},
-    ]
-    holding = _brief_holding('000963', 26.21, l3=l3)
-    holding['quote']['daily_change_pct'] = -3.10
-    snap = _brief_snapshot([holding], [{'code': '000963', 'reason_code': 'daily_drop', 'detail': 'daily change -3.1%'},
-                                       {'code': None, 'reason_code': 'denominator_missing', 'detail': 'x'}])
-    brief = engine.format_daily_brief(snap, ['000963 疑似漏记分红'], '2026-10-22')
-    assert 'fixture-000963 26.21 -3.10% ｜距止损 5.3%' in brief
-    assert ('今日需处理 2 项：\n- fixture-000963：异常跌幅 -3.10%，待查归因；'
-            'L3 1 条观察中，冻结新增风险，2026-10-29 复核（#35）；'
-            'L3 1 条未触发，2026-10-28 例行复核（#34）\n- 000963 疑似漏记分红\n') in brief
-    assert all(f'#{i}' not in brief for i in (36, 37, 38))
-    assert 'denominator' not in brief and 'daily change' not in brief
-
-
-def test_risk_breaches_keep_ratio_limit_and_partial_portfolio_lower_bound():
-    holding = _brief_holding('000963', 26.21)
-    holding['stop_risk_pct'] = 7.11
-    snap = _brief_snapshot([holding], [{'code': '000963', 'reason_code': 'risk_budget_exceeded'}],
-                           review_status='review_required', portfolio_value=100_000, total_stop_risk_pct=15.62)
-    brief = engine.format_daily_brief(snap, [], '2026-10-22')
-    assert '- fixture-000963：单股止损风险 7.11% / 6%（超限）\n' in brief
-    assert '第二档止损风险 15.6% / 预算 18%（余 2.4 点）' in brief
-
-    snap['account'].update(total_stop_risk_pct=None, known_stop_risk_lower_bound=23_800)
-    snap['escalations'].append({'code': None, 'reason_code': 'risk_budget_exceeded'})
-    partial = engine.format_daily_brief(snap, [], '2026-10-22')
-    assert '- 组合：组合止损风险下限 23.80% / 18%（超限）' in partial
-    assert '第二档止损风险不完整（下限 23.80% / 预算 18%）' in partial
-
-    snap['escalations'] = [{'code': None, 'reason_code': 'denominator_missing'}]
-    snap['data_gaps'] = [{'code': None, 'field': 'account_scope'}]
-    snap['account']['denominator_scope_status'] = 'unknown'
-    blocked = engine.format_daily_brief(snap, [], '2026-10-22')
-    assert '总资产 100,000 元，估值时点待核，账户范围待核；账户范围待核，风险预算暂不可算' in blocked
-    assert '23.80%' not in blocked and '均未触发' not in blocked
+    assert '行业集中 电气设备' in watch[0][1]
 
 
 # --- Cycle analysis models, escalation vocabulary & owner-facing monitor lines ---

@@ -81,7 +81,7 @@ def run_once(conn, lane: str) -> bool:
         log.exception("report_rc 空闲续补失败；不影响研究队列，下轮冷却后重试")
     if _stopping():
         return False
-    if datetime.now(db.SHANGHAI).hour != event_discovery.DISCLOSURE_PRIORITY_HOUR:
+    if datetime.now(db.SHANGHAI).hour not in event_discovery.DISCLOSURE_PRIORITY_HOURS:
         try:
             if event_discovery.tick(conn):
                 return True

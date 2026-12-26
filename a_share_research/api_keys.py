@@ -34,6 +34,13 @@ def is_active(conn: sqlite3.Connection, key_id: int) -> bool:
         """, (key_id,)).fetchone() is not None
 
 
+def active_principal(conn: sqlite3.Connection, key_id: int) -> Principal | None:
+    """The identity behind a queued task, unless its grant was revoked while it waited."""
+    if not is_active(conn, key_id):
+        return None
+    return Principal(*conn.execute("SELECT id, role FROM api_keys WHERE id=?", (key_id,)).fetchone())
+
+
 def assert_no_active_research_keys(conn: sqlite3.Connection) -> None:
     if conn.execute("SELECT 1 FROM api_keys WHERE role='research' AND revoked_at IS NULL LIMIT 1").fetchone():
         raise RuntimeError("存在未撤销的 research 凭据；请先撤销后再启动")

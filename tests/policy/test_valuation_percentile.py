@@ -6,7 +6,7 @@ import pandas as pd
 import pytest
 
 from a_share_research import market, sources
-from a_share_research.policy import monitor_engine as engine, service
+from a_share_research.policy import models, monitor_engine as engine, service
 from policy.test_monitor import NOW, baseline, facts, monitor, quote
 
 END = date(2026, 12, 23)
@@ -99,17 +99,15 @@ def test_each_framework_is_reminded_above_its_own_sell_line(percentile, reminded
     assert {labels[e.code] for e in result.escalations if e.reason_code == 'valuation_exit_review'} == reminded
 
 
-def test_sell_line_reminder_reaches_the_review_status_and_the_daily_brief(monkeypatch):
+def test_sell_line_reminder_reaches_the_review_status_and_the_pending_list():
     plain = monitor([facts(policy=baseline())], {'000963': quote()})
     result = monitor([facts(policy=baseline())], {'000963': quote()}, valuation_percentiles={'000963': observed(92.3)})
     assert (result.action_status, result.stop_reason) == ('review_candidate', None)
     assert (result.data_status, result.data_gaps) == (plain.data_status, plain.data_gaps)
-    brief = engine.format_daily_brief(result.model_dump(), [], NOW.date().isoformat())
-    assert 'PE TTM 近 5 年分位 92.30%（2026-12-09 收盘），超过卖出线 85%' in brief.split('今日需处理')[1]
+    assert any('PE TTM 近 5 年分位 92.30%（2026-12-09 收盘），超过卖出线 85%' in line for _, line in models.monitor_attention(result)['review'])
 
 
-@pytest.mark.parametrize('action', ['monitor', 'daily_brief'])
-def test_both_collecting_actions_capture_percentiles(monkeypatch, tmp_path, action):
+def test_monitor_captures_percentiles_and_payouts(monkeypatch, tmp_path):
     stock = holding('000963', 'A通用')
     monkeypatch.setattr(market, 'quote_session', lambda now: NOW.date().isoformat())
     monkeypatch.setattr(market, 'fetch_monitor_price_quotes', lambda codes, *a, **kw: ({'000963': None}, None))
@@ -119,4 +117,5 @@ def test_both_collecting_actions_capture_percentiles(monkeypatch, tmp_path, acti
     monkeypatch.setattr(service, '_percentiles', lambda stocks, *a: {s.cycle.code: observed(90) for s in stocks})
     capture = engine.Capture(risk_policy={}, account_scope='paper', ledger_cash=0, cycles=[stock], now=NOW,
                              quote_day=NOW.date())
-    assert set(service._collect(capture, action, tmp_path / 'app.db').valuation_percentiles) == {'000963'}
+    collected = service._collect(capture, 'monitor', tmp_path / 'app.db')
+    assert set(collected.valuation_percentiles) == set(collected.histories) == {'000963'}

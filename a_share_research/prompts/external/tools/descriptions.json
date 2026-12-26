@@ -1,5 +1,5 @@
 {
-  "schedule_run": "按上海时段受理或查回定时任务；扫描运行中可按原时段轮询",
+  "schedule_run": "按上海时段受理或查回定时任务；closing 依次完成披露扫描、收盘评估和资金决定，运行中按原时段轮询",
   "schedule_ack": "打印正文后确认本凭据的定时运行；重复确认返回原记录",
   "research_company_overview": "读取公司研究、公告复核、本次持仓周期与已保存的监控判断",
   "account_portfolio_analysis": "独立分析已核实持仓和当前行情，不继承研报或政策。request_id、task_id、latest 三选一。；交付原报告与时点，不用已有判断改写；用户明确要求重看才换 request_id",
