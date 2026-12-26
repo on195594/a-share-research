@@ -28,6 +28,8 @@ function runContextSchema(runId: number, profileSha256: string) {
       review: s.obj({ evidence: s.arr(name), submit: name }),
     }),
     workspace: s.obj({ author: name, review: name, author_writable: s.arr(name) }),
+    // A blind question is cleared before the author's first call, so nothing personal reaches the author.
+    screen: s.opt(s.obj({ status: s.lit("classify") }, { open: true })),
     run_id: s.lit(runId), effective_model_call_limit: safeInt(),
     remaining_ms: s.num(), profile_sha256: s.lit(profileSha256),
     system_prompt: s.str({ minLength: 1 }), prompt: s.str({ minLength: 1 }),
@@ -173,19 +175,22 @@ export async function runResearch(client: McpClient, models: Models, profile: Pr
     // A worker receipt may ask for classifier answers before it decides; the runner only does the I/O.
     async function callAndSettle(name: string, args: Record<string, unknown>, signal?: AbortSignal) {
       let current = await callWorker(name, args, signal);
-      while (!current.reply.isError && current.data?.status === "classify") {
-        const purpose = current.data.purpose;
-        if (typeof purpose !== "string" || !Object.hasOwn(classifiers, purpose)) throw new RunnerError(1, "Invalid worker control receipt");
-        const resolved = classifiers[purpose];
-        const requests = current.data.requests as unknown as ClassifyRequest[];
-        if (!Array.isArray(requests) || !requests.length || requests.some(r => typeof r?.context !== "object" || r.context === null)) {
-          throw new RunnerError(1, "Invalid worker control receipt");
-        }
-        const results = await Promise.all(requests.map(request => classify(resolved, request, signal)));
-        current = await callWorker("classify_result", { results }, signal);
-        if (current.reply.isError) throw new RunnerError(1, "classify_result failed");
-      }
+      while (!current.reply.isError && current.data?.status === "classify") current = await settle(current.data, signal);
       return current;
+    }
+
+    async function settle(receipt: JsonObject, signal?: AbortSignal) {
+      const purpose = receipt.purpose;
+      if (typeof purpose !== "string" || !Object.hasOwn(classifiers, purpose)) throw new RunnerError(1, "Invalid worker control receipt");
+      const resolved = classifiers[purpose];
+      const requests = receipt.requests as unknown as ClassifyRequest[];
+      if (!Array.isArray(requests) || !requests.length || requests.some(r => typeof r?.context !== "object" || r.context === null)) {
+        throw new RunnerError(1, "Invalid worker control receipt");
+      }
+      const results = await Promise.all(requests.map(request => classify(resolved, request, signal)));
+      const settled = await callWorker("classify_result", { results }, signal);
+      if (settled.reply.isError) throw new RunnerError(1, "classify_result failed");
+      return settled;
     }
 
     function streamCall(step: "author" | "review", role: ResolvedRole,
@@ -346,6 +351,10 @@ export async function runResearch(client: McpClient, models: Models, profile: Pr
       return { prompt, recorder };
     }
 
+    if (start.screen) {
+      const { data } = await settle(start.screen as JsonObject);
+      if (data?.status !== "ready") throw new RunnerError(1, "Research question was not cleared");
+    }
     const writer = session("author", authorRole, start.system_prompt);
     try {
       const result = await writer.prompt(start.prompt);

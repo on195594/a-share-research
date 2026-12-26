@@ -489,6 +489,21 @@ test("workspace confinement refuses escapes, links and writes outside the writab
   assert.match(reviewer.check("write", { path: "secret.md" }) ?? "", /只能写/);
 });
 
+test("a blind question is screened before the author's first model call, and only a cleared one proceeds", async () => {
+  const context = { state: { question: "q" }, questions: { question: { type: "bool", instructions: "personal?" } } };
+  const screen = { status: "classify", purpose: "support", requests: [{ context }] };
+  const classifier: Classifier = { classify: async () => ({
+    ...profile.classifiers.support, stopReason: "stop", answers: { question: { type: "bool", probability: 0 } },
+  }) as never };
+  const reply = (status: string) => (name: string) => name === "classify_result" ? { status } : name === "submit" ? review : done;
+  const cleared = worker([["submit"], ["review_submit"]], reply("ready"), { classifier, context: { screen }, memory: true });
+  assert.deepEqual(await cleared.run(), { status: "complete" });
+  assert.equal(cleared.events[0], "classify_result");
+  const refused = worker([["submit"]], reply("failed"), { classifier, context: { screen }, memory: true });
+  await assert.rejects(refused.run(), /not cleared/);
+  assert.equal(refused.requests.length, 0);
+});
+
 test("classify receipts route by purpose, audit actual identity, and reject unresolvable classifiers before inference", async () => {
   const supportContext = { state: { sentence: "s" }, questions: { c0: { type: "bool", question: "supported?" } } };
   const issuesContext = { state: { report: "r" }, questions: { i0_category: { type: "choice", question: "category?" } } };

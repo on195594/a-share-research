@@ -37,10 +37,10 @@ def write(session, text=TEXT, **fields):
 
 
 def classified(receipt):
-    """Every cited sentence consistent."""
+    """Every cited sentence consistent, and a blind question public."""
     def answer(key, question):
         if question["type"] == "bool":
-            return {"probability": 0.95}
+            return {"probability": 0.01 if key == "question" else 0.95}
         return {"choice": "consistent", "probabilities": {"consistent": 0.96, "contradicted": 0.02, "absent": 0.02}}
     return {"results": [{"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
                          "stop_reason": "stop", "usage": {}, "seconds": 0.1,

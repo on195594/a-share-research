@@ -75,11 +75,11 @@ def _forget_close(conn, scope: str, close_day: str) -> None:
             conn.execute(restore)
 
 
-def _research(conn, code: str, *, independent: bool = False) -> dict:
+def _research(conn, code: str, *, independent: bool = False, question: str | None = None) -> dict:
     from a_share_research import reading, service, worker
 
     who = service.requester(conn, _actor(conn, "owner"))
-    task = service.request_research(conn, who, "trial", code, independent=independent)
+    task = service.request_research(conn, who, "trial", code, independent=independent, question=question or "")
     worker.run_once(conn, "slow")
     run = conn.execute("SELECT id, status, error, identity FROM runs WHERE id=?", (task["run_id"],)).fetchone()
     report = conn.execute("SELECT id FROM reports WHERE run_id=? AND passed=1", (run["id"],)).fetchone()
@@ -146,7 +146,7 @@ def run(capability: str, code: str | None, question: str | None = None, *, indep
         # Work accepted before the backup belongs to production; the copy must not repeat it.
         for table in ("runs", "capital_decision_tasks", "portfolio_analysis_tasks"):
             conn.execute(f"UPDATE {table} SET status='failed', error='试跑副本不执行' WHERE status IN ('queued', 'running')")
-        outcome = {"research": partial(_research, independent=independent), "capital": _capital,
+        outcome = {"research": partial(_research, independent=independent, question=question), "capital": _capital,
                    "portfolio": partial(_portfolio, question=question),
                    "announcement": _announcement}[capability](conn, code)
     if "calls" in outcome:
@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("code", nargs="?", help="股票代码，仅 research 需要")
     parser.add_argument("--database", type=Path, default=LIVE, help="来源库，默认线上；可指向备份目录里的 app.db")
     parser.add_argument("--independent", action="store_true", help="独立盲研，可抽查未入选的公司，仅 research 可用")
-    parser.add_argument("--question", help="持仓分析要回答的问题，仅 portfolio 可用")
+    parser.add_argument("--question", help="要回答的问题，仅 research 和 portfolio 可用")
     parser.add_argument("--models", type=Path, help="试用的 models.json；默认沿用来源库旁的配置")
     parser.add_argument("--output", type=Path, help="全新目录，默认建在评估目录下")
     args = parser.parse_args(argv)
@@ -169,8 +169,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("research 需要股票代码，其他能力不需要")
     if args.independent and args.capability != "research":
         parser.error("--independent 仅用于 research")
-    if args.question and args.capability != "portfolio":
-        parser.error("--question 仅用于 portfolio")
+    if args.question and args.capability not in ("research", "portfolio"):
+        parser.error("--question 仅用于 research 和 portfolio")
     if args.models and not args.models.is_file():
         parser.error(f"模型配置不存在：{args.models}")
     os.umask(0o077)

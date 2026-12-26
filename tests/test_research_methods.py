@@ -143,7 +143,9 @@ def test_method_card_update_does_not_rewrite_inflight_catalog(tmp_path, monkeypa
 
     def run(session):
         current = asyncio.run(fetch(session))
-        observed.append((current, session._context()["system_prompt"], evidence_files(session.material)))
+        context = session._context()
+        assert session._classify_result(memos.classified(context["screen"])) == {"status": "ready"}
+        observed.append((current, context["system_prompt"], evidence_files(session.material)))
         target.write_bytes(original if len(observed) == 2 else updated)
         assert asyncio.run(fetch(session)) == current
         # Method text cannot stand in for evidence of this company's receipts.

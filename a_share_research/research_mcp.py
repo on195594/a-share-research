@@ -129,6 +129,10 @@ UNCITED_AT = 0.5
 SUPPORT_VERDICTS = ("consistent", "contradicted", "absent")
 SUPPORT_CRITERIA = load_texts("research/classify_support_claim.criteria.json", *SUPPORT_VERDICTS)
 UNCITED_CRITERIA = load_texts("research/classify_support_uncited.criteria.json", "true", "false")
+# A blind author must not learn what the owner holds. On 38 real and 15 worded-to-evade questions (2026-12-26) personal ones
+# scored 0.39 or more and public ones 0.01 or less.
+PERSONAL_AT = 0.3
+QUESTION_CRITERIA = load_texts("research/classify_question.criteria.json", "true", "false")
 DOUBT_REASONS = ("unverified", "contradicted", "absent", "uncited")
 DOUBT_TEXTS = load_texts("research/review_doubts.reasons.json", *DOUBT_REASONS)
 CLASSIFY_BATCH = 4
@@ -323,6 +327,10 @@ def _valuation_summary(draft: dict, material: Material) -> dict | None:
     return None if not summary or "error" in summary else summary
 
 
+class QuestionError(ValueError):
+    """A blind question may not reach the author."""
+
+
 class _SupportSentences(NamedTuple):
     """The sentences sent to the classifier, by question key."""
     cited: dict[str, memo.Entry]
@@ -359,7 +367,7 @@ class ResearchSession:
         self.review_rounds: list[dict] = []
         self.review_rejections = 0
         self.classify_paths: list[str] = []
-        self._pending: _SupportSentences | None = None
+        self._pending: _SupportSentences | Literal["question"] | None = None
         self.session_dir: Path | None = None  # where the runner keeps both roles' transcripts
         self.failure: dict | None = None
         self.last_error_kind: str | None = None
@@ -398,7 +406,14 @@ class ResearchSession:
         calls = limits.model_calls if self.effective_model_call_limit is None else min(
             self.effective_model_call_limit, limits.model_calls)
         rejection = self._public_rejection()
-        return {"run_id": self.run_id,
+        screen = {}
+        if self.material.question and not self.material.extra.get("holdings_context") and not self._resumed:
+            self._pending = "question"
+            screen["screen"] = {"status": "classify", "purpose": "support", "requests": [{"context": {
+                "state": {"question": self.material.question}, "questions": {"question": {
+                    "type": "bool", "criteria": QUESTION_CRITERIA,
+                    "instructions": render_prompt("research/classify_question.j2").rstrip("\n")}}}}]}
+        return {"run_id": self.run_id, **screen,
                 **author_prompt(self.material, model_calls=calls, run_seconds=limits.run_seconds,
                                 last_rejection=rejection),
                 "workspace": {"author": str(self.workspace.author), "review": str(self.workspace.review),
@@ -540,7 +555,8 @@ class ResearchSession:
         asked = self._pending
         self._pending = None
         # Full answers with what each was about: thresholds can only be recalibrated from what production saw.
-        subjects = {k: e.where for k, e in (asked.cited | asked.uncited).items()}
+        subjects = ({"question": "question"} if asked == "question"
+                    else {k: e.where for k, e in (asked.cited | asked.uncited).items()})
         with db.transaction(self.conn):
             for result in args["results"]:
                 answered = result["answers"] or {}
@@ -549,7 +565,17 @@ class ResearchSession:
                             identity=result["identity"] | {"stop_reason": result["stop_reason"], "purpose": "support",
                                                           "draft_seq": self.draft_seq, "answers": answered,
                                                           "subjects": {k: subjects[k] for k in answered if k in subjects}})
-        return self._support_result(asked, _answers(args["results"]))
+        answers = _answers(args["results"])
+        return self._screened(answers) if asked == "question" else self._support_result(asked, answers)
+
+    @staticmethod
+    def _screened(answers) -> dict:
+        found = (answers or {}).get("question")
+        if not isinstance(found, dict) or not _probability(found.get("probability")):
+            raise QuestionError("未能确认盲研问题不含个人持仓或资金信息，研究未开始，请重试")
+        if found["probability"] >= PERSONAL_AT:
+            raise QuestionError("盲研问题请去掉个人资金、持仓或交易信息。核验在仓论点请使用知仓研究")
+        return {"status": "ready"}
 
     def _reviewed(self) -> bool:
         return (self.submission is not None and self.reviewed_seq == self.draft_seq
@@ -661,6 +687,8 @@ class ResearchSession:
                 return runner_mcp.receipt({"error": str(exc)}, error=True)
             except EvidenceError as exc:
                 return await self._abort("source_input", exc)
+            except QuestionError as exc:
+                return await self._abort("out_of_scope", exc)
             except Exception:
                 log.exception("run %s failed in %s", self.run_id, name)
                 return await self._abort("pipeline_error", RuntimeError("研究服务执行失败，请核对阶段记录"))

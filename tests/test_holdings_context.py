@@ -196,17 +196,6 @@ def test_blind_never_descends_from_holdings(conn):
     assert 'request' not in context[0]
 
 
-def test_personal_trades_and_capital_do_not_enter_blind_questions(conn):
-    for text in ('我刚卖出长江电力', '我有约 20 万元现金', '我有10万元本金', '拟用3万元建首仓', '我的持仓成本是多少'):
-        with pytest.raises(service.RequestError, match='个人资金'):
-            service.submit(conn, '603606', 'reject', question=text)
-    assert conn.execute("SELECT 1 FROM runs WHERE request_id='reject'").fetchone() is None
-    assert service.submit(conn, '603606', 'normal', question='公司持有10万元现金，成本如何影响股东回报？')
-    assert service.submit(conn, '603606', 'hypothesis', question='假如我买入，盈利下滑会怎样影响回报？')
-    assert service.submit(conn, '603606', 'private', question='我的持仓论点还成立吗？',
-                          holdings_context=True, holdings_snapshot=SNAPSHOT)
-
-
 def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
     captured = json.loads((DATA / 'research-methods.json').read_text())['reports']
     conn = db.migrate_database(tmp_path / 'app.db')

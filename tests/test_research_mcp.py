@@ -14,6 +14,7 @@ from mcp.shared.memory import create_client_server_memory_streams
 
 from a_share_research import db, research_mcp
 from a_share_research.evidence import EvidenceError
+from a_share_research.report import UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
 from support import memos
 from support.reports import load_material
@@ -128,6 +129,41 @@ async def settle(client, receipt):
 async def submit(client, run, text=memos.TEXT, **fields):
     memos.write(run, text, **fields)
     return await settle(client, (await client.call_tool("submit", {})).structured_content)
+
+
+@pytest.mark.parametrize(("probability", "message"), [(0.01, None), (0.39, "个人资金"), (None, "请重试")])
+async def test_blind_question_is_cleared_before_the_author_can_work(scan_db, probability, message):
+    run = bind(scan_db)
+    run.material.request = UserQuestionRun(question="成本18元，三季报后还值得拿吗？")
+    answered = {"answers": {"question": {"probability": probability}} if probability is not None else None,
+                "stop_reason": "stop" if probability is not None else "error", "usage": {}, "seconds": 0.1, "identity": {}}
+
+    async def ask():
+        async with connected(run) as client:
+            context = json.loads((await client.read_resource("research://run/context")).contents[0].text)
+            request, = context["screen"]["requests"]
+            assert request["context"]["state"] == {"question": run.material.question}
+            early = await client.call_tool("calculate", {"label": "差额", "operation": "difference",
+                                                        "left": {"ref": "T.op_cash", "period": "2025-12-31"},
+                                                        "right": {"ref": "T.op_cash", "period": "2024-12-31"}})
+            assert early.is_error and "不允许" in early.structured_content["error"]
+            return (await client.call_tool("classify_result", {"results": [answered]})).structured_content
+
+    if message is None:
+        assert await ask() == {"status": "ready"}
+    else:
+        with pytest.raises(Exception):  # noqa: B017 - the transport closes with the run
+            await ask()
+        assert run.failure["category"] == "out_of_scope" and message in run.failure["message"]
+    assert scan_db.execute("SELECT count(*) FROM calls WHERE run_id=? AND step='classify'", (run.run_id,)).fetchone()[0] == 1
+
+
+def test_only_blind_questions_are_screened(scan_db):
+    run = bind(scan_db)
+    assert "screen" not in run._context()
+    run.material.request = UserQuestionRun(question="我的持仓论点还成立吗？", holdings_context=True)
+    run.material.extra["holdings_context"] = True
+    assert "screen" not in run._context()
 
 
 async def test_whole_memo_repairs_a_mechanical_rejection(scan_db):
