@@ -167,6 +167,36 @@ def test_ledger_events_and_real_closes_drive_the_daily_series(book):
         daily(book, end=date(2026, 11, 1))
 
 
+def test_each_close_splits_its_gain_by_security_and_names_its_neighbours(book):
+    # One day with every kind of ledger cash: a purchase, a sale at a gain, a payout booked after the close,
+    # interest, and a deposit that is nobody's gain.
+    post(book, [
+        Event(kind='buy', code='601899', shares=300, price='26.50', fees='5', occurred_at='2026-11-13T10:00:00+08:00'),
+        Event(kind='sell', code='601600', shares=400, price='9', fees='5', tax='1', occurred_at='2026-11-13T11:00:00+08:00'),
+        Event(kind='deposit', cash='5000', occurred_at='2026-11-13T11:30:00+08:00'),
+        Event(kind='cash_income', cash='3', occurred_at='2026-11-13T12:00:00+08:00'),
+        Event(kind='dividend', code='601600', cash='70', occurred_at='2026-11-13T16:30:00+08:00')])
+    before, on = date(2026, 11, 12), date(2026, 11, 13)
+    day = daily(book, day=on)['day']
+    assert (day['date'], day['previous'], day['following']) == ('2026-11-13', '2026-11-12', '2026-11-16')
+    result = day['result']
+    amounts = {c['code']: Decimal(c['amount']) for c in result['contributions']}
+    assert amounts == {
+        '601899': 300 * CLOSES['601899'][on] - 7955,
+        '601600': 600 * CLOSES['601600'][on] - 1000 * CLOSES['601600'][before] + 3594 + 70}
+    assert (result['income'], result['flow']) == ('3.00', '5000.00')
+    assert Decimal(result['gain']) == sum(amounts.values()) + 3
+    assert [c['code'] for c in result['contributions']] == sorted(amounts, key=amounts.get)
+
+    # The base close has no gain, and a close still waiting for prices is offered without one.
+    assert daily(book, day=before)['day'] == dict(date='2026-11-12', previous=None, following='2026-11-13', result=None)
+    waiting = daily(book, index={d: v for d, v in INDEX.items() if d != max(INDEX)})
+    assert waiting['day'] == dict(date='2026-11-23', previous='2026-11-20', following=None, result=None)
+    assert waiting['pending_days'] == ['2026-11-23']
+    with pytest.raises(ledger.LedgerError, match='2026-11-14 不是已收盘的交易日'):
+        daily(book, day=date(2026, 11, 14))
+
+
 def test_series_stops_before_an_unpublished_close_and_carries_suspensions(book):
     post(book, [Event(kind='buy', code='601899', shares=300, price='26.50', fees='5.07',
                       occurred_at='2026-11-13T13:49:17+08:00', broker_id='buy')])
@@ -323,6 +353,12 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             newest = html.select_one('[aria-label="逐日净值"] tbody tr')
             assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
             assert html.select_one('.nav-performance .lead').get_text(' ', strip=True) == '跑赢基准 1.95 个百分点'
+            section = html.select_one('#daily')
+            assert '2026-11-23' in section.h2.get_text() and '没有资金决定记录' in section.get_text()
+            earlier = section.select_one('.day-nav a[rel=prev]')['href']
+            other = BeautifulSoup((await browser.get('/account/nav' + earlier.split('#')[0])).text, 'html.parser')
+            assert '2026-11-20' in other.select_one('#daily h2').get_text()
+            assert other.select_one('#daily [aria-current=date]').get_text() == '2026-11-20'
             # A young account's month window is the whole span, so it is not repeated.
             assert len(html.select('.period-table tbody tr')) == 1
             nav_market['index'].pop(date(2026, 11, 13))

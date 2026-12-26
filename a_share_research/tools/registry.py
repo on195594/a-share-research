@@ -186,6 +186,7 @@ class AccountObserve(Account):
 class AccountNav(Account):
     start: Annotated[date, Field(strict=False)] | None = None
     end: Annotated[date, Field(strict=False)] | None = None
+    day: Annotated[date, Field(strict=False)] | None = None
 
 
 class CycleAnalysis(Account):
@@ -340,6 +341,8 @@ class AccountNavData(TypedDict):
     periods: list[dict]
     gaps: list[str]
     closes_behind: int
+    pending_days: list[str]
+    day: dict
     days: list[NavDay]
 
 
@@ -935,7 +938,7 @@ def _account_nav(ctx: Context, args: AccountNav) -> Payload:
     history = CloseHistory()
     return Payload(data=nav.daily(
         ctx.connection, ctx.principal, args.bound_id, today=nav.latest_close_day(datetime.now(db.SHANGHAI)),
-        start=args.start, end=args.end, fetch_trading_days=history.trading_days, fetch_index=history.index,
+        start=args.start, end=args.end, day=args.day, fetch_trading_days=history.trading_days, fetch_index=history.index,
         fetch_closes=history.closes, fetch_suspended=history.suspended))
 
 

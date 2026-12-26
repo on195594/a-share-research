@@ -5,8 +5,10 @@ already reconciles positions and cash against broker snapshots when a batch is p
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Generator
+from collections import defaultdict
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from itertools import pairwise
@@ -14,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from a_share_research import db
 from a_share_research.account import ledger, position_store
-from a_share_research.account.reconciliation import Event, Opening, project
+from a_share_research.account.reconciliation import Event, Opening, cash_change, project
 from a_share_research.core import account_nav
 from a_share_research.core.market_data import MarketDataError
 
@@ -73,6 +75,34 @@ def counts_at_close(event: Event, stamp: datetime) -> bool:
     # to that close rather than the next one.
     return event.occurred_at <= stamp or (event.kind in ('dividend', 'adjustment')
                                           and event.occurred_at.astimezone(db.SHANGHAI).date() == stamp.date())
+
+
+@dataclass
+class Moves:
+    """Ledger cash between two closes: each security's own, outside flows, and income or fees of no security."""
+    by_code: dict[str, Decimal] = field(default_factory=lambda: defaultdict(Decimal))
+    flow: Decimal = Decimal(0)
+    income: Decimal = Decimal(0)
+
+    @classmethod
+    def of(cls, events: Iterable[Event]) -> Moves:
+        moves = cls()
+        for event in events:
+            if event.code:
+                moves.by_code[event.code] += cash_change(event)
+            elif event.kind in ('deposit', 'withdrawal'):
+                moves.flow += _flow(event)
+            else:
+                moves.income += cash_change(event)
+        return moves
+
+    def contribution(self, code: str, before: Decimal, after: Decimal) -> Decimal:
+        """What one security added in yuan, given its value at both closes."""
+        return after - before + self.by_code.get(code, Decimal(0))
+
+    def reconcile(self, gain: Decimal, contributions: Iterable[Decimal]) -> None:
+        if gain != self.income + sum(contributions, Decimal(0)):
+            raise ledger.LedgerError('逐股贡献未能与账户盈亏核对，请先核账')
 
 
 def _close_on_or_before(closes: Closes, day: date):
@@ -142,18 +172,47 @@ def _valuations(holdings, first_day, today, fetch_closes, fetch_suspended, gaps)
             gaps.append(f'{code} 的 {unpublished[0]} 收盘价尚未发布，净值截至此前一个交易日')
             cutoff = min(cutoff or unpublished[0], unpublished[0])
 
-    days = []
+    days, values = [], {}
     for day, position, flow, weighted_flow in holdings:
         if cutoff is not None and day >= cutoff:
             break
-        assets = position.cash
+        values[day] = {}
         for code, shares in position.positions.items():
             price = _close_on_or_before(closes[code], day)
             if price is None:
                 raise ledger.LedgerError(f'{code} 在 {day} 及之前 30 天没有收盘价，无法估值', 503)
-            assets += price * shares
+            values[day][code] = price * shares
+        assets = position.cash + sum(values[day].values(), Decimal(0))
         days.append(account_nav.Valuation(date=day, total_assets=assets, flow=flow, weighted_flow=weighted_flow))
-    return days
+    return days, values
+
+
+def _day_detail(day, closes_due, rows, values, events):
+    """One close beside its neighbours. The result is absent for the base close and for closes not valued yet."""
+    closes_due = [d for d in closes_due if d >= rows[0]['date']]
+    if day is None:
+        day = closes_due[-1]
+    elif day not in closes_due:
+        raise ledger.LedgerError(f'{day} 不是已收盘的交易日；可查 {closes_due[0]} 至 {closes_due[-1]}', 422)
+    at = closes_due.index(day)
+    before, after = (closes_due[i].isoformat() if 0 <= i < len(closes_due) else None for i in (at - 1, at + 1))
+    detail = dict(date=day.isoformat(), previous=before, following=after, result=None)
+    index = next((i for i, row in enumerate(rows) if row['date'] == day), 0)
+    if not index:
+        return detail
+    previous, row = rows[index - 1:index + 1]
+    opened, closed = (datetime.combine(r['date'], time(15), db.SHANGHAI) for r in (previous, row))
+    moves = Moves.of(e for e in events if counts_at_close(e, closed) and not counts_at_close(e, opened))
+    old, new = values[previous['date']], values[day]
+    lines = {code: moves.contribution(code, old.get(code, Decimal(0)), new.get(code, Decimal(0)))
+             for code in old.keys() | new.keys() | moves.by_code.keys()}
+    gain = row['total_assets'] - previous['total_assets'] - row['flow']
+    moves.reconcile(gain, lines.values())
+    period = _period([previous, row], '当日', previous['date'], day)
+    return detail | dict(result={k: period[k] for k in ('account_return', 'benchmark_return', 'excess_percentage_points')} | dict(
+        gain=_text(gain, '0.01'), income=_text(moves.income, '0.01'), flow=_text(row['flow'], '0.01'),
+        contributions=[dict(code=code, amount=_text(amount, '0.01'))
+                       for code, amount in sorted(lines.items(), key=lambda item: (item[1], item[0]))]))
 
 
 def _first_funded(days):
@@ -173,7 +232,7 @@ def pool_high_water(opened_at: datetime, opening: Opening, events: list[Event], 
     holdings = _closing_positions(stamps, opening, events)
     day, stamp = stamps[-1]
     gaps = []
-    days = _valuations(holdings[:-1], opened_at.astimezone(db.SHANGHAI).date(), day - timedelta(days=1),
+    days, _ = _valuations(holdings[:-1], opened_at.astimezone(db.SHANGHAI).date(), day - timedelta(days=1),
                        history.closes, history.suspended, gaps)
     if gaps:
         raise ledger.LedgerError('；'.join(gaps), 503)
@@ -193,8 +252,8 @@ def daily(conn, principal, account_id: str, *, today: date,
           fetch_index: Callable[[date, date], Closes], fetch_closes: Callable[[str, date, date], Closes],
           fetch_trading_days: Callable[[date, date], set[date]],
           fetch_suspended: Callable[[str, date, date], set[date]],
-          start: date | None = None, end: date | None = None) -> dict:
-    """Return the NAV series from the opening close and the standard comparison periods."""
+          start: date | None = None, end: date | None = None, day: date | None = None) -> dict:
+    """Return the NAV series from the opening close, the standard comparison periods and one close in detail."""
     from a_share_research.market import CSI_800_TOTAL_RETURN
 
     with db.transaction(conn, immediate=False):
@@ -216,8 +275,8 @@ def daily(conn, principal, account_id: str, *, today: date,
         gaps.append(f'{message}，净值最晚截至此前一个交易日')
 
     holdings = _closing_positions(stamps, opening, events)
-    values = _valuations(holdings, first_day, last_close, fetch_closes, fetch_suspended, gaps)
-    days = [account_nav.Day(**point.model_dump(), benchmark=index[point.date]) for point in values]
+    points, values = _valuations(holdings, first_day, last_close, fetch_closes, fetch_suspended, gaps)
+    days = [account_nav.Day(**point.model_dump(), benchmark=index[point.date]) for point in points]
     first_funded = _first_funded(days)
     label_since_start = '开户以来'
     if first_funded:
@@ -248,7 +307,9 @@ def daily(conn, principal, account_id: str, *, today: date,
             raise ledger.LedgerError(f'{exc}；可查区间为 {rows[0]["date"]} 至 {as_of}', 422) from None
     return dict(account_id=account_id, method=METHOD, benchmark=CSI_800_TOTAL_RETURN, basis=BASIS,
                 opened_at=opened_at.isoformat(), as_of=as_of.isoformat(), periods=periods, gaps=gaps,
-                closes_behind=sum(day > as_of for day in closes_due),
+                closes_behind=sum(due > as_of for due in closes_due),
+                pending_days=[due.isoformat() for due in closes_due if due > as_of],
+                day=_day_detail(day, closes_due, rows, values, events),
                 days=[dict(date=row['date'].isoformat(), total_assets=_text(row['total_assets'], '0.01'),
                            flow=_text(row['flow'], '0.01'), nav=_text(row['nav'], '1e-6'),
                            benchmark=str(row['benchmark'])) for row in rows])

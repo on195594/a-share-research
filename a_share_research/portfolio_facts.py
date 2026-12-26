@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from a_share_research import db, market
 from a_share_research.account import ledger, nav
-from a_share_research.account.reconciliation import Event, Opening, cash_change, project
+from a_share_research.account.reconciliation import Event, Opening, project
 from a_share_research.core.account_nav import Valuation
 from a_share_research.core.market_data import MarketDataError
 
@@ -162,19 +162,15 @@ def capture(book: Book) -> Facts:
     prior_close = datetime.combine(previous, time(15), db.SHANGHAI)
     before = []
     corporate_actions = defaultdict(list)
-    flows = income = ZERO
-    movements: dict[str, Decimal] = defaultdict(Decimal)
+    since = []
     for event in book.events:
         if event.kind in ('adjustment', 'dividend'):
             corporate_actions[event.code].append(event.occurred_at.astimezone(db.SHANGHAI).date())
         if nav.counts_at_close(event, prior_close):
             before.append(event)
-        elif event.code:
-            movements[event.code] += cash_change(event)
-        elif event.kind in ('deposit', 'withdrawal'):
-            flows += nav._flow(event)
         else:
-            income += cash_change(event)
+            since.append(event)
+    moves = nav.Moves.of(since)
     base = project(book.opening, before) if book.opened_at <= prior_close else None
 
     held = book.current.positions
@@ -192,7 +188,7 @@ def capture(book: Book) -> Facts:
     prior_assets = base.cash if base else None
     assets = book.current.cash
     lines = []
-    for code in sorted(held.keys() | movements.keys() | (base.positions.keys() if base else set())):
+    for code in sorted(held.keys() | moves.by_code.keys() | (base.positions.keys() if base else set())):
         shares = held.get(code, 0)
         old_shares = base.positions.get(code, 0) if base else 0
         cost = book.costs[code] if shares else None
@@ -232,20 +228,19 @@ def capture(book: Book) -> Facts:
             gaps.append(f"{code} {quote_gaps.get(code, '缺少可用收盘价')}")
         elif assets is not None:
             assets += value
-        contribution = (value - prior_value + movements[code]
+        contribution = (moves.contribution(code, prior_value, value)
                         if base and value is not None and prior_value is not None else None)
         lines.append(Line(code=code, shares=shares, cost=cost, price=price, quote_at=stamp, source=source,
                           value=value, floating=(price - cost) * shares if price is not None and cost is not None else None,
                           contribution=contribution))
     gain = None
     if assets is not None and prior_assets is not None:
-        gain = Valuation(date=day, total_assets=assets, flow=flows).gain_since(
+        gain = Valuation(date=day, total_assets=assets, flow=moves.flow).gain_since(
             Valuation(date=previous, total_assets=prior_assets))
-        if gain != income + sum(line.contribution for line in lines if line.contribution is not None):
-            raise ledger.LedgerError('逐股贡献未能与账户盈亏核对，请先核账')
+        moves.reconcile(gain, (line.contribution for line in lines if line.contribution is not None))
     for line in lines:
         line.weight_pct = _pct(line.value, assets)
         line.contribution_pp = _pct(line.contribution, prior_assets)
     return Facts(posted_at=book.posted_at, unposted=book.unposted, captured_at=captured.isoformat(), session=session,
                  lines=lines, cash=book.current.cash, assets=assets, cash_pct=_pct(book.current.cash, assets),
-                 gain=gain, account_income=income if base else None, gaps=gaps)
+                 gain=gain, account_income=moves.income if base else None, gaps=gaps)

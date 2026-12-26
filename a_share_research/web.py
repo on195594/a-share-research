@@ -10,7 +10,7 @@ import threading
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
@@ -27,7 +27,7 @@ from a_share_research import report as report_body
 from a_share_research import charts, db, facts, batches, companies as company_data, service, reading
 from a_share_research import api_keys, oauth, oauth_store, template_filters
 # Policy views pull in pandas and most of the package: load them at startup, not inside the first page request.
-from a_share_research import candidates, model_profile, overview, portfolio_analysis, research_queries, scans
+from a_share_research import candidates, daily_review, model_profile, overview, portfolio_analysis, research_queries, scans
 from a_share_research.account import LedgerError, ledger
 from a_share_research.account.nav import cumulative_returns
 from a_share_research.policy import registry as policies
@@ -414,16 +414,17 @@ def _nav_chart(days: list[dict]) -> dict | None:
 
 
 @pages.get("/account/nav")
-async def account_nav(request: Request):
+async def account_nav(request: Request, day: date | None = None):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
-    context = dict(view=None, error=None, closed=None, closed_error=None)
+    context = dict(view=None, error=None, closed=None, closed_error=None, daily=None, daily_error=None)
     if not _holdings_actions(request):
         context["error"] = "Web 账户读取未启用"
     else:
         try:
-            context["view"] = await web_account.invoke(request, "account_nav", {})
+            context["view"] = await web_account.invoke(
+                request, "account_nav", {} if day is None else {"day": day.isoformat()})
         except ToolError as exc:
             context["error"] = str(exc)
         try:
@@ -435,6 +436,16 @@ async def account_nav(request: Request):
         scores = overview.capital_scores(conn, scope, nav_view=context["view"])
         codes = ({leg["code"] for row in scores["rows"] for leg in row["legs"]}
                  | {item["code"] for item in scores["owner_activity"]["unmatched_trades"]["items"]})
+        if view := context["view"]:
+            shown = view["day"]
+            closes = [item["date"] for item in view["days"]] + view["pending_days"]
+            try:
+                context["daily"] = daily_review.read(conn, scope, view["account_id"], shown["date"],
+                                                     [close for close in closes if close < shown["date"]])
+                codes |= context["daily"]["codes"]
+            except policies.PolicyError as exc:
+                context["daily_error"] = str(exc)
+            codes |= {item["code"] for item in (shown["result"] or {}).get("contributions", ())}
         names = overview.code_names(conn, ledger.bound_account(conn)["account_id"], codes) if codes else {}
     trend = _nav_chart(context["view"]["days"]) if context["view"] else None
     return render(request, "nav.html", session, scores=scores, names=names, trend=trend, **context)

@@ -631,6 +631,11 @@ form.inline { display: inline; margin: 0; }
 .plans details { border-top: 1px dashed var(--line); }
 .plans summary { min-height: 44px; padding: 10px 14px; color: var(--muted); font-size: var(--text-sm); }
 .own { font-size: var(--text-sm); }
+.day-nav { display: flex; gap: 16px; }
+.day-nav a, .series-table th a { display: inline-flex; min-height: 44px; align-items: center; }
+.series-table th a[aria-current] { font-weight: 700; }
+.daily .facts { margin: 0; }
+.brief-text { white-space: pre-line; }
 .closed-cycles { margin: 0; padding: 0; list-style: none; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
 .closed-cycles > li { margin: 0; padding: 12px 14px; }
 .closed-cycles > li + li { border-top: 1px solid var(--line); }

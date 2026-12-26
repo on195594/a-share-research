@@ -4,7 +4,7 @@
   "research_company_overview": "读取公司研究、公告复核、本次持仓周期与已保存的监控判断",
   "account_portfolio_analysis": "独立分析已核实持仓和当前行情，不继承研报或政策。request_id、task_id、latest 三选一。；交付原报告与时点，不用已有判断改写；用户明确要求重看才换 request_id",
   "account_portfolio_overview": "读取已核实持仓的研究、在仓论点、监控判断与待补资料",
-  "account_nav": "按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额",
+  "account_nav": "按绑定账本与收盘价逐日计算单位净值，对照 H00906 全收益给出开户以来、近1月、今年以来及可选区间的收益与超额；day 给出所选交易日（默认最近收盘日）的收益、盈亏和逐股贡献（元），result 为空表示该日是净值起点或尚未算出",
   "policy_holdings_check": "采集并保存持仓检查与流动性延迟复核证据，保留市场数据缺口",
   "policy_portfolio_scenario": "基于已保存监控评估，按指定卖出股数和费用试算并保存静态风险情景",
   "policy_position_size": "基于已保存监控评估，按拟买入条件试算并保存风险预算定仓",

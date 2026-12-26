@@ -9,6 +9,12 @@
 {%- endmacro %}
 {% set done_labels = {'executed': '做了', 'partial': '做了部分', 'unexecuted': '没做', 'pending': '待执行', 'corrected': '已更正', 'no_trade': '无可执行', 'unknown': '未知'} %}
 {% macro trade(leg) %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}{% endmacro %}
+{% macro plan(item) %}
+{%- if item.id %}<a href="/capital/{{ item.id }}">{{ {'keep': '维持', 'change': '调仓', 'rejected': '调仓，全部被拒'}[item.status] }}</a>
+  {%- for leg in item.legs %}{{ '：' if loop.first else '、' }}<span class="nowrap">{{ trade(leg) }}</span>{% endfor %}{% endif %}
+{%- if item.task %}{{ '；' if item.id }}<span{% if item.task.status == 'failed' %} class="flag"{% endif %}>{{ '资金决定失败：' ~ (item.task.error or '未记录原因') if item.task.status == 'failed' else '资金决定生成中' }}</span>
+{%- elif not item.id %}<span class="muted">{{ '资金决定待生成' if item.status == 'pending' else '没有资金决定记录' }}</span>{% endif %}
+{%- endmacro %}
 {% macro advice_row(row, zero, shared_date) %}
 {% set status = row.execution.status %}
 {% set mark = row.simulation.mark if row.simulation else none %}
@@ -102,8 +108,63 @@
 </section>
 {% endif %}
 {% if view %}
+{% set day = view.day %}
+{% set r = day.result %}
+<section class="policy-section daily" id="daily" aria-labelledby="daily-title">
+<header class="section-head">
+  <h2 id="daily-title" tabindex="-1">每日复盘 <span class="date">{{ day.date }}</span></h2>
+  <nav class="day-nav" aria-label="切换交易日">
+    {% if day.previous %}<a class="link" href="?day={{ day.previous }}#daily" rel="prev">前一日</a>{% endif %}
+    {% if day.following %}<a class="link" href="?day={{ day.following }}#daily" rel="next">后一日</a>{% endif %}
+  </nav>
+</header>
+{% if daily_error %}<p class="notice caution" role="alert">{{ daily_error }}</p>{% endif %}
+<ul class="todo-list">
+  <li><strong class="todo-who">结果</strong>
+    <div>
+    {% if r %}
+      <p>账户 <strong class="num">{{ r.account_return|decimal_format('+.2%') }}</strong>（<span class="num">{{ r.gain|decimal_format('+,.0f') }}</span> 元） · 基准 <span class="num">{{ r.benchmark_return|decimal_format('+.2%') }}</span> · 超额 <strong class="{{ excess_class(r) }}">{{ r.excess_percentage_points|decimal_format('+.2f') }}</strong> 个百分点
+        {%- if r.flow|float %} · 出入金 <span class="num">{{ r.flow|decimal_format('+,.0f') }}</span> 元{% endif %}</p>
+      {% set drags, gains = [], [] %}{% for c in r.contributions if c.amount|float %}{% set _ = (drags if c.amount|float < 0 else gains).append(c) %}{% endfor %}
+      {% for label, side in [('拖累', drags), ('贡献', gains|reverse|list)] if side %}
+      <p>{{ label }}：{% for c in side %}<span class="nowrap">{{ names.get(c.code, c.code) }} <span class="num">{{ c.amount|decimal_format('+,.0f') }}</span></span>{{ '、' if not loop.last }}{% endfor %}</p>
+      {% endfor %}
+      {% if r.income|float %}<p class="muted">利息与账户费用 <span class="num">{{ r.income|decimal_format('+,.2f') }}</span> 元</p>{% endif %}
+    {% elif day.date > view.as_of %}<p class="muted">待收盘数据，净值目前算到 {{ view.as_of }}</p>
+    {% else %}<p class="muted">净值从这天收盘起算，没有当日盈亏</p>{% endif %}
+    </div></li>
+  {% if daily %}
+  <li><strong class="todo-who">执行</strong>
+    <div>
+    {% if daily.advice %}<p>{{ daily.advice.close_day }} 的建议：{{ plan(daily.advice) }}
+      {%- if daily.advice.execution %} · {{ done_labels[daily.advice.execution] }}{% endif %}</p>{% endif %}
+    {% if daily.trades %}
+      <p>当日成交：</p>
+      <ul class="facts">{% for t in daily.trades %}<li><time class="num">{{ t.at[11:16] }}</time> {{ trade(t) }} · <span class="num">{{ t.price|decimal_format('.2f') }}</span> 元
+        {%- if t.advised is not none %} <span class="small muted">{{ '建议之外' if not t.advised else ('按建议' if t.advised == t.shares else t.advised ~ ' 股按建议') }}</span>{% endif %}</li>{% endfor %}</ul>
+    {% else %}<p class="muted">当日没有已入账的成交</p>{% endif %}
+    </div></li>
+  {% set brief = daily.brief %}
+  <li><strong class="todo-who">提醒</strong>
+    <div>
+    {% if brief.status == 'ready' %}
+      {% if brief.reminders %}
+      <ul class="facts">{% for item in brief.reminders %}<li{% if item.urgent %} class="flag"{% endif %}>{{ item.name or names.get(item.code) or item.code or '组合' }}：{{ item.text }}
+        {%- if item.days > 1 or item.at_least %} <strong class="nowrap">{{ '至少' if item.at_least }}连续 {{ item.days }} 个交易日</strong>{% endif %}</li>{% endfor %}</ul>
+      {% elif brief.reminders is not none %}<p class="muted">当时没有需要处理的提醒</p>{% endif %}
+      {% if brief.text %}<details class="small"><summary>简报原文 · 记于 {{ brief.at|shanghai_minute }}</summary>
+        <p class="muted">金额是当时账本的记录，之后补记的成交和出入金不在内。</p>
+        <p class="brief-text">{{ brief.text }}</p></details>
+      {% elif brief.reminders is none %}<p class="muted">简报没有内容</p>{% endif %}
+    {% else %}<p class="{{ 'flag' if brief.status in ('failed', 'expired') else 'muted' }}">{{ {'pending': '简报待生成', 'running': '简报生成中', 'failed': '简报生成失败', 'expired': '简报已过期，未生成'}.get(brief.status, '当天没有简报记录') }}</p>{% endif %}
+    </div></li>
+  <li><strong class="todo-who">当晚决定</strong>
+    <div><p>{{ plan(daily.decision) }}</p>
+    {% if daily.decision.status == 'keep' and daily.decision.reason %}<details class="small"><summary>维持的理由</summary><p>{{ daily.decision.reason }}</p></details>{% endif %}</div></li>
+  {% endif %}
+</ul>
 <details class="block" id="daily-nav">
-  <summary>逐日净值</summary>
+  <summary>换一天 · 逐日净值</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
   <table class="series-table">
     <thead><tr><th scope="col">日期</th>
@@ -112,7 +173,7 @@
       <th scope="col" class="num">总资产</th><th scope="col" class="num">出入金</th></tr></thead>
     <tbody>
     {% for d in view.days|reverse %}
-      <tr><th scope="row" class="date">{{ d.date }}</th>
+      <tr><th scope="row" class="date"><a href="?day={{ d.date }}#daily"{% if d.date == view.day.date %} aria-current="date"{% endif %}>{{ d.date }}</a></th>
         {% if trend %}{% set index = loop.revindex0 %}{% for series in trend.series %}<td class="num">{{ series.texts[index] }}%</td>{% endfor %}{% endif %}
         <td class="num">{{ d.nav|decimal_format('.4f') }}</td><td class="num">{{ d.benchmark }}</td>
         <td class="num">{{ d.total_assets|decimal_format(',.2f') }}</td>
@@ -122,6 +183,7 @@
   </table>
   </div>
 </details>
+</section>
 {% endif %}
 <section class="policy-section" aria-labelledby="score-title">
   <h2 id="score-title" tabindex="-1">建议</h2>

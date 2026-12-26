@@ -1,0 +1,115 @@
+"""One trading day beside what was on record: the brief's reminders, the owner's trades and that evening's decision.
+
+Read-only. Money figures belong to account.nav; a brief keeps what was known at its own time, so an entry posted
+later never matches it.
+"""
+from collections.abc import Sequence
+import json
+import sqlite3
+from typing import Any
+
+from a_share_research import capital_execution, capital_recommendations, db
+from a_share_research.account import position_store
+from a_share_research.policy import account_view, models
+
+
+def _brief_run(conn: sqlite3.Connection, day: str) -> sqlite3.Row | None:
+    return conn.execute("SELECT status, evaluation_id, text, created_at FROM scheduled_runs "
+                        "WHERE job='daily_brief' AND slot=? ORDER BY status IN ('ready','acked') DESC, id DESC LIMIT 1",
+                        (day,)).fetchone()
+
+
+def _snapshot(conn: sqlite3.Connection, run: sqlite3.Row | None) -> models.MonitorSnapshot | None:
+    if run is None or run['status'] not in ('ready', 'acked') or run['evaluation_id'] is None:
+        return None
+    saved = account_view.saved_evaluation(conn, run['evaluation_id'])
+    return None if saved is None else saved.snapshot
+
+
+def _reminder_keys(snapshot: models.MonitorSnapshot) -> set[tuple]:
+    return {(item.code, item.reason_code) for item in models.reminded_escalations(snapshot)}
+
+
+def _streaks(conn: sqlite3.Connection, keys: set[tuple], earlier: Sequence[str]) -> dict[tuple, tuple[int, bool]]:
+    """Consecutive closes each reminder was raised on, and whether a missing record cut the count short."""
+    counts = dict.fromkeys(keys, 1)
+    running = set(keys)
+    for day in reversed(earlier):
+        if not running:
+            break
+        snapshot = _snapshot(conn, _brief_run(conn, day))
+        if snapshot is None:
+            return {key: (count, key in running) for key, count in counts.items()}
+        running &= _reminder_keys(snapshot)
+        for key in running:
+            counts[key] += 1
+    return {key: (count, False) for key, count in counts.items()}
+
+
+def _brief(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> dict:
+    run = _brief_run(conn, day)
+    if run is None:
+        return dict(status='pending' if day == db.now()[:10] else 'missing')
+    if run['status'] not in ('ready', 'acked'):
+        return dict(status=run['status'])
+    result = dict(status='ready', at=run['created_at'], text=(run['text'] or '').strip(), evaluation_id=None, reminders=None)
+    snapshot = _snapshot(conn, run)
+    if snapshot is None:  # Briefs before 2026-12-11 kept only their text.
+        return result
+    groups = models.monitor_attention_groups(snapshot)
+    names = {h.code: h.name for h in snapshot.holdings}
+    # Data gaps share the review group; the brief's own text lists them.
+    items = dict.fromkeys((item.code, item.reason_code, text, key == 'urgent') for key in ('urgent', 'review')
+                          for _, text, group in groups[key] for item in group if not isinstance(item, models.DataGap))
+    streaks = _streaks(conn, {(code, reason) for code, reason, _, _ in items}, earlier)
+    reminders = []
+    for code, reason, text, urgent in items:
+        days, at_least = streaks[code, reason]
+        reminders.append(dict(code=code, name=names.get(code), text=text, urgent=urgent, days=days, at_least=at_least))
+    return result | dict(evaluation_id=run['evaluation_id'], reminders=reminders)
+
+
+def _decision(conn: sqlite3.Connection, scope: str | None, day: str) -> dict:
+    task = capital_recommendations.latest_task(conn, scope, day)
+    unfinished = dict(status=task['status'], error=task['error']) if task and task['status'] != 'done' else None
+    row = conn.execute("""SELECT id, proposal ->> '$.decision' AS decision, proposal ->> '$.keep_reason' AS keep_reason,
+                                 ruling -> '$.legs' AS legs
+                          FROM capital_recommendations WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1""",
+                       (scope, day)).fetchone()
+    if row is None:
+        return dict(status='pending' if day == db.now()[:10] else 'missing', task=unfinished)
+    legs = json.loads(row['legs'])
+    status = 'keep' if row['decision'] == 'keep' else (
+        'change' if any(leg['executed_shares'] for leg in legs) else 'rejected')
+    return dict(status=status, id=row['id'], legs=legs, reason=row['keep_reason'], task=unfinished)
+
+
+def _trades(conn: sqlite3.Connection, account_id: str, day: str, matched: dict[int, int], advised_since: str | None) -> list[dict]:
+    trades = []
+    for row in position_store.active_journal(conn, account_id):
+        event = json.loads(row['event'])
+        if event['kind'] not in ('buy', 'sell') or event['occurred_at'][:10] != day:
+            continue
+        # Before the first advice there was nothing to follow or ignore.
+        advised = matched.get(row['id'], 0) if advised_since and advised_since < day else None
+        trades.append(dict(side=event['kind'], code=event['code'], shares=event['shares'], price=event['price'],
+                           at=event['occurred_at'], advised=advised))
+    return sorted(trades, key=lambda trade: trade['at'])
+
+
+def read(conn: sqlite3.Connection, scope: str | None, account_id: str, day: str, earlier: Sequence[str]) -> dict:
+    """The record of one close; ``earlier`` lists the closes before it, oldest first."""
+    records = [record for _, record in capital_execution.changes(conn, scope)]
+    matches = capital_execution.match(conn, scope, records)
+    matched = {trade['id']: trade['shares'] - trade['remaining_shares'] for trade in matches.trades}
+    first, = conn.execute('SELECT min(close_day) FROM capital_recommendations WHERE account_scope=?', (scope,)).fetchone()
+    advice: dict[str, Any] | None = None
+    if earlier:
+        advice = {**_decision(conn, scope, earlier[-1]), 'close_day': earlier[-1]}
+        record = next((r for r in records if r['id'] == advice.get('id')), None)
+        advice['execution'] = matches.summary(record)['status'] if record else None
+    brief, decision = _brief(conn, day, earlier), _decision(conn, scope, day)
+    trades = _trades(conn, account_id, day, matched, first)
+    named = [*(advice or {}).get('legs', ()), *decision.get('legs', ()), *trades, *(brief.get('reminders') or ())]
+    codes = {item['code'] for item in named if item['code']}
+    return dict(brief=brief, advice=advice, decision=decision, trades=trades, codes=codes)

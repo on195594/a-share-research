@@ -128,7 +128,7 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
         event = json.loads(tr['event'])
         shares = int(event['shares'])
         price = Decimal(str(event['price']))
-        trades.append(dict(occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
+        trades.append(dict(id=tr['id'], occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
                            code=event['code'], price=price, shares=shares, remaining_shares=shares, matched_rec_ids=set()))
 
     # Repeats share one quantity, not the time between expired and renewed instructions.

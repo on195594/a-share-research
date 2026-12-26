@@ -14,7 +14,7 @@ RUNNER_SHARED = {"model_profile.py", "runner_mcp.py", "runner_process.py", "fast
 PORTFOLIO = {"portfolio_analysis.py", "portfolio_evidence.py", "portfolio_facts.py"}
 JUDGMENTS = {
     "overview.py", "holdings_context.py", "service.py", "scans.py", "reading.py", "research_queries.py", "research.py",
-    "research_mcp.py", "research_tools.py", "announcement_labels.py", "cycle_review.py",
+    "research_mcp.py", "research_tools.py", "announcement_labels.py", "cycle_review.py", "daily_review.py",
 }
 RESEARCH_CORE = {
     "formats.py", "prompts.py", "material.py", "checking.py", "reviewing.py", "memo.py", "workspace.py", "drafts.py",
