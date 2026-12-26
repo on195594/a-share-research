@@ -1079,7 +1079,7 @@ def test_evaluate_legs_read_only_validation_cap_and_last_attempt_keeps_the_rulin
                     ok = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
                     assert not ok.is_error
                 capped = await client.call_tool('evaluate_legs', {'legs': [{'side': 'sell', 'code': '600990', 'shares': 100}]})
-                assert capped.is_error and 'submit_proposal' in capped.structured_content['error']
+                assert capped.is_error and '试算已用完' in capped.structured_content['error']
                 assert session.attempt == 1
 
                 infeasible = dict(
@@ -1241,6 +1241,35 @@ def test_unplaceable_order_returns_to_the_author(ready_account, monkeypatch, ord
     replies = scripted(monkeypatch, [priced_buy(100, **order), priced_buy(100)])
     assert worker.run_once(ctx.connection, 'fast')
     assert replies[0].is_error and problem in replies[0].structured_content['error'] and not replies[1].is_error
+
+
+@pytest.mark.parametrize('moment', ['queued', 'thinking'])
+def test_revoked_requester_gets_no_decision_until_someone_asks_again(ready_account, monkeypatch, moment):
+    ctx, owner = ready_account
+    conn = ctx.connection
+    first = invoke(ctx, 'capital_decision_request', {})['data']
+    submitted = []
+
+    def run(session):
+        if moment == 'queued':
+            conn.execute("UPDATE api_keys SET revoked_at=? WHERE id=?", (db.now(), ctx.principal.key_id))
+        session._context()
+        session.attempt = 1
+        conn.execute("UPDATE api_keys SET revoked_at=? WHERE id=?", (db.now(), ctx.principal.key_id))
+        submitted.append(session)
+        session._submit(ordered(session, buy(100)))
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', run)
+    assert worker.run_once(conn, 'fast')
+    status, error = conn.execute('SELECT status, error FROM capital_decision_tasks').fetchone()
+    assert status == 'failed' and '已撤销' in error and bool(submitted) == (moment == 'thinking')
+    assert not conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0]
+    # The retry belongs to whoever asked for it, not to the revoked grant.
+    again = invoke(replace(ctx, principal=owner), 'capital_decision_request', {})['data']
+    assert again['task_id'] == first['task_id'] and again['status'] == 'queued'
+    scripted(monkeypatch, [buy(100)])
+    assert worker.run_once(conn, 'fast')
+    assert conn.execute('SELECT status FROM capital_decision_tasks').fetchone()[0] == 'done'
 
 
 def test_plan_must_stay_affordable_at_its_worst_prices(account, monkeypatch):

@@ -102,7 +102,8 @@ def request_capital_decision(conn: sqlite3.Connection, principal: api_keys.Princ
         enqueue = latest is None
         if latest and latest['status'] == 'failed':
             fast_admission.require(conn, 'capital')
-            conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL WHERE id=?", (latest['id'],))
+            conn.execute("UPDATE capital_decision_tasks SET status='queued',error=NULL,created_by=? WHERE id=?",
+                         (principal.key_id, latest['id']))
         elif latest and latest['status'] not in ('queued', 'running'):
             saved = conn.execute("SELECT snapshot FROM capital_recommendations WHERE id=?",
                                  (latest['recommendation_id'],)).fetchone()
@@ -218,9 +219,6 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
         parent_aware = parent["input_mode"] == "holdings_context"
         if parent_aware and not run_request.holdings_context:
             raise RequestError("知仓报告不能作为盲研究的追问基础；请改用知仓模式或选择盲研究报告", 409)
-    if (isinstance(run_request, report_body.UserQuestionRun) and not run_request.holdings_context
-            and research_queries.PERSONAL_POSITION.search("".join(run_request.question.split()))):
-        raise RequestError("盲研问题请去掉个人资金、持仓或交易信息。核验在仓论点请使用知仓研究")
     if not run_request.holdings_context and run_request.holdings_snapshot is not None:
         raise RequestError("盲研究不能携带持仓快照")
     capture = run_request.holdings_context and run_request.holdings_snapshot is None

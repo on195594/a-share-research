@@ -9,7 +9,7 @@ from mcp import types
 from pydantic import Field, ValidationError
 
 from a_share_research import (
-    capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
+    api_keys, capital_material, capital_recommendations, capital_scoring, db, fast_mcp, gate, market, model_profile,
     portfolio_evidence, report, research_queries, reviewing, runner_process,
 )
 from a_share_research.core.json_schema import strict_tool_schema, validation_message
@@ -161,7 +161,13 @@ class CapitalSession(FrozenMaterial):
         self.failure: Exception | None = None
         self.last_error_kind: str | None = None
 
+    def _authorize(self) -> None:
+        """The grant may be revoked while the task waits or the model thinks."""
+        if not api_keys.is_active(self.conn, self.created_by):
+            raise ValueError('发起资金决定的凭据已撤销，任务已中止')
+
     def _context(self):
+        self._authorize()
         return fast_mcp.context(self, budget='capital_decision_attempts', max_attempts=self.limit, submit='submit_proposal',
                                 prompt=render_prompt('capital/task.j2', material=gate.canonical(self.material)))
 
@@ -203,9 +209,9 @@ class CapitalSession(FrozenMaterial):
         if self.finished or not self.attempt:
             raise ValueError('交易腿试算须对应本任务尚未冻结的模型调用')
         if self.attempt >= self.limit:
-            return receipt({'error': '本次已是最后一次模型调用，不可再试算；仅接受 submit_proposal'}, error=True)
+            return receipt({'error': '这是最后一次模型调用，结果已来不及使用，未试算'}, error=True)
         if self.evaluations >= MAX_EVALUATIONS:
-            return receipt({'error': f'本次资金决定试算次数已达上限（{MAX_EVALUATIONS} 次），仅接受 submit_proposal'}, error=True)
+            return receipt({'error': f'{MAX_EVALUATIONS} 次试算已用完，未试算'}, error=True)
         self.evaluations += 1
         try:
             requested = EvaluateLegsInput.model_validate(arguments)
@@ -248,6 +254,7 @@ class CapitalSession(FrozenMaterial):
             if not self.conn.execute("SELECT 1 FROM capital_decision_tasks WHERE id=? AND status='running'",
                                      (self.task_id,)).fetchone():
                 raise ValueError('资金决定任务已不在执行中，已中止提交')
+            self._authorize()
             self._recheck(self.conn)
             if problems:
                 self.problem = '；'.join(p['detail'] for p in problems)
