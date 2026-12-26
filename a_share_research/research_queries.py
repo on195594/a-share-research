@@ -279,7 +279,8 @@ def company_card(conn: sqlite3.Connection, code: str, *, scan_id: int | None = N
     calc = body["valuation_calc"]
     summary = None
     if calc is not None:
-        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error")
+        summary = {k: calc[k] for k in ("rule", "zone", "zones", "implied", "consensus", "as_of", "close", "not_priced", "error",
+                                        "profit_base")
                    if k in calc}
         if "scenarios" in calc:
             summary["scenarios"] = {name: {"annual_return": scenario["annual_return"]}

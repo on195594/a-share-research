@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 import pandas as pd
 
-from a_share_research import db, evidence, gate, sources
+from a_share_research import base_rates, db, evidence, gate, sources
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.formats import render_format
 from a_share_research.report import RunRequest, UserQuestionRun
@@ -904,6 +904,17 @@ def core_pe_quantile_rows(valuation_history: pd.DataFrame, indicator: pd.DataFra
     return _quantile_rows("M.core_pe_ttm", "扣非", reference, market_date, retrieved_at)
 
 
+def profit_base_rows(valuation_history: pd.DataFrame, market_date: str) -> list[dict]:
+    """How far profit had moved by the exit date for companies whose last year looked like this one's."""
+    if (grown := base_rates.growth(valuation_history, market_date)) is None:
+        return []
+    chosen = base_rates.bucket(grown)
+    note = (f"本公司 TTM 归母净利润较一年前 {grown * 100:+.1f}%，对照增幅{base_rates.describe(chosen)}的历史样本 {chosen['n']} 条，"
+            "持有期与本次估值相同；到期亏损按 -100% 计")
+    return [_table_row(f"{base_rates.ROW}{p}", f"同类公司约 2.35 年后 TTM 利润变化 {p}% 分位", "%", {market_date: chosen[f"p{p}"]})
+            | {"note": note} for p in base_rates.PERCENTILES]
+
+
 def gather(code: str) -> Material:
     fin = sources.financials(code)
     retrieved_at = db.now()
@@ -934,6 +945,7 @@ def gather(code: str) -> Material:
         table.extend(pe_quantile_rows(valuation_history, code, market_date, retrieved_at=retrieved_at))
     except sources.SourceError as exc:
         gaps.add(str(exc))
+    table.extend(profit_base_rows(valuation_history, market_date))
     try:
         table.extend(core_pe_quantile_rows(valuation_history, fin["indicator"], code, market_date,
                                            income=fin["income"], retrieved_at=retrieved_at))

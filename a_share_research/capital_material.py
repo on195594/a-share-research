@@ -438,6 +438,7 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[s
         'horizon_years': None if horizon is None else round(horizon, 2),
         'boundary': rolled.get('boundary'), 'flip_distance': round(flip, 4) if flip is not None else None,
         'neutral_to_conservative_5pp_return': round(stress, 4) if stress is not None else None,
+        'profit_bands': ((card['valuation_calc'] or {}).get('profit_base') or {}).get('bands'),
         'report_id': card['report_id'], 'market_date': body.get('market_date'), 'summary': card['summary'],
         'hurdle_price': stance.hurdle_price(card), 'review_agree': review['agree'] if review else None,
         'risks': card['risks'], 'gaps': body.get('gaps', []), 'open_questions': card['open_questions'],

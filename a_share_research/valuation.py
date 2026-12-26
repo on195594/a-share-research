@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, ValidationError, create_model
 
+from a_share_research import base_rates
 from a_share_research.core.json_schema import validation_message
 
 RULE = "valuation-v1"
@@ -247,6 +248,21 @@ def at(calc: dict, close, day: str) -> dict:
         return empty | {'reason': f'无法滚动测算：{exc}'}
 
 
+def _profit_base(value: dict, table: list[dict], market_date: str) -> dict | None:
+    """Each scenario's third-year profit against the last four quarters, placed among companies that had grown alike."""
+    rows = {row["id"]: row for row in table}
+    multiple = finite_number(rows.get("M.core_pe_ttm" if value["basis"] == "core_profit" else "M.pe_ttm", {})
+                             .get("exact_values", {}).get(market_date))
+    keys = [f"{base_rates.ROW}{p}" for p in base_rates.PERCENTILES]
+    if not multiple or multiple <= 0 or not all(key in rows for key in keys):
+        return None
+    trailing = _cell(table, "M.total_mv", market_date) / multiple
+    reference = {key.removeprefix("M.profit_base_"): _cell(table, key, market_date) for key in keys}
+    changes = {name: (finite_number(value["scenarios"][name]["profit"][2]) / trailing - 1) * 100 for name in SCENARIOS}
+    return reference | {"note": rows[keys[0]]["note"], "changes": changes,
+                        "bands": {name: base_rates.band(change, reference) for name, change in changes.items()}}
+
+
 def _compute(value, table, market_date, pe_reference, consensus):
     as_of = date.fromisoformat(market_date)
     close = _cell(table, "M.close", market_date)
@@ -319,7 +335,8 @@ def _compute(value, table, market_date, pe_reference, consensus):
             # Multiples of a non-positive base have no meaning; leave them empty as with cagr.
             "bridge": {"profit_change": p3 / base if base > 0 else None,
                        "pe_change": pe / (cap / base) if base > 0 else None, "dividend_share": dividends / cap},
-            "pe_reference": pe_reference, "consensus": comparison, "assumptions": assumptions}
+            "pe_reference": pe_reference, "profit_base": _profit_base(value, table, market_date),
+            "consensus": comparison, "assumptions": assumptions}
 
 
 def consensus(rows: list[dict], years: list[int], as_of: str, *, coverage=None) -> dict:
@@ -418,6 +435,12 @@ def program_rows(priced: dict, table: list[dict], market_date: str) -> list[dict
                    "values": {"result": str(profit.quantize(Decimal("0.01")))}, "exact_values": {"result": str(profit)},
                    "calculation": common | {"metric": "implied_profit",
                                             "formula": f"(总市值 × (1 + {calc['r']:g})^持有年数 − 中性两年分红) ÷ 中性退出倍数"}})
+    for name, change in ((calc["profit_base"] or {}).get("changes") or {}).items():
+        result.append({"id": f"C.{n + len(result) + 1}", "unit": "%",
+                       "label": f"{name}情景{implied['year']}年利润较最近四季（同类分布的{calc['profit_base']['bands'][name]}）",
+                       "values": {"result": f"{change:.2f}"}, "exact_values": {"result": str(change)},
+                       "calculation": common | {"scenario": name, "metric": "profit_change",
+                                                "formula": "第三年利润 ÷ (总市值 ÷ 同口径市盈率TTM) × 100 − 100"}})
     if implied["vs_peak"] is not None:
         ratio = Decimal(str(implied["vs_peak"])) * 100
         result.append({"id": f"C.{n + len(result) + 1}", "unit": "%",
@@ -448,4 +471,5 @@ def program_summary(value, table: list[dict], market_date: str) -> dict | None:
     v2 = calc["v2"]
     return {"rule": RULE_V2, "close": calc["close"], "hurdle_price": round(v2["support_below"], 2),
             "expected_annual_return_pct": round(v2["annual_return"] * 100, 2), "zone": v2["zone"],
-            "stretched_price": round(v2["stretched_above"], 2), "conservative_support_price": round(calc["zones"]["support_below"], 2)}
+            "stretched_price": round(v2["stretched_above"], 2), "conservative_support_price": round(calc["zones"]["support_below"], 2),
+            "third_year_profit_vs_similar_companies": (calc["profit_base"] or {}).get("bands")}
