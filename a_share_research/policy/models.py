@@ -480,6 +480,10 @@ _DATA_STATUS = {'complete': '资料完整', 'partial': '资料不完整', 'stale
 _REVIEW_STATUS = {'cleared': '复核已通过', 'review_required': '需要复核', 'blocked': '复核受阻'}
 _URGENT = ('price_stop_2', 'price_stop_1', 'risk_budget_exceeded', 'daily_drop')
 
+# Gaps the engine always raises together with an alert that already names them.
+_SPOKEN_BY = {'quote_gap': ('quote', 'previous_close', 'stop_risk'), 'data_conflict': ('quote', 'active_holding', 'stop_risk'),
+              'denominator_missing': ('portfolio_value', 'account_scope'), 'tier_review_due': ('tier',)}
+
 
 L3_NOTICE_DAYS = 7
 
@@ -544,10 +548,13 @@ def thesis_listed_codes(policy: MonitorSnapshot) -> set[str]:
     return thesis_alert_codes(reminded_escalations(policy)) | {g.code for g in policy.data_gaps if _asks_for_thesis(g)}
 
 
-def drop_echoed_thesis_gaps(escalations: Iterable[Escalation], gaps: Iterable[DataGap]) -> list[DataGap]:
-    """A missing thesis is one thing to fix: the alert speaks for the matching data gap."""
-    flagged = thesis_alert_codes(escalations)
-    return [g for g in gaps if not (g.code in flagged and _asks_for_thesis(g))]
+def drop_echoed_gaps(escalations: Iterable[Escalation], gaps: Iterable[DataGap]) -> list[DataGap]:
+    """One thing to fix gets one line: an alert speaks for the gaps behind it, and a missing input for its result."""
+    escalations, gaps = list(escalations), list(gaps)
+    theses = thesis_alert_codes(escalations)
+    spoken = {(e.code, field) for e in escalations for field in _SPOKEN_BY.get(e.reason_code, ())}
+    spoken |= {(g.code, 'stop_risk') for g in gaps if g.field == 'stop_loss_20'}
+    return [g for g in gaps if (g.code, g.field) not in spoken and not (g.code in theses and _asks_for_thesis(g))]
 
 
 def group_monitor_lines(items: Iterable[Escalation | DataGap], names: dict[str, str],
@@ -606,5 +613,5 @@ def monitor_attention_groups(policy: MonitorSnapshot) -> dict:
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
         names.get(e.code, e.code) for e in escalations if e.reason_code == 'l3_candidate'))
     return dict(urgent=list(_monitor_line_groups(urgent, names)),
-                review=list(_monitor_line_groups([*review, *drop_echoed_thesis_gaps(escalations, policy.data_gaps)], names)),
+                review=list(_monitor_line_groups([*review, *drop_echoed_gaps(escalations, policy.data_gaps)], names)),
                 watch=watch, unverified=unverified)

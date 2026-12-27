@@ -48,13 +48,13 @@ def _evaluation(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> d
         return result | dict(status='pending' if day == db.now()[:10] else 'missing')
     groups = models.monitor_attention_groups(snapshot)
     names = {h.code: h.name for h in snapshot.holdings}
-    # Data gaps share the review group; the evaluation page lists them.
-    items = dict.fromkeys((item.code, item.reason_code, text, key == 'urgent') for key in ('urgent', 'review')
-                          for _, text, group in groups[key] for item in group if not isinstance(item, models.DataGap))
-    streaks = _streaks(conn, {(code, reason) for code, reason, _, _ in items}, earlier)
+    # A data gap is a check that could not be made. It has no reason code, so its closes are not counted.
+    items = dict.fromkeys((item.code, None if isinstance(item, models.DataGap) else item.reason_code, text, key == 'urgent')
+                          for key in ('urgent', 'review') for _, text, group in groups[key] for item in group)
+    streaks = _streaks(conn, {(code, reason) for code, reason, _, _ in items if reason}, earlier)
     reminders = []
     for code, reason, text, urgent in items:
-        days, at_least = streaks[code, reason]
+        days, at_least = streaks.get((code, reason), (1, False))
         reminders.append(dict(code=code, name=names.get(code), text=text, urgent=urgent, days=days, at_least=at_least))
     reminders += [dict(code=code, name=names.get(code), text=text, urgent=False, days=1, at_least=False)
                   for code, text in models.dividend_lines(snapshot)]

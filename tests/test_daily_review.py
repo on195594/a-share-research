@@ -4,7 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from a_share_research import daily_review, db, gate
-from a_share_research.policy import models, registry
+from a_share_research.policy import account_view, models, registry
+from policy.test_monitor import facts, monitor, quote, seeded
 from support.policy import scoped_parameters
 from test_cycle_review import account  # noqa: F401
 
@@ -73,3 +74,19 @@ def test_a_reminder_counts_consecutive_closes_and_admits_missing_records(monkeyp
         SimpleNamespace(code=code, reason_code='price_stop_1') for code in codes])
     key = ('600001', 'price_stop_1')
     assert daily_review._streaks(None, {key}, DAYS[:-1]) == {key: expected}
+
+
+@pytest.mark.parametrize(('framework', 'price', 'expected'), [
+    # 2026-12-22: a holding opened that day had no framework, so neither stop line could be checked and nothing said so.
+    (False, '10', {'持仓分析框架 · 核对持仓分析框架', '第一档止损参考价 · 核对第一档止损参考价', '第二档止损参考价 · 核对第二档止损参考价'}),
+    # A missing quote also leaves the previous close and stop risk unknown; its own alert already says that. The total is one more.
+    (True, None, {'缺少行情或时间戳', '缺少组合总资产，无法计算仓位占比和风险预算'}),
+])
+def test_a_check_that_could_not_be_made_is_reported_once(account, monkeypatch, framework, price, expected):  # noqa: F811
+    class Saved(dict):
+        snapshot = monitor([facts(policy=seeded() if framework else None)], {'000963': price and quote(price)})
+
+    monkeypatch.setattr(account_view, 'closing_evaluation', lambda conn, day: Saved(id=1, created_at=day))
+    reminders = daily_review._evaluation(account[0], '2026-12-22', [])['reminders']
+    texts = [item['text'] for item in reminders if not item['text'].startswith('L3')]
+    assert sorted(texts) == sorted(expected)

@@ -47,7 +47,7 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
     """Escalations, then data gaps; the same line for several holdings collapses into one."""
     items = [_ESCALATION.validate_python(item) for item in policy.get('escalations', [])]
     gaps = [models.DataGap.model_validate(item) for item in policy.get('data_gaps', [])]
-    return models.group_monitor_lines([*items, *models.drop_echoed_thesis_gaps(items, gaps)], _names(policy), own_code)
+    return models.group_monitor_lines([*items, *models.drop_echoed_gaps(items, gaps)], _names(policy), own_code)
 
 
 # Account gaps name a cycle by its ledger id for agents; the owner knows it as a company.
