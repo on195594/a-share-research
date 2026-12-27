@@ -63,16 +63,19 @@ def run_once(conn, lane: str) -> bool:
         if not _stopping():
             capital_decide.score(conn, force=False)
         return False
+    # The evening message waits only so long for its scan, so a research backlog must not hold one back.
+    if scans.tick(conn):
+        return True
+    if _stopping():
+        return False
     row = claim_run(conn, "research")
     if row is not None:
         execute_run(conn, row)
         return True
-    background = ((scans.tick, (conn,)), (screening.tick, (conn,)))
-    for tick, args in background:
-        if _stopping():
-            return False
-        if tick(*args):
-            return True
+    if _stopping():
+        return False
+    if screening.tick(conn):
+        return True
     if _stopping():
         return False
     try:

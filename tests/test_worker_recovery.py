@@ -193,6 +193,19 @@ def test_slow_lane_processes_scan_then_batch(conn, monkeypatch):
     assert conn.execute("SELECT status FROM batches WHERE id=?", (batch,)).fetchone()[0] == "frozen"
 
 
+def test_slow_lane_runs_a_queued_scan_before_waiting_research(conn, monkeypatch):
+    waiting = [db.create_run(conn, MATERIAL.code, request_id=f"waiting-{i}") for i in range(2)]
+    scan = enqueue_scan(conn)
+    monkeypatch.setattr(scans, "MarketSources", CapturedSources)
+    executed = []
+    monkeypatch.setattr(worker, "execute_research", lambda _conn, run_id: executed.append(run_id))
+
+    assert worker.run_once(conn, "slow")
+    assert conn.execute("SELECT status FROM scans WHERE id=?", (scan,)).fetchone()[0] == "done"
+    assert not executed and {row(conn, run)["status"] for run in waiting} == {"queued"}
+    assert worker.run_once(conn, "slow") and executed == waiting[:1]
+
+
 def test_slow_lane_skips_event_discovery_in_scan_window_and_runs_when_idle(conn, monkeypatch):
     monkeypatch.setattr(consensus_backfill, "tick", lambda: False)
     calls = []

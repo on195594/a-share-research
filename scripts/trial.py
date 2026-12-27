@@ -144,7 +144,7 @@ def run(capability: str, code: str | None, question: str | None = None, *, indep
     started = time.monotonic()
     with closing(db.migrate_database()) as conn:
         # Work accepted before the backup belongs to production; the copy must not repeat it.
-        for table in ("runs", "capital_decision_tasks", "portfolio_analysis_tasks"):
+        for table in ("runs", "scans", "capital_decision_tasks", "portfolio_analysis_tasks"):
             conn.execute(f"UPDATE {table} SET status='failed', error='试跑副本不执行' WHERE status IN ('queued', 'running')")
         outcome = {"research": partial(_research, independent=independent, question=question), "capital": _capital,
                    "portfolio": partial(_portfolio, question=question),
