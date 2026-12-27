@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline research judgment scoring: V0, V1, V3 (H1/H3), V4, V5, A3, and unselected opportunities.
+"""Offline research judgment scoring: V0, V1, V3 (H1/H3), V4 and A3.
 
 Opens the target SQLite database strictly read-only (?mode=ro); never writes to app.db, never
 registers scheduled tasks, and never invokes research models. See docs/judgment-validation.md.
@@ -8,9 +8,7 @@ registers scheduled tasks, and never invokes research models. See docs/judgment-
   uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --forecasts --frozen --html review.html --json review.json
   uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --hypotheses --json hypotheses.json
   uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --stances
-  uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --agenda
   uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --zones --json zones.json
-  uv run python scripts/judgment_scoring_offline.py --database /path/to/app.db --opportunities --json opportunities.json
 """
 from __future__ import annotations
 
@@ -34,10 +32,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from a_share_research import (
-    agenda,
     batches,
     capital_recommendations as capital,
-    capital_scoring,
     db,
     forecasts,
     fs_atomic,
@@ -76,10 +72,6 @@ H3_NOTE = (
     "H3 方向是固定价格下模型中性情景价值的变化，不是价格预测；目标年度滚动、"
     "期限不同时仍在同一价格和日期比较年化回报。latest 为中途参考；不计算 p 值。"
 )
-
-AGENDA_UNDECIDED = agenda.NO_EVIDENCE
-AGENDA_ADVERSE = frozenset({"已发生", "已触发"})
-AGENDA_GROUPS = ("存在已发生或已触发", "全部判定且无此类事项", "未判明")
 
 PE_RULE = "pe-percentile-5y"
 PE_WINDOW = 1250
@@ -467,12 +459,6 @@ def capital_review(database: str) -> dict:
                                                                 "status", "reason_code", "detail") if k in leg}
                                             for leg in ruling["legs"]]))
     return dict(rows=rows, missing_decisions=legacy, unfinished_tasks=tasks)
-
-
-def score_opportunities(pro, database: str, today: date) -> dict:
-    samples, missing = capital_scoring.opportunity_samples(database)
-    rows = score(pro, samples, today) if samples else []
-    return dict(rows=rows, summary=summarize(rows, "reason"), missing_decisions=missing)
 
 
 # ---------- V1: checkpoint forecasts ----------
@@ -1206,138 +1192,6 @@ def score_stances(pro, rows: list[dict], today: date) -> list[dict]:
     return rows
 
 
-# ---------- V5: continuation agenda status ----------
-
-def agenda_group(items: list[dict]) -> str:
-    """Report-level bucket for V5; an unknown is never read as nothing having happened."""
-    statuses = {item["status"] for item in items}
-    if statuses & AGENDA_ADVERSE:
-        return AGENDA_GROUPS[0]
-    return AGENDA_GROUPS[1] if items and not statuses & AGENDA_UNDECIDED else AGENDA_GROUPS[2]
-
-
-def agenda_sample(reports: list[dict]) -> dict:
-    """Filter before deduplicating, so an unrecorded or same-period rerun never takes a scored slot."""
-    picked, unrecorded, reruns, seen = [], [], [], set()
-    for report in sorted(reports, key=lambda r: (r["completed"], r["id"])):
-        if report["prior_status"] is None:
-            unrecorded.append(report)
-        elif report["period"] <= report["prior_period"]:
-            reruns.append(report)
-        # Holdings-aware continuations keep their own slot; batch and active blind reports still share one.
-        elif (key := (report.get("source") == "holdings_context", report["code"], report["period"])) not in seen:
-            seen.add(key)
-            picked.append(report | {"group": agenda_group(report["prior_status"])})
-    return {"picked": picked, "unrecorded": unrecorded, "reruns": reruns}
-
-
-def _share(numerator: int, denominator: int) -> float | None:
-    return numerator / denominator if denominator else None
-
-
-def agenda_tally(reports: list[dict]) -> dict:
-    """Item counts by section and status, plus each report's share it could not judge."""
-    counts = {section: dict.fromkeys(statuses, 0) for section, statuses in agenda.STATUSES.items()}
-    per_report = []
-    for report in reports:
-        items = report["prior_status"]
-        for item in items:
-            match = agenda._REF.fullmatch(item["ref"])
-            assert match is not None
-            counts[match[1]][item["status"]] += 1
-        per_report.append({
-            "id": report["id"], "code": report["code"], "items": len(items),
-            "unknown": _share(sum(i["status"] == "无法判断" for i in items), len(items)),
-        })
-    risks, checkpoints = counts["risks"], counts["checkpoints"]
-    return {
-        "counts": counts, "per_report": per_report,
-        "occurred": _share(risks["已发生"], sum(n for s, n in risks.items() if s not in AGENDA_UNDECIDED)),
-        "triggered": _share(checkpoints["已触发"], checkpoints["已触发"] + checkpoints["未触发"]),
-    }
-
-
-def load_agenda(database: str, contract: int | None = None) -> list[dict]:
-    """Passed, non-replay, non-feedback continuations with their prior period and status, if recorded."""
-    rows = list(original_report_rows(database, "r.coverage, r.body", "AND json_type(r.body, '$.prior') = 'object'"))
-    reports = []
-    for report_id, code, name, created, intent, aware, has_question, coverage, body in rows:
-        if src := source(intent, bool(aware), batch_question=bool(has_question)):
-            reports.append({
-                "id": report_id, "code": code, "name": name, "source": src, "period": coverage,
-                "completed": datetime.fromisoformat(created), "prior_period": body["prior"]["period"],
-                **scoring_identity(body), "prior_status": body["stored"].get("prior_status"),
-            })
-    return filter_contract(reports, contract)
-
-
-def score_agenda(reports: list[dict]) -> dict:
-    """V5 summary; market data is only requested once a scored sample exists."""
-    split = agenda_sample(reports)
-    rows = split["picked"]
-    if rows:
-        rows = score(market.client(), rows, datetime.now(SHANGHAI).date())
-
-    def block(mode_rows, unrecorded, reruns) -> dict:
-        counts = {name: {"reports": 0, "scored": 0, "pending_entry": 0, "no_market_data": 0} for name in AGENDA_GROUPS}
-        for row in mode_rows:
-            group = counts[row["group"]]
-            group["reports"] += 1
-            key = "scored" if row["returns"] else "no_market_data" if row["entry"] else "pending_entry"
-            group[key] += 1
-        return {"unrecorded": len(unrecorded), "reruns": len(reruns), "tally": agenda_tally(mode_rows), "groups": counts}
-
-    (blind, aware), unrecorded, reruns = (
-        split_modes(rows), split_modes(split["unrecorded"]), split_modes(split["reruns"])
-    )
-    holdings = (
-        {"holdings_context": block(aware, unrecorded[1], reruns[1])}
-        if aware or unrecorded[1] or reruns[1] else {}
-    )
-    return {
-        "rows": rows, "contracts": contract_counts(rows), **block(blind, unrecorded[0], reruns[0]), **holdings,
-        "profile_groups": [identity | {"tally": agenda_tally(group)} for identity, group in profile_groups(rows)],
-        "returns": summarize(rows, "group"),
-    }
-
-
-def agenda_lines(result: dict) -> list[str]:
-    tally = result["tally"]
-    share = lambda v: f"{v:.0%}" if v is not None else "—"
-    lines = [
-        f"V5 议程状态：入样 {len(split_modes(result['rows'])[0])} 份，历史未记录 {result['unrecorded']} 份，"
-        f"同期重跑 {result['reruns']} 份（不入比率）"
-    ]
-    lines.append(contract_line(result["rows"]))
-    if aware := result.get("holdings_context"):
-        lines.append(
-            f"知仓研究单列（不入下方总计）：入样 {len(split_modes(result['rows'])[1])} 份，"
-            f"历史未记录 {aware['unrecorded']} 份，同期重跑 {aware['reruns']} 份，"
-            f"旧风险已发生 {share(aware['tally']['occurred'])}，检查点已触发 {share(aware['tally']['triggered'])}"
-        )
-    for group in result["profile_groups"]:
-        lines.append(
-            f"配置档 {_profile_label(group)} 契约 {group['contract']}{_mode_suffix(group)}："
-            f"旧风险已发生 {share(group['tally']['occurred'])}，"
-            f"检查点已触发 {share(group['tally']['triggered'])}"
-        )
-    for section, label in (("risks", "旧风险"), ("checkpoints", "旧检查点")):
-        lines.append(f"{label}：" + "，".join(f"{status} {n}" for status, n in tally["counts"][section].items()))
-    lines.append(f"可判定条目中的已发生占比 {share(tally['occurred'])}；检查点已触发占比 {share(tally['triggered'])}")
-    lines += [f"#{r['id']} {r['code']} 共 {r['items']} 项，无法判断 {share(r['unknown'])}" for r in tally["per_report"]]
-    for name, group in result["groups"].items():
-        lines.append(
-            f"{name}：{group['reports']} 份，可记分 {group['scored']}，待入场 {group['pending_entry']}，"
-            f"缺行情 {group['no_market_data']}"
-        )
-    for s in result["returns"]:
-        lines.append(
-            f"{s['source']}{_mode_suffix(s)}·{s['group']} {s['horizon']}：n={s['n']} 平均超额 {_pct(s['mean'])} "
-            f"中位 {_pct(s['median'])} 跑赢 {s['beat']:.0%} 左尾 {s['left_tail']:.0%}"
-        )
-    return lines
-
-
 # ---------- A3: valuation zone diagnostics ----------
 
 def zone_of(close: float | None, zones: dict) -> str | None:
@@ -1663,16 +1517,14 @@ def cli_parser():
     modes.add_argument("--forecasts", action="store_true", help="V1：为检查点预测记分，而不是计算事后超额")
     modes.add_argument("--hypotheses", action="store_true", help="V3：H1 避坑与 H3 读得快假设记分")
     modes.add_argument("--stances", action="store_true", help="V4：研究立场、加仓检查点与历史等证据兑现与等待代价")
-    modes.add_argument("--agenda", action="store_true", help="V5：接续报告对旧风险与检查点的逐项状态及各状态组后续表现")
     modes.add_argument("--zones", action="store_true", help="A3：估值区间条件收益诊断（v1/v2 对照 5 年 PE 分位）")
     modes.add_argument("--capital-review", action="store_true", help="只读核对收盘复查回应、换案依据和未完成任务，不取行情")
-    modes.add_argument("--opportunities", action="store_true", help="收盘未建议开仓的近价候选：冻结阻碍与后续超额")
     return parser, modes
 
 
 def scoring_args(parser):
     args = parser.parse_args()
-    if (args.opportunities or args.capital_review) and args.contract is not None:
+    if args.capital_review and args.contract is not None:
         parser.error("资金建议使用冻结记录，不按研究契约筛选")
     if (args.html or args.frozen) and not args.forecasts:
         parser.error("--html / --frozen 仅适用于 --forecasts")
@@ -1814,32 +1666,7 @@ def run(args) -> None:
             }
             _write_scores(args.json, result | {"contracts": contract_counts([s for s in scored if s["first"]])})
         return
-    if args.agenda:
-        result = score_agenda(load_agenda(args.database, args.contract))
-        log.info("\n%s", "\n".join(agenda_lines(result)))
-        if args.json:
-            _write_scores(args.json, result)
-        return
     pro, today = market.client(), datetime.now(SHANGHAI).date()
-    if args.opportunities:
-        result = score_opportunities(pro, args.database, today)
-        lines = [
-            f"未建议开仓（非实际成交）· 按公司/月/阻碍组合取首条 · 相对 {BENCHMARK}",
-            "组合间公司可重叠；至今窗口长短不一，不能据此判定估值偏差。",
-            f"缺冻结材料或就绪口径的建议：{result['missing_decisions']}",
-        ]
-        for row in result["rows"]:
-            latest = row["returns"].get("latest")
-            lines.append(
-                f"#{row['id']} {row['close_day']} {row['name']} {row['code']} {row['reason']} · "
-                + (f"{row['entry']}→{latest['date']} 超额 {_pct(latest['excess'])}" if latest else "待观察")
-            )
-        for g in result["summary"]:
-            lines.append(f"{g['reason']} {g['horizon']} n={g['n']} 平均超额 {_pct(g['mean'])} 跑赢 {_pct(g['beat'])}")
-        log.info("\n%s", "\n".join(lines))
-        if args.json:
-            _write_scores(args.json, result)
-        return
     if args.stances:
         stance_reports = _first_stance_per_month(load_reports(args.database, args.contract))
         rows = score_stances(pro, score(pro, stance_reports, today), today)

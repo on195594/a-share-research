@@ -313,6 +313,3 @@ def test_trigger_met_against_disclosed_text_values():
     assert offline.trigger_met(up, '0.00') is True and offline.trigger_met(up, '-1.57') is False
     assert offline.trigger_met(up | {'op': '<='}, '-1.57') is True
     assert offline.trigger_met(up, None) is None and offline.trigger_met(up, 'n/a') is None and offline.trigger_met(up, True) is None
-
-
-# ---------- V5: agenda status scoring ----------

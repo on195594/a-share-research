@@ -6,14 +6,12 @@ from datetime import date
 import pytest
 
 from a_share_research import (
-    capital_scoring, db, disclosure_checks, memo, model_profile, reading, ready_set, report, research_queries,
+    db, disclosure_checks, memo, model_profile, reading, ready_set, report, research_queries,
     service, valuation,
 )
-from a_share_research.policy import registry
 from scripts import stability
 from support import memos, offline_scoring
 from support.continuation import insert_captured_report
-from support.policy import scoped_parameters
 from support.valuation import BODY, assumptions, material
 
 
@@ -36,27 +34,12 @@ def versions():
     return legacy, current
 
 
-def freeze_opportunity(conn):
-    policy = registry.register(conn, scoped_parameters())
-    active = registry.activate(conn, policy["identity"], expected_id=0, request_id="policy", reason="fixture")
-    snapshot = dict(identity=policy["identity"], activation_id=active["id"], account_scope="real", holdings={},
-                    candidate_closes={"603606": 20.0}, ready_codes=["603606"], evidence_refs={"report_ids": [2, 3]},
-                    candidate_evidence=[dict(code="603606", name=BODY["name"], ready=True, thresholds=[24., 25.],
-                                             stance_actions=["现在分批"] * 2, confirmation="已独立二检", trial="executable")])
-    conn.execute("""INSERT INTO capital_recommendations
-        (request_id, close_day, created_at, created_by, snapshot, proposal, ruling)
-        VALUES ('opportunity', '2026-11-06', '2026-11-06T16:00:00+08:00', 1, ?, '{}', '{"legs":[]}')""",
-        (json.dumps(snapshot),))
-
-
 def samples(conn, path):
     scoring = offline_scoring.load()
-    agenda = scoring.agenda_sample(scoring.load_agenda(path))
     return dict(v0=scoring.first_per_month(scoring.load_reports(path)), v1=scoring.load_zone_reports(path),
                 v2=scoring.load_forecasts(path), v3=scoring.load_h3_samples(conn),
                 v4=scoring._first_stance_per_month(scoring.load_reports(path)),
-                v5=agenda, tally=scoring.agenda_tally(agenda["picked"]), stability=stability.observed(conn, "", None),
-                capital=capital_scoring.opportunity_samples(path))
+                stability=stability.observed(conn, "", None))
 
 
 @pytest.fixture
@@ -82,7 +65,6 @@ def scored_company(tmp_path):
 
 def test_mixed_schemas_preserve_card_forecasts_and_all_scoring_samples(scored_company):
     conn, path, legacy, current = scored_company
-    freeze_opportunity(conn)
 
     prior = dict(prior=dict(report_id=99, period="2026-03-31"),
                  prior_status=[dict(ref="risks[0]", status="无法判断", text="尚无回款明细")])
@@ -118,25 +100,9 @@ def test_mixed_schemas_preserve_card_forecasts_and_all_scoring_samples(scored_co
                        and r["forecast"]["metric"] == "T.op_cash" for r in scores["v2"])
             assert [(r["report"], r["prior_report"]) for r in scores["v3"]] == [(2, 1)]
             assert [r["id"] for r in scores["v4"]] == [1, 4]
-            assert [r["id"] for r in scores["v5"]["picked"]] == [1, 4]
             assert scores["stability"]["summary"]["groups"] == 1
-            assert [r["id"] for r in scores["capital"][0]] == [1] and scores["capital"][1] == []
         else:
             assert (cards, public, pair, scores) == baseline
-
-
-def test_unrecorded_prior_status_does_not_take_the_first_empty_agenda_slot(scored_company):
-    conn, path, legacy, current = scored_company
-    prior = dict(report_id=99, period="2026-03-31")
-    for i, body in enumerate((legacy, current | {"prior_status": []}), 1):
-        conn.execute("UPDATE reports SET body=? WHERE id=?", (json.dumps(body | {"prior": prior}), i))
-    conn.commit()
-    scoring = offline_scoring.load()
-    rows = scoring.load_agenda(path)
-    assert [(r["id"], r["prior_status"]) for r in rows] == [(1, None), (2, [])]
-    split = scoring.agenda_sample(rows)
-    assert [r["id"] for r in split["unrecorded"]] == [1]
-    assert [r["id"] for r in split["picked"]] == [2]
 
 
 def test_second_check_requires_the_first_memo_to_settle_material_disclosure(scored_company):

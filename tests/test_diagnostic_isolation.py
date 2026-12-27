@@ -38,7 +38,6 @@ def consumers(conn, path):
     return {
         "load_reports": [r["id"] for r in offline.load_reports(str(path))],
         "load_forecasts": [r["report"] for r in offline.load_forecasts(str(path))],
-        "load_agenda": [r["id"] for r in offline.load_agenda(str(path))],
         "zones": [r["id"] for r in offline.load_zone_reports(str(path))],
         "latest": [r["id"] for r in reading.latest_reports(conn)],
         "stock_reports": [r["id"] for r in reading.stock_reports(conn, CODE)],
@@ -105,7 +104,6 @@ def scored_readers(conn, path, code):
     return {
         "load_reports": {r["id"] for r in offline.load_reports(str(path))},
         "load_forecasts": {r["report"] for r in offline.load_forecasts(str(path))},
-        "load_agenda": {r["id"] for r in offline.load_agenda(str(path))},
         "zones": {r["id"] for r in offline.load_zone_reports(str(path))},
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, code, 10_000)),
     }
@@ -123,5 +121,5 @@ def test_plain_research_shaped_run_is_scored_only_when_formal(tmp_path, kind, co
     conn.commit()
     seen = scored_readers(conn, tmp_path / "app.db", row["code"])
     conn.close()
-    expected = {"load_reports": {700}, "load_forecasts": {700}, "load_agenda": {700}, "zones": {700}, "prior": 700}
+    expected = {"load_reports": {700}, "load_forecasts": {700}, "zones": {700}, "prior": 700}
     assert seen == (expected if counted else {key: None if key == "prior" else set() for key in expected})
