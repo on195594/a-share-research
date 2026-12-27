@@ -5,14 +5,12 @@ Writes check only that referenced files exist; backups and the integrity check r
 from __future__ import annotations
 
 import hashlib
-import os
 import re
-import secrets
 import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
-from a_share_research import gate
+from a_share_research import fs_atomic, gate
 
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -46,15 +44,7 @@ def store(directory: Path, content: bytes) -> str:
         return sha
     try:
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary = target.with_name('.pending-' + secrets.token_hex(16))
-        try:
-            with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+        fs_atomic.write_bytes_atomic(target, content)
     except OSError as exc:
         raise EvidenceError('凭证无法保存') from exc
     return sha

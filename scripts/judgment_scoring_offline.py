@@ -38,6 +38,7 @@ from a_share_research import (
     batches,
     capital_recommendations as capital,
     capital_scoring,
+    db,
     forecasts,
     fs_atomic,
     market,
@@ -279,8 +280,7 @@ def assign_size_buckets(rows: list[dict]) -> None:
 
 def original_report_rows(database, fields, where=""):
     """Read only the columns a scoring pass needs from the common original-report population."""
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with closing(db.probe(database)) as conn:
         rows = conn.execute(f"""
             SELECT r.id, r.code, r.name, r.created_at, u.intent, {HOLDINGS_AWARE}, {HAS_QUESTION}, {fields}
             FROM reports r JOIN runs u ON u.id = r.run_id
@@ -433,8 +433,7 @@ def excess_returns(pro, database: str, today: date, contract: int | None = None)
 def capital_review(database: str) -> dict:
     """Read frozen inputs only. A complete answer is not a quality verdict."""
     rows, legacy = [], []
-    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.probe(database)) as conn:
         conn.execute("BEGIN")
         book = conn.execute("SELECT account_scope FROM account_books WHERE is_bound=1").fetchone()
         if not book:
@@ -1000,8 +999,7 @@ def summarize_h3(rows: list[dict]) -> list[dict]:
 
 
 def score_hypotheses(database: str, pro, today: date, contract: int | None = None) -> dict:
-    with closing(sqlite3.connect(Path(database).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.probe(database)) as conn:
         rows = conn.execute(
             "SELECT id,rule,entry,groups,h1_meta FROM batches "
             "WHERE status IN (?, ?) AND entry IS NOT NULL", batches.ENTERED

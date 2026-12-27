@@ -128,7 +128,7 @@ def _metadata(database):
     with _regular(database) as stream:
         if stream.read(20)[18:20] != b'\x01\x01':
             raise BackupError('备份数据库必须为独立回滚日志格式，不能依赖 WAL 文件')
-    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, isolation_level=None)) as conn:
+    with closing(db.probe(database)) as conn:
         conn.execute('BEGIN')
         version = db.check_migratable(conn)
         sequences = dict(conn.execute('SELECT name,seq FROM sqlite_sequence'))
@@ -147,13 +147,8 @@ def _new(directory):
 
 
 def _write_manifest(directory, manifest):
-    temporary = directory / '.manifest-pending'
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as stream:
-        stream.write(json.dumps(manifest, ensure_ascii=False, indent=2)+'\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, directory / 'manifest.json')
-    fs_atomic.sync_directory(directory)
+    fs_atomic.write_bytes_atomic(directory / 'manifest.json',
+                                 (json.dumps(manifest, ensure_ascii=False, indent=2) + '\n').encode())
     fs_atomic.sync_directory(directory.parent)
 
 
@@ -181,7 +176,7 @@ def _populate_originals_dir(
         for path in sorted(source_dir.iterdir()):
             if name == 'pdf' and path.suffix != '.pdf':
                 continue  # Text extraction caches are reproducible.
-            if name == 'account-evidence' and path.name.startswith('.pending-'):
+            if name == 'account-evidence' and fs_atomic.is_temporary(path):
                 continue  # Unpublished upload; committed references are checked below.
             sha = path.stem if name == 'pdf' else path.name
             if re.fullmatch('[0-9a-f]{64}', sha) is None:
@@ -262,7 +257,7 @@ def create(
             if time.monotonic() > deadline:
                 raise BackupError('SQLite 快照超过五分钟；源库未改，请检查锁或磁盘后重试')
 
-        with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)) as source, closing(
+        with closing(db.probe(database)) as source, closing(
             sqlite3.connect(snapshot)
         ) as copy:
             source.execute('BEGIN')

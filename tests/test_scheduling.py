@@ -11,14 +11,13 @@ from fastapi.testclient import TestClient
 import pandas as pd
 import pytest
 
-from a_share_research import api_keys, db, scans
+from a_share_research import api_keys, db
 from a_share_research.core.market_data import MarketDataResult
 from a_share_research.policy import domain, registry, service as policy_service
 from policy.helpers import holding_facts
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.mcp import ORIGIN, rpc
 from support.policy import policy_input_book as ledger_book, scoped_parameters
-from support.scans import CapturedSources
 
 CARDS = Path(__file__).parent / 'policy/fixtures/monitor'
 DAY = '2026-10-22'

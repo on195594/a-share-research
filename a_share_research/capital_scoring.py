@@ -5,8 +5,6 @@ from decimal import Decimal
 from functools import cache, lru_cache
 import json
 import logging
-from pathlib import Path
-import sqlite3
 from time import monotonic
 from typing import NamedTuple
 
@@ -228,9 +226,8 @@ def frozen_opportunity_reason(item: capital_recommendations.CandidateEvidence, c
 
 def opportunity_samples(database: str) -> tuple[list[dict], list[int]]:
     """Latest scope, last advice each close, first sighting per company/month/blocker combination."""
-    uri = Path(database).expanduser().resolve().as_uri() + "?mode=ro"
     first, missing = {}, []
-    with closing(sqlite3.connect(uri, uri=True)) as conn:
+    with closing(db.probe(database)) as conn:
         for key, day, created, frozen, ruling in conn.execute("""
             WITH daily AS (
                 SELECT max(id) AS id FROM capital_recommendations

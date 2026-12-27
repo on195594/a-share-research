@@ -72,8 +72,7 @@ def report_runs(run_ids: list[int]) -> None:
     database = (db.DATA / "app.db").absolute()
     directory = Path(os.environ.get("EVAL_REPORT_DIR", "~/.local/share/a-share-research-evaluations/eval-reports")).expanduser()
     try:
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
-            conn.row_factory = sqlite3.Row
+        with closing(db.probe(database)) as conn:
             with db.transaction(conn, immediate=False):
                 runs = []
                 for run_id in dict.fromkeys(run_ids):

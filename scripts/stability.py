@@ -54,7 +54,7 @@ import statistics
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from a_share_research import facts
+from a_share_research import db, facts
 from a_share_research import report as report_body
 from a_share_research import research_queries
 from a_share_research.material import holdings_projection
@@ -71,12 +71,6 @@ CONDITIONS = (
     'code', 'instructions', 'methods', 'input', 'author', 'reviewer',
     'classifier.support', 'tools', 'budget', 'run_seconds', 'model_call_seconds', 'pi_version',
 )
-
-
-def connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
 
 
 def _price(value) -> float | None:
@@ -358,7 +352,7 @@ def experiment(targets: list[tuple[Path, int]], label: str | None = None) -> dic
             if path.resolve() not in connections:
                 if not path.is_file():
                     raise ValueError(f'{path}：数据库不存在')
-                connections[path.resolve()] = connect(path)
+                connections[path.resolve()] = db.probe(path)
             records.append(dict(db=str(path)) | trial(connections[path.resolve()], run_id))
     finally:
         for conn in connections.values():
@@ -588,7 +582,7 @@ def main(argv=None) -> int:
     if not args.runs:
         if args.label or compare_flags:
             parser.error('主动实验参数须与 --runs 合用')
-        with closing(connect(args.db)) as conn:
+        with closing(db.probe(args.db)) as conn:
             result = observed(conn, args.since or NATURAL_SINCE, args.code)
     elif compare_flags:
         if args.since or args.code:

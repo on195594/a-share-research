@@ -58,7 +58,7 @@ def test_observed_counts_independent_companies_across_suffixes_and_periods(tmp_p
     conn.commit()
     conn.close()
 
-    with stability.connect(database) as ro:
+    with db.probe(database) as ro:
         result = stability.observed(ro, '2026-11-01', '601600')
     # Two financial periods are two rerun groups of one independent company.
     assert (result['summary']['companies'], result['summary']['groups'], result['summary']['with_flip']) == (1, 2, 1)

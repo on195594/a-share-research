@@ -598,6 +598,14 @@ def open(path: Path | None = None, *, read_only: bool = False, timeout: float = 
     return conn
 
 
+def probe(path: Path | str, *, timeout: float = 5) -> sqlite3.Connection:
+    """Open an existing file read-only without requiring this code's schema, for backups, release checks and offline scripts."""
+    uri = Path(path).expanduser().resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def _schema_version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if 0 < version < BASELINE_VERSION:
@@ -670,8 +678,8 @@ def migrate_database(path: Path | None = None) -> sqlite3.Connection:
     if not in_memory:
         path = path.resolve()
         if path.is_file():
-            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=30)) as probe:
-                _schema_version(probe)
+            with closing(probe(path, timeout=30)) as existing:
+                _schema_version(existing)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with _connection_setup(path) as conn:
         if not in_memory:

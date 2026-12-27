@@ -396,7 +396,7 @@ def test_apply_stages_checked_bytes_and_preserves_override_on_failure(tmp_path, 
     backup, = target.parent.glob("models-backup-*")
     assert backup.stat().st_mode & 0o777 == 0o600 and backup.read_bytes() == original
     assert model_profile.load_active() == checked and target.read_bytes() == candidate.read_bytes()
-    assert not list(target.parent.glob(".models-*"))
+    assert not list(target.parent.glob(".models.json.*"))
 
     # Running capital decision task must also block override replacement.
     key_id = conn.execute("INSERT INTO api_keys(name,token_hash,created_at) VALUES('cap','cap','now')").lastrowid
@@ -435,7 +435,7 @@ def test_publish_override_locked_permissions_revision_and_backup(tmp_path):
         assert target.read_bytes() == raw1
         assert (target.stat().st_mode & 0o777) == 0o600
         assert list(tmp_path.glob("models-backup-*.json")) == []
-        assert list(tmp_path.glob(".models-*")) == []
+        assert list(tmp_path.glob(".models.json.*")) == []
 
         # The final revision check runs under the same lock as activation, including a reset.
         with pytest.raises(model_profile.StaleOverrideError):
@@ -460,7 +460,7 @@ def test_publish_override_locked_permissions_revision_and_backup(tmp_path):
         assert len(backups) == 2
         assert all((b.stat().st_mode & 0o777) == 0o600 for b in backups)
         assert {b.read_bytes() for b in backups} == {raw1, raw2}
-        assert list(tmp_path.glob(".models-*")) == []
+        assert list(tmp_path.glob(".models.json.*")) == []
     finally:
         os.umask(old_umask)
         conn.close()

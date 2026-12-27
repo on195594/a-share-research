@@ -1,7 +1,6 @@
 """Manage persistent API keys locally; creation writes the bearer to a private 0600 file."""
 
 import argparse
-import hashlib
 import json
 import os
 import secrets
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from a_share_research import db
+from a_share_research import db, oauth_store
 
 
 Role = Literal["research", "assistant", "owner"]
@@ -49,7 +48,7 @@ def assert_no_active_research_keys(conn: sqlite3.Connection) -> None:
 def authenticate(conn: sqlite3.Connection, token: str) -> Principal | None:
     """Look up a persistent token without writes; revoked/unknown tokens return None."""
     row = conn.execute("SELECT id, role FROM api_keys WHERE kind='pat' AND revoked_at IS NULL AND token_hash = ?",
-                       (hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+                       (oauth_store.token_hash(token),)).fetchone()
     if row is None:
         return None
     return Principal(key_id=row[0], role=row[1])
@@ -105,7 +104,7 @@ def create(conn, name: str, *, role: Role = "assistant") -> str:
     name = _validate_create(name, role)
     token = "asr_" + secrets.token_urlsafe(32)
     conn.execute("INSERT INTO api_keys (name, token_hash, created_at, role) VALUES (?, ?, ?, ?)",
-                 (name, hashlib.sha256(token.encode()).hexdigest(), db.now(), role))
+                 (name, oauth_store.token_hash(token), db.now(), role))
     return token
 
 

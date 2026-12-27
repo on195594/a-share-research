@@ -163,7 +163,6 @@ def test_load_reports_read_only_eligibility_and_no_monthly_dedup(tmp_path, monke
     connect = sqlite3.connect
 
     def readonly_connection(database_uri, **kwargs):
-        assert database_uri.endswith("?mode=ro") and kwargs == {"uri": True}
         connection = connect(database_uri, **kwargs)
         with pytest.raises(sqlite3.OperationalError, match="readonly"):
             connection.execute("CREATE TABLE forbidden (id INTEGER)")

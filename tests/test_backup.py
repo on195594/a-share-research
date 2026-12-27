@@ -2,6 +2,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -60,6 +61,19 @@ def test_committed_account_evidence_must_exist_and_match_hash(backup_source, tmp
     with pytest.raises(backup.BackupError):
         backup.create(source[0] / 'app.db', target)
     assert not target.exists()
+
+
+def test_an_upload_cut_short_by_a_crash_is_left_out_of_the_backup(backup_source, tmp_path, monkeypatch):
+    originals = backup_source[0] / 'account-evidence'
+    with monkeypatch.context() as crash:
+        crash.setattr(Path, 'replace', lambda self, target: os._exit(3))
+        if (child := os.fork()) == 0:
+            evidence.store(originals, b'Invented interrupted evidence')
+            os._exit(0)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 3
+    leftover, = (path for path in originals.iterdir() if path.name.startswith('.'))
+    bundle, _ = create(backup_source, tmp_path)
+    assert leftover.name not in {path.name for path in (bundle / 'account-evidence').iterdir()}
 
 
 @pytest.mark.parametrize('operation', ['create', 'restore'])

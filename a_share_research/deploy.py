@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import signal
-import sqlite3
 import subprocess
 import time
 from collections.abc import Mapping
@@ -52,13 +51,14 @@ def idle(database: Path, hold_frozen: bool = True) -> None:
     """`hold_frozen=False` lets a frozen batch awaiting entry through; one whose entry is being priced
     (step 'entry') and every other batch step still block."""
     waiting = "" if hold_frozen else " AND NOT (status = 'frozen' AND step IS NULL)"
-    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as conn:
+    with closing(db.probe(database)) as conn:
         db.check_migratable(conn)
         active = conn.execute("SELECT id FROM runs WHERE status IN ('queued','running')").fetchall()
         busy = conn.execute("SELECT id FROM batches WHERE status NOT IN ('failed','done','closed')"
                             " AND (status != 'tracking' OR step IS NOT NULL)" + waiting).fetchall()
         scans = conn.execute("SELECT id FROM scans WHERE status IN ('queued','running')").fetchall()
         fast = conn.execute("SELECT kind,id FROM fast_task_activity").fetchall()
+    active, busy, scans, fast = ([tuple(row) for row in rows] for rows in (active, busy, scans, fast))
     if active or busy or scans or fast:
         raise RuntimeError(f"发布中止：研究任务 {active}、批次 {busy}、扫描 {scans} 或快槽任务（资金决定/持仓分析）{fast} 尚未空闲")
 
@@ -162,8 +162,7 @@ def verify_active_policy(database: Path) -> dict | None:
     """Verify the active policy and bound account scope directly from a read-only SQLite handle."""
     if not database.is_file():
         raise RuntimeError(f'数据库不存在：{database}')
-    with closing(sqlite3.connect(f'{database.resolve().as_uri()}?mode=ro', uri=True, timeout=30)) as conn:
-        conn.row_factory = sqlite3.Row
+    with closing(db.probe(database, timeout=30)) as conn:
         db.check_migratable(conn)
         from a_share_research.policy import presentation, registry
         from a_share_research.policy.identity import SCHEMA_VERSION as POLICY_VERSION

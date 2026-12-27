@@ -19,6 +19,11 @@ def sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def is_temporary(path: Path) -> bool:
+    """Whether a crash left this file behind before write_bytes_atomic could publish it."""
+    return path.name.startswith(".") and path.suffix == ".tmp"
+
+
 def write_bytes_atomic(path: Path, payload: bytes, *, mode: int = 0o600) -> None:
     """Write bytes to a unique temporary file, fsync, atomically replace, and sync parent dir."""
     parent = path.parent

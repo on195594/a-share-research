@@ -859,7 +859,7 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
         result = dict(status="not-ready", schema_version=None,
                       database_ready=False, **gate.status())
         try:
-            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=1)) as probe, db.transaction(probe, immediate=False):
+            with closing(db.probe(database, timeout=1)) as probe, db.transaction(probe, immediate=False):
                 result["schema_version"] = db.check_ready(probe)
                 if db.journal_mode(probe) != "wal":
                     return JSONResponse(result, status_code=503)
@@ -882,7 +882,7 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
 def _check_startup_grants(database: Path):
     if database.is_file():
         try:
-            with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as probe:
+            with closing(db.probe(database)) as probe:
                 api_keys.assert_no_active_research_keys(probe)
         except sqlite3.Error:
             logging.getLogger(__name__).warning("Could not inspect startup grants; check /ready", exc_info=True)

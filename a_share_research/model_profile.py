@@ -5,8 +5,8 @@ import hashlib
 import json
 import os
 import platform
+import secrets
 import sqlite3
-import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import closing
 from pathlib import Path
@@ -14,7 +14,7 @@ from typing import Annotated, Literal, NamedTuple, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, model_validator
 
-from a_share_research import core, db
+from a_share_research import core, db, fs_atomic, gate
 from a_share_research.contract import JUDGMENT_CONTRACT
 from a_share_research.prompts import wording_version
 
@@ -168,7 +168,7 @@ def resolve_override(raw: bytes | None) -> ActiveProfile:
     if roles == PROFILE.roles and role_for == PROFILE.role_for and classifiers == PROFILE.classifiers:
         return base
     merged = PROFILE.model_copy(update={"roles": roles, "role_for": role_for, "classifiers": classifiers})
-    canonical = json.dumps(merged.model_dump(), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    canonical = gate.canonical(merged.model_dump()).encode()
     return ActiveProfile(merged, hashlib.sha256(canonical).hexdigest(), canonical, True)
 
 
@@ -202,68 +202,36 @@ def run_identity(effective_model_call_limit: int, *, profile: ModelProfile | Non
             "run_seconds": profile.limits.run_seconds, "model_call_seconds": profile.limits.model_call_seconds}
 
 
-def _write_private_temp(directory: Path, prefix: str, suffix: str, payload: bytes) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=suffix)
-    path = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            os.fchmod(handle.fileno(), 0o600)
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if os.geteuid() == 0 and path.stat().st_uid != 1000:
-            os.chown(path, 1000, 1000)
-        return path
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
-
-
-def _fsync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def publish_override_locked(conn: sqlite3.Connection, raw_bytes: bytes | None, *,
                             target: Path | None = None, expected_revision: str | None = None) -> ActiveProfile:
     """Atomically publish or remove models.json under BEGIN IMMEDIATE with 0600 backup."""
     destination = override_path() if target is None else target
     active = resolve_override(raw_bytes)
     publish_bytes = raw_bytes if active.override_used else None
-    staged = _write_private_temp(destination.parent, ".models-", ".json", publish_bytes) if publish_bytes else None
-    try:
-        # Serialize the final check and replace with workers claiming queued runs, scans, or fast tasks.
-        with db.transaction(conn):
-            if conn.execute(
-                "SELECT 1 FROM runs WHERE status='running' OR (status='queued' AND step='resumed') LIMIT 1"
-            ).fetchone():
-                raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
-            if conn.execute("SELECT 1 FROM scans WHERE status='running' LIMIT 1").fetchone():
-                raise InFlightTaskError("存在 running 披露扫描任务；未替换配置")
-            if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
-                kind = {"capital": "资金决定", "portfolio": "持仓分析"}.get(row[0], row[0])
-                raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")
-            existing = read_override(destination)
-            if expected_revision is not None and override_revision(existing) != expected_revision:
-                raise StaleOverrideError("模型设置已变更，请核对最新配置再保存。")
-            if existing == publish_bytes:
-                return active
-            if existing is not None:
-                _write_private_temp(destination.parent, "models-backup-", ".json", existing)
-            if publish_bytes is not None and staged is not None:
-                os.replace(staged, destination)
-                staged = None
-            else:
-                destination.unlink(missing_ok=True)
-            _fsync_directory(destination.parent)
-        return active
-    finally:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+    # Serialize the final check and replace with workers claiming queued runs, scans, or fast tasks.
+    with db.transaction(conn):
+        if conn.execute(
+            "SELECT 1 FROM runs WHERE status='running' OR (status='queued' AND step='resumed') LIMIT 1"
+        ).fetchone():
+            raise InFlightTaskError("存在 running 或待恢复的研究任务；未替换配置")
+        if conn.execute("SELECT 1 FROM scans WHERE status='running' LIMIT 1").fetchone():
+            raise InFlightTaskError("存在 running 披露扫描任务；未替换配置")
+        if row := conn.execute("SELECT kind FROM fast_task_activity WHERE status='running' LIMIT 1").fetchone():
+            kind = {"capital": "资金决定", "portfolio": "持仓分析"}.get(row[0], row[0])
+            raise InFlightTaskError(f"存在 running {kind} 任务；未替换配置")
+        existing = read_override(destination)
+        if expected_revision is not None and override_revision(existing) != expected_revision:
+            raise StaleOverrideError("模型设置已变更，请核对最新配置再保存。")
+        if existing == publish_bytes:
+            return active
+        if existing is not None:
+            fs_atomic.write_bytes_atomic(destination.with_name(f"models-backup-{secrets.token_hex(4)}.json"), existing)
+        if publish_bytes is not None:
+            fs_atomic.write_bytes_atomic(destination, publish_bytes)
+        else:
+            destination.unlink(missing_ok=True)
+            fs_atomic.sync_directory(destination.parent)
+    return active
 
 
 def apply_override(candidate: Path, *, verify_runner: Callable[[ActiveProfile], dict]) -> ActiveProfile:

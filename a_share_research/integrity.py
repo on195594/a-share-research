@@ -61,8 +61,7 @@ def check(
     """
     if not database.is_file():
         return [f"数据库不存在：{database}"], {}
-    conn = sqlite3.connect(f"file:{database}?mode=ro", uri=True, isolation_level=None)
-    conn.row_factory = sqlite3.Row
+    conn = db.probe(database)
     try:
         # One read transaction: a report published mid-check must not be compared with an older run row.
         conn.execute("BEGIN")
