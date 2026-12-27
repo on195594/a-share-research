@@ -3,11 +3,10 @@
 import re
 import threading
 from datetime import date, datetime
-from zoneinfo import ZoneInfo
 
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import SHANGHAI
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 _STOCK_LIST_LOCK = threading.Lock()
 _STOCK_LIST_CACHE: tuple[str, dict[str, dict]] | None = None
 

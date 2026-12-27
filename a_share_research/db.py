@@ -10,11 +10,10 @@ from datetime import datetime
 from pathlib import Path
 from time import monotonic, sleep
 from typing import cast
-from zoneinfo import ZoneInfo
 
 from a_share_research import facts, report
+from a_share_research.core.market_data import SHANGHAI
 
-SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44

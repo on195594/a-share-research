@@ -18,7 +18,7 @@ from a_share_research import (
     companies, db, disclosure_checks, market, material, ready_set, research_queries, sources,
 )
 from a_share_research.core import stock_codes
-from a_share_research.core.market_data import ProviderTransportError
+from a_share_research.core.market_data import ProviderTransportError, QUARTER_ENDS
 from a_share_research.account import ledger
 from a_share_research.core import boards
 from a_share_research.core.providers import cninfo_disclosures
@@ -89,9 +89,7 @@ TIME_BUDGET_SECONDS = 45.0
 # The slow lane stays clear for the closing run's scan, submitted at 21:00.
 DISCLOSURE_PRIORITY_HOURS = (20, 21)
 
-QUARTERS = ("03-31", "06-30", "09-30", "12-31")
-QUARTER_INDEX = {q: i + 1 for i, q in enumerate(QUARTERS)}
-PREV_QUARTER = {"06-30": "03-31", "09-30": "06-30", "12-31": "09-30"}
+QUARTER_INDEX = {q: i + 1 for i, q in enumerate(QUARTER_ENDS)}
 SOURCE_PRIORITY = {"forecast": 0, "express": 1, "periodic": 2}
 
 INDICATOR_FIELDS = "ts_code,ann_date,end_date,profit_dedt,dt_netprofit_yoy,netprofit_yoy,update_flag"
@@ -460,14 +458,14 @@ def _single_quarter(series: dict[str, float], period: str) -> float | None:
     q_end = period[5:]
     if cur is None or q_end == "03-31":
         return cur
-    prev = series.get(f"{period[:4]}-{PREV_QUARTER[q_end]}") if q_end in PREV_QUARTER else None
+    prev = series.get(_previous_quarter(period)) if q_end in QUARTER_INDEX else None
     return cur - prev if prev is not None else None
 
 
 def _previous_quarter(period: str) -> str:
     year = int(period[:4])
     idx = QUARTER_INDEX[period[5:]] - 1
-    return f"{year - 1}-12-31" if idx == 0 else f"{year}-{QUARTERS[idx - 1]}"
+    return f"{year - 1}-12-31" if idx == 0 else f"{year}-{QUARTER_ENDS[idx - 1]}"
 
 
 def _ttm_value(series: dict[str, float], period: str) -> float | None:

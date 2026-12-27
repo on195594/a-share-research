@@ -13,7 +13,7 @@ from pydantic import BeforeValidator, Field, StrictInt, model_validator
 from a_share_research.account.cycle_models import CycleAnalysisState
 from a_share_research.account.positions import Cycle, Text
 from a_share_research.account.reconciliation import Event, Money, Value, money
-from a_share_research.core.market_data import CACHE_STALE, MarketDataResult, SHANGHAI_TZ
+from a_share_research.core.market_data import CACHE_STALE, MarketDataResult, SHANGHAI
 from a_share_research.policy import models, research_cards, risk
 from a_share_research.policy.domain import (
     BENCHMARK, PriceQuote, evaluate_holding_status, is_a_share_trading_hours, stop_phrase, stop_price,
@@ -134,7 +134,7 @@ def _cycle_risk_basis(facts: CycleFacts) -> CycleRiskBasis:
 def _shanghai(moment: datetime) -> datetime:
     if moment.utcoffset() is None:
         raise ValueError('评估时点须含时区')
-    return moment.astimezone(SHANGHAI_TZ)
+    return moment.astimezone(SHANGHAI)
 
 
 def _stock_cycles(cycles: Sequence[CycleFacts]) -> list[CycleFacts]:
@@ -335,7 +335,7 @@ def _denominator(cycles, quotes, cash, now, session, parameters, account_scope):
             break
         if value is not None:
             value += cycle.shares * quote.price
-        stamps.append(datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=SHANGHAI_TZ))
+        stamps.append(datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=SHANGHAI))
     total = value + off_account if value is not None else None
     return risk.RiskParameters(total if total and total > 0 else None, parameters, account_scope=account_scope,
                                portfolio_value_as_of=max(stamps, default=now).isoformat() if value is not None else None,
@@ -504,7 +504,7 @@ def evaluate_stop_alert(cycles: Sequence[CycleFacts], quotes: Mapping[str, Price
         quote = quotes.get(code)
         if not risk.valid_quote(quote, today.isoformat()):
             continue
-        stamp = datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=SHANGHAI_TZ)
+        stamp = datetime.fromisoformat(quote.quote_as_of).replace(tzinfo=SHANGHAI)
         if abs(now - stamp) > timedelta(minutes=15):
             continue
         basis = cycle_risk_basis(facts)

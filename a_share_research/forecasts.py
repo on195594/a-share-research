@@ -8,11 +8,11 @@ from decimal import Decimal
 from typing import Literal, get_args
 
 from a_share_research import valuation
+from a_share_research.core.market_data import QUARTER_ENDS
 
 Confidence = Literal[60, 75, 90]
 CONFIDENCE = get_args(Confidence)
 MIN_FORECASTS = 2
-QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
 
 
 def next_period(period: str) -> str:

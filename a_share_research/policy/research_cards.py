@@ -7,7 +7,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 
 from a_share_research import stance, valuation
 from a_share_research.core import boards
-from a_share_research.core.market_data import SHANGHAI_TZ
+from a_share_research.core.market_data import SHANGHAI
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.report import Verdict
 
@@ -317,5 +317,5 @@ def _fresh(completed_at: object, snapshot_date: date) -> bool:
         return False
     # Research timestamps are Shanghai dates; naive values are treated as already local.
     if completed.tzinfo is not None:
-        completed = completed.astimezone(SHANGHAI_TZ)
+        completed = completed.astimezone(SHANGHAI)
     return 0 <= (snapshot_date - completed.date()).days <= 7

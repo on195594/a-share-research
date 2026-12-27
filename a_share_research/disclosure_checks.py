@@ -9,6 +9,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TypedDict, NotRequired
 
 from a_share_research import companies, forecasts, stance
+from a_share_research.core.market_data import QUARTER_ENDS
 
 
 class _Interval(TypedDict):
@@ -166,7 +167,7 @@ def _shape(value: object, kind: str) -> bool:
         parsed = date.fromisoformat(period)
     except ValueError:
         return False
-    if parsed.isoformat() != period or period[5:] not in forecasts.QUARTER_ENDS:
+    if parsed.isoformat() != period or period[5:] not in QUARTER_ENDS:
         return False
     if kind == "forecast":
         low, high = forecasts._number(value.get("low")), forecasts._number(value.get("high"))

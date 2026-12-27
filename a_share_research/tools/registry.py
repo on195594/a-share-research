@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import re
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from decimal import Decimal
 from dataclasses import dataclass
@@ -899,11 +899,18 @@ def _cycle_current(ctx: Context, args: CycleAnalysis) -> Payload:
     return Payload(data=record)
 
 
-def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
+@contextmanager
+def _bound_write(ctx: Context, account_id: str):
+    """One transaction in which the grant is still live and the account is still the bound one."""
     with db.transaction(ctx.connection):
         ledger.authorize(ctx.connection, ctx.principal)
-        if account_view.bound_account_id(ctx.connection) != args.bound_id:
+        if account_view.bound_account_id(ctx.connection) != account_id:
             raise ToolError('conflict', '账户绑定已变化', 409)
+        yield
+
+
+def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
+    with _bound_write(ctx, args.bound_id):
         return Payload(data=cycle_store.update(ctx.connection, args.bound_id, args.cycle_id, args.update,
                                                actor_key_id=ctx.principal.key_id))
 
@@ -918,10 +925,7 @@ def _cycle_review(ctx: Context, args: CycleReviewRead) -> Payload:
 
 
 def _cycle_review_save(ctx: Context, args: CycleReviewSave) -> Payload:
-    with db.transaction(ctx.connection):
-        ledger.authorize(ctx.connection, ctx.principal)
-        if account_view.bound_account_id(ctx.connection) != args.bound_id:
-            raise ToolError('conflict', '账户绑定已变化', 409)
+    with _bound_write(ctx, args.bound_id):
         return Payload(data=cycle_review.save(ctx.connection, args.bound_id, args.cycle_id, args.review,
                                               expected_version=args.expected_version,
                                               actor_key_id=ctx.principal.key_id))

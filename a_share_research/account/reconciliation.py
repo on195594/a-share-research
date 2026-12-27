@@ -4,11 +4,11 @@ from decimal import Decimal
 import hashlib
 import json
 from typing import Annotated, Literal
-from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, ValidationInfo, field_validator, model_validator
 
 from a_share_research.core import trading_costs
+from a_share_research.core.market_data import SHANGHAI
 
 
 def money(value):
@@ -36,7 +36,7 @@ def valuation_time(value):
         value=datetime.fromisoformat(value)
     if not isinstance(value,datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError('资产估值时点须为完整日期时间并包含时区')
-    return value.astimezone(ZoneInfo('Asia/Shanghai'))
+    return value.astimezone(SHANGHAI)
 
 
 ValuationTime = Annotated[datetime, BeforeValidator(valuation_time)]
@@ -105,7 +105,7 @@ class Event(Value):
     @field_validator('occurred_at')
     @classmethod
     def timezone(cls, value):
-        return (value.replace(tzinfo=ZoneInfo('Asia/Shanghai')) if value.tzinfo is None else value).astimezone(ZoneInfo('Asia/Shanghai'))
+        return (value.replace(tzinfo=SHANGHAI) if value.tzinfo is None else value).astimezone(SHANGHAI)
 
     @field_validator('broker_id')
     @classmethod

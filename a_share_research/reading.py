@@ -8,6 +8,8 @@ from a_share_research import report as report_body
 from a_share_research import charts, db, research_queries, revisions, stance as stances
 from a_share_research import disclosure_checks
 from a_share_research.core import stock_codes
+from a_share_research.core.market_data import QUARTER_ENDS
+from a_share_research.valuation import finite_number
 
 PAGE_SIZE = 20
 RECENT_FAILURE_DAYS = 30
@@ -53,15 +55,6 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
         match = stock_codes.CODE_RE.fullmatch(str(value))
         return match[1] if match else None
 
-    def number(value):
-        if value is None:
-            return None
-        try:
-            parsed = Decimal(value)
-            return parsed if parsed.is_finite() else None
-        except DecimalException:
-            return None
-
     def period_conflict(*records):
         # Old T.* rows inherit the generator's cumulative/consolidated contract.
         # Explicit contrary (or unrecognised) metadata must never be overridden by a date.
@@ -78,7 +71,7 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
         for key, _ in metrics:
             for row in indexed.get(prefix + 'T.' + key, []):
                 for period in row['values'].keys() | row.get('unavailable', {}).keys():
-                    if len(period) == 10 and period[5:] in ('03-31', '06-30', '09-30', '12-31'):
+                    if len(period) == 10 and period[5:] in QUARTER_ENDS:
                         try:
                             result.add(date.fromisoformat(period).isoformat())
                         except ValueError:
@@ -107,7 +100,7 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
             return result | {'reason': reason if reason and reason.strip()
                              else '该期间已标记不可用，原因未记录'}
         value = row['values'].get(period)
-        if number(value) is None:
+        if finite_number(value) is None:
             return result | {'reason': '该共同期间未记录有效数值'}
         period_note = ('原行明确记录累计期间类型；本页未重新核对原始资料。'
                        if row.get('period_type') == 'cumulative' or source.get('period_type') == 'cumulative'
@@ -117,8 +110,8 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
     def ratio(cells, period):
         result = {'value': None, 'reason': '未记录可确切映射的同期间程序计算'}
         profit, cash = cells
-        if profit['value'] is not None and number(profit['value']) <= 0:
-            return result | {'reason': '归母净利润为零，比率不适用' if number(profit['value']) == 0
+        if profit['value'] is not None and finite_number(profit['value']) <= 0:
+            return result | {'reason': '归母净利润为零，比率不适用' if finite_number(profit['value']) == 0
                              else '归母净利润为负，比率不适用；保留原金额供核对'}
         if any(c['value'] is None for c in cells):
             return result | {'reason': '计算所需的同口径原值不完整'}
@@ -135,16 +128,16 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
                    or v['unit'] != '亿元' or v.get('value_field', 'values') not in ('values', 'exact_values')
                    for v, c in zip(operands, (cash, profit))):
                 continue
-            expected_inputs = [number(indexed[c['ref']][0].get(v.get('value_field', 'values'), {}).get(period))
+            expected_inputs = [finite_number(indexed[c['ref']][0].get(v.get('value_field', 'values'), {}).get(period))
                                for v, c in zip(operands, (cash, profit))]
-            if any(expected is None or number(v['value']) != expected
+            if any(expected is None or finite_number(v['value']) != expected
                    for v, expected in zip(operands, expected_inputs)):
                 continue
             if period_conflict(row, row.get('source', {}), calculation, *operands):
                 continue
             normalized = calculation.get('normalized_inputs')
             if normalized is not None and (len(normalized) != 2 or
-                    any(v['unit'] != '亿元' or number(v['value']) != expected
+                    any(v['unit'] != '亿元' or finite_number(v['value']) != expected
                         for v, expected in zip(normalized, expected_inputs))):
                 continue
             if normalized is not None and period_conflict(*normalized):
@@ -154,7 +147,7 @@ def peer_snapshots(body: report_body.Report) -> list[dict]:
                 expected = (expected_inputs[0] / expected_inputs[1]).quantize(Decimal('.01'), rounding=ROUND_HALF_UP)
             except DecimalException:
                 continue
-            if number(value) == expected:
+            if finite_number(value) == expected:
                 matches.append(result | {'value': value, 'reason': '', 'ref': row['id'],
                                          'calculation': calculation})
         return matches[0] if len(matches) == 1 else result | {

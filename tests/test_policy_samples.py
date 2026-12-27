@@ -11,7 +11,7 @@ import pytest
 
 from a_share_research.account.positions import Cycle
 from a_share_research.account.reconciliation import Event
-from a_share_research.core.market_data import MarketDataResult, SHANGHAI_TZ
+from a_share_research.core.market_data import MarketDataResult, SHANGHAI
 from a_share_research.core.trading_costs import COMMISSION_RATE, STAMP_TAX_RATE
 from a_share_research.policy import monitor_engine as engine
 from a_share_research.policy.domain import PriceQuote
@@ -76,7 +76,7 @@ def assert_account_evidence(current, recorded, bundle, cash, quotes):
     assert (evidence['denominator_freshness_status'], evidence['denominator_requires_review']) == ('unknown', True)
     source = {'account_observation': 'ledger_cash_and_quotes',
               'account_batch': 'ledger_cash_and_quotes'}[evidence['portfolio_value_source']]
-    quote_time = max(datetime.fromisoformat(quotes[h['code']].quote_as_of).replace(tzinfo=SHANGHAI_TZ)
+    quote_time = max(datetime.fromisoformat(quotes[h['code']].quote_as_of).replace(tzinfo=SHANGHAI)
                      for h in bundle['local']['holdings'])
     mapped = archived | dict(portfolio_value_source=source, portfolio_value_as_of=quote_time.isoformat(),
                              portfolio_value_recorded_at=bundle['now'], denominator_freshness_status='as_of_provided',

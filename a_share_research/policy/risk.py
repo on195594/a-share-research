@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from decimal import Decimal
 import json
 import math
@@ -11,8 +11,7 @@ from typing import Any, Mapping
 
 from a_share_research.account.reconciliation import money
 from a_share_research.core import boards
-
-CST = timezone(timedelta(hours=8))
+from a_share_research.core.market_data import SHANGHAI
 
 DECISION_FIELDS = frozenset({"drawdown_halt_amount", "slippage_bps"})
 
@@ -282,7 +281,7 @@ def _official(sources: list[str]) -> bool:
             and any(marker in lowered for marker in OFFICIAL_SOURCE_MARKERS))
 
 
-def _parse_time(value: Any, *, default_tz=CST) -> datetime | None:
+def _parse_time(value: Any, *, default_tz=SHANGHAI) -> datetime | None:
     if not isinstance(value, str):
         return None
     try:
@@ -316,7 +315,7 @@ def market_snapshot_status(snapshot: Mapping[str, Any] | None, now: datetime) ->
                       and unresolved is not None and unresolved <= universe - eligible)
     sources = _sources(snap.get("sources", snap.get("source")))
     as_of = _parse_time(snap.get("as_of"))
-    current = now if now.tzinfo else now.replace(tzinfo=CST)
+    current = now if now.tzinfo else now.replace(tzinfo=SHANGHAI)
     age = current - as_of if as_of else None
     final = bool(snap.get("is_final", snap.get("final")))
     computed = COMPUTED_SNAPSHOT_SOURCES.get(tuple(sources))
@@ -354,7 +353,7 @@ def liquidity_shock_gate(payload: Mapping[str, Any] | None = None) -> dict[str, 
     if not isinstance(now, datetime):
         raise ValueError("liquidity shock review requires the captured evaluation time")
     if now.tzinfo is None:
-        now = now.replace(tzinfo=CST)
+        now = now.replace(tzinfo=SHANGHAI)
     market = market_snapshot_status(data.get("market_snapshot"), now)
     existing = data.get("existing_defer")
     if existing is None:

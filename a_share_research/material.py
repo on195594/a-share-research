@@ -9,6 +9,7 @@ from typing import NamedTuple
 import pandas as pd
 
 from a_share_research import base_rates, db, evidence, gate, sources
+from a_share_research.core.market_data import QUARTER_ENDS
 from a_share_research.disclosure_checks import IDENTITY_CONFLICT_REASON
 from a_share_research.formats import render_format
 from a_share_research.report import RunRequest, UserQuestionRun
@@ -371,7 +372,6 @@ def quarter_rows(table: list[dict]) -> list[dict]:
 
     Reviewers kept asking for these differences; computing them here spares a calculate call each and
     lets the gate check them like any table value."""
-    quarters = ("03-31", "06-30", "09-30", "12-31")
     rows = []
     for row in table:
         key = row["id"].removeprefix("T.")
@@ -380,10 +380,10 @@ def quarter_rows(table: list[dict]) -> list[dict]:
         exact = {p: Decimal(v) for p, v in row["exact_values"].items()}
         values = {}
         for p, value in exact.items():
-            index = quarters.index(p[5:])
+            index = QUARTER_ENDS.index(p[5:])
             if index == 0:
                 values[p] = value
-            elif (previous := f"{p[:4]}-{quarters[index - 1]}") in exact:
+            elif (previous := f"{p[:4]}-{QUARTER_ENDS[index - 1]}") in exact:
                 values[p] = value - exact[previous]
         rows.append(_table_row(f"T.{key}_q", f"{row['label']}（单季，本期累计减上季累计）", row["unit"], values))
     return rows
@@ -548,11 +548,10 @@ def estimate_rows(observations: list[dict], *, code: str, period: str, announced
 def financial_series(fin: dict[str, pd.DataFrame], code: str, retrieved_at: str) -> dict:
     """Human-readable operating history; the series itself stays outside model evidence."""
     latest = latest_statements(fin)
-    quarters = ("03-31", "06-30", "09-30", "12-31")
 
     def recent_quarters(end: str) -> list[str]:
-        number = int(end[:4]) * 4 + quarters.index(end[5:])
-        return [f"{n // 4}-{quarters[n % 4]}" for n in range(number - 7, number + 1)]
+        number = int(end[:4]) * 4 + QUARTER_ENDS.index(end[5:])
+        return [f"{n // 4}-{QUARTER_ENDS[n % 4]}" for n in range(number - 7, number + 1)]
 
     def annual_periods(ends) -> list[str]:
         years = [int(p[:4]) for p in ends if p.endswith("12-31")]
@@ -597,12 +596,12 @@ def financial_series(fin: dict[str, pd.DataFrame], code: str, retrieved_at: str)
                         "unreconciled_since": uncertain.get(p)}
 
         def measure(kind: str, p: str) -> dict:
-            year, quarter = int(p[:4]), quarters.index(p[5:])
+            year, quarter = int(p[:4]), QUARTER_ENDS.index(p[5:])
             terms = [(p, 1)]
             if kind == "quarterly" and quarter:
-                terms += [(f"{year}-{quarters[quarter - 1]}", -1)]
+                terms += [(f"{year}-{QUARTER_ENDS[quarter - 1]}", -1)]
             elif kind == "ttm" and quarter != 3:
-                terms += [(f"{year - 1}-12-31", 1), (f"{year - 1}-{quarters[quarter]}", -1)]
+                terms += [(f"{year - 1}-12-31", 1), (f"{year - 1}-{QUARTER_ENDS[quarter]}", -1)]
             selected = [cells.get(date, {"value": None, "inputs": [], "corrected": False}) for date, _ in terms]
             unreconciled = {date: cell["unreconciled_since"] for (date, _), cell in zip(terms, selected)
                             if cell.get("unreconciled_since")}

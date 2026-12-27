@@ -2,23 +2,24 @@ from __future__ import annotations
 
 from calendar import monthrange
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from decimal import Decimal
 from math import isfinite
 from numbers import Integral, Real
 from typing import Generic, Literal, TypeVar
+from zoneinfo import ZoneInfo
 
 __all__ = [
     "AUTH_MISSING", "CACHE_MISSING", "CACHE_STALE", "EMPTY_RESPONSE", "INVALID_ARGUMENT", "MISSING_COLUMNS",
-    "PERMISSION_DENIED", "RATE_LIMITED", "REMOTE_DISCONNECTED", "SCHEMA_CHANGED", "SHANGHAI_TZ", "SOURCE_STALE",
+    "PERMISSION_DENIED", "QUARTER_ENDS", "RATE_LIMITED", "REMOTE_DISCONNECTED", "SCHEMA_CHANGED", "SHANGHAI", "SOURCE_STALE",
     "TIMEOUT", "UNKNOWN_ERROR", "MarketDataError", "MarketDataErrorCode", "MarketDataResult", "MarketDataStatus",
     "ProviderTransportError", "compact_date", "months_after", "now", "positive_finite",
 ]
 
 T = TypeVar("T")
 
-# China has no DST; a fixed offset avoids a tzdata dependency on Windows.
-SHANGHAI_TZ = timezone(timedelta(hours=8), "Asia/Shanghai")
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
 
 MarketDataStatus = Literal["ok", "degraded", "failed"]
 
@@ -90,4 +91,4 @@ class MarketDataResult(Generic[T]):
 
 def now() -> str:
     """Timezone-aware Asia/Shanghai ISO-8601 timestamp for ``fetched_at``."""
-    return datetime.now(SHANGHAI_TZ).isoformat()
+    return datetime.now(SHANGHAI).isoformat()

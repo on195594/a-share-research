@@ -5,12 +5,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Literal
-from zoneinfo import ZoneInfo
 
 from a_share_research.core import boards
+from a_share_research.core.market_data import SHANGHAI
 
 STAMP_TAX_RATE = 0.0005  # Seller stamp duty on stocks: 0.5‰ of turnover.
-STAMP_TAX_CUT = datetime(2023, 8, 28, tzinfo=ZoneInfo('Asia/Shanghai'))  # Halved from 1‰ for trades from this day.
+STAMP_TAX_CUT = datetime(2023, 8, 28, tzinfo=SHANGHAI)  # Halved from 1‰ for trades from this day.
 STAMP_TAX_RATE_BEFORE_CUT = Decimal("0.001")
 COMMISSION_RATE = 0.00025  # Per side, before the minimum; the same broker rate applies to exchange funds.
 MIN_COMMISSION = Decimal("5")
