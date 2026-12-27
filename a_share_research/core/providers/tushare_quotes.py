@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 import math
 from dataclasses import replace
 from datetime import date
+from functools import partial
 
 import pandas as pd
 
@@ -23,87 +25,53 @@ TRADE_CAL_SOURCE = "tushare.trade_cal"
 class TushareMarketDataProvider(TushareProviderBase):
     """Tushare Pro implementation of the market-data provider boundary."""
 
-    def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> FrameResult:
-        """Unadjusted daily bars; suspended days have no row."""
+    def _fetch_range(
+        self, source: str, endpoint: str, start_date: str, end_date: str, fields: str, *, required: set[str] | None = None,
+        params: Callable[[], dict[str, str]], normalize: Callable[[FrameResult, date, date], FrameResult], allow_empty: bool = False,
+    ) -> FrameResult:
+        """One request over a date range; an unusable range or code is refused before any remote call."""
         try:
             start, end = date_range(start_date, end_date)
+            query = params() | {"start_date": compact_date(start), "end_date": compact_date(end), "fields": fields}
         except (ValueError, OverflowError) as exc:
-            return invalid_argument_result(DAILY_SOURCE, exc)
-        return self._fetch_daily(code, start, end, "daily_bars")
+            return invalid_argument_result(source, exc)
+        return self._request_frame(source, endpoint, query, required or set(fields.split(",")), allow_empty=allow_empty,
+                                   normalize=lambda raw: normalize(raw, start, end))
+
+    def fetch_daily_bars(self, code: str, start_date: str, end_date: str) -> FrameResult:
+        """Unadjusted daily bars; suspended days have no row."""
+        return self._fetch_range(
+            DAILY_SOURCE, "fund_daily" if boards.exchange_fund(code) else "daily", start_date, end_date,
+            "ts_code,trade_date,open,high,low,close,vol,amount", required={"trade_date", "open", "high", "low", "close"},
+            params=lambda: {"ts_code": to_tushare_security_code(code)}, normalize=_normalize_bars)
 
     def fetch_suspended_days(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Whole-day suspensions as `trade_date` rows (YYYYMMDD); an empty frame means none."""
-        try:
-            ts_code = to_tushare_security_code(code)
-            start, end = date_range(start_date, end_date)
-        except (ValueError, OverflowError) as exc:
-            return invalid_argument_result(SUSPEND_SOURCE, exc)
-        return self._request_frame(
-            SUSPEND_SOURCE, "suspend_d",
-            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
-             "suspend_type": "S", "fields": "trade_date,suspend_type,suspend_timing"},
-            {"trade_date", "suspend_type", "suspend_timing"},
-            allow_empty=True, normalize=_whole_day_suspensions,
-        )
+        return self._fetch_range(
+            SUSPEND_SOURCE, "suspend_d", start_date, end_date, "trade_date,suspend_type,suspend_timing",
+            params=lambda: {"ts_code": to_tushare_security_code(code), "suspend_type": "S"},
+            normalize=_whole_day_suspensions, allow_empty=True)
 
     def fetch_adjustment_factors(self, code: str, start_date: str, end_date: str) -> FrameResult:
         """Cumulative adjustment factors as `date`/`close` rows, one per trading day."""
-        try:
-            ts_code = to_tushare_security_code(code)
-            start, end = date_range(start_date, end_date)
-        except (ValueError, OverflowError) as exc:
-            return invalid_argument_result(FACTOR_SOURCE, exc)
-        return self._request_frame(
-            FACTOR_SOURCE, "fund_adj" if boards.exchange_fund(code) else "adj_factor",
-            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
-             "fields": "trade_date,adj_factor"},
-            {"trade_date", "adj_factor"},
-            normalize=lambda raw: _normalize_requested_bars(
-                replace(raw, value=raw.value.rename(columns={"adj_factor": "close"})), "index_bars", start, end),
-        )
+        return self._fetch_range(
+            FACTOR_SOURCE, "fund_adj" if boards.exchange_fund(code) else "adj_factor", start_date, end_date,
+            "trade_date,adj_factor", params=lambda: {"ts_code": to_tushare_security_code(code)},
+            normalize=lambda raw, start, end: _normalize_closes(
+                replace(raw, value=raw.value.rename(columns={"adj_factor": "close"})), start, end))
 
     def fetch_trading_calendar(self, start_date: str, end_date: str) -> FrameResult:
         """Shanghai Stock Exchange calendar, including closed days for coverage validation."""
-        try:
-            start, end = date_range(start_date, end_date)
-        except (ValueError, OverflowError) as exc:
-            return invalid_argument_result(TRADE_CAL_SOURCE, exc)
-        return self._request_frame(
-            TRADE_CAL_SOURCE, "trade_cal",
-            {"exchange": "SSE", "start_date": compact_date(start), "end_date": compact_date(end),
-             "fields": "cal_date,is_open"},
-            {"cal_date", "is_open"}, normalize=lambda raw: _trading_calendar(raw, start, end),
-        )
+        return self._fetch_range(TRADE_CAL_SOURCE, "trade_cal", start_date, end_date, "cal_date,is_open",
+                                 params=lambda: {"exchange": "SSE"}, normalize=_trading_calendar)
 
     def fetch_index_bars(self, ts_code: str, start_date: str, end_date: str) -> FrameResult:
         """Index closing points only; total-return indices need not have OHLC/volume."""
-        try:
-            start, end = date_range(start_date, end_date)
-        except ValueError as exc:
-            return invalid_argument_result(INDEX_DAILY_SOURCE, exc)
-        return self._request_frame(
-            INDEX_DAILY_SOURCE, "index_daily",
-            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
-             "fields": "trade_date,close"},
-            {"trade_date", "close"}, normalize=lambda raw: _normalize_requested_bars(raw, "index_bars", start, end),
-        )
-
-    def _fetch_daily(self, code: str, start: date, end: date, purpose: str) -> FrameResult:
-        try:
-            ts_code = to_tushare_security_code(code)
-        except ValueError as exc:
-            return invalid_argument_result(DAILY_SOURCE, exc)
-        return self._request_frame(
-            DAILY_SOURCE,
-            "fund_daily" if boards.exchange_fund(code) else "daily",
-            {"ts_code": ts_code, "start_date": compact_date(start), "end_date": compact_date(end),
-             "fields": "ts_code,trade_date,open,high,low,close,vol,amount"},
-            {"trade_date", "open", "high", "low", "close"},
-            normalize=lambda raw: _normalize_requested_bars(raw, purpose, start, end),
-        )
+        return self._fetch_range(INDEX_DAILY_SOURCE, "index_daily", start_date, end_date, "trade_date,close",
+                                 params=lambda: {"ts_code": ts_code}, normalize=_normalize_closes)
 
 
-def _whole_day_suspensions(result: FrameResult) -> FrameResult:
+def _whole_day_suspensions(result: FrameResult, start: date, end: date) -> FrameResult:
     try:
         frame = result.value
         # Only blank timing marks a full-day halt.
@@ -130,9 +98,8 @@ def _trading_calendar(result: FrameResult, start: date, end: date) -> FrameResul
     return replace(result, value=frame)
 
 
-def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: date) -> FrameResult:
+def _normalize_observations(raw: FrameResult, start: date, end: date, *, columns: tuple[str, ...]) -> FrameResult:
     normalized = raw.value.rename(columns={"trade_date": "date", "vol": "volume"}).copy()
-    columns = ("date", "close") if purpose == "index_bars" else ("date", "open", "high", "low", "close", "volume")
     keep = [col for col in columns if col in normalized]
     try:
         normalized["date"] = normalized["date"].map(lambda value: parse_date(str(value)).isoformat())
@@ -145,7 +112,7 @@ def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: 
                 raise ValueError(f"invalid {col} value")
         if normalized["date"].duplicated().any():
             raise ValueError("duplicate observation date")
-        if purpose != "index_bars":
+        if "open" in columns:
             inconsistent = (
                 (normalized["low"] > normalized["high"])
                 | ~normalized["open"].between(normalized["low"], normalized["high"])
@@ -163,3 +130,7 @@ def _normalize_requested_bars(raw: FrameResult, purpose: str, start: date, end: 
         return replace(result, value=None, status="failed", error_code=SOURCE_STALE,
                        error_message="source observation is outside requested date range")
     return result
+
+
+_normalize_closes = partial(_normalize_observations, columns=("date", "close"))
+_normalize_bars = partial(_normalize_observations, columns=("date", "open", "high", "low", "close", "volume"))

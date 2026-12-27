@@ -15,18 +15,17 @@ from a_share_research.core.providers.tushare_common import TushareProviderBase, 
 TUSHARE_FUNDAMENTALS_SOURCE = "tushare.stock_basic"
 _INDUSTRY_PARAMS = {"exchange": "", "list_status": "L", "fields": "ts_code,industry"}
 _STOCK_CODE_RE = re.compile(r"[0-9]{6}", re.ASCII)
-DEFAULT_CACHE_PATH = Path.home() / ".cache" / "a_stock_lib" / "tushare_industry_map.json"
 DEFAULT_TTL_SECONDS = 30 * 24 * 3600  # 30天，行业分类极少变化，不需要高频刷新
 
 
 class TushareFundamentalsProvider(TushareProviderBase):
     """批量获取全市场行业分类，本地缓存（默认30天TTL），非逐股高频查询。"""
 
-    def __init__(self, token: str | None = None, cache_path: Path = DEFAULT_CACHE_PATH,
+    def __init__(self, cache_path: Path, token: str | None = None,
                  ttl_seconds: int = DEFAULT_TTL_SECONDS, client: Any | None = None,
                  rate_limiter: TushareRateLimiter | None = None) -> None:
         super().__init__(token=token, client=client, rate_limiter=rate_limiter)
-        self.cache_path = Path(cache_path)
+        self.cache_path = cache_path
         self.ttl_seconds = ttl_seconds
 
     def fetch_industry_map(self) -> MarketDataResult[dict[str, str]]:
