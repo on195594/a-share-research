@@ -1,5 +1,5 @@
 """Principal-scoped scheduled captures and delivery acknowledgements."""
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from functools import partial
 import json
 import logging
@@ -61,7 +61,7 @@ def _annual_status(conn, slot, previous):
 
 
 _SLOT_FORMAT = {
-    'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'closing': 'YYYY-MM-DD', 'advisor_weekly': 'GGGG-Www',
+    'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'closing': 'YYYY-MM-DD（当日 21:00 起受理）', 'advisor_weekly': 'GGGG-Www',
     'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
 
@@ -75,7 +75,8 @@ def _slot_start(job, slot, now):
                 raise ValueError
         else:
             day = date.fromisoformat(slot)
-            start = datetime.combine(day, datetime.min.time())
+            # An earlier call would scan before the evening's announcements and start the waits for them.
+            start = datetime.combine(day, time(21) if job == 'closing' else time())
             if job == 'advisor_weekly':
                 year, week, _ = day.isocalendar()
                 canonical = f'{year:04d}-W{week:02d}'

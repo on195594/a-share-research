@@ -670,7 +670,7 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     policy_registry.activate(scan_db, manifest['identity'], expected_id=0, request_id='act-1', reason='test')
     bind_empty_ledger(scan_db, owner, tmp_path)
 
-    monkeypatch.setattr(db, 'now', lambda: AT)
+    monkeypatch.setattr(db, 'now', lambda: AT[:10] + 'T21:00:00+08:00')
     model_profile.publish_override_locked(scan_db, raw_v1, target=override)
     ctx = Context(connection=scan_db, principal=principal, database=db_path)
     scheduled = scheduling.run(ctx, 'closing', AT[:10])

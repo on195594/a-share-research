@@ -6,7 +6,7 @@ import pytest
 
 from a_share_research import capital_decide, db, scans, service, worker
 from a_share_research.policy import account_view, registry, service as policy_service
-from a_share_research.tools import advisor_text
+from a_share_research.tools import ToolError, advisor_text
 from a_share_research.tools.registry import invoke
 from support.scans import CapturedSources
 from test_capital_decide import CLOSE, KEEP, account, offline_evaluation, scripted  # noqa: F401
@@ -119,3 +119,11 @@ def test_message_shows_orders_refusals_and_how_long_a_reminder_stood():
     reminder = dict(code='000963', name='华东医药', text='现价跌破第一档止损（低于止损线 3.9%）', urgent=True, days=9, at_least=False)
     assert advisor_text.reminder_text(dict(status='ready', reminders=[reminder]), {}, None) == (
         '需处理 1 项：\n- 🚨 华东医药：现价跌破第一档止损（低于止损线 3.9%）（连续 9 个交易日）')
+
+
+def test_a_call_before_the_evening_cannot_use_up_its_scan_or_its_waits(evening):
+    ctx, step, _ = evening
+    with pytest.raises(ToolError, match='未来'):
+        step(hours=-9)
+    assert not ctx.connection.execute('SELECT 1 FROM scheduled_runs UNION ALL SELECT 1 FROM scans').fetchone()
+    assert step(hours=9)['status'] == 'running'
