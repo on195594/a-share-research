@@ -13,7 +13,7 @@ Python ≥3.13，根目录执行 `uv sync --frozen`。runner 需要 Node ≥24�
 | 局部 | `make check test TESTS=tests/test_service_delivery.py`，替换测试路径 |
 | 跨模块或高影响 | `make check test`，权限变更覆盖拒绝场景 |
 | 研究协议或 runner | 追加 `research`，含 TypeScript 编译和跨进程测试 |
-| `policy/` | 追加 `policy`，要求真实样本。规则变化同步 [RULES](a_share_research/policy/RULES.md) 和 [guide](a_share_research/policy/guide/) |
+| `policy/` | 追加 `policy`，发布前核对 `make release-check` 列出的真实评估差异。规则变化同步 [RULES](a_share_research/policy/RULES.md) 和 [guide](a_share_research/policy/guide/) |
 | 迁移 | 只在 [POST_BASELINE_MIGRATIONS](a_share_research/db.py) 末尾追加，在隔离的生产副本预演 `migrate` 与 `integrity` |
 | 依赖 | 用 `uv add/remove`，审查镜像影响，提交锁文件 |
 
@@ -37,7 +37,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - 另开进程沿用同组变量，按[任务分工](ARCHITECTURE.md)运行 `uv run python -m a_share_research.worker --lane slow` 或改用 `--lane fast`。披露取证需 `pdftotext` 和 `poppler-data`。
 - 单股研究用 `uv run python -m a_share_research.research 600519`。**省略代码会跑整个付费评估集。**
 - 先查[资源](AGENTS.md#验证与交付)和 [Pi 凭据](docs/operations.md#模型配置)。按需注入行情令牌。盘中也可试跑，并发上限照常。`TUSHARE_CACHE=0` 不关闭卖方预测预算或冷却。
-- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`policy-samples/`、`eval-reports/` 与归档基线。
+- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`eval-reports/` 与归档基线。
 
 ## 能力试跑
 

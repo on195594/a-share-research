@@ -20,7 +20,7 @@ TESTS ?= tests/
 goals := $(or $(MAKECMDGOALS),check)
 suite.check := tests/test_layering.py
 suite.research := tests/test_research_mcp.py tests/test_research_tools.py tests/test_review_evidence.py tests/test_research_memo.py tests/test_memo_scoring.py
-suite.policy := tests/policy/ tests/test_overview.py $(wildcard tests/test_policy_*.py)
+suite.policy := tests/policy/ tests/test_overview.py
 # A filtered TESTS run must not narrow the requested gates.
 ifneq ($(filter test,$(goals)) $(TESTS),test tests/)
 focused := $(strip $(foreach goal,$(goals),$(suite.$(goal))))
@@ -31,7 +31,6 @@ test:
 	trap 'rm -rf -- "$$work"' EXIT
 	unset TUSHARE_TOKEN REPORT_RC_DAILY_BUDGET
 	export DATA_DIR="$$work/data" EVAL_REPORT_DIR="$$work/eval"
-	export REQUIRE_POLICY_SAMPLES="$(filter policy,$(goals))"
 	$(if $(filter test,$(goals)),$(pytest) $(TESTS))
 	$(if $(focused),$(pytest) $(focused))
 	$(if $(filter research,$(goals)),nice -n 15 agent-runner/node_modules/.bin/tsc -p agent-runner)
@@ -44,3 +43,4 @@ release-check:
 	git diff --check "$$BASE" HEAD
 	git log --oneline --name-status "$$BASE..HEAD"
 	$(run) python -c 'import os; from a_share_research.deploy import entry_code_changed; print("ENTRY_PATHS changed:", entry_code_changed(os.environ["BASE"], "HEAD"))'
+	$(run) python scripts/policy_replay.py "$$BASE"
