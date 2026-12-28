@@ -17,7 +17,7 @@
 | 公司质量与价格立场 | [研究](#研究回路) | 不用持仓成本或事后收益倒推 |
 | 续研改了哪些假设 | [revisions](a_share_research/revisions.py) | 比较两次冻结的数字，不采信正文自述；作者看不到前次立场 |
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py) | 按评级含义判断，与展示顺序无关 |
-| 何时补研、是否互证 | [ready_set](a_share_research/ready_set.py) | 只用于派研和标注，不是买入许可 |
+| 何时补研、是否互证 | [ready_set](a_share_research/ready_set.py)，持仓存疑时由[收盘调度](a_share_research/tools/closing.py)补研 | 只用于派研和标注，不是买入许可；研究不知道持仓和提醒内容 |
 | 买卖标的与现金留存 | [资金提案](a_share_research/capital_decide.py) | 分档、门槛价、排序和互证只供参考 |
 | 当时获准的数量 | [政策裁决](a_share_research/policy/portfolio_scenario.py)、[政策规则](a_share_research/policy/RULES.md) | 按冻结快照逐笔裁决，历史原件不重算 |
 | 现在能否照做 | [建议适用性](a_share_research/overview.py) | 按整案判断；[逐日复盘](a_share_research/daily_review.py)只还原当日记录，不提供执行许可 |

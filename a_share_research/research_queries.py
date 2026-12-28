@@ -51,6 +51,14 @@ def active_research_codes(conn: sqlite3.Connection) -> set[str]:
     return {row[0] for row in rows}
 
 
+def recent_blind_run_days(conn) -> dict[str, str]:
+    """Latest blind research run creation date (YYYY-MM-DD) per company_key."""
+    return dict(conn.execute(f"""
+        SELECT u.company_key, MAX(substr(u.created_at, 1, 10)) AS latest_day
+        FROM runs u WHERE {RESEARCH_BLIND} GROUP BY u.company_key HAVING length(latest_day) > 0
+    """))
+
+
 def input_mode(request: dict | None) -> str:
     """Scoring and display label of a saved request; the key is omitted (blind) unless set."""
     return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"

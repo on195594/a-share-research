@@ -713,6 +713,9 @@ def test_scheduled_scan_pins_models_before_collection_and_delivers_alerts(
     assert all(c['identity']['profile_sha256'] == claimed_active.sha256 for c in view['summary']['label_calls'])
     assert any(n['reason'] == 'major_risk' for n in view['notify'])
     monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {date.fromisoformat('2026-10-29')})
+    # The review it queued is given an hour; its result then belongs to the next message.
+    assert scheduling.run(ctx, 'closing', AT[:10])['status'] == 'running'
+    monkeypatch.setattr(db, 'now', lambda: AT[:10] + 'T22:01:00+08:00')
     delivered = scheduling.run(ctx, 'closing', AT[:10])
     # AT is no trading day here, so the message carries the disclosures alone.
-    assert delivered['status'] == 'ready' and '发现风险公告' in delivered['text'] and '决定' not in delivered['text']
+    assert delivered['status'] == 'ready' and '发现风险公告' in delivered['text'] and '自动复核尚未完成' in delivered['text'] and '决定' not in delivered['text']

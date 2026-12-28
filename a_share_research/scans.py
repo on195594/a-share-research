@@ -24,6 +24,8 @@ from a_share_research.research_queries import (
 
 log = logging.getLogger(__name__)
 EXTREMES = {'测算支持区', '测算透支区'}
+# Request keys of the reviews the closing run starts for a holding.
+HOLDING_REVIEW = 'holding-'
 
 
 def classify(title: str, types: Set[str], label: str) -> tuple[str, int] | None:
@@ -85,7 +87,7 @@ def notification_reasons(before: dict | None, after: dict | None, events: list[d
                             'detail': completion['error'], 'bypass_cooldown': True})
         elif completion['changed']:
             reasons.append({'kind': 'review', 'reason': 'judgment_changed', 'run_id': completion['id'],
-                            'detail': '接续研究的参考区间或结论变化', 'change': completion['change']})
+                            'detail': '接续研究的参考区间、结论或立场变化', 'change': completion['change']})
     previous, current = (before or {}).get('current') or {}, (after or {}).get('current') or {}
     old, new = previous.get('current_zone'), current.get('current_zone')
     # On the same report, price must also cross the previous scan's already known boundary.
@@ -305,31 +307,40 @@ def normalize_close(row: dict, code: str, at: str) -> dict:
     return {'last_close': close, 'last_close_date': day.isoformat()}
 
 
+def review_outcome(conn, run_id: int) -> dict:
+    """One automatic review: its status, and what the finished report changed against the one before it."""
+    row = conn.execute('SELECT id,code,name,status,error,finished_at FROM runs WHERE id=?', (run_id,)).fetchone()
+    code = stock_codes.normalize_key(row['code'])
+    item = dict(row) | {'code': code, 'changed': False}
+    current = row['status'] == 'done' and conn.execute(
+        'SELECT id,body FROM reports WHERE run_id=? AND passed=1', (run_id,)).fetchone()
+    if not current:
+        return item
+
+    def judgment(body):
+        calc = body['valuation_calc']
+        return {'zone': calc.get('zone') if calc else None, 'verdict': body.get('verdict'),
+                'stance': (body['stance_calc'] or {}).get('action')}
+
+    body = report_body.load_report_body(current['body'], conn)
+    item |= {'judgment': judgment(body), 'summary': body.get('summary')}
+    previous = conn.execute(
+        "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
+        f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
+        (code, current['id'])).fetchone()
+    if previous:
+        item['change'] = {'before': judgment(report_body.load_report_body(previous['body'], conn)), 'after': item['judgment']}
+        item['changed'] = item['change']['before'] != item['change']['after']
+    return item
+
+
 def completed_reviews(conn, since: str | None, at: str) -> list[dict]:
-    rows = conn.execute("SELECT DISTINCT u.id,u.code,u.status,u.error,u.finished_at FROM runs u JOIN scan_events e ON e.run_id=u.id "
-                        "WHERE u.status IN ('done','failed') AND u.finished_at IS NOT NULL ORDER BY u.id")
-    result = []
-    for row in rows:
-        if instant(row['finished_at']) > instant(at) or (since and instant(row['finished_at']) <= instant(since)):
-            continue
-        item = dict(row) | {'changed': False}
-        if row['status'] == 'done':
-            current = conn.execute('SELECT id,body FROM reports WHERE run_id=? AND passed=1', (row['id'],)).fetchone()
-            if current is None:
-                continue
-            previous = conn.execute(
-                "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
-                f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
-                (stock_codes.normalize_key(row['code']), current['id'])).fetchone()
-            if previous:
-                def judgment(body):
-                    body = report_body.load_report_body(body, conn)
-                    calc = body['valuation_calc']
-                    return {'zone': calc.get('zone') if calc else None, 'verdict': body.get('verdict')}
-                item['change'] = {'before': judgment(previous['body']), 'after': judgment(current['body'])}
-                item['changed'] = item['change']['before'] != item['change']['after']
-        result.append(item)
-    return result
+    rows = conn.execute("SELECT u.id,u.finished_at FROM runs u WHERE u.status IN ('done','failed') AND u.finished_at IS NOT NULL "
+                        f"AND (u.request_id GLOB '{HOLDING_REVIEW}*' OR EXISTS (SELECT 1 FROM scan_events e WHERE e.run_id=u.id)) "
+                        "ORDER BY u.id")
+    outcomes = [review_outcome(conn, row['id']) for row in rows if instant(row['finished_at']) <= instant(at)
+                and not (since and instant(row['finished_at']) <= instant(since))]
+    return [item for item in outcomes if item['status'] == 'failed' or 'judgment' in item]
 
 
 def check_detail(check: dict, item: dict, body: report_body.Report) -> str:

@@ -15,6 +15,7 @@ from support.continuation import insert_captured_report
 from a_share_research.report import DiscoveryScreenRun
 from a_share_research import api_keys, db, event_discovery, market, research_queries, service, sources
 from a_share_research.policy import registry
+from a_share_research.tools import advisor_text
 from support.policy import bind_empty_ledger, scoped_parameters
 from support.valuation import BODY, RECORD
 
@@ -301,6 +302,47 @@ def test_tick_queues_one_per_tick_stops_at_daily_cap_and_respects_cooldown(conn,
     assert event_discovery.tick(conn, now=now, pro=pro) is False
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 3
     assert not cache_db.exists()
+
+
+def test_a_week_of_checks_tells_no_match_from_no_check_and_names_what_left_the_window(conn, monkeypatch):
+    _seed_batch(conn, [{"code": f"00000{i}.SZ", "name": f"样本{i}", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05,
+                        "profit_dedt": [1e8, 1e8, 1e8, 1e8], "windfall": None} for i in range(1, 4)])
+    failing = []
+
+    class StubPro:
+        def query(self, api, **params):
+            if api == "trade_cal":
+                return pd.DataFrame({"cal_date": ["20261130", "20261201", "20261202"]})
+            if api == "express" and failing:
+                raise market.ScreenError("取数失败")
+            if api == "forecast" and params["ann_date"] == "20261202":
+                # The third company's profit falls: looked at, not eligible.
+                return pd.DataFrame([
+                    {"ts_code": f"00000{i}.SZ", "ann_date": "20261202", "end_date": "20251231", "type": "预增",
+                     "net_profit_min": profit, "net_profit_max": profit, "last_parent_net": 10000.0, "update_flag": "0"}
+                    for i, profit in ((1, 30000), (2, 25000), (3, 5000))])
+            return pd.DataFrame()
+
+    monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
+    monkeypatch.setattr(market, "cached_response", lambda api, params: None)
+    monkeypatch.setattr(sources, "announcements", lambda code, days=14: ([], {}))
+    monkeypatch.setattr(db, "now", lambda: "2026-12-02T18:00:00+08:00")
+    empty = event_discovery.weekly_activity(conn)
+    assert empty == dict(checks=0) and "没有检查记录" in advisor_text.discovery_line(empty)
+
+    assert event_discovery.tick(conn, now=datetime.fromisoformat(db.now()), pro=StubPro())
+    found = event_discovery.weekly_activity(conn)
+    assert (found["checks"], found["disclosed"], found["eligible"], found["researched"], found["waiting"], found["missed"]) == (
+        1, 3, 2, 1, 1, [])
+
+    # A later check whose window no longer reaches the disclosure.
+    failing.append(True)
+    event_discovery.discover(conn, "20261209", lookback_days=["20261207", "20261208", "20261209"], today_iso="2026-12-08",
+                             pro=StubPro(), activity=(later := {}))
+    event_discovery._record_activity(datetime.fromisoformat("2026-12-08T18:00:00+08:00"), later)
+    found = event_discovery.weekly_activity(conn, at="2026-12-08T19:00:00+08:00")
+    assert (found["checks"], found["waiting"], found["missed"]) == (2, 0, ["000002"]) and found["failures"]
+    assert "错过 1 家（000002）" in advisor_text.discovery_line(found) and "可能漏检" in advisor_text.discovery_line(found)
 
 
 def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn, tmp_path, monkeypatch):

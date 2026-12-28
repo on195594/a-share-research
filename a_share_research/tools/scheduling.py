@@ -4,7 +4,7 @@ from functools import partial
 import json
 import logging
 
-from a_share_research import batches, db, fs_atomic, gate, scans, service
+from a_share_research import batches, db, event_discovery, fs_atomic, gate, scans, service
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
@@ -169,7 +169,7 @@ def _weekly(ctx, row, result):
     conn = ctx.connection
     result.update(json.loads(row['result'] or '{}'))
     if 'weekly' not in result:
-        result.update(weekly=scans.weekly(conn), opportunity_costs=[])
+        result.update(weekly=scans.weekly(conn), discovery=event_discovery.weekly_activity(conn), opportunity_costs=[])
         service.save_schedule_result(conn, row['id'], result)
     receipt = _evaluate(ctx, row)
     seen = set(service.previous_schedule_state(conn, row).get('seen', []))
@@ -180,7 +180,7 @@ def _weekly(ctx, row, result):
 
 
 def _weekly_body(result):
-    body = advisor_text.render_weekly(result['weekly'], result['opportunity_costs'])
+    body = advisor_text.render_weekly(result['weekly'], result['opportunity_costs'], result.get('discovery'))
     if monitor := result.get('monitor_text'):
         body += '\n' + monitor
     return body + '\n'

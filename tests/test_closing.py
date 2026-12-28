@@ -1,4 +1,5 @@
 """The evening run end to end: a real scan, evaluation and decision path over a structural book."""
+from copy import deepcopy
 from datetime import timedelta
 import json
 
@@ -11,8 +12,9 @@ from a_share_research.tools import ToolError, advisor_text
 from a_share_research.tools.registry import invoke
 from support.scans import CapturedSources
 from support.account_analysis import rewrite
+from support.continuation import insert_captured_report
 from test_capital_decide import (  # noqa: F401
-    CLOSE, KEEP, account, buy, funded_account, offline_evaluation, owner_correction, post_transfer, priced_buy, ready_account, scripted,
+    CLOSE, KEEP, SAMPLES, account, buy, funded_account, offline_evaluation, owner_correction, post_transfer, priced_buy, ready_account, scripted,
 )
 
 DAY = CLOSE.date().isoformat()
@@ -236,3 +238,84 @@ def test_a_thesis_condition_under_watch_withdraws_only_plans_that_add_to_it(fund
         else:
             assert now['status'] == 'ledger_changed' and '暂停加仓' in now['reason']
             assert f"决定：#1 已不适用：{now['reason']}" in text and '挂 ' not in text
+
+
+def finish(conn, run_id, action):
+    code, = conn.execute('SELECT code FROM runs WHERE id=?', (run_id,)).fetchone()
+    body = deepcopy(SAMPLES[0]['body'])
+    body['stance_calc'] = body['stance_calc'] | dict(action=action)
+    body['summary'] = '付款安排还没定。其余见正文。'
+    insert_captured_report(conn, run_id, code, '持仓样本', SAMPLES[0]['period'], True, SAMPLES[0]['verdict'], body)
+    db.update_run(conn, run_id, status='done', finished_at=db.now())
+
+
+@pytest.fixture
+def in_question(funded_account, monkeypatch):  # noqa: F811
+    """A holding under its first stop, last researched longer ago than the cooldown."""
+    ctx, step, scan = nightly(funded_account(price_600990=22), monkeypatch)
+    ctx.connection.execute("UPDATE runs SET created_at='2026-10-01T09:00:00+08:00'")
+    return ctx, step, scan, '600990'
+
+
+def holding_run(conn):
+    return conn.execute("SELECT * FROM runs WHERE request_id GLOB 'holding-*'").fetchall()
+
+
+def test_a_holding_in_question_is_researched_before_the_decision_and_reported_once(in_question, monkeypatch):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    assert 'decision_requested' not in step(minutes=1)['result']
+    run, = holding_run(conn)
+    # The report is asked for blind: neither the position nor the reminder reaches it.
+    assert (run['code'], run['intent'], json.loads(run['request'])) == (code, 'blind_second_check', {})
+    assert 'decision_requested' not in step(minutes=5)['result'] and len(holding_run(conn)) == 1
+    finish(conn, run['id'], '等证据')
+    assert step(minutes=1)['result']['decision_requested']
+    scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
+    assert worker.run_once(conn, 'fast')
+    done = step(minutes=1)
+    assert done['status'] == 'ready' and '持仓）' in done['text'] and '等证据' in done['text']
+    assert done['state']['reviews'] == [run['id']]
+    invoke(ctx, 'schedule_ack', dict(run_id=done['run_id']))
+    # The next scan finds the same result; a delivered message already told it.
+    outcome = scans.review_outcome(conn, run['id'])
+    assert [r['id'] for r in scans.completed_reviews(conn, None, db.now())] == [run['id']]
+    assert outcome['code'] == code
+    notice = dict(code=code, reason='judgment_changed', run_id=run['id'], change=outcome.get('change'))
+    later = dict(status='done', summary={}, notify=[notice])
+    assert advisor_text.scan_text([later], {code}, told={run['id']}) == ''
+
+
+def test_a_review_that_does_not_finish_only_delays_the_decision(in_question):
+    ctx, step, scan, _ = in_question
+    step()
+    scan()
+    step(minutes=1)
+    assert 'decision_requested' not in step(minutes=58)['result']
+    assert step(minutes=2)['result']['decision_requested']
+    text = step(minutes=30)['text']
+    assert '自动复核尚未完成' in text and holding_run(ctx.connection)[0]['status'] == 'queued'
+
+
+def test_a_recent_report_of_any_origin_keeps_a_standing_reminder_from_buying_another(in_question):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    db.create_run(conn, code, status='failed', created_at=f'{DAY}T09:00:00+08:00')
+    step()
+    scan()
+    assert step(minutes=1)['result']['reviews'] == [] and not holding_run(conn)
+
+
+def test_a_review_message_names_the_stance_change_and_stays_quiet_about_unheld_companies_that_kept_theirs():
+    judgment = dict(verdict='需要谨慎', zone='中性区', stance='等证据')
+    moved = dict(id=1, code='603501', name='豪威集团', status='done', error=None, changed=True, judgment=judgment,
+                 summary='付款安排还没定。其余见正文。', change=dict(before=judgment | dict(stance='等价格'), after=judgment))
+    kept = moved | dict(id=2, changed=False, change=dict(before=judgment, after=judgment))
+    pending = dict(status='done', summary={}, notify=[dict(code='603501', name='豪威集团', reason='pending_review')])
+    assert advisor_text.scan_text([pending], set(), [moved]) == (
+        '- 豪威集团（603501，未持仓）研究更新：研究结论未变：仍为“需要谨慎”。研究立场：等价格 → 等证据。依据：付款安排还没定。')
+    assert advisor_text.scan_text([], set(), [kept]) == ''
+    assert advisor_text.scan_text([], {'603501'}, [kept]) == '- 豪威集团（603501，持仓）自动复核完成，结论未变：需要谨慎，等证据'
+    assert '自动复核未完成' in advisor_text.scan_text([], set(), [kept | dict(status='failed', error='材料不足')])

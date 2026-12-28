@@ -1,5 +1,6 @@
 """Render scheduled advisor receipts for delivery by Hermes."""
 from collections import Counter
+from collections.abc import Sequence, Set
 
 from a_share_research.policy import models
 
@@ -27,6 +28,9 @@ def change_lines(item: dict) -> list[str]:
             lines.append(f"估值判断：{old} → {new}。")
             if before.get("zone") is None:
                 lines.append("这是补充估值判断，不代表公司基本面突然变差。")
+        # Changes saved before 2026-12-29 did not compare the stance.
+        if "stance" in after and before.get("stance") != after["stance"]:
+            lines.append(f"研究立场：{before.get('stance') or '上次未提供'} → {after['stance'] or '本次未提供'}。")
         return lines
     if item["reason"] == "current_zone_changed":
         old = ZONES.get(item.get("from_zone") or "", item.get("from_zone") or "未知")
@@ -37,16 +41,45 @@ def change_lines(item: dict) -> list[str]:
     return [f"发生了什么：{item.get('detail') or REASONS.get(item['reason'], item['reason'])}"]
 
 
-def notice_line(item: dict, held_codes: set[str] | None) -> str:
+def _who(item: dict, held_codes: set[str] | None) -> str:
     # Scan/card membership is not evidence of an account position.
     held = '持仓未核实' if held_codes is None else '持仓' if item['code'] in held_codes else '未持仓'
+    return f"{item.get('name') or item['code']}（{item['code']}，{held}）"
+
+
+def notice_line(item: dict, held_codes: set[str] | None) -> str:
     detail = ''.join(change_lines(item)).removeprefix('发生了什么：').removeprefix('估值位置：')
-    return f"- {item.get('name') or item['code']}（{item['code']}，{held}）{REASONS.get(item['reason'], item['reason'])}：{detail}"
+    return f"- {_who(item, held_codes)}{REASONS.get(item['reason'], item['reason'])}：{detail}"
 
 
-def scan_text(found: list[dict], held_codes: set[str] | None) -> str:
-    """Notices from every scan not delivered yet, holdings first; a later scan replaces an earlier notice of the same kind."""
-    lines, notices, queued = [], {}, 0
+def review_text(outcomes: Sequence[dict], held_codes: set[str] | None) -> list[str]:
+    """Tonight's automatic reviews: every holding's result, other companies only when the judgment moved."""
+    lines, unfinished = [], []
+    for item in sorted(outcomes, key=lambda o: o['code'] not in (held_codes or ())):
+        if item['status'] in ('queued', 'running'):
+            unfinished.append(item['name'] or item['code'])
+        elif item['status'] == 'failed':
+            lines.append(notice_line(item | dict(reason='review_failed', detail=item['error'] or '未记录原因'), held_codes))
+        elif item['changed']:
+            reason = (item['summary'] or '').split('。')[0].strip()
+            lines.append(notice_line(item | dict(reason='judgment_changed'), held_codes) + (f'依据：{reason}。' if reason else ''))
+        elif 'judgment' in item and item['code'] in (held_codes or ()):
+            now = '，'.join(filter(None, (item['judgment']['verdict'], item['judgment']['stance'])))
+            lines.append(f"- {_who(item, held_codes)}自动复核完成{'，结论未变' if 'change' in item else ''}：{now}")
+    if unfinished:
+        lines.append(f"- 自动复核尚未完成：{'、'.join(unfinished)}；结论有变化会在下次消息说明")
+    return lines
+
+
+def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence[dict] = (),
+              told: Set[int] = frozenset()) -> str:
+    """Notices from every scan not delivered yet, holdings first; a later scan replaces an earlier notice of the same kind.
+
+    `outcomes` are the reviews this message reports itself, `told` those an earlier delivered message already did.
+    """
+    lines, notices = [], {}
+    reviewed = {item['code'] for item in outcomes if item['status'] == 'done'}
+    reported = told | {item['id'] for item in outcomes}
     for scan in found:
         summary = scan['summary']
         if scan['status'] == 'failed':
@@ -59,12 +92,11 @@ def scan_text(found: list[dict], held_codes: set[str] | None) -> str:
         if gaps := summary.get('coverage_gaps'):
             lines.append('- 距上次成功扫描超过 30 日，以下区间的公告未覆盖：' + '；'.join(
                 f"{g['code']} {g['uncovered_from']} 至 {g['uncovered_to']}" for g in gaps))
-        notices |= {(item['code'], item['reason']): item for item in scan['notify']}
-        queued += len(summary.get('queued_runs', []))
+        notices |= {(item['code'], item['reason']): item for item in scan['notify'] if item.get('run_id') not in reported
+                    and not (item['reason'] == 'pending_review' and item['code'] in reviewed)}
     order = sorted(notices.values(), key=lambda n: (n['code'] not in (held_codes or ()), n['reason'] != 'major_risk'))
     lines.extend(notice_line(item, held_codes) for item in order)
-    if order and queued:
-        lines.append(f'- 已自动提交 {queued} 家接续复核')
+    lines.extend(review_text(outcomes, held_codes))
     return '\n'.join(lines)
 
 
@@ -119,7 +151,20 @@ def weekly_monitor_text(result: dict) -> str:
     return '\n'.join(lines)
 
 
-def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> str:
+def discovery_line(activity: dict) -> str:
+    if not activity['checks']:
+        return '新公司发现：近 7 天没有检查记录，不代表没有合格公司'
+    line = (f"新公司发现：近 7 天检查 {activity['checks']} 次（最近 {activity['checked_at'][:16]}），"
+            f"{activity['disclosed']} 家候选公司有新业绩披露，{activity['eligible']} 家合格，已研究 {activity['researched']} 家，"
+            f"待研究 {activity['waiting']} 家，错过 {len(activity['missed'])} 家")
+    if activity['missed']:
+        line += '（' + '、'.join(activity['missed'][:10]) + (' 等' if len(activity['missed']) > 10 else '') + '）'
+    if activity['failures']:
+        line += f"；{activity['failures']} 次取数不完整，可能漏检"
+    return line
+
+
+def render_weekly(data: dict, opportunity_costs: list[dict] | None = None, discovery: dict | None = None) -> str:
     states = {"有效": "可参考", "待复核": "有新信息待核实"}
     lines = [f"【研究周报】截至 {data['as_of'][:16]}",
              "研究状态：" + "、".join(f"{states.get(k, k)} {v}家" for k, v in sorted(data["status_distribution"].items())),
@@ -153,6 +198,8 @@ def render_weekly(data: dict, opportunity_costs: list[dict] | None = None) -> st
             lines.append(f"其中披露核对失败 {stages['disclosure_checks']} 次（{codes}），下次扫描自动重试")
             lines.extend(f"机械检查：{f['code']} · 报告 #{f.get('report_id') or 'pending'} · 扫描 #{f['scan_id']}：{f['reason']}"
                          for f in data["failures"] if f.get("stage") == "disclosure_checks")
+    if discovery is not None:
+        lines.append(discovery_line(discovery))
     lines.append(f"后续观察项 {data['checkpoint_count']} 条（含预测 {data['forecast_count']} 条）")
     if opportunity_costs:
         lines.append(f"换仓机会成本复核 {len(opportunity_costs)} 项：")
