@@ -20,7 +20,7 @@ def trial():
 def test_trial_reads_the_source_and_works_in_a_new_copy(trial, backup_source, tmp_path, monkeypatch):
     source = tmp_path / 'source/app.db'
     source.with_name('models.json').write_text('{"live": 1}')
-    for name in ('DATA_DIR', 'EVAL_REPORT_DIR', 'REPORT_RC_DAILY_BUDGET', 'GIT_COMMIT'):
+    for name in ('DATA_DIR', 'REPORT_RC_DAILY_BUDGET', 'GIT_COMMIT'):
         monkeypatch.setenv(name, 'before')
     data = tmp_path / 'trial/data'
     with pytest.raises(RuntimeError, match='隔离'):
@@ -48,7 +48,7 @@ def test_trial_reads_the_source_and_works_in_a_new_copy(trial, backup_source, tm
 
 def test_capital_trial_needs_the_industry_map_that_lets_it_open_a_position(trial, backup_source, tmp_path, monkeypatch):
     source = tmp_path / 'source/app.db'
-    for name in ('DATA_DIR', 'EVAL_REPORT_DIR', 'REPORT_RC_DAILY_BUDGET', 'GIT_COMMIT'):
+    for name in ('DATA_DIR', 'REPORT_RC_DAILY_BUDGET', 'GIT_COMMIT'):
         monkeypatch.setenv(name, 'before')
     monkeypatch.setattr(db, 'DATA', tmp_path / 'without')
     with pytest.raises(RuntimeError, match='行业映射'):

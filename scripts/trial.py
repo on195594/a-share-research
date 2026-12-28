@@ -25,7 +25,7 @@ CAPABILITIES = ("research", "capital", "portfolio", "announcement")
 
 def prepare(capability: str, database: Path, data: Path, models: Path | None) -> None:
     """Bind this process to a new copy. db.DATA is read at import, so nothing may import the package earlier."""
-    os.environ.update(DATA_DIR=str(data), EVAL_REPORT_DIR=str(data.parent / "eval"), REPORT_RC_DAILY_BUDGET="0")
+    os.environ.update(DATA_DIR=str(data), REPORT_RC_DAILY_BUDGET="0")
     if not os.environ.get("GIT_COMMIT"):
         os.environ["GIT_COMMIT"] = subprocess.run(
             ["git", "-C", str(ROOT), "describe", "--always", "--dirty", "--abbrev=40", "--exclude=*"],

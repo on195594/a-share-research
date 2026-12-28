@@ -30,7 +30,7 @@ test:
 	work=$$(mktemp -d)
 	trap 'rm -rf -- "$$work"' EXIT
 	unset TUSHARE_TOKEN REPORT_RC_DAILY_BUDGET
-	export DATA_DIR="$$work/data" EVAL_REPORT_DIR="$$work/eval"
+	export DATA_DIR="$$work/data"
 	$(if $(filter test,$(goals)),$(pytest) $(TESTS))
 	$(if $(focused),$(pytest) $(focused))
 	$(if $(filter research,$(goals)),nice -n 15 agent-runner/node_modules/.bin/tsc -p agent-runner)

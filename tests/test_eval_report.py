@@ -13,9 +13,8 @@ def test_report_compares_real_calls_by_company(tmp_path, monkeypatch, capsys):
     capture = Path(__file__).with_name("data") / "eval-calls-20261119.sql"
     with closing(sqlite3.connect(tmp_path / "app.db")) as conn:
         conn.executescript(capture.read_text())
-    directory = tmp_path / "reports"
+    directory = tmp_path / "records" / "eval-reports"
     monkeypatch.setattr(db, "DATA", tmp_path)
-    monkeypatch.setenv("EVAL_REPORT_DIR", str(directory))
     monkeypatch.setattr(sys, "argv", ["eval_report", "245", "243"])
     eval_report.main()
     capsys.readouterr()

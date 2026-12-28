@@ -27,7 +27,7 @@ Python ≥3.13，根目录执行 `uv sync --frozen`。runner 需要 Node ≥24�
 set -e
 umask 077
 work=$(mktemp -d)
-export UV_NO_ENV_FILE=1 DATA_DIR="$work/data" EVAL_REPORT_DIR="$work/eval"
+export UV_NO_ENV_FILE=1 DATA_DIR="$work/data"
 export PUBLIC_BASE_URL=http://127.0.0.1:8610 DEV_LOGIN=1 REPORT_RC_DAILY_BUDGET=0
 export SESSION_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 uv run python -m a_share_research.db migrate
@@ -37,7 +37,7 @@ uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 - 另开进程沿用同组变量，按[任务分工](ARCHITECTURE.md)运行 `uv run python -m a_share_research.worker --lane slow` 或改用 `--lane fast`。披露取证需 `pdftotext` 和 `poppler-data`。
 - 单股研究用 `uv run python -m a_share_research.research 600519`。**省略代码会跑整个付费评估集。**
 - 先查[资源](AGENTS.md#验证与交付)和 [Pi 凭据](docs/operations.md#模型配置)。按需注入行情令牌。盘中也可试跑，并发上限照常。`TUSHARE_CACHE=0` 不关闭卖方预测预算或冷却。
-- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。只清本次副本，保留 `~/.local/share/a-share-research-evaluations/` 下的 `deploy-*`、`eval-reports/` 与归档基线。
+- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。`~/.local/share/a-share-research-evaluations/` 只放可随时删除的试跑副本；要留的放生产数据目录的 `records/`，随机外备份保存。
 
 ## 能力试跑
 

@@ -5,8 +5,6 @@ from contextlib import closing
 from datetime import UTC, datetime
 import json
 import logging
-import os
-from pathlib import Path
 import sqlite3
 import sys
 
@@ -70,7 +68,7 @@ def table(runs: list[dict], previous: dict[str, dict]) -> str:
 
 def report_runs(run_ids: list[int]) -> None:
     database = (db.DATA / "app.db").absolute()
-    directory = Path(os.environ.get("EVAL_REPORT_DIR", "~/.local/share/a-share-research-evaluations/eval-reports")).expanduser()
+    directory = db.DATA / "records" / "eval-reports"
     try:
         with closing(db.probe(database)) as conn:
             with db.transaction(conn, immediate=False):

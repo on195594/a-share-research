@@ -59,6 +59,8 @@ docker compose exec -T worker-fast python -m a_share_research.worker --pause por
 
 备份目录须全新。同一文件系统内原件以硬链接共用，任何脚本不得原地改写；外存时复制整个目录。`sessions/` 不进备份。
 
+**机外备份**：用户定时器 `ashare-backup.timer` 每日把生产快照、`records/` 和 durable 的数据库加密存到另外两台机器，失败发 Telegram。脚本在 `~/.config/ashare-backup/backup.sh`；取回用 `restic restore latest`，得到的 `research/` 目录再按下文校验和恢复。
+
 ```bash
 docker exec a-share-research-worker python -m a_share_research.integrity
 uv run python -m a_share_research.backup create /absolute/data/app.db /absolute/private/new-backup
@@ -90,7 +92,7 @@ code=$(git rev-parse --short "$revision")
 git archive "$revision" | docker build --build-arg GIT_COMMIT="$revision" -t "a-share-research-web:$code" -
 git fetch origin main
 uv run python -m a_share_research.deploy "$code" \
-  "$HOME/.local/share/a-share-research-evaluations/deploy-$code-$(date +%Y%m%d-%H%M%S)"
+  "$HOME/a-share-research-data/records/deploy-$code-$(date +%Y%m%d-%H%M%S)"
 ```
 
 以 `succeeded` 回执为准。仅留最近 3 份备份和两级回退镜像，要长期留存须提前外存。
