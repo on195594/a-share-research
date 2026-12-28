@@ -356,7 +356,77 @@ def late_review(in_question, monkeypatch, action='等证据'):
 def test_a_report_the_decision_did_not_read_is_named_beside_it(in_question, monkeypatch):
     _, step, _ = late_review(in_question, monkeypatch)
     text = step(minutes=1)['text']
-    assert '本次决定未纳入' in text.split('公告与研究')[0] and '等证据' in text
+    head = text.split('公告与研究')[0]
+    assert '本次决定未纳入' in head and '以上提醒未纳入' in head and '等证据' in text
+
+
+def test_a_report_finished_within_the_second_of_the_freeze_is_told_by_its_citation(in_question, monkeypatch):
+    ctx, _, run = late_review(in_question, monkeypatch)
+    conn = ctx.connection
+    as_of, = conn.execute("SELECT snapshot ->> '$.as_of' FROM capital_recommendations").fetchone()
+    conn.execute('UPDATE runs SET finished_at=? WHERE id=?', (as_of, run))
+    report, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()
+    assert closing._unread(conn, 1) == {'600990': report}
+    conn.execute('DROP TRIGGER IF EXISTS capital_recommendations_no_update')
+    conn.execute("UPDATE capital_recommendations SET snapshot=json_set(snapshot,'$.evidence_refs.report_ids[#]',?)", (report,))
+    assert closing._unread(conn, 1) == {}
+
+
+def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, monkeypatch):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    finish(conn, holding_run(conn)[0]['id'], '等证据')
+
+    def unavailable(*args):
+        raise registry.PolicyError('行情输入采集失败', 503)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(policy_service, '_bounded_collect', unavailable)
+        asked = step(minutes=1)['result']
+    assert asked['decision_requested'] and asked['refreshed'] is False
+    scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
+    assert worker.run_once(conn, 'fast')
+    text = step(minutes=1)['text']
+    assert '以上提醒未纳入' in text and '本次决定未纳入' not in text
+
+
+def test_a_message_read_again_neither_takes_nor_settles_a_later_result(in_question):
+    ctx, step, scan, _ = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    run, = holding_run(conn)
+    step(minutes=60)
+    first = step(minutes=31)
+    assert '自动复核尚未完成' in first['text'] and first['state']['reviews'] == []
+    finish(conn, run['id'], '等证据')
+    again = step(minutes=1)
+    assert '自动复核尚未完成' in again['text'] and again['state']['reviews'] == []
+    invoke(ctx, 'schedule_ack', dict(run_id=first['run_id']))
+    assert [r['id'] for r in scans.untold_reviews(conn)] == [run['id']]
+
+
+def test_a_result_already_replaced_is_told_as_the_newest_report_has_it(in_question):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    finish(conn, holding_run(conn)[0]['id'], '等证据')
+    finish(conn, db.create_run(conn, code, 'manual'), '回避')
+    text = advisor_text.scan_text([], {code}, scans.untold_reviews(conn))
+    assert '→ 回避' in text and '等证据' not in text and '按之后更新的报告' in text
+
+
+def test_old_scans_and_several_risks_of_one_company_are_worded_once_each():
+    risks = [dict(code='600991', reason='major_risk', event_id=i, detail=f'公告{i}') for i in (1, 2)]
+    told = dict(code='600991', reason='review_failed', run_id=7, detail='材料不足')
+    text = advisor_text.scan_text([dict(status='done', summary={}, notify=[*risks, told])], set())
+    assert '公告1' in text and '公告2' in text and '材料不足' not in text
 
 
 @pytest.mark.parametrize('evening_after', ['expired', 'cooldown'])

@@ -305,10 +305,14 @@ def review_outcome(conn, run_id: int) -> dict:
     row = conn.execute('SELECT id,code,name,status,error,finished_at FROM runs WHERE id=?', (run_id,)).fetchone()
     code = stock_codes.normalize_key(row['code'])
     item = dict(row) | {'code': code, 'changed': False}
-    current = row['status'] == 'done' and conn.execute(
+    own = row['status'] == 'done' and conn.execute(
         'SELECT id,body FROM reports WHERE run_id=? AND passed=1', (run_id,)).fetchone()
-    if not current:
+    if not own:
         return item
+    # Later research may already have replaced this report; what the owner acts on is the newest one.
+    newest = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
+    current = own if newest is None or newest[0] <= own['id'] else conn.execute(
+        'SELECT id,body FROM reports WHERE id=?', (newest[0],)).fetchone()
 
     def judgment(body):
         calc = body['valuation_calc']
@@ -317,13 +321,13 @@ def review_outcome(conn, run_id: int) -> dict:
 
     body = report_body.load_report_body(current['body'], conn)
     still_open = research_queries.open_events(conn, code)
-    item |= {'judgment': judgment(body), 'summary': body.get('summary'),
+    item |= {'judgment': judgment(body), 'summary': body.get('summary'), 'superseded': current['id'] != own['id'],
              'unresolved': [e['title'] for e in still_open if e['run_id'] == run_id],
              'other_open': any(e['run_id'] != run_id for e in still_open)}
     previous = conn.execute(
         "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
         f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
-        (code, current['id'])).fetchone()
+        (code, own['id'])).fetchone()
     if previous:
         item['change'] = {'before': judgment(report_body.load_report_body(previous['body'], conn)), 'after': item['judgment']}
         item['changed'] = item['change']['before'] != item['change']['after']

@@ -547,22 +547,27 @@ def _add_review_deliveries_and_discovery(conn: sqlite3.Connection) -> None:
         run_id INTEGER PRIMARY KEY REFERENCES runs(id),
         scheduled_run_id INTEGER REFERENCES scheduled_runs(id),
         delivered_at TEXT NOT NULL)""")
-    # Reviews finished before the last delivered evening message were covered by it or by an earlier one.
+    # Until now a scan listed the reviews finished before it started, and its message carried them. Anything later is
+    # owed unless a delivered message named it, even if it finished before that message was acknowledged.
     conn.execute("""INSERT INTO review_deliveries(run_id, delivered_at)
-        SELECT u.id, told.at FROM runs u, (SELECT max(acked_at) AS at FROM scheduled_runs
-                                           WHERE job IN ('closing','advisor_scan') AND status='acked') told
-        WHERE u.status IN ('done','failed') AND u.finished_at <= told.at
+        SELECT u.id, told.at FROM runs u, (
+            SELECT s.started_at AS covered, d.acked_at AS at FROM scheduled_runs d JOIN scans s ON s.id=d.scan_id
+            WHERE d.job IN ('closing','advisor_scan') AND d.status='acked' ORDER BY d.scan_id DESC LIMIT 1) told
+        WHERE u.status IN ('done','failed') AND u.finished_at <= told.covered
           AND (u.request_id GLOB 'holding-*' OR EXISTS (SELECT 1 FROM scan_events e WHERE e.run_id=u.id))""")
+    conn.execute("""INSERT OR IGNORE INTO review_deliveries(run_id, scheduled_run_id, delivered_at)
+        SELECT CAST(j.value AS INTEGER), d.id, d.acked_at FROM scheduled_runs d, json_each(d.state, '$.reviews') j
+        WHERE d.job='closing' AND d.status='acked'""")
     # One row per disclosure judged: its signal, or none. Who still waits for research is derived, never stored.
     conn.execute("""CREATE TABLE discovery_candidates (
         code TEXT NOT NULL,
         source TEXT NOT NULL CHECK(source IN ('forecast','express','periodic')),
         period TEXT NOT NULL,
         announced TEXT NOT NULL,
+        revision TEXT NOT NULL,
         signal TEXT CHECK(signal IS NULL OR json_valid(signal)),
         first_seen TEXT NOT NULL,
         PRIMARY KEY(code, source, period, announced))""")
-    conn.execute("CREATE INDEX discovery_candidates_announced ON discovery_candidates(announced)")
     conn.execute("""CREATE TABLE discovery_days (
         day TEXT PRIMARY KEY,
         checks INTEGER NOT NULL,

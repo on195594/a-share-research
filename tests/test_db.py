@@ -192,7 +192,7 @@ def test_future_schema_is_preserved_by_migration_and_rejected_at_startup(tmp_pat
     assert f"数据库 schema 版本为 {future}" in output.err
 
 
-def test_upgrade_treats_reviews_before_the_last_delivered_message_as_told(tmp_path, monkeypatch):
+def test_upgrade_treats_only_the_reviews_a_delivered_message_covered_as_told(tmp_path, monkeypatch):
     from a_share_research import api_keys
 
     path = tmp_path / 'app.db'
@@ -202,10 +202,13 @@ def test_upgrade_treats_reviews_before_the_last_delivered_message_as_told(tmp_pa
         old.setattr(db, 'REQUIRED_TABLES', db.REQUIRED_TABLES - {'review_deliveries', 'discovery_candidates', 'discovery_days'})
         with closing(db.migrate_database(path)) as conn:
             key = api_keys.authenticate(conn, api_keys.create(conn, 'upgrade')).key_id
-            conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,acked_at) "
-                         "VALUES (?,'closing','2026-12-28','acked','x','2026-12-28T21:06:58+08:00')", (key,))
-            runs = [db.create_run(conn, '603501', f'holding-{i}', status='done') for i in range(2)]
-            for run, at in zip(runs, ('21:06:00', '21:07:30')):
+            conn.execute("INSERT INTO scans(id,status,requested_at,started_at) VALUES (1,'done','x','2026-12-28T21:00:27+08:00')")
+            runs = [db.create_run(conn, '603501', f'holding-{i}', status='done') for i in range(4)]
+            conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,acked_at,scan_id,state) "
+                         "VALUES (?,'closing','2026-12-28','acked','x','2026-12-28T21:06:58+08:00',1,?)",
+                         (key, f'{{"reviews":[{runs[1]}]}}'))
+            # Before the scan; named by the message; finished while it went out; after it.
+            for run, at in zip(runs, ('20:59:00', '21:05:00', '21:06:30', '21:07:30')):
                 db.update_run(conn, run, finished_at=f'2026-12-28T{at}+08:00')
     with closing(db.migrate_database(path)) as conn:
-        assert [r[0] for r in conn.execute('SELECT run_id FROM review_deliveries')] == runs[:1]
+        assert [r[0] for r in conn.execute('SELECT run_id FROM review_deliveries ORDER BY run_id')] == runs[:2]

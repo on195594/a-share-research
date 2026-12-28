@@ -62,11 +62,16 @@ def _review_holdings(conn, day: str, closes: list[str]) -> list[int]:
             for code in sorted(names.keys() & codes) if recent.get(code, '') < since]
 
 
-def _researched_since(conn, stamp: str) -> set[str]:
-    """Companies whose card was replaced after that moment."""
-    return {row[0] for row in conn.execute(
-        "SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id "
-        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND COALESCE(u.finished_at, r.created_at) > ?", (stamp,))}
+def _behind(conn, saved) -> dict[str, set[str]]:
+    """Companies the evaluation read an older report of than the one now standing, holdings and candidates apart."""
+    research = saved.snapshot.research if saved is not None and saved.snapshot is not None else {}
+    return {group: {row['code'] for row in research.get(group) or [] if row['report_id'] != _newest_report(conn, row['code'])}
+            for group in ('holdings', 'candidates')}
+
+
+def _newest_report(conn, code: str) -> int | None:
+    row = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
+    return row[0] if row else None
 
 
 def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | None:
@@ -102,10 +107,9 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
         if reviewing():
             return None
         if 'evaluation_id' in progress and 'refreshed' not in progress:
-            # Research that landed after the evaluation would leave it, the decision and the message on different reports.
-            read = account_view.saved_evaluation(conn, progress['evaluation_id'])
+            # Otherwise the evaluation, the decision and the message would rest on different reports.
             refreshed = False
-            if read is not None and _researched_since(conn, read['created_at']):
+            if any(_behind(conn, account_view.saved_evaluation(conn, progress['evaluation_id'])).values()):
                 try:
                     note(evaluation_id=evaluate(row, again=True)['id'])
                     refreshed = True
@@ -130,7 +134,9 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
         if row['scan_id'] is None:
             row = service.scheduled_run(conn, ctx.principal, row['id'])
         # What this message covers is settled here; reading it again needs neither the market calendar nor a scan.
+        # A review that ends later belongs to the next message, whoever reads this one again.
         progress.update(scans=service.undelivered_scans(conn, ctx.principal, row),
+                        owed={str(r['id']): r['status'] in ('done', 'failed') for r in scans.untold_reviews(conn)},
                         earlier=daily_review.streak_closes(conn, closes[:-1]) if trading else None)
         if scans.completed_view(conn, row['scan_id']) is None:
             # Leave it for the next message instead of marking it delivered with this one.
@@ -146,14 +152,17 @@ def refresh(ctx, row) -> tuple[str, dict] | None:
     return _message(ctx, row, progress) if 'earlier' in progress else None
 
 
-def _unread(conn, recommendation_id: int, codes: set[str]) -> set[str]:
-    """Which of these companies have a report from after the decision was frozen that it did not cite."""
+def _unread(conn, recommendation_id: int) -> dict[str, int]:
+    """Reports finished since the decision was frozen that it did not cite, by company."""
     as_of, refs = conn.execute("SELECT snapshot ->> '$.as_of', snapshot -> '$.evidence_refs' FROM capital_recommendations "
                                "WHERE id=?", (recommendation_id,)).fetchone()
     refs = json.loads(refs)
     cited = {*refs.get('report_ids', ()), *refs.get('candidate_report_ids', ())}
-    newer = codes & _researched_since(conn, as_of)
-    return {code for code in newer if conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()[0] not in cited}
+    # Within the second of the freeze only the citation can tell which came first.
+    codes = [row[0] for row in conn.execute(
+        "SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id "
+        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND COALESCE(u.finished_at, r.created_at) >= ?", (as_of,))]
+    return {code: report for code in codes if (report := _newest_report(conn, code)) is not None and report not in cited}
 
 
 def _still_current(conn, prompt: dict) -> bool:
@@ -181,31 +190,39 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
         held = None
     with db.transaction(conn, immediate=False):
         state = service.previous_schedule_state(conn, row)
-        outcomes = scans.untold_reviews(conn)
+        owed = progress.get('owed', {})
+        outcomes = [scans.review_outcome(conn, int(run)) | ({} if finished else dict(status='running'))
+                    for run, finished in owed.items()]
         sections, opportunities = [], None
         if trading:
             scope, account = overview.bound_scope(conn), account_view.bound_account_id(conn)
             review = daily_review.read(conn, scope, account, day, progress['earlier'])
             names = overview.code_names(conn, account, review['codes'])
             # The review is a record of the day; whether it still holds is asked of the rules every page uses.
-            decision, stale, outside = review['decision'], None, []
+            decision, stale, outside, behind = review['decision'], None, [], []
             if 'id' in decision:
                 advice = overview.capital_recommendation(conn, scope, decision['id'])['recommendation']
                 decision = decision | dict(stale_reason=advice['applicability']['reason'])
-                concerned = (held or set()) | {leg['code'] for leg in decision['legs']} | {r['code'] for r in outcomes}
-                running = (held or set()) & research_queries.active_blind_codes(conn)
-                outside = sorted(_unread(conn, decision['id'], concerned) | running)
-                names |= overview.code_names(conn, account, set(outside))
+                unread = _unread(conn, decision['id'])
+                # Research still running matters where the decision holds or buys.
+                running = ((held or set()) | {leg['code'] for leg in decision['legs'] if leg['side'] == 'buy'}
+                           ) & research_queries.active_blind_codes(conn)
+                named = overview.code_names(conn, account, unread.keys() | running)
+                outside = [f"{named.get(code, code)}（{f'报告 #{unread[code]}' if code in unread else '研究中'}）"
+                           for code in sorted(unread.keys() | running)]
             if (saved := account_view.closing_evaluation(conn, day)) is not None:
                 stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
                                                           activation=account_view.active_activation(conn))
+                late = _behind(conn, saved)['holdings']
+                named = overview.code_names(conn, account, late)
+                behind = [named.get(code, code) for code in sorted(late)]
                 if stale is None:
                     # A newer report has withdrawn the one this signal was read from.
                     opportunities = [p for p in saved.monitoring['review_prompts'] if p['kind'] == 'research_opportunity'
                                      and _still_current(conn, p)]
             sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside),
                          advisor_text.reminder_text(review['evaluation'] | dict(stale_reason=stale), names,
-                                                    progress.get('evaluation_error'))]
+                                                    progress.get('evaluation_error'), behind)]
         disclosures = advisor_text.scan_text(found, held, outcomes)
         if unfinished:
             disclosures = '\n'.join(filter(None, (disclosures, '- 今晚的公告扫描未完成，结果并入下次消息')))
@@ -221,7 +238,7 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                 sections.append('建仓机会（研究信号，不等于资金决定采纳）：\n' + '\n'.join(
                     f"- {p['detail'].split('。')[0]}；{_confidence(conn, p, day)}" for p in new))
     # Recorded as told once this message is acknowledged; until then the next message still owes them.
-    state = state | {'reviews': [r['id'] for r in outcomes if r['status'] in ('done', 'failed')]}
+    state = state | {'reviews': [int(run) for run, finished in owed.items() if finished]}
     if not sections:
         return '', state
     if origin := _origin():

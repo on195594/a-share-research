@@ -62,8 +62,9 @@ def review_text(outcomes: Sequence[dict], held_codes: set[str] | None) -> list[s
             lines.append(notice_line(item | dict(reason='review_failed', detail=item['error'] or '未记录原因'), held_codes))
         elif item['changed']:
             reason = (item['summary'] or '').split('。')[0].strip()
-            lines.append(notice_line(item | dict(reason='judgment_changed'), held_codes) + (f'依据：{reason}。' if reason else ''))
-        elif 'judgment' in item and item['code'] in (held_codes or ()):
+            lines.append(notice_line(item | dict(reason='judgment_changed'), held_codes) + (f'依据：{reason}。' if reason else '')
+                         + ('（按之后更新的报告）' if item.get('superseded') else ''))
+        elif 'judgment' in item and (held_codes is None or item['code'] in held_codes):
             now = '，'.join(filter(None, (item['judgment']['verdict'], item['judgment']['stance'])))
             lines.append(f"- {_who(item, held_codes)}自动复核完成{'，结论未变' if 'change' in item else ''}：{now}")
         if titles := item.get('unresolved'):
@@ -93,8 +94,9 @@ def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence
         if gaps := summary.get('coverage_gaps'):
             lines.append('- 距上次成功扫描超过 30 日，以下区间的公告未覆盖：' + '；'.join(
                 f"{g['code']} {g['uncovered_from']} 至 {g['uncovered_to']}" for g in gaps))
-        notices |= {(item['code'], item['reason']): item for item in scan['notify']
-                    if not (item['reason'] == 'pending_review' and item['code'] in reviewed)}
+        # A review's result is reported from its own record; scans saved until 2026-12-28 also list it here.
+        notices |= {(item['code'], item['reason'], item.get('event_id')): item for item in scan['notify']
+                    if 'run_id' not in item and not (item['reason'] == 'pending_review' and item['code'] in reviewed)}
     order = sorted(notices.values(), key=lambda n: (n['code'] not in (held_codes or ()), n['reason'] != 'major_risk'))
     lines.extend(notice_line(item, held_codes) for item in order)
     lines.extend(review_text(outcomes, held_codes))
@@ -119,26 +121,26 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
         shares = f"{leg['executed_shares']} 股" if leg['executed_shares'] else f"{leg['requested_shares']} 股（已拒绝）"
         lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}{price}")
     if outside:
-        lines.append(f"- 注意：{'、'.join(names.get(code, code) for code in outside)} 的研究在决定之后完成或仍在进行，本次决定未纳入")
+        lines.append(f"- 注意：{'、'.join(outside)} 的研究在决定之后完成或仍在进行，本次决定未纳入")
     if error:
         lines.append(f'- {error}')
     return '\n'.join(lines)
 
 
-def reminder_text(evaluation: dict, names: dict[str, str], error: str | None) -> str:
+def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, behind: Sequence[str] = ()) -> str:
     if evaluation['status'] != 'ready':
         return f"持仓评估未完成，今晚没有风险提醒，不代表没有风险：{error or '未记录原因'}"
     reminders = evaluation['reminders']
     if reason := evaluation.get('stale_reason'):
         earlier = f'；失效前有 {len(reminders)} 项提醒，见复盘' if reminders else ''
         return f'持仓评估已失效，今晚没有当前有效的风险提醒，不代表没有风险：{reason}{earlier}'
-    if not reminders:
-        return '持仓没有需处理的提醒。'
-    lines = [f'需处理 {len(reminders)} 项：']
+    lines = [f'需处理 {len(reminders)} 项：' if reminders else '持仓没有需处理的提醒。']
     for item in reminders:
         who = item['name'] or names.get(item['code']) or item['code'] or '组合'
         streak = f"（{'至少' if item['at_least'] else ''}连续 {item['days']} 个交易日）" if item['days'] > 1 else ''
         lines.append(f"- {'🚨 ' if item['urgent'] else ''}{who}：{item['text']}{streak}")
+    if behind:
+        lines.append(f"- 注意：{'、'.join(behind)} 在评估之后有了新报告，以上提醒未纳入")
     return '\n'.join(lines)
 
 

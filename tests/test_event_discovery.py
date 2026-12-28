@@ -364,6 +364,11 @@ def test_the_week_separates_what_was_found_researched_failed_waiting_and_expired
     assert first["company_key"] == "000001"
     assert [week[k] for k in ("checks", "disclosed", "eligible", "done", "running", "failed", "waiting", "missed")] == [
         1, 3, 2, 0, 1, [], 1, []]
+    # A second check that fails later does not undo the report that answered the disclosure.
+    db.update_run(conn, first["id"], status="done")
+    check = db.create_run(conn, "000001", "ready:x", intent="blind_second_check", status="failed")
+    assert event_discovery.weekly_activity(conn)["done"] == 1
+    conn.execute("DELETE FROM runs WHERE id=?", (check,))
     db.update_run(conn, first["id"], status="failed")
     feed["failing"] = {"daily_basic"}  # Without a quote nobody is priced, so nobody takes a seat, and the week says so.
     assert tick("2026-12-02") is None
@@ -403,6 +408,41 @@ def test_a_later_disclosure_without_a_signal_ends_the_wait_even_if_it_cannot_be_
     feed["mv"]["000002"] = 50.0
     feed["failing"] = {(api, "20261203")}
     assert tick("2026-12-03") is None and tick("2026-12-14") is None
+
+
+def test_neither_an_older_revision_nor_the_calendar_revives_a_withdrawn_signal(conn, discovery):
+    feed, tick = discovery
+    quotes, feed["mv"] = feed["mv"], {}
+    pool = event_discovery.load_eligible_pool(conn)[1]
+
+    def record(day, *judged):
+        event_discovery._record_check(conn, datetime.fromisoformat(f"{day}T18:00:00+08:00"),
+                                      dict(disclosed=[], failures=0, judged=dict(judged)))
+
+    def waiting(day):
+        return [c["code"] for c in event_discovery.candidates(conn, pool, quotes, datetime.fromisoformat(day).date())]
+
+    base = {"ts_code": "000002.SZ", "end_date": "20251231", "last_parent_net": 10000.0, "ann_date": "20260420"}
+    (key, signal), = event_discovery.judge_market_rows(
+        "forecast", [base | {"net_profit_min": 25000, "net_profit_max": 25000, "update_flag": "0"}], pool, {}, set(), "20260420")
+    code, period, announced, _ = key
+    first, revised = (code, "forecast", period, announced, "0"), (code, "forecast", period, announced, "1")
+    record("2026-04-20", (first, signal))
+    assert waiting("2026-04-20") == ["000002"]
+    record("2026-04-20", (revised, None))
+    record("2026-04-20", (first, signal))  # The provider answers with the original again.
+    assert waiting("2026-04-20") == []
+    # A first quarter without a signal still speaks for the company once it is older than the wait.
+    record("2026-04-20", (revised, signal), (("000002", "forecast", "2026-03-31", "2026-04-06", "0"), None))
+    assert waiting("2026-04-20") == waiting("2026-05-08") == []
+
+
+def test_a_loss_is_a_verdict_even_without_last_year(conn, discovery):
+    pool = event_discovery.load_eligible_pool(conn)[1]
+    row = {"ts_code": "000002.SZ", "ann_date": "20260420", "end_date": "20251231"}
+    for source, figures in (("express", {"n_income": -1e8}), ("forecast", {"net_profit_min": -100, "net_profit_max": 50})):
+        (_, signal), = event_discovery.judge_market_rows(source, [row | figures], pool, {}, set(), "20260420")
+        assert signal is None
 
 
 def test_companies_past_the_window_still_spend_the_daily_allowance(conn, discovery, monkeypatch):
