@@ -604,29 +604,28 @@ form.inline { display: inline; margin: 0; }
 .plans li { margin: 0; }
 :is(.period-table, .lead) .nowrap { white-space: nowrap; }
 .plans-older { margin: 0; }
-.plans > ul > li + li, .plans-older, .plans-older > ul, .plans > ul + .plan-head { border-top: 1px solid var(--line); }
-.plan-row, .plan-head { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr) 5rem minmax(0, 24rem); column-gap: 16px; align-items: center; padding-inline: 14px; }
-.plan-head { min-height: 40px; background: var(--band); }
-.plan-head h3 { grid-column: 1 / 4; margin: 0; font-size: var(--text-sm); }
-.plan-head h3:only-child { grid-column: 1 / -1; }
-.plan-axis { width: 100%; height: 40px; }
-.plans .chart text { font-size: var(--text-compact); }
+.plans > ul > li + li, .plans-older, .plans-older > ul { border-top: 1px solid var(--line); }
 .lead + .plans, .lead + .notice + .plans { margin-top: 12px; }
-.plan-date { display: inline-flex; min-height: 44px; align-items: center; }
-.plans .plan-legs { padding-block: 8px; }
-.plan-status { font-size: var(--text-sm); }
-/* The zero line fills the row so it reads as one axis down the block. */
-.plan-chart { position: relative; align-self: stretch; min-height: 44px; }
-.plan-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-/* Solid is done, hollow is advice left undone. */
-.plan-chart .bar { fill: var(--surface); stroke: var(--chart-1); stroke-width: 1.5; }
-.plan-chart .bar.executed { fill: var(--chart-1); }
-.plan-chart .bar.partial { fill: var(--chart-1-dim); }
-.plan-note { grid-column: 2 / -1; margin: 0 0 8px; }
-.plan-sum { grid-column: 3 / -1; text-align: right; }
-.plans details { border-top: 1px dashed var(--line); }
-.plans summary { min-height: 44px; padding: 10px 14px; color: var(--muted); font-size: var(--text-sm); }
-.own { font-size: var(--text-sm); }
+.plans summary { min-height: 44px; padding: 10px 14px; }
+.plans-older > summary { color: var(--muted); font-size: var(--text-sm); }
+.advice-head, .plans .advice > summary { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr) 5rem 9rem; gap: 2px 16px; align-items: center; }
+.advice-head { min-height: 40px; padding-inline: 14px; background: var(--band); color: var(--muted); font-size: var(--text-sm); }
+.advice-head span:last-child, .advice-result { text-align: right; }
+.advice { margin: 0; }
+.plans .advice > summary { width: 100%; min-height: 60px; color: var(--ink); font-weight: 400; cursor: pointer; list-style: none; }
+.plans .advice > summary::before, .plans .advice > summary::-webkit-details-marker { display: none; }
+.advice[open] > summary { background: var(--accent-tint); }
+.advice[open] { border-bottom: 2px solid var(--line); }
+.advice-date small { display: block; color: var(--muted); }
+.advice-you { font-size: var(--text-sm); }
+.advice-result { white-space: nowrap; }
+.advice-body { padding: 4px 14px 10px; border-top: 1px solid var(--line); font-size: var(--text-sm); }
+.advice-body h4 { margin: 14px 0 4px; font-size: var(--text-sm); }
+.advice-body p { margin: 8px 0 0; }
+.advice-table { width: 100%; }
+.advice-table th { font-weight: 400; }
+.plans .advice-others li { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr) 5rem 8rem; gap: 2px 12px; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
+.advice-others a { display: inline-flex; min-height: 44px; align-items: center; }
 .day-nav { display: flex; gap: 16px; }
 .day-nav a, .series-table th a { display: inline-flex; min-height: 44px; align-items: center; }
 .series-table th a[aria-current] { font-weight: 700; }
@@ -647,15 +646,15 @@ form.inline { display: inline; margin: 0; }
 .closed-detail { font-size: var(--text-sm); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
-  .plan-row { grid-template-columns: auto minmax(0, 1fr) auto; }
-  .plans .plan-legs { grid-column: 1 / -1; grid-row: 2; padding-block: 0 4px; }
-  .plan-status { grid-column: 3; }
-  .plan-chart { grid-column: 1 / -1; }
-  .plan-note { grid-column: 1 / -1; }
-  .plan-head { grid-template-columns: minmax(0, 1fr); }
-  .plan-head h3 { grid-column: 1; padding-top: 10px; }
-  .plan-head h3:only-child { padding-bottom: 10px; }
-  .plan-axis { height: 28px; }
+  .advice-head { grid-template-columns: minmax(0, 1fr) auto; }
+  .advice-head span:nth-child(odd) { display: none; }
+  .plans .advice > summary { grid-template-columns: auto auto minmax(0, 1fr); row-gap: 4px; }
+  .advice-date small { display: inline; margin-left: 6px; }
+  .advice-gist { grid-column: 1 / -1; grid-row: 2; }
+  .advice-body { padding-inline: 10px; }
+  .advice-table :is(td, th) { padding-inline: 4px; }
+  .plans .advice-others li { grid-template-columns: auto auto minmax(0, 1fr); }
+  .advice-others li > span:nth-of-type(1) { grid-column: 1 / -1; grid-row: 2; padding-bottom: 6px; }
 }
 /* Each cell leads with a percentage that compares down the column; its amount follows in grey. */
 .holdings-table { border-top: 1px solid var(--line); }

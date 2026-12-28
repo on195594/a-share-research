@@ -137,6 +137,16 @@ def test_same_auction_rotation_and_realized_adjustment_are_distinct_from_buying_
     assert same_day['paths']['adopt']['cash'] == '89.48'
 
 
+def test_security_contributions_account_for_the_whole_difference():
+    state = rotation([(A, 'sell', 100), (B, 'buy', 100)], cash=1000)
+    state = step(state, FIRST, quote(8, 8, adj='1.25'), b=quote(8, 8))
+    state = step(state, SECOND, quote(7, 6, adj='1.25'), b=quote(8, 11))
+    parts = sim.contributions(state)
+    assert sum(parts['by_code'].values()) + parts['distributions'] == D(state['result']['mark']['difference'])
+    assert parts['by_code'][B] == D('294.99') and parts['closes'][B] == 11
+    assert parts['distributions'] == 200
+
+
 def test_external_withdrawal_releases_benchmark_without_liquidating_original_stocks():
     state = rotation([(A, 'sell', 100)], cash=2200)
     day1 = step(state, FIRST, quote(10, 10))

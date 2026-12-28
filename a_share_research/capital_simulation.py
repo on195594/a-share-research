@@ -91,6 +91,23 @@ def start(record: dict, close_day: str) -> dict:
                             mark=_mark(close_day, assets, assets), checkpoints={}))
 
 
+def contributions(state: dict) -> dict:
+    """Split the latest difference by security, with each closing price; both paths start from one book.
+
+    Distributions realized on sold shares are kept for the path as a whole, so they are a separate part.
+    """
+    amounts, closes = defaultdict(Decimal), {}
+    paths = {name: _PATH.validate_python(raw) for name, raw in state['paths'].items()}
+    for name, sign in (('adopt', 1), ('hold', -1)):
+        for code, position in paths[name].positions.items():
+            amounts[code] += sign * position.units * position.close
+            closes[code] = position.close
+    for trade in state['result']['trades']:
+        amounts[trade['code']] += (1 if trade['path'] == 'adopt' else -1) * Decimal(trade['cash_delta'])
+    return dict(by_code=dict(amounts), closes=closes,
+                distributions=paths['adopt'].realized_adjustment - paths['hold'].realized_adjustment)
+
+
 def _compared(leg: dict, day: str) -> bool:
     return 'peers' in leg and (leg['status'] == 'filled' or leg['status'] == 'pending' and day <= leg['valid_until'])
 

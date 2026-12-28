@@ -3,12 +3,15 @@ from collections import Counter
 from datetime import date
 import re
 from decimal import Decimal
+from typing import Any
+
 from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 from pydantic import TypeAdapter
 
-from a_share_research import charts, reading
+from a_share_research import reading
 from a_share_research.policy import models
+from a_share_research.policy.domain import BENCHMARK
 from a_share_research.research_queries import aware_shanghai as instant
 
 
@@ -54,31 +57,64 @@ def monitor_lines(policy: dict, own_code: str | None = None) -> list[tuple[str, 
 _CYCLE_GAP = re.compile(r'(\d{6}) 周期 \S+ (.+)')
 
 
+def _advice(row: dict[str, Any]) -> dict[str, Any]:
+    """One decision as the trades it asked for, largest effect first, and what the owner did with each."""
+    simulation: dict[str, Any] = row['simulation'] or {}
+    parts: dict[str, Any] = row['parts'] or dict(by_code={}, closes={}, distributions=Decimal(0))
+    simulated = {leg['index']: leg for leg in simulation.get('legs', ())}
+    fills = {(fill['code'], fill['side']): fill for fill in row['fills']}
+    stopped = {trade['code'] for trade in simulation.get('trades', ()) if trade['source'] == 'stop'}
+    traded = Counter(leg['code'] for leg in row['legs'])
+    amounts = dict(parts['by_code'])
+    lines: list[dict[str, Any]] = []
+    for leg in row['legs']:
+        code, side, trade = leg['code'], leg['side'], simulated.get(leg['index'], {})
+        # Several trades of one security share an effect that cannot be told apart; it stays in the rest.
+        amount = amounts.pop(code, Decimal(0)) if trade.get('status') == 'filled' and traded[code] == 1 else None
+        # The effect includes distributions, so an ex-date does not read as a fall. A stop ends the comparison early.
+        moved = None if amount is None or code in stopped or code == BENCHMARK else (
+            amount / (Decimal(trade['price']) * trade['shares']) * (100 if side == 'buy' else -100))
+        lines.append(dict(code=code, side=side, leg=leg, status=trade.get('status'), price=trade.get('price'),
+                          close=parts['closes'].get(code), amount=amount, moved=moved, fill=fills.get((code, side))))
+    # Holding still also puts idle cash in the benchmark fund, so that trade explains little and goes last.
+    lines.sort(key=lambda line: (line['code'] == BENCHMARK, -abs(line['amount'] or 0)))
+    rest = sum(amounts.values(), Decimal(0)) + parts['distributions']
+    started, gain, days = simulation.get('first_fill'), None, None
+    if started:
+        mark = simulation['mark']
+        gain = Decimal(mark['difference'])
+        days = (date.fromisoformat(mark['date']) - date.fromisoformat(started)).days
+    return row | dict(lines=lines, gist=[line for line in lines if line['leg']['executed_shares']] or lines,
+                      rest=rest if abs(rest) >= 1 else None, gain=gain, days=days)
+
+
 def advice_review(scores: dict) -> dict:
-    """Advice by who raised it, with results drawn on one scale, apart from the trades nobody advised."""
-    zero, bars = charts.signed_bars([None if row['share'] is None else float(row['share']) for row in scores['rows']])
+    """One entry per frozen book, newest first: the change that counts, with the owner's versions and later changes."""
+    rows = [_advice(row) for row in scores['rows']]
+    ids = {row['id'] for row in rows}
+    # A correction of a decision to hold has no advice row to sit under and stands on its own.
+    replaced = {row['correction']['corrects_id']: row for row in rows
+                if row['correction'] and row['correction']['corrects_id'] in ids}
+    nested = {row['id'] for row in replaced.values()}
+
+    def versions(row: dict) -> list[dict]:
+        found, newer = [], replaced.get(row['id'])
+        while newer:
+            found.append(newer)
+            newer = replaced.get(newer['id'])
+        return found
+
     groups: dict[int, list[dict]] = {}
-    for row, bar in zip(scores['rows'], bars, strict=True):
-        groups.setdefault(row['group'], []).append(row | dict(bar=bar))
-    blocks: dict[str, dict] = {origin: dict(entries=[], total=0, better=0, days=0) for origin in ('ai', 'owner', 'host')}
-    for rows in groups.values():
-        # Rows arrive newest first, so the change that opened the group is the last one.
-        *later, first = rows
-        block = blocks[first['origin']]
-        block['entries'].append(dict(first=first, later=later,
-                                     outcomes=Counter(row['execution']['status'] for row in later)))
-        if first['counted']:
-            mark = first['simulation']['mark']
-            block['total'] += 1
-            block['better'] += Decimal(mark['difference']) > 0
-            if started := first['simulation']['first_fill']:
-                block['days'] = max(block['days'], (date.fromisoformat(mark['date']) - date.fromisoformat(started)).days)
-    own: dict[str, list[dict]] = {}
-    for trade in scores['owner_activity']['unmatched_trades']['items']:
-        own.setdefault(trade['date'], []).append(trade)
-    return dict(blocks=blocks, zero=zero, own=[
-        dict(date=day, trades=trades, amount=sum(t['amount'] for t in trades))
-        for day, trades in sorted(own.items(), reverse=True)])
+    for row in rows:
+        if row['id'] not in nested:
+            groups.setdefault(row['group'], []).append(row)
+    entries: list[dict[str, Any]] = [first | dict(versions=versions(first), later=[item for row in later for item in (row, *versions(row))])
+               for *later, first in groups.values()]
+    counted = [entry for entry in entries if entry['origin'] == 'ai' and entry['counted'] and entry['gain'] is not None]
+    gains: list[Decimal] = [entry['gain'] for entry in counted]
+    return dict(entries=entries, total=len(gains), better=sum(gain > 0 for gain in gains),
+                worse=sum(gain < 0 for gain in gains), best=max(gains, default=None), worst=min(gains, default=None),
+                days=max((entry['days'] for entry in counted), default=0))
 
 
 def pending(view: dict) -> dict:

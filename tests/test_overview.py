@@ -125,7 +125,8 @@ def scores_harness(bound_book):
                 )
             if sim_result is not None:
                 conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                             (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
+                             (saved['id'], 'a', gate.canonical(dict(result=sim_result, paths=dict.fromkeys(
+                                 ('adopt', 'hold'), dict(cash='0', realized_adjustment='0', positions={}))))))
             return saved
 
         def post(self, events: list, *, voids: tuple[int, ...] = (), price: Decimal = Decimal('10')):
@@ -595,7 +596,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
 
     def sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str, *, checkpoints: dict | None = None):
         return dict(
-            legs=[dict(index=0, side='sell', code='600001', shares=100, status='filled')],
+            legs=[dict(index=0, side='sell', code='600001', shares=100, price='10', status='filled')],
             trades=[], first_fill=mark_date, finished=False,
             mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
             checkpoints=checkpoints or {},
@@ -660,27 +661,21 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     nav_html = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
     soup = BeautifulSoup(nav_html, 'html.parser')
     lead = soup.select_one('.lead').get_text(strip=True)
-    assert lead == '照做 AI 建议比不动平均多赚1.50%2 次里 2 次照做更好 ·满 3 个月平均+0.50%·截至2026-11-20'
+    assert lead == '2 次建议，2 次照做更赚，0 次不动更赚最好的一次多赚 500 元。满 6 个月才能下结论，现在最久的一次才 0 天。'
     section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    # The repeat folds under the change that is summed, and its real execution stays named on the fold.
+    # The repeat sits inside the change that counts, with its own execution and result; it adds no entry.
     assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
-    # AI advice, the host's reductions and trades nobody advised read as separate lists.
-    plans = soup.select('#score-rows > li')
-    assert [[row.a.get_text() for row in plan.select('.plan-row')] for plan in plans] == [
-        [partial['close_day']], [first['close_day'], repeat['close_day']]]
-    assert plans[1].summary.get_text(' ', strip=True) == '持仓没变，之后又提 1 次：做了 1 次'
-    host, own = soup.select('.plans > ul:not(#score-rows)')
-    assert [row.a.get_text() for row in host.select('.plan-row')] == [missed['close_day']]
-    assert own.get_text(' ', strip=True) == '2026-11-19 买入 600003 300 股 3,000 元'
-    # A partly followed plan names what was left undone, and only that.
-    assert [leg.get_text(' ', strip=True) for leg in plans[0].select('.plan-legs li')] == [
-        '卖出 600001 100 股', '买入 600002 200 股 没做']
-    assert [row.select_one('.plan-status').get_text() for row in soup.select('.plan-row') if row.a] == [
-        '做了部分', '做了', '做了', '没做']
-    # Bars share one zero and one scale: +1.67% against +1.00%.
-    bars = [row.select_one('rect.bar') for row in soup.select('.plan-row') if row.a]
-    assert len({bar['x'] for bar in bars}) == 1
-    assert float(bars[0]['width'][:-1]) / float(bars[1]['width'][:-1]) == pytest.approx(5 / 3, abs=1e-3)
+    entries = soup.select('#score-rows > li')
+    assert [(entry.select_one('.advice-date .date').get_text(), entry.select_one('.advice-you').get_text(),
+             entry.select_one('summary .advice-result').get_text(' ', strip=True)) for entry in entries] == [
+        (partial['close_day'][5:], '做了部分', '多赚 500 元'), (first['close_day'][5:], '做了', '多赚 100 元'),
+        (missed['close_day'][5:], '没做', '多赚 100 元')]
+    assert [link.get_text() for link in entries[1].select('.advice-others a')] == [repeat['close_day'][5:]]
+    assert '满 3 个月 +50 元' in entries[1].get_text(' ', strip=True)
+    assert '风控规则' in entries[2].summary.get_text() and '风控规则' not in entries[0].summary.get_text()
+    # A partly followed plan says trade by trade what was left undone.
+    assert [(row.th.get_text(' ', strip=True), row.td.get_text()) for row in entries[0].select('.advice-table tbody tr')] == [
+        ('卖出 600001 100 股', '做了'), ('买入 600002 200 股', '没做')]
     assert '执行与模拟口径差' not in section_text
 
     # When followed without unmatched trades or pending legs, nav.html renders execution basis gap.
@@ -705,27 +700,46 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
     followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
     assert '建议之外' not in followed_text and '执行与模拟口径差 · +350.00 元' in followed_text
-    # Horizon results show only once some change has reached one; until then the headline says how young they are.
-    assert '满 3 个月 +0.50%' in followed_text and '最早一次才过' not in followed_text
-    young = followed_scores | {'rows': [row | {'simulation': row['simulation'] and row['simulation'] | {'checkpoints': {}, 'first_fill': '2026-11-16'},
-                                               'term_shares': {}} for row in followed_scores['rows']],
-                               'weighted_mean_pct': {'ai': {'latest': Decimal('1.5')}}}
-    young_html = render_template('nav.html', view=None, scores=young, error=None, start='', end='', session=None)
-    young_text = BeautifulSoup(young_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '满 3 个月' not in young_text and '最早一次才过 4 天' in young_text
     for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差'):
         assert gap_name in followed_text
 
 
-def test_review_bars_put_a_worse_result_left_of_zero_and_draw_nothing_without_one():
-    from a_share_research import charts
+def test_advice_explains_its_result_and_keeps_every_owner_version():
+    from a_share_research.template_filters import advice_review
 
-    zero, (gain, loss, tiny, missing) = charts.signed_bars([3.0, -1.0, -0.0001, None])
-    assert missing is None and gain['x'] == zero and not gain['below']
-    assert loss['below'] and tiny['below'] and loss['x'] + loss['w'] == pytest.approx(zero)
-    assert gain['w'] == pytest.approx(3 * loss['w'], abs=1e-2) and tiny['w'] > 0
-    assert loss['x'] >= 18 and gain['x'] + gain['w'] <= 80.01
-    assert charts.signed_bars([None])[1] == [None]
+    def row(id, group, legs, *, amounts=None, corrects=None, trades=()):
+        gain = sum((amounts or {}).values(), Decimal(0))
+        return dict(id=id, group=group, counted=group == id, origin='owner' if corrects else 'ai', fills=[],
+                    legs=[dict(index=i, code=c, side=s, executed_shares=n) for i, (c, s, n) in enumerate(legs)],
+                    simulation=dict(first_fill='2026-11-16', mark=dict(date='2026-11-20', difference=str(gain)), trades=trades,
+                                    legs=[dict(index=i, code=c, side=s, shares=n, price='10', status='filled')
+                                          for i, (c, s, n) in enumerate(legs) if n]),
+                    parts=dict(by_code=amounts or {}, closes={}, distributions=Decimal(0)),
+                    correction=corrects and dict(corrects_id=corrects, reason='改'))
+
+    swap = [('600001', 'sell', 100), ('600002', 'buy', 100), ('600003', 'buy', 0)]
+    effect = {'600001': Decimal(50), '600002': Decimal(-80), '600009': Decimal(7)}
+    review = advice_review(dict(rows=[
+        row(9, 9, swap[:1], corrects=8),  # 8 was a decision to hold, which is not advice to trade.
+        row(5, 5, swap[:1], corrects=4),
+        row(4, 1, swap[:1]),
+        row(3, 3, swap[:1], corrects=2),
+        row(2, 2, swap[:1], corrects=1),
+        row(1, 1, swap, amounts=effect),
+    ]))
+    assert [entry['id'] for entry in review['entries']] == [9, 1]
+    advised = review['entries'][1]
+    assert [v['id'] for v in advised['versions']] == [2, 3] and [v['id'] for v in advised['later']] == [4, 5]
+    assert (review['total'], review['better'], review['worse'], review['worst']) == (1, 0, 1, Decimal(-23))
+    # Largest effect first; a gain on a sale means the price fell, and a refused trade is not part of the summary.
+    assert [(line['code'], line['moved']) for line in advised['gist']] == [('600002', -8), ('600001', -5)]
+    assert advised['rest'] == 7 and [line['amount'] for line in advised['lines']] == [-80, 50, None]
+    # Two trades of one stock, or a stop, leave no single price move to report.
+    twice = advice_review(dict(rows=[row(1, 1, [swap[0], ('600001', 'buy', 100)], amounts={'600001': Decimal(9)})]))['entries'][0]
+    assert [line['amount'] for line in twice['lines']] == [None, None] and twice['rest'] == 9
+    halved = advice_review(dict(rows=[row(1, 1, swap[1:2], amounts={'600002': Decimal(-80)},
+                                          trades=[dict(code='600002', source='stop')])]))['entries'][0]
+    assert halved['lines'][0]['amount'] == -80 and halved['lines'][0]['moved'] is None
 
 
 def test_new_volume_cannot_inherit_an_earlier_fill_or_spend_one_trade_twice(scores_harness):
@@ -832,7 +846,7 @@ def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(se
     report()
     buy = [dict(side='buy', code='600002', shares=200, framework='A')]
     saved = h.save('2026-11-12', buy, difference='-15.30', valid_until='2026-11-13',
-                   refs={'candidate_report_ids': [original]}, sim_legs=[dict(status='filled')])
+                   refs={'candidate_report_ids': [original]}, sim_legs=[dict(index=0, shares=100, price='10', status='filled')])
     other = h.save('2026-11-12', buy, scope='other')
     monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-16T16:00:00+08:00')
     later = report()

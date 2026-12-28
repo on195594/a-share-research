@@ -15,58 +15,49 @@
 {%- if item.task %}{{ '；' if item.id }}<span{% if item.task.status == 'failed' %} class="flag"{% endif %}>{{ '资金决定失败：' ~ (item.task.error or '未记录原因') if item.task.status == 'failed' else '资金决定生成中' }}</span>
 {%- elif not item.id %}<span class="muted">{{ '资金决定待生成' if item.status == 'pending' else '没有资金决定记录' }}</span>{% endif %}
 {%- endmacro %}
-{% macro advice_row(row, zero, shared_date) %}
-{% set status = row.execution.status %}
-{% set mark = row.simulation.mark if row.simulation else none %}
-<div class="plan-row">
-  <a class="plan-date date" href="/capital/{{ row.id }}">{{ row.close_day }}</a>
-  <ul class="plan-legs">{% for leg in row.legs %}<li>{{ trade(leg) }}
-    {%- if status == 'partial' and leg.status != 'rejected' %}{% for fill in row.fills if fill.code == leg.code and fill.side == leg.side and fill.filled < fill.shares %} <span class="small muted">{% if fill.filled %}只做 <span class="num">{{ fill.filled }}</span> 股{% else %}没做{% endif %}</span>{% endfor %}{% endif %}</li>{% endfor %}</ul>
-  <span class="plan-status{{ ' muted' if status == 'unexecuted' }}">{{ done_labels[status] }}</span>
-  <div class="plan-chart">
-    <svg class="chart" role="img" aria-label="{% if row.share is none %}暂无结果{% else %}照做比不动{{ '多' if row.share >= 0 else '少' }} {{ row.share|abs|decimal_format('.2f') }}%{% endif %}">
-      <line class="grid zero" x1="{{ zero }}%" x2="{{ zero }}%" y1="0" y2="100%"/>
-      {% if row.bar %}{% set bar = row.bar %}
-      <rect class="bar {{ status }}" x="{{ bar.x }}%" y="50%" width="{{ bar.w }}%" height="14" rx="2" transform="translate(0 -7)"/>
-      <text class="value" x="{{ bar.x if bar.below else bar.x + bar.w }}%" y="50%" dx="{{ -6 if bar.below else 6 }}" dy="4" text-anchor="{{ 'end' if bar.below else 'start' }}">{{ row.share|decimal_format('+.2f') }}%</text>
-      <title>照做 {{ mark.adopt_assets|decimal_format(',.0f') }} 元，不动 {{ mark.hold_assets|decimal_format(',.0f') }} 元</title>
-      {% else %}<text x="{{ zero }}%" y="50%" dx="6" dy="4">暂无结果</text>{% endif %}
-    </svg>
+{% macro signed(value) %}<span class="num {{ 'pos' if value > 0 else ('flag' if value < 0 else '') }}">{{ value|decimal_format('+,.0f') }}</span>{% endmacro %}
+{% macro short(line) %}<span class="nowrap">{{ '买' if line.side == 'buy' else '卖' }}{{ (names or {}).get(line.code, line.code) }}
+  {%- if line.moved is not none %}<span class="muted">（后来{% if line.moved|abs < 0.5 %}没怎么动{% else %}{{ '涨' if line.moved > 0 else '跌' }} {{ line.moved|abs|decimal_format('.0f') }}%{% endif %}）</span>{% endif %}</span>{% endmacro %}
+{% macro gist(row) %}{% for line in row.gist[:3] %}{{ short(line) }}{{ '，' if not loop.last }}{% endfor %}{% if row.gist|length > 3 %}，<span class="nowrap">另 {{ row.gist|length - 3 }} 笔</span>{% endif %}{% endmacro %}
+{% macro verdict(row) %}{% if row.gain is none %}<span class="muted">{{ '没法照做' if row.execution.status == 'no_trade' else ('没成交' if row.simulation and row.simulation.finished else '还没结果') }}</span>{% elif row.gain|abs < 1 %}一样{% else %}{{ '多赚' if row.gain > 0 else '少赚' }} <strong class="num {{ 'pos' if row.gain > 0 else 'flag' }}">{{ row.gain|abs|decimal_format(',.0f') }}</strong> 元{% endif %}{% endmacro %}
+{% macro correction(fix) %}<span class="muted">你的理由：{{ fix.reason }}</span>
+  {%- if fix.latest is not none %}<br>比改之前{{ '多' if fix.latest >= 0 else '少' }}赚 {{ fix.latest|abs|decimal_format(',.0f') }} 元{% endif %}
+  {%- for key, value in fix.terms|dictsort %}，满 {{ key[:-1] }} 个月{{ '多' if value >= 0 else '少' }}赚 {{ value|abs|decimal_format(',.0f') }} 元{% endfor %}{% endmacro %}
+{% macro others(title, rows) %}
+<h4>{{ title }}</h4>
+<ul class="advice-others">{% for row in rows %}<li><a class="date" href="/capital/{{ row.id }}">{{ row.close_day[5:] }}</a>
+  <span>{{ gist(row) }}{% if row.correction %}<br>{{ correction(row.correction) }}{% endif %}</span>
+  <span class="small muted">{{ '后来又改' if row.corrected_by else done_labels[row.execution.status] }}</span><span class="advice-result">{{ verdict(row) }}</span></li>{% endfor %}</ul>
+{% endmacro %}
+{% macro advice(row, shared_date) %}
+{% set final = row.versions[-1] if row.versions else none %}
+<li><details class="advice">
+  <summary>
+    <span class="advice-date"><span class="date">{{ row.close_day[5:] }}</span>{% if row.days is not none %}<small>{{ '过了 ' ~ row.days ~ ' 天' if row.days else '当天' }}</small>{% endif %}</span>
+    <span class="advice-gist">{% if row.origin != 'ai' %}<span class="muted">{{ '风控规则' if row.origin == 'host' else '你的方案' }} · </span>{% endif %}{{ gist(row) }}</span>
+    <span class="advice-you">{% if final %}你改了{% else %}{{ done_labels[row.execution.status] }}{% endif %}</span>
+    <span class="advice-result">{{ verdict(row) }}</span>
+  </summary>
+  <div class="advice-body">
+  <table class="advice-table">
+    <thead><tr><th scope="col">建议</th><th scope="col">你</th><th scope="col" class="num">成交价 → 现价</th><th scope="col" class="num">差额</th></tr></thead>
+    <tbody>{% for line in row.lines %}
+      <tr><th scope="row">{{ trade(line.leg) }}</th>
+        <td>{% if not line.fill %}{{ '你改了' if final else '—' }}{% elif line.fill.filled >= line.fill.shares %}做了{% elif line.fill.filled %}做了 {{ line.fill.filled }} 股{% else %}没做{% endif %}</td>
+        <td class="num">{% if line.price and line.close %}{{ line.price|decimal_format('.2f') }} → {{ line.close|decimal_format('.2f') }}{% else %}—{% endif %}</td>
+        <td class="num">{% if line.amount is not none %}{{ signed(line.amount) }}{% elif line.status == 'filled' %}合并在下面{% elif not line.leg.executed_shares %}没批准{% elif line.status == 'unfilled' %}没成交{% else %}待成交{% endif %}</td></tr>{% endfor %}
+      {% if row.rest is not none %}<tr><th scope="row" class="muted">其他（闲钱、止损、分红等）</th><td></td><td></td><td>{{ signed(row.rest) }}</td></tr>{% endif %}
+    </tbody>
+  </table>
+  {% if row.simulation and row.simulation.checkpoints %}<p>{% for key, mark in row.simulation.checkpoints|dictsort %}满 {{ key[:-1] }} 个月 {{ signed(mark.difference|float) }} 元{{ '，' if not loop.last }}{% endfor %}</p>{% endif %}
+  {% if row.simulation and row.simulation.mark.date != shared_date %}<p class="muted">这次的结果只算到 {{ row.simulation.mark.date }}</p>{% endif %}
+  {% if row.error %}<p class="flag">模拟推进失败：{{ row.error }}</p>{% endif %}
+  {% if row.correction %}<p>{{ correction(row.correction) }}</p>{% endif %}
+  {% if row.versions %}{{ others('你改后的方案', row.versions) }}{% endif %}
+  {% if row.later %}{{ others('持仓没变，后来几晚又提的方案（不计入次数）', row.later) }}{% endif %}
+  <p><a class="link" href="/capital/{{ row.id }}">看当时的理由</a></p>
   </div>
-  {% set notes = [] %}
-  {% if row.corrected_by %}{% set _ = notes.append('已由 #' ~ row.corrected_by ~ ' 更正，结果继续计') %}{% endif %}
-  {% if row.correction %}{% set fix = row.correction %}
-  {% set _ = notes.append('更正 #' ~ fix.corrects_id ~ '：' ~ fix.reason) %}
-  {% if fix.latest is not none %}{% set _ = notes.append('至今比原建议 ' ~ fix.latest|decimal_format('+,.2f') ~ ' 元') %}{% endif %}
-  {% for key, value in fix.terms.items() %}{% set _ = notes.append('满 ' ~ key[:-1] ~ ' 个月比原建议 ' ~ value|decimal_format('+,.2f') ~ ' 元') %}{% endfor %}
-  {% endif %}
-  {% if row.repeat_of %}{% set _ = notes.append('与 ' ~ row.repeat_of ~ ' 相同') %}{% endif %}
-  {% for key, value in row.term_shares|dictsort if key in ('3m', '6m', '12m') %}{% set _ = notes.append('满 ' ~ key[:-1] ~ ' 个月 ' ~ value|decimal_format('+.2f') ~ '%') %}{% endfor %}
-  {% if mark and mark.date != shared_date %}{% set _ = notes.append('结果截至 ' ~ mark.date) %}{% endif %}
-  {# A fully filled simulation is the normal case and goes unsaid. #}
-  {% if not row.status or '未' in row.status or '待' in row.status or '无' in row.status %}{% set _ = notes.append('模拟成交 ' ~ (row.status or '缺少记录')) %}{% endif %}
-  {% if row.error %}{% set _ = notes.append('模拟推进失败 ' ~ row.error) %}{% endif %}
-  {% if notes %}<p class="plan-note small muted">{{ notes|join(' · ') }}</p>{% endif %}
-</div>
-{% endmacro %}
-{% macro advice(entries, zero, shared_date) %}
-{% for entry in entries %}
-<li>
-  {{ advice_row(entry.first, zero, shared_date) }}
-  {% if entry.later %}
-  <details><summary>持仓没变，之后又提 {{ entry.later|length }} 次：{% for status, label in done_labels.items() if status in entry.outcomes %}{{ label }} {{ entry.outcomes[status] }} 次{% if not loop.last %}，{% endif %}{% endfor %}</summary>
-    {% for row in entry.later %}{{ advice_row(row, zero, shared_date) }}{% endfor %}
-  </details>
-  {% endif %}
-</li>
-{% endfor %}
-{% endmacro %}
-{% macro own_trades(entries) %}
-{% for entry in entries %}
-<li><div class="plan-row"><span class="plan-date date">{{ entry.date }}</span>
-  <ul class="plan-legs">{% for leg in entry.trades %}<li>{{ trade(leg) }}</li>{% endfor %}</ul>
-  <span class="plan-sum num">{{ entry.amount|decimal_format(',.0f') }} 元</span></div></li>
-{% endfor %}
+</details></li>
 {% endmacro %}
 {% block main %}
 <div class="overview">
@@ -186,33 +177,22 @@
 </section>
 {% endif %}
 <section class="policy-section" aria-labelledby="score-title">
-  <h2 id="score-title" tabindex="-1">建议</h2>
+  <h2 id="score-title" tabindex="-1">AI 建议</h2>
   {% set activity = scores.owner_activity %}
   {% set review = scores|advice_review %}
-  {% set ai = review.blocks.ai %}
-  {% set means = (scores.weighted_mean_pct or {}).get('ai', {}) %}
   {% set shared_date = scores.rows|map(attribute='simulation')|select|map(attribute='mark', default=none)|select|map(attribute='date')|max|default(none) %}
-  {% if 'latest' in means %}
-  <p class="lead">照做 AI 建议比不动平均{{ '多赚' if means.latest >= 0 else '少赚' }} <strong class="num {{ 'pos' if means.latest >= 0 else 'flag' }}">{{ means.latest|abs|decimal_format('.2f') }}%</strong>
-    <span class="lead-note">{{ ai.total }} 次里 {{ ai.better }} 次照做更好
-      {%- for key in ('3m', '6m', '12m') if key in means %} · <span class="nowrap">满 {{ key[:-1] }} 个月平均 <span class="num">{{ means[key]|decimal_format('+.2f') }}%</span></span>{% else %}，最早一次才过 {{ ai.days }} 天{% endfor %}{% if not view or view.as_of != shared_date %} · <span class="nowrap">截至 <span class="date">{{ shared_date }}</span></span>{% endif %}</span></p>
+  {% if review.total %}
+  <p class="lead">{{ review.total }} 次建议，{{ review.better }} 次照做更赚，{{ review.worse }} 次不动更赚
+    <span class="lead-note">{% if review.best > 0 %}最好的一次多赚 {{ review.best|decimal_format(',.0f') }} 元{% endif %}{% if review.worst < 0 %}{{ '，' if review.best > 0 }}最差的一次少赚 {{ review.worst|abs|decimal_format(',.0f') }} 元{% endif %}。{% if review.days < 183 %}满 6 个月才能下结论，现在最久的一次才 {{ review.days }} 天。{% endif %}</span></p>
   {% endif %}
   {% if activity.missing_reason and scores.rows %}<p class="notice caution">执行情况未知 · {{ activity.missing_reason }}</p>{% endif %}
-  {% if scores.rows or review.own %}
+  {% if scores.rows %}
   <div class="plans">
-    {% for origin, label in [('ai', 'AI 建议'), ('owner', '你的更正'), ('host', '规则减仓')] if review.blocks[origin].entries %}
-    {% set entries = review.blocks[origin].entries %}
-    <div class="plan-head"><h3>{{ label }}</h3>
-      <svg class="chart plan-axis" aria-hidden="true"><text x="{{ review.zero }}%" y="50%" dx="-8" dy="4" text-anchor="end">不动更好</text><text x="{{ review.zero }}%" y="50%" dx="8" dy="4">照做更好</text></svg></div>
-    <ul{% if origin == 'ai' %} id="score-rows"{% endif %}>{{ advice(entries[:12], review.zero, shared_date) }}</ul>
-    {% if entries|length > 12 %}<details class="plans-older"><summary>更早的 {{ entries|length - 12 }} 次</summary><ul>{{ advice(entries[12:], review.zero, shared_date) }}</ul></details>{% endif %}
-    {% endfor %}
-    {% if review.own %}
-    <div class="plan-head"><h3>建议之外，你自己的成交</h3></div>
-    <ul class="own">{{ own_trades(review.own[:8]) }}</ul>
-    {% if review.own|length > 8 %}<details class="plans-older"><summary>更早的 {{ review.own|length - 8 }} 天</summary><ul class="own">{{ own_trades(review.own[8:]) }}</ul></details>{% endif %}
-    {% endif %}
+    <div class="advice-head" aria-hidden="true"><span>日期</span><span>AI 让你做什么</span><span>你做了吗</span><span>照做比不动</span></div>
+    <ul id="score-rows">{% for row in review.entries[:12] %}{{ advice(row, shared_date) }}{% endfor %}</ul>
+    {% if review.entries|length > 12 %}<details class="plans-older"><summary>更早的 {{ review.entries|length - 12 }} 次</summary><ul>{% for row in review.entries[12:] %}{{ advice(row, shared_date) }}{% endfor %}</ul></details>{% endif %}
   </div>
+  <p class="small muted">“不动”是持仓照旧、闲钱买中证800ETF。两边都从当晚的持仓开始模拟，已扣费用{% if shared_date %}，算到 {{ shared_date }}{% endif %}。相邻几次常常买卖同一批股票，金额不能相加。</p>
   {% if activity.execution_basis_gap %}
   {% set gap = activity.execution_basis_gap %}
   <details class="block"><summary>{{ gap.label }} · <span class="num">{{ gap.gap|decimal_format('+,.2f') }}</span> 元</summary>

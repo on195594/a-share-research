@@ -1421,7 +1421,11 @@ def test_owner_correction_replaces_the_advice_and_keeps_both_results(ready_accou
     page = web_module.capital_detail(owner_request('/capital/2'), 2).body.decode()
     assert '你更正了' in page and '不是 AI 生成' in page
     page = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
-    assert '你的更正' in page and '至今比原建议' in page and '结果继续计' in page
+    from bs4 import BeautifulSoup
+    entry, = BeautifulSoup(page, 'html.parser').select('#score-rows > li')
+    assert entry.select_one('.advice-you').get_text() == '你改了'
+    version = entry.select_one('.advice-others').get_text(' ', strip=True)
+    assert '你的理由：不该追这只个股' in version and '比改之前少赚' in version
 
 
 @pytest.mark.parametrize('case,problem', [
