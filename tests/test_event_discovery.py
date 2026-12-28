@@ -22,6 +22,12 @@ from support.valuation import BODY, RECORD
 DATA = Path(__file__).resolve().parent / "data"
 
 
+def _signals(source, *args, **kwargs):
+    """The signals of one source's rows at a multiple that may be researched."""
+    found = (signal for _, signal in event_discovery.judge_market_rows(source, *args, **kwargs))
+    return [c for c in found if c is not None and event_discovery.affordable(c)]
+
+
 def _clear_cooldown(monkeypatch):
     monkeypatch.setattr(event_discovery, "_next_tick", 0.0)
     monkeypatch.setattr(event_discovery, "_last_periodic", "")
@@ -131,8 +137,8 @@ def test_evaluate_forecast_rows_with_real_fixture_and_signal_a_filters():
             "net_profit_min": 29000.0, "net_profit_max": 31000.0, "last_parent_net": 20000.0, "update_flag": "0",
         },  # H1 +50% YoY on 4e8 prior FY -> proportional implied FY = 4 * 1.5 = 6.0亿
     ]
-    cands = event_discovery.evaluate_forecast_rows(
-        rows, pool, covered={}, excluded=set(), trade_day=["20260123", "20260130", "20260131"],
+    cands = _signals(
+        "forecast", rows, pool, covered={}, excluded=set(), trade_day=["20260123", "20260130", "20260131"],
         mv_overrides={"002468": 120.0},
     )
     by_code = {c["code"]: c for c in cands}
@@ -153,7 +159,7 @@ def test_evaluate_express_rows_with_real_captured_express():
         "601009": {"code": "601009.SH", "name": "样本银行", "status": "ok", "total_mv_yi": 1000.0, "growth": 0.05, "profit_dedt": [180e8, 190e8, 200e8, 201e8]},
     }
     rows = [*disclosures["express"]["605016.SH"], *disclosures["express"]["601009.SH"]]
-    cands = event_discovery.evaluate_express_rows(rows, pool, covered={}, excluded=set(), trade_day="20260123")
+    cands = _signals("express", rows, pool, covered={}, excluded=set(), trade_day="20260123")
     assert [c["code"] for c in cands] == ["605016"]
     assert cands[0]["yoy"] == pytest.approx(365783200.0 / 245598500.0 - 1, rel=1e-3)
     assert cands[0]["dynamic_pe"] == pytest.approx(80.0 / 3.657832, rel=1e-2)
@@ -205,13 +211,15 @@ def test_periodic_signal_recovers_after_late_data(conn, monkeypatch, api, missin
     def discover(mv=838.79):
         return event_discovery._periodic_signal(Replay(), "002648", pool["002648"], "2026-06-30", "2026-08-15", "20260817", mv)
 
-    assert discover() is None
+    # A statement not published yet is no verdict on the company.
+    with pytest.raises(event_discovery._Incomplete):
+        discover()
     cand = discover()
     assert cand is not None
     assert cand["source"] == "periodic"
     assert cand["yoy"] > 1.5
     assert 0 < cand["dynamic_pe"] <= event_discovery.MAX_DYNAMIC_PE
-    assert discover(100000) is None
+    assert not event_discovery.affordable(discover(100000))
     pool["002648"]["growth"] = 20
     assert discover() is None
     assert calls.count(api) == 2 and len(calls) == 3
@@ -264,6 +272,8 @@ def test_tick_queues_one_per_tick_stops_at_daily_cap_and_respects_cooldown(conn,
                      "last_parent_net": 10000.0, "update_flag": "0"}
                     for i in range(1, 5)
                 ])
+            if api == "daily_basic":
+                return pd.DataFrame([{"ts_code": f"00000{i}.SZ", "total_mv": 1e6} for i in range(1, 5)])
             return pd.DataFrame()
 
     monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
@@ -294,7 +304,7 @@ def test_tick_queues_one_per_tick_stops_at_daily_cap_and_respects_cooldown(conn,
     assert event_discovery.tick(conn, now=now, pro=pro) is True
     assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 3
 
-    # Tick 4 hits the daily cap even if tushare_cache.db is wiped (computed directly from runs).
+    # Tick 4 hits the daily cap, counted from the runs themselves, even if tushare_cache.db is wiped.
     cache_db = Path(db.DATA) / "tushare_cache.db"
     if cache_db.exists():
         cache_db.unlink()
@@ -304,67 +314,108 @@ def test_tick_queues_one_per_tick_stops_at_daily_cap_and_respects_cooldown(conn,
     assert not cache_db.exists()
 
 
-def test_a_week_of_checks_tells_no_match_from_no_check_and_names_what_left_the_window(conn, monkeypatch):
+@pytest.fixture
+def discovery(conn, monkeypatch):
+    """Three companies, whatever each day's forecasts and quotes say, and a clock."""
     _seed_batch(conn, [{"code": f"00000{i}.SZ", "name": f"样本{i}", "status": "ok", "total_mv_yi": 100.0, "growth": 0.05,
                         "profit_dedt": [1e8, 1e8, 1e8, 1e8], "windfall": None} for i in range(1, 4)])
-    failing = []
+    feed = dict(forecast={}, express={}, mv=dict.fromkeys(("000001", "000002", "000003"), 100.0), failing=set())
 
-    class StubPro:
+    def rows(api, day):
+        for code, value in feed[api].get(day, {}).items():
+            base = {"ts_code": f"{code}.SZ", "ann_date": day, "end_date": "20251231", "update_flag": "0"}
+            yield base | ({"net_profit_min": value, "net_profit_max": value, "last_parent_net": 10000.0} if api == "forecast"
+                          else {"n_income": value * 1e4, "yoy_net_profit": 1e8})
+
+    class Pro:
         def query(self, api, **params):
-            if api == "trade_cal":
-                return pd.DataFrame({"cal_date": ["20261130", "20261201", "20261202"]})
-            if api == "express" and failing:
+            if api in feed["failing"] or (api, params.get("ann_date")) in feed["failing"]:
                 raise market.ScreenError("取数失败")
-            if api == "forecast" and params["ann_date"] == "20261202":
-                # The third company's profit falls: looked at, not eligible.
-                return pd.DataFrame([
-                    {"ts_code": f"00000{i}.SZ", "ann_date": "20261202", "end_date": "20251231", "type": "预增",
-                     "net_profit_min": profit, "net_profit_max": profit, "last_parent_net": 10000.0, "update_flag": "0"}
-                    for i, profit in ((1, 30000), (2, 25000), (3, 5000))])
-            return pd.DataFrame()
+            if api == "trade_cal":
+                days = pd.bdate_range("2026-11-02", params["end_date"]).strftime("%Y%m%d")
+                return pd.DataFrame({"cal_date": list(days)})
+            if api == "daily_basic":
+                return pd.DataFrame([{"ts_code": f"{code}.SZ", "total_mv": mv * 1e4} for code, mv in feed["mv"].items()])
+            return pd.DataFrame(list(rows(api, params["ann_date"])) if api in ("forecast", "express") else [])
 
     monkeypatch.setattr(event_discovery, "fetch_cninfo_periodic", lambda day_iso, **kw: ([], False))
     monkeypatch.setattr(market, "cached_response", lambda api, params: None)
     monkeypatch.setattr(sources, "announcements", lambda code, days=14: ([], {}))
-    monkeypatch.setattr(db, "now", lambda: "2026-12-02T18:00:00+08:00")
+
+    def tick(day):
+        _clear_cooldown(monkeypatch)
+        now = datetime.fromisoformat(f"{day}T18:00:00+08:00")
+        monkeypatch.setattr(db, "now", lambda: now.isoformat())
+        if not event_discovery.tick(conn, now=now, pro=Pro()):
+            return None
+        return conn.execute("SELECT id, company_key FROM runs ORDER BY id DESC LIMIT 1").fetchone()
+
+    return feed, tick
+
+
+def test_the_week_separates_what_was_found_researched_failed_waiting_and_expired(conn, discovery):
+    feed, tick = discovery
     empty = event_discovery.weekly_activity(conn)
     assert empty == dict(checks=0) and "没有检查记录" in advisor_text.discovery_line(empty)
-
-    assert event_discovery.tick(conn, now=datetime.fromisoformat(db.now()), pro=StubPro())
-    found = event_discovery.weekly_activity(conn)
-    assert (found["checks"], found["disclosed"], found["eligible"], found["researched"], found["waiting"], found["missed"]) == (
-        1, 3, 2, 1, 1, [])
-
-    # Its disclosure has left the window, yet it still takes the next free seat, priced at that day's value.
-    failing.append(True)
-    window = dict(lookback_days=["20261207", "20261208", "20261209"], pro=StubPro())
-
-    def check(day, **values):
-        monkeypatch.setattr(event_discovery, "_fetch_market_values", lambda pro, trade_day: values)
-        ranked, _ = event_discovery.discover(conn, "20261209", today_iso=day, activity=(seen := {}), **window)
-        event_discovery._record_activity(datetime.fromisoformat(f"{day}T18:00:00+08:00"), seen)
-        return ranked
-
-    late, = check("2026-12-08", **{"000002": 50.0})
-    assert (late["code"], late["announced"], late["dynamic_pe"]) == ("000002", "2026-12-02", 20.0)
-    assert late["strength"] == pytest.approx(1.5 + 0.5 * 1.45 - 0.2)
-    assert check("2026-12-08", **{"000002": 1000.0}) == []  # Too expensive by now.
-    found = event_discovery.weekly_activity(conn, at="2026-12-08T19:00:00+08:00")
-    assert (found["waiting"], found["missed"]) == (1, []) and found["failures"]
-    assert "可能漏检" in advisor_text.discovery_line(found)
-    # The wait is bounded, and the week it runs out names the company.
-    assert check("2027-01-02", **{"000002": 50.0}) == []
-    found = event_discovery.weekly_activity(conn, at="2027-01-02T19:00:00+08:00")
-    assert (found["waiting"], found["missed"]) == (0, ["000002"])
-    assert "过期未研究 1 家（000002）" in advisor_text.discovery_line(found)
+    # The third company's profit falls: looked at, no signal.
+    feed["forecast"]["20261202"] = {"000001": 30000, "000002": 25000, "000003": 5000}
+    first = tick("2026-12-02")
+    week = event_discovery.weekly_activity(conn)
+    assert first["company_key"] == "000001"
+    assert [week[k] for k in ("checks", "disclosed", "eligible", "done", "running", "failed", "waiting", "missed")] == [
+        1, 3, 2, 0, 1, [], 1, []]
+    db.update_run(conn, first["id"], status="failed")
+    feed["failing"] = {"daily_basic"}  # Without a quote nobody is priced, so nobody takes a seat, and the week says so.
+    assert tick("2026-12-02") is None
+    week = event_discovery.weekly_activity(conn)
+    assert (week["eligible"], week["running"], week["failed"], week["waiting"], week["failures"]) == (2, 0, ["000001"], 1, 1)
+    assert "可能漏检" in advisor_text.discovery_line(week)
+    assert event_discovery.weekly_activity(conn, at="2027-01-02T19:00:00+08:00") == dict(checks=0)
+    assert tick("2027-01-02") is None  # Its thirty days are over.
+    line = advisor_text.discovery_line(event_discovery.weekly_activity(conn))
+    assert "本周过期未研究 1 家（000002）" in line
+    tick("2027-01-10")
+    assert event_discovery.weekly_activity(conn)["missed"] == []
 
 
-def test_a_later_disclosure_without_a_signal_ends_the_wait():
-    signal = dict(code="000001", announced="2026-12-02")
-    first = dict(rejected=[], eligible={"000001": signal})
-    assert event_discovery._standing([first, dict(rejected=["000001"], eligible={})]) == {}
-    # Being put off by the fetch budget is not a verdict.
-    assert event_discovery._standing([first, dict(rejected=[], eligible={})]) == {"000001": signal}
+def test_a_waiting_company_keeps_its_place_until_a_newer_disclosure_ends_it(conn, discovery):
+    feed, tick = discovery
+    feed["forecast"]["20261202"] = {"000002": 25000}
+    feed["mv"]["000002"] = 1000.0
+    assert tick("2026-12-02") is None  # Above the multiple for now.
+    # Out of the window, back under the multiple, and the cache gone: still first in line at that day's price.
+    feed["mv"]["000002"] = 50.0
+    (Path(db.DATA) / "tushare_cache.db").unlink(missing_ok=True)
+    run = tick("2026-12-14")
+    assert run["company_key"] == "000002"
+    trigger = json.loads(conn.execute("SELECT request FROM runs WHERE id=?", (run["id"],)).fetchone()[0])["trigger"]
+    assert (trigger["announced"], trigger["dynamic_pe"]) == ("2026-12-02", 20.0)
+
+
+@pytest.mark.parametrize("api", ["forecast", "express"])
+def test_a_later_disclosure_without_a_signal_ends_the_wait_even_if_it_cannot_be_read_again(discovery, api):
+    feed, tick = discovery
+    feed["forecast"]["20261202"] = {"000002": 25000}
+    feed["mv"].clear()
+    assert tick("2026-12-02") is None
+    feed[api]["20261203"] = {"000002": 9000}
+    assert tick("2026-12-03") is None
+    feed["mv"]["000002"] = 50.0
+    feed["failing"] = {(api, "20261203")}
+    assert tick("2026-12-03") is None and tick("2026-12-14") is None
+
+
+def test_companies_past_the_window_still_spend_the_daily_allowance(conn, discovery, monkeypatch):
+    feed, tick = discovery
+    monkeypatch.setattr(event_discovery, "DAILY_CAP", 2)
+    feed["forecast"]["20261202"] = dict.fromkeys(("000001", "000002", "000003"), 25000)
+    feed["mv"], quotes = {}, feed["mv"]
+    assert tick("2026-12-02") is None
+    feed["mv"] = quotes
+    for _ in range(2):
+        db.update_run(conn, tick("2026-12-14")["id"], status="failed")
+    assert tick("2026-12-14") is None and event_discovery.daily_used(conn, "2026-12-14") == 2
+    assert tick("2026-12-15") is not None
 
 
 def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn, tmp_path, monkeypatch):
@@ -424,13 +475,10 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     assert not tick()
     # Both discovery paths consume the same daily allowance, even after a failed run or worker restart.
     day = at.strftime("%Y%m%d")
-    codes = [records[0]["code"][:6], records[1]["code"][:6]]
-    for candidate in codes:
+    for candidate in (records[0]["code"][:6], records[1]["code"][:6]):
         research_queries.enqueue_blind_run(conn, f"{day}:{candidate}", code=candidate, requester=event_discovery.REQUESTER,
                                            run_request=DiscoveryScreenRun())
-    submitted, used = event_discovery.submitted_state(conn, [day], codes, today_iso=at.date().isoformat())
-    assert submitted == {(day, candidate) for candidate in codes}
-    assert used == 2 + len(codes)
+    assert event_discovery.daily_used(conn, at.date().isoformat()) == 4
 
 
 @pytest.mark.parametrize("ready_used,new,ready,expected", [
@@ -471,7 +519,7 @@ def test_forecast_stated_growth_must_support_positive_current_deducted_profit():
                        "total_mv_yi": 20 * (row["net_profit_min"] + row["net_profit_max"]) / 2 / 1e4}}
 
     def selected(reason):
-        return event_discovery.evaluate_forecast_rows([row | {"change_reason": reason}], pool, {}, set(), row["ann_date"])
+        return _signals("forecast", [row | {"change_reason": reason}], pool, {}, set(), row["ann_date"])
 
     assert selected(row["change_reason"])
     yoy = "扣除非经常性损益后的净利润同比增长71.03%。"
@@ -522,7 +570,7 @@ def test_forecast_deducted_yoy_reads_losses_changes_and_comparatives():
     assert event_discovery.forecast_deducted_yoy(
         cross_basis_row, "2025-12-31", 15000.0, 10000.0, {"years": ["2024"], "profit_dedt": [15000 * 1e4]}
     ) == pytest.approx((13000.0 - 15000.0) / 15000.0)
-    assert event_discovery.evaluate_forecast_rows(
+    assert _signals("forecast",
         [{"ts_code": "000001.SZ", "ann_date": "20260120", "end_date": "20251231", "type": "预增",
           "net_profit_min": 14500.0, "net_profit_max": 15500.0, "last_parent_net": 10000.0,
           "change_reason": "非经常性损益约2,000万元。"}],
@@ -586,6 +634,8 @@ def test_tick_freezes_trigger_event_for_first_discovery_forecast_and_express(con
                 if params.get("ann_date") == "20260120" or params.get("ts_code") == "300054.SZ":
                     return pd.DataFrame([forecast_row])
                 return pd.DataFrame()
+            if api == "daily_basic":
+                return pd.DataFrame([{"ts_code": "605016.SH", "total_mv": 8e5}, {"ts_code": "300054.SZ", "total_mv": 1.43e6}])
             if api == "income":
                 return pd.DataFrame(captures["income"].get(params.get("ts_code"), []))
             return pd.DataFrame()

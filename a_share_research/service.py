@@ -690,7 +690,7 @@ def previous_schedule_state(conn, row):
     return json.loads(found[0]) if found else {}
 
 
-def prepare_scheduled_evaluation(conn, principal, row):
+def prepare_scheduled_evaluation(conn, principal, row, *, again=False):
     from a_share_research.policy import registry
 
     with db.transaction(conn):
@@ -698,7 +698,7 @@ def prepare_scheduled_evaluation(conn, principal, row):
         if activation is None:
             raise registry.PolicyError('生效政策尚未启用，请先读取当前指针')
         activation_id = activation['id']
-        request = f"schedule:{row['id']}:{activation_id}:{row['attempts']}"
+        request = f"schedule:{row['id']}:{activation_id}:{row['attempts']}{':again' if again else ''}"
         previous = {}
         if row['job'] == 'stop_alert':
             # Only a committed evaluation freezes the prior input across an interruption.
@@ -762,5 +762,8 @@ def ack_scheduled_run(conn, principal, run_id):
         # Two different events can be ready before either delivery is acknowledged.
         seen = set(previous_schedule_state(conn, row).get('seen', [])) | set(json.loads(state).get('seen', []))
         state = gate.canonical({'seen': sorted(seen)})
+    if row['job'] == 'closing':
+        conn.executemany('INSERT OR IGNORE INTO review_deliveries(run_id,scheduled_run_id,delivered_at) VALUES (?,?,?)',
+                         [(run, run_id, db.now()) for run in json.loads(state).get('reviews', [])])
     return conn.execute("UPDATE scheduled_runs SET status='acked',acked_at=?,state=? WHERE id=? RETURNING *",
                         (db.now(), state, run_id)).fetchone()

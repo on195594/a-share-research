@@ -59,6 +59,12 @@ def recent_blind_run_days(conn) -> dict[str, str]:
     """))
 
 
+def active_blind_codes(conn: sqlite3.Connection) -> set[str]:
+    """Companies whose card may still change; a holdings-aware run never becomes one."""
+    return {row[0] for row in conn.execute(
+        f"SELECT DISTINCT u.company_key FROM runs u WHERE {RESEARCH_BLIND} AND u.status IN ('queued','running')")}
+
+
 def input_mode(request: dict | None) -> str:
     """Scoring and display label of a saved request; the key is omitted (blind) unless set."""
     return "holdings_context" if (request or {}).get("holdings_context") is True else "blind"

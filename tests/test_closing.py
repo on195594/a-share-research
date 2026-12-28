@@ -1,11 +1,11 @@
 """The evening run end to end: a real scan, evaluation and decision path over a structural book."""
 from copy import deepcopy
-from datetime import timedelta
+from datetime import date, timedelta
 import json
 
 import pytest
 
-from a_share_research import capital_decide, db, market, scans, service, worker
+from a_share_research import capital_decide, db, market, ready_set, research_queries, scans, service, worker
 from a_share_research.core.market_data import MarketDataError
 from a_share_research.policy import account_view, registry, service as policy_service
 from a_share_research.tools import ToolError, advisor_text, closing
@@ -253,7 +253,9 @@ def finish(conn, run_id, action):
 def in_question(funded_account, monkeypatch):  # noqa: F811
     """A holding under its first stop, last researched longer ago than the cooldown."""
     ctx, step, scan = nightly(funded_account(price_600990=22), monkeypatch)
-    ctx.connection.execute("UPDATE runs SET created_at='2026-10-01T09:00:00+08:00'")
+    past = '2026-10-01T09:00:00+08:00'
+    ctx.connection.execute('UPDATE runs SET created_at=?, finished_at=?', (past, past))
+    ctx.connection.execute('UPDATE reports SET created_at=?', (past,))
     return ctx, step, scan, '600990'
 
 
@@ -272,20 +274,20 @@ def test_a_holding_in_question_is_researched_before_the_decision_and_reported_on
     assert (run['code'], run['intent'], json.loads(run['request'])) == (code, 'blind_second_check', {})
     assert 'decision_requested' not in step(minutes=5)['result'] and len(holding_run(conn)) == 1
     finish(conn, run['id'], '等证据')
-    assert step(minutes=1)['result']['decision_requested']
+    asked = step(minutes=1)['result']
+    # Evaluation and decision both read the report that arrived in between.
+    assert asked['decision_requested'] and asked['refreshed']
+    newest, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run['id'],)).fetchone()
+    assert account_view.closing_evaluation(conn, DAY).snapshot.research['holdings'][0]['report_id'] == newest
     scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
     assert worker.run_once(conn, 'fast')
+    refs = json.loads(conn.execute("SELECT snapshot -> '$.evidence_refs' FROM capital_recommendations").fetchone()[0])
+    assert newest in refs['report_ids'] and refs['monitor_evaluation_ids'] == [asked['evaluation_id']]
     done = step(minutes=1)
     assert done['status'] == 'ready' and '持仓）' in done['text'] and '等证据' in done['text']
-    assert done['state']['reviews'] == [run['id']]
+    assert done['state']['reviews'] == [run['id']] and '本次决定未纳入' not in done['text']
     invoke(ctx, 'schedule_ack', dict(run_id=done['run_id']))
-    # The next scan finds the same result; a delivered message already told it.
-    outcome = scans.review_outcome(conn, run['id'])
-    assert [r['id'] for r in scans.completed_reviews(conn, None, db.now())] == [run['id']]
-    assert outcome['code'] == code
-    notice = dict(code=code, reason='judgment_changed', run_id=run['id'], change=outcome.get('change'))
-    later = dict(status='done', summary={}, notify=[notice])
-    assert advisor_text.scan_text([later], {code}, told={run['id']}) == ''
+    assert scans.untold_reviews(conn) == []
 
 
 def test_a_review_that_does_not_finish_only_delays_the_decision(in_question):
@@ -328,6 +330,118 @@ def test_a_buy_signal_says_whether_an_independent_report_agrees(ready_account): 
     def confidence(close):
         return closing._confidence(conn, dict(code='601899', evidence=dict(report_id=report_id, close=close)), DAY)
 
-    assert confidence(1.0) == '两次独立研究一致' and confidence(999.0) == '两次独立研究未同时支持现价'
+    assert confidence(1.0) == '现价满足两份独立报告的买入门槛' and confidence(999.0) == '两份独立报告未同时支持现价'
     conn.execute("UPDATE runs SET intent='continuation' WHERE id=(SELECT run_id FROM reports WHERE id=?)", (report_id,))
-    assert confidence(1.0) == '单次结论，待独立二检'
+    assert confidence(1.0) == '尚无独立报告互证'
+
+
+def late_review(in_question, monkeypatch, action='等证据'):
+    """The review outlasts its hour, the decision is frozen without it, and it finishes before the message goes out."""
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    run, = holding_run(conn)
+    assert step(minutes=60)['result']['decision_requested']
+    scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
+    assert worker.run_once(conn, 'fast')
+    with monkeypatch.context() as later:
+        now = db.now()
+        later.setattr(db, 'now', lambda: now[:17] + '30' + now[19:])
+        finish(conn, run['id'], action)
+    return ctx, step, run['id']
+
+
+def test_a_report_the_decision_did_not_read_is_named_beside_it(in_question, monkeypatch):
+    _, step, _ = late_review(in_question, monkeypatch)
+    text = step(minutes=1)['text']
+    assert '本次决定未纳入' in text.split('公告与研究')[0] and '等证据' in text
+
+
+@pytest.mark.parametrize('evening_after', ['expired', 'cooldown'])
+def test_a_result_is_owed_until_a_message_that_carries_it_is_acknowledged(in_question, monkeypatch, evening_after):
+    ctx, step, run = late_review(in_question, monkeypatch)
+    conn = ctx.connection
+    ready = step(minutes=1)
+    assert ready['state']['reviews'] == [run]
+    if evening_after == 'expired':
+        conn.execute("UPDATE scheduled_runs SET status='expired',result=NULL,state=NULL")
+    else:
+        # The same kind of notice went out days ago; that never silences another result.
+        conn.execute("UPDATE scans SET summary=json_set(summary,'$.notify',json(?))", (json.dumps(
+            [dict(code='600990', reason='judgment_changed', notified_at=db.now())]),))
+    assert [r['id'] for r in scans.untold_reviews(conn)] == [run]
+    if evening_after == 'cooldown':
+        invoke(ctx, 'schedule_ack', dict(run_id=ready['run_id']))
+        assert scans.untold_reviews(conn) == []
+
+
+def test_a_retry_replaces_the_failure_it_retried(in_question):
+    ctx, step, scan, _ = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    first, = holding_run(conn)
+    db.update_run(conn, first['id'], status='failed', error='材料不足', finished_at=db.now())
+    assert '材料不足' in advisor_text.scan_text([], set(), scans.untold_reviews(conn))
+    retried = service.retry_run(conn, first['id'])
+    finish(conn, retried, '等证据')
+    outcome, = scans.untold_reviews(conn)
+    assert (outcome['id'], outcome['status']) == (retried, 'done')
+
+
+def risk(conn, scan_id, code, title, run_id=None):
+    conn.execute("INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action,run_id) "
+                 "VALUES (?,?,?,?,?,?,'major_risk',2,?,?,?)",
+                 (scan_id, code, title, title, DAY, f'https://example.invalid/{title}', db.now(),
+                  'queued_review' if run_id else 'deferred', run_id))
+
+
+def test_a_review_that_could_not_judge_an_announcement_keeps_it_in_sight(account):  # noqa: F811
+    conn = account[0].connection
+    scan_id = conn.execute("INSERT INTO scans(status,requested_at,started_at) VALUES ('done',?,?) RETURNING id", (db.now(),) * 2).fetchone()[0]
+    run = db.create_run(conn, '600991', 'scan-1-600991', intent='event_review')
+    risk(conn, scan_id, '600991', '问询函', run)
+    finish(conn, run, '等价格')
+    outcome, = scans.untold_reviews(conn)
+    pending = dict(status='done', summary={}, notify=[dict(code='600991', reason='pending_review')])
+    text = advisor_text.scan_text([pending], set(), [outcome])
+    assert '复核后仍无法判断公告影响，继续待核实：问询函' in text and '有新信息待核实' not in text
+    # One that arrived after the review is still new information, not something it failed to judge.
+    risk(conn, scan_id, '600991', '新公告')
+    outcome, = scans.untold_reviews(conn)
+    assert outcome['unresolved'] == ['问询函'] and '有新信息待核实' in advisor_text.scan_text([pending], set(), [outcome])
+
+
+def test_a_buy_signal_is_withdrawn_once_a_newer_report_replaces_its_own(ready_account):  # noqa: F811
+    conn = ready_account[0].connection
+    prompt = dict(code='601899', evidence=dict(report_id=research_queries.company_card(conn, '601899')['report_id']))
+    assert closing._still_current(conn, prompt)
+    finish(conn, db.create_run(conn, '601899', 'manual', intent='blind_second_check'), '等证据')
+    assert not closing._still_current(conn, prompt)
+
+
+def test_only_an_ordinary_report_opens_an_automatic_check(ready_account, monkeypatch):  # noqa: F811
+    conn = ready_account[0].connection
+    code, later = '601899', '2099-01-01T00:00:00+08:00'
+    scan_id = conn.execute("INSERT INTO scans(status,requested_at,started_at) VALUES ('done',?,?) RETURNING id", (db.now(),) * 2).fetchone()[0]
+    finish(conn, db.create_run(conn, code, 'ordinary', intent='continuation'), '现在分批')
+
+    def slot():
+        card = research_queries.company_card(conn, code)
+        evidence = ready_set.period_evidence(conn, card, date.fromisoformat(DAY))
+        return evidence.status, evidence.auto_check_key(conn, code, later)
+
+    status, key = slot()
+    assert status == '缺独立二检' and key
+    # The older report never read this announcement, and neither will the check: no further one is bought for it.
+    risk(conn, scan_id, code, '问询函')
+    conn.execute("UPDATE scan_events SET action='covered'")
+    monkeypatch.setattr(db, 'now', lambda: '2098-01-01T00:00:00+08:00')
+    check = db.create_run(conn, code, key, intent='blind_second_check')
+    finish(conn, check, '现在分批')
+    assert slot()[1] is None
+    db.update_run(conn, check, identity='{"contract":35}')
+    assert slot() == ('首卡未覆盖重大披露', None)

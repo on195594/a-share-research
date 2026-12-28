@@ -127,20 +127,20 @@ def _accept(ctx, job, slot, now):
         return row, start
 
 
-def _evaluate(ctx, row):
+def _evaluate(ctx, row, *, again=False):
     try:
-        return _evaluate_current(ctx, row)
+        return _evaluate_current(ctx, row, again)
     except registry.PolicyError as exc:
         if exc.code != 'policy_activation_changed':
             raise
     # This rejection guarantees no receipt was written under the old activation.
-    return _evaluate_current(ctx, row)
+    return _evaluate_current(ctx, row, again)
 
 
-def _evaluate_current(ctx, row):
+def _evaluate_current(ctx, row, again):
     conn = ctx.connection
     job = row['job']
-    request, activation_id, previous = service.prepare_scheduled_evaluation(conn, ctx.principal, row)
+    request, activation_id, previous = service.prepare_scheduled_evaluation(conn, ctx.principal, row, again=again)
     args = (conn, ctx.principal, ctx.database, request, activation_id)
     if job == 'stop_alert':
         return policy_service.evaluate_stop_alert(*args, previous)

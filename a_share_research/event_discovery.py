@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections.abc import Iterable
-from contextlib import closing
+from collections.abc import Iterable, Iterator
 from datetime import date, datetime, timedelta
 from functools import partial
 import json
@@ -32,7 +31,6 @@ from a_share_research.screening_factors import windfall
 log = logging.getLogger(__name__)
 
 REQUESTER = "event-discovery"
-ACTIVITY_KEY = "event_discovery:v2:"
 DAILY_CAP = 16
 # Second checks queue first up to this many a day; beyond it they only take seats new companies leave empty.
 READY_FIRST = 6
@@ -94,7 +92,8 @@ TIME_BUDGET_SECONDS = 45.0
 DISCLOSURE_PRIORITY_HOURS = (20, 21)
 
 QUARTER_INDEX = {q: i + 1 for i, q in enumerate(QUARTER_ENDS)}
-SOURCE_PRIORITY = {"forecast": 0, "express": 1, "periodic": 2}
+# Of two disclosures of one period on one day, the one with fuller figures stands.
+SOURCE_RANK = {"forecast": 0, "express": 1, "periodic": 2}
 
 INDICATOR_FIELDS = "ts_code,ann_date,end_date,profit_dedt,dt_netprofit_yoy,netprofit_yoy,update_flag"
 INCOME_FIELDS = "ts_code,ann_date,f_ann_date,end_date,report_type,n_income_attr_p,n_income,update_flag"
@@ -176,22 +175,11 @@ def excluded_companies(conn) -> tuple[dict[str, str], set[str]]:
     return covered, research_queries.active_research_codes(conn)
 
 
-def submitted_state(conn, lookback_days: list[str], codes, *, today_iso: str) -> tuple[set[tuple[str, str]], int]:
-    """Return `(submitted_events, daily_used)` for `event-discovery` across `lookback_days`."""
-    key_to_event = {
-        research_queries.request_key(REQUESTER, f"{day}:{code}"): (day, code)
-        for day in lookback_days
-        for code in codes
-    }
-    rows = conn.execute(
-        "SELECT request_id, substr(created_at, 1, 10) AS created_day "
-        "FROM runs WHERE kind='research' AND (request_id IN (SELECT value FROM json_each(?)) "
-        "OR (request_id GLOB 'ready:*' AND created_at >= ?))",
-        (json.dumps(list(key_to_event)), today_iso),
-    ).fetchall()
-    submitted_events = {key_to_event[row["request_id"]] for row in rows if row["request_id"] in key_to_event}
-    daily_used = sum(1 for row in rows if (row["created_day"] or "") >= today_iso)
-    return submitted_events, daily_used
+def daily_used(conn, today_iso: str) -> int:
+    """Automatic discovery and second-check runs created today, whatever became of them; the owner's retries are not."""
+    return conn.execute(
+        "SELECT count(*) FROM runs WHERE kind='research' AND created_at >= ? AND (request_id GLOB 'ready:*' "
+        "OR intent='discovery_screen' AND request_id NOT GLOB 'web-retry:*')", (today_iso,)).fetchone()[0]
 
 
 def _fetch_market_values(pro, trade_day: str) -> dict[str, float]:
@@ -223,8 +211,6 @@ def _earnings_growth(current, prior, *, loss_floor):
 
 def _signal(code, u_row, source, period, announced, profit_yi, yoy, acceleration, mv_yi, annual_profit_yi):
     dynamic_pe = mv_yi / annual_profit_yi
-    if not 0 < dynamic_pe <= MAX_DYNAMIC_PE:
-        return None
     return {
         "code": code, "name": str(u_row.get("name") or code), "source": source,
         "period": period, "announced": announced, "profit_yi": round(profit_yi, 4),
@@ -265,7 +251,7 @@ def _eval_cumulative_inflection(code: str, u_row: dict, source: str, period: str
 
 
 def _latest_market_rows(rows: list[dict], pool: dict[str, dict], covered: dict[str, str], excluded: set[str],
-                        trade_day: str | Iterable[str], *, submitted_events: set[tuple[str, str]] | None = None,
+                        trade_day: str | Iterable[str], *,
                         recent_blind_days: dict[str, str] | None = None) -> dict[tuple[str, str], dict]:
     days = {trade_day} if isinstance(trade_day, str) else set(trade_day)
     latest: dict[tuple[str, str], dict] = {}
@@ -276,8 +262,6 @@ def _latest_market_rows(rows: list[dict], pool: dict[str, dict], covered: dict[s
         raw_code = str(row.get("ts_code") or "")
         code = raw_code[:6]
         if len(code) < 6 or not code.isdigit() or code not in pool or code in excluded:
-            continue
-        if submitted_events and (ann_day, code) in submitted_events:
             continue
         announced_iso = disclosure_checks._day(ann_day)
         if recent_blind_days and recent_blind_days.get(code, "") >= announced_iso:
@@ -394,20 +378,18 @@ def forecast_one_off(row: dict) -> bool:
                for s in re.split(r'[。；]', _forecast_text(row)))
 
 
-def _evaluate_market_rows(source: str, rows: list[dict], pool: dict[str, dict], covered: dict[str, str],
+def judge_market_rows(source: str, rows: list[dict], pool: dict[str, dict], covered: dict[str, str],
                           excluded: set[str], trade_day: str | Iterable[str], *,
-                          submitted_events: set[tuple[str, str]] | None = None,
                           recent_blind_days: dict[str, str] | None = None,
-                          mv_overrides: dict[str, float] | None = None) -> list[dict]:
-    """Evaluate the latest eligible forecast or express rows at their disclosed market cap."""
+                          mv_overrides: dict[str, float] | None = None) -> Iterator[tuple[tuple[str, str, str], dict | None]]:
+    """Yield the latest forecast or express of each period as (code, period, announced) with its signal or None."""
     latest = _latest_market_rows(rows, pool, covered, excluded, trade_day,
-                                 submitted_events=submitted_events, recent_blind_days=recent_blind_days)
-    candidates = []
+                                 recent_blind_days=recent_blind_days)
     for (code, period), row in latest.items():
         if source == "forecast":
             low, high = _finite(row.get("net_profit_min")), _finite(row.get("net_profit_max"))
             last_wan = _finite(row.get("last_parent_net"))
-            if low is None or high is None or low / 1e4 <= 0 or low > high or last_wan is None:
+            if low is None or high is None or low > high or last_wan is None:
                 continue
             mid_wan = (low + high) / 2.0
             profit, prior = mid_wan / 1e4, last_wan / 1e4
@@ -417,25 +399,23 @@ def _evaluate_market_rows(source: str, rows: list[dict], pool: dict[str, dict], 
                 continue
             profit, prior = current / 1e8, previous / 1e8
         announced = disclosure_checks._day(_compact_day(row.get("ann_date")))
-        cand = _eval_cumulative_inflection(code, pool[code], source, period, announced, profit, prior,
-                                          (mv_overrides or {}).get(code))
+        key = (code, period, announced)
+        cand = None if profit <= 0 or source == "forecast" and low <= 0 else _eval_cumulative_inflection(code, pool[code], source, period, announced, profit, prior,
+            (mv_overrides or {}).get(code))
         if cand is None:
+            yield key, None
             continue
         if source == "forecast":
             deducted_yoy = forecast_deducted_yoy(row, period, mid_wan, last_wan, pool[code])
             if deducted_yoy is not None and not (deducted_yoy >= MIN_DEDUCTED_YOY):
+                yield key, None
                 continue
             if deducted_yoy is not None and deducted_yoy < cand["yoy"]:
                 acceleration = deducted_yoy - _baseline_growth(pool[code])
                 cand.update(deducted_yoy=round(deducted_yoy, 4),
                             strength=_strength(deducted_yoy, acceleration, cand["dynamic_pe"]))
             cand["one_off"] = deducted_yoy is None and forecast_one_off(row)
-        candidates.append(cand)
-    return candidates
-
-
-evaluate_forecast_rows = partial(_evaluate_market_rows, "forecast")
-evaluate_express_rows = partial(_evaluate_market_rows, "express")
+        yield key, cand
 
 
 def _series_by_period(frame: pd.DataFrame, *, consolidated: bool, as_of: str) -> dict[str, float]:
@@ -505,12 +485,18 @@ def _periodic_signal(pro, code, u_row, period, announced, trade_day, mv_yi, *, b
                   start_date=f"{int(trade_day[:4]) - 3}0101", end_date=trade_day)
     fetch = partial(_periodic_series, pro, window, period, _compact_day(announced))
     current, prior = _quarter_pair(fetch(income=False), period)
-    if current is None or current <= 0 or prior is None or prior > 0 and (current - prior) / prior < MIN_DEDUCTED_YOY:
+    if current is not None and current <= 0:
+        return None
+    if current is None or prior is None:
+        raise _Incomplete
+    if prior > 0 and (current - prior) / prior < MIN_DEDUCTED_YOY:
         return None
     np_map = fetch(income=True)
     sq_np, sq_np_prev = _quarter_pair(np_map, period)
-    if sq_np is None or sq_np <= 0 or sq_np_prev is None:
+    if sq_np is not None and sq_np <= 0:
         return None
+    if sq_np is None or sq_np_prev is None:
+        raise _Incomplete
     yoy = _earnings_growth(sq_np, sq_np_prev, loss_floor=1e7)
 
     prior_q = _previous_quarter(period)
@@ -522,13 +508,15 @@ def _periodic_signal(pro, code, u_row, period, announced, trade_day, mv_yi, *, b
     if yoy < MIN_YOY or acceleration < MIN_ACCELERATION:
         return None
     ttm_np = _ttm_value(np_map, period)
-    if ttm_np is None or ttm_np <= 0:
+    if ttm_np is None:
+        raise _Incomplete
+    if ttm_np <= 0:
         return None
     return _signal(code, u_row, "periodic", period, announced, sq_np / 1e8, yoy, acceleration, mv_yi, ttm_np / 1e8)
 
 
 def match_cninfo_periodic(raw_rows: list[dict], pool: dict[str, dict], covered: dict[str, str],
-                          excluded: set[str], day_iso: str, *, submitted_events: set[tuple[str, str]] | None = None,
+                          excluded: set[str], day_iso: str, *,
                           recent_blind_days: dict[str, str] | None = None) -> dict[str, dict]:
     """Intersect whole-market cninfo periodic announcements with eligible `U`."""
     matched: dict[str, dict] = {}
@@ -551,9 +539,6 @@ def match_cninfo_periodic(raw_rows: list[dict], pool: dict[str, dict], covered: 
             announced = day_iso if ts is None else sources.announcement_day(ts)
         except sources.SourceError:
             log.warning("event_discovery cninfo %s invalid announcementTime", code)
-            continue
-        ann_compact = _compact_day(announced)
-        if submitted_events and ann_compact and (ann_compact, code) in submitted_events:
             continue
         if recent_blind_days and recent_blind_days.get(code, "") >= announced:
             continue
@@ -580,12 +565,16 @@ def fetch_cninfo_periodic(
     return rows, truncated
 
 
+class _Incomplete(Exception):
+    """The statements behind a filing are not all published yet, which says nothing about the company."""
+
+
 class _Deferred(Exception):
     """No new upstream company may start in this window."""
 
 
 def _periodic_batch(pro, matched, pool, mv_overrides, trade_day, now):
-    """Yield each evaluated company with its signal or None; one put off or failed is not evaluated.
+    """Yield each judged company with its signal or None, or the error that kept it from being judged.
 
     Rotate only cache misses. Fully cached companies always compete for today's seats.
     """
@@ -613,21 +602,11 @@ def _periodic_batch(pro, matched, pool, mv_overrides, trade_day, now):
             cand = _periodic_signal(pro, code, pool[code], info["period"], info["announced"],
                                     trade_day, mv_overrides.get(code), before_fetch=partial(admit, code))
             yield code, cand
-        except _Deferred:
+        except (_Deferred, _Incomplete):
             continue
         except market.ScreenError as exc:
             log.warning("event_discovery periodic %s %s failed: %s", code, info["period"], market.redact_error(exc))
-
-
-def _dedup_candidates(candidates: list[dict]) -> dict[str, dict]:
-    merged: dict[str, dict] = {}
-    for item in candidates:
-        prev = merged.get(item["code"])
-        if prev is None or (SOURCE_PRIORITY[item["source"]], item["strength"]) > (
-            SOURCE_PRIORITY[prev["source"]], prev["strength"]
-        ):
-            merged[item["code"]] = item
-    return merged
+            yield code, exc
 
 
 def report_rc_counts(rows: list[dict]) -> dict[str, int]:
@@ -646,169 +625,139 @@ def report_rc_counts(rows: list[dict]) -> dict[str, int]:
 
 
 def rank_candidates(candidates: list[dict], rc_counts: dict[str, int] | None = None) -> list[dict]:
-    """Deduplicate by company, rank clean forecasts first, then break strength ties by low 90-day report_rc."""
+    """Rank clean forecasts first, then break strength ties by low 90-day report_rc."""
     rc_counts = rc_counts or {}
-    merged = _dedup_candidates(candidates)
-    ranked = [item | {"rc_count": rc_counts.get(item["code"], item.get("rc_count", 0))} for item in merged.values()]
+    ranked = [item | {"rc_count": rc_counts.get(item["code"], item.get("rc_count", 0))} for item in candidates]
     return sorted(ranked, key=lambda c: (c.get("one_off", False), -round(c["strength"], 2), c["rc_count"], c["code"]))
 
 
-def discover(conn, trade_day: str, *, lookback_days: list[str] | None = None, today_iso: str | None = None,
-             now: datetime | None = None, pro=None, activity: dict | None = None) -> tuple[list[dict], int]:
-    """Run Signal A discovery across `lookback_days`; returns `(ranked_candidates, daily_used)`.
-
-    `activity` receives what was looked at, so an empty result can be told from a source that failed.
-    """
-    _, pool = load_eligible_pool(conn)
-    days = sorted(set(lookback_days or [trade_day]))
-    today_str = today_iso or (now.date().isoformat() if now else date.today().isoformat())
-    submitted_events, daily_used = submitted_state(conn, days, pool.keys(), today_iso=today_str)
-    if not pool or daily_used >= DAILY_CAP:
-        return [], daily_used
-
+def _judge_window(conn, pro, pool: dict, trade_day: str, days: list[str], now: datetime | None,
+                  market_values: dict[str, float]) -> dict:
+    """Judge what the pool disclosed in the window; what could not be read is counted, never taken as a verdict."""
     covered, excluded = excluded_companies(conn)
-    filters = dict(submitted_events=submitted_events, recent_blind_days=research_queries.recent_blind_run_days(conn))
-    pro = pro or market.client()
-
-    try:
-        mv_overrides = _fetch_market_values(pro, trade_day)
-    except market.ScreenError as exc:
-        log.warning("event_discovery daily_basic %s failed (using pool MV): %s", trade_day, market.redact_error(exc))
-        mv_overrides = {}
-
-    candidates: list[dict] = []
+    recent = research_queries.recent_blind_run_days(conn)
     disclosed: set[str] = set()
-    evaluated: set[str] = set()
+    judged: dict[tuple[str, str, str, str], dict | None] = {}
     failures = 0
-    for api, evaluator in (("forecast", evaluate_forecast_rows), ("express", evaluate_express_rows)):
-        all_rows: list[dict] = []
+    for source in ("forecast", "express"):
+        rows: list[dict] = []
         for query_day in days:
             try:
-                frame = market.retrying_query(pro, api, ann_date=query_day)
-                if not frame.empty:
-                    all_rows.extend(market.frame_records(frame))
+                rows.extend(market.frame_records(market.retrying_query(pro, source, ann_date=query_day)))
             except market.ScreenError as exc:
                 failures += 1
-                log.warning("event_discovery %s %s failed: %s", api, query_day, market.redact_error(exc))
-        if all_rows:
-            disclosed |= {str(row.get("ts_code") or "")[:6] for row in all_rows} & pool.keys()
-            evaluated |= disclosed
-            candidates.extend(evaluator(all_rows, pool, covered, excluded, days, mv_overrides=mv_overrides, **filters))
+                log.warning("event_discovery %s %s failed: %s", source, query_day, market.redact_error(exc))
+        disclosed |= {str(row.get("ts_code") or "")[:6] for row in rows} & pool.keys()
+        for (code, period, announced), signal in judge_market_rows(source, rows, pool, covered, excluded, days,
+                                                                   recent_blind_days=recent, mv_overrides=market_values):
+            judged[code, source, period, announced] = signal
 
-    start_iso = disclosure_checks._day(days[0])
-    end_iso = disclosure_checks._day(days[-1])
+    start_iso, end_iso = disclosure_checks._day(days[0]), disclosure_checks._day(days[-1])
     try:
         raw_periodic, truncated = fetch_cninfo_periodic(start_iso, end_iso=end_iso)
         if truncated:
             failures += 1
             log.warning("event_discovery cninfo window %s~%s partial results may miss late filings", start_iso, end_iso)
-        matched = match_cninfo_periodic(raw_periodic, pool, covered, excluded, end_iso, **filters)
+        matched = match_cninfo_periodic(raw_periodic, pool, covered, excluded, end_iso, recent_blind_days=recent)
     except (companies.SourceError, ProviderTransportError) as exc:
         failures += 1
         log.warning("event_discovery cninfo %s~%s failed: %s", start_iso, end_iso, market.redact_error(exc))
         matched = {}
-
-    for code, candidate in _periodic_batch(pro, matched, pool, mv_overrides, trade_day, now):
-        evaluated.add(code)
-        if candidate is not None:
-            candidates.append(candidate)
-    fresh = _dedup_candidates(candidates)
-    recent = filters["recent_blind_days"]
-    for code, waiting in _backlog(today_str).items():
-        # The current window speaks for itself; research or a covering report since the disclosure settles the rest.
-        if code in evaluated or code not in pool or code in excluded:
-            continue
-        if recent.get(code, "") >= waiting["announced"] or covered.get(code, "") >= waiting["period"]:
-            continue
-        if (repriced := _repriced(waiting, mv_overrides.get(code))) is not None:
-            candidates.append(repriced)
-
-    merged = _dedup_candidates(candidates)
-    strengths = [round(c["strength"], 2) for c in merged.values()]
-    rc_counts: dict[str, int] = {}
-    if len(strengths) != len(set(strengths)):
-        try:
-            window = sources.report_rc_window(end_iso, days=90, max_calls=0, include_rows=True)
-            rc_counts = report_rc_counts(window.get("rows") or [])
-        except Exception as exc:
-            log.warning("event_discovery report_rc tie-breaker %s unavailable: %s", end_iso, market.redact_error(exc))
-
-    ranked = rank_candidates(list(merged.values()), rc_counts)
-    for candidate in ranked:
-        candidate["windfall"] = pool[candidate["code"]]["windfall"]
-    if activity is not None:
-        activity.update(disclosed=sorted(disclosed | matched.keys()), failures=failures,
-                        rejected=sorted(evaluated - fresh.keys()), eligible=fresh)
-    return ranked, daily_used
+    for code, signal in _periodic_batch(pro, matched, pool, market_values, trade_day, now):
+        if isinstance(signal, market.ScreenError):
+            failures += 1
+        else:
+            judged[code, "periodic", matched[code]["period"], matched[code]["announced"]] = signal
+    return dict(disclosed=disclosed | matched.keys(), judged=judged, failures=failures)
 
 
-def _record_activity(at: datetime, activity: dict) -> None:
-    """Add one check to the day's tally in the disposable market cache. Losing it loses the backlog, not the window."""
-    key = ACTIVITY_KEY + at.date().isoformat()
-    with closing(market.tushare_connect()) as cache:
-        row = cache.execute("SELECT data FROM tushare_cache WHERE key=?", (key,)).fetchone()
-        day = json.loads(row[0]) if row else dict(checks=0, failures=0, disclosed=[], rejected=[], eligible={})
-        day = dict(checks=day["checks"] + 1, failures=day["failures"] + activity["failures"],
-                   disclosed=sorted({*day["disclosed"], *activity["disclosed"]}),
-                   rejected=sorted({*day["rejected"], *activity["rejected"]} - activity["eligible"].keys()),
-                   eligible={code: c for code, c in day["eligible"].items() if code not in activity["rejected"]}
-                   | activity["eligible"], checked_at=at.isoformat())
-        cache.execute("INSERT OR REPLACE INTO tushare_cache VALUES (?,?,?)", (key, json.dumps(day), at.isoformat()))
+def _record_check(conn, at: datetime, found: dict) -> None:
+    """Keep every verdict and the day's tally. A disclosure read again replaces its own verdict only."""
+    day, stamp = at.date().isoformat(), at.isoformat()
+    with db.transaction(conn):
+        conn.executemany(
+            "INSERT INTO discovery_candidates(code,source,period,announced,signal,first_seen) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT DO UPDATE SET signal=excluded.signal WHERE signal IS NOT excluded.signal",
+            [(*key, None if signal is None else json.dumps(signal, ensure_ascii=False, sort_keys=True), stamp)
+             for key, signal in found["judged"].items()])
+        row = conn.execute("SELECT disclosed FROM discovery_days WHERE day=?", (day,)).fetchone()
+        disclosed = json.dumps(sorted({*found["disclosed"], *(json.loads(row[0]) if row else ())}))
+        conn.execute("INSERT INTO discovery_days(day,checks,failures,disclosed,checked_at) VALUES (?,1,?,?,?) "
+                     "ON CONFLICT(day) DO UPDATE SET checks=checks+1,failures=failures+excluded.failures,"
+                     "disclosed=excluded.disclosed,checked_at=excluded.checked_at",
+                     (day, found["failures"], disclosed, stamp))
 
 
-def _activity_days(today: date, count: int) -> list[dict]:
-    """The recorded days among the last `count`, oldest first."""
-    keys = [ACTIVITY_KEY + (today - timedelta(days=n)).isoformat() for n in range(count - 1, -1, -1)]
-    with closing(market.tushare_connect()) as cache:
-        rows = [cache.execute("SELECT data FROM tushare_cache WHERE key=?", (key,)).fetchone() for key in keys]
-    return [json.loads(row[0]) for row in rows if row]
+def standing_signals(conn, since: str) -> dict[str, dict]:
+    """Each company's signal under the newest disclosure judged since that day; one without a signal ends the earlier."""
+    newest: dict[str, tuple] = {}
+    for row in conn.execute("SELECT * FROM discovery_candidates WHERE announced >= ?", (since,)):
+        rank = (row["period"], row["announced"], SOURCE_RANK[row["source"]])
+        if row["code"] not in newest or rank > newest[row["code"]][0]:
+            newest[row["code"]] = (rank, row["signal"], row["first_seen"])
+    return {code: json.loads(signal) | dict(first_seen=seen) for code, (_, signal, seen) in newest.items() if signal}
 
 
-def _standing(days: list[dict]) -> dict[str, dict]:
-    """Each company's newest signal, dropped once a later disclosure of its own no longer carries one."""
-    standing: dict[str, dict] = {}
-    for day in days:
-        for code in day["rejected"]:
-            standing.pop(code, None)
-        standing |= day["eligible"]
-    return standing
-
-
-def _backlog(today_iso: str) -> dict[str, dict]:
-    today = date.fromisoformat(today_iso)
-    since = (today - timedelta(days=BACKLOG_DAYS)).isoformat()
-    # A disclosure stays in the window for days after its announcement, so the first record can be no older than it.
-    return {code: c for code, c in _standing(_activity_days(today, BACKLOG_DAYS + 1)).items() if c["announced"] >= since}
-
-
-def _repriced(candidate: dict, mv_yi: float | None) -> dict | None:
-    """The saved signal at today's market value; without a quote it keeps the multiple it was found at."""
-    if mv_yi is None:
-        return candidate
+def _repriced(candidate: dict, mv_yi: float) -> dict:
+    """The saved signal at the latest market value."""
     dynamic_pe = round(mv_yi / candidate["annual_profit_yi"], 2)
-    if dynamic_pe > MAX_DYNAMIC_PE:
-        return None
     return candidate | dict(dynamic_pe=dynamic_pe,
                             strength=round(candidate["strength"] + 0.01 * (candidate["dynamic_pe"] - dynamic_pe), 6))
 
 
+def affordable(candidate: dict) -> bool:
+    return 0 < candidate["dynamic_pe"] <= MAX_DYNAMIC_PE
+
+
+def candidates(conn, pool: dict, market_values: dict[str, float], today: date) -> list[dict]:
+    """Companies that may take a seat now, strongest first. One without a current quote or above the multiple waits."""
+    covered, excluded = excluded_companies(conn)
+    recent = research_queries.recent_blind_run_days(conn)
+    waiting = [
+        _repriced(c, market_values[code])
+        for code, c in standing_signals(conn, (today - timedelta(days=BACKLOG_DAYS)).isoformat()).items()
+        if code in pool and code not in excluded and code in market_values
+        and recent.get(code, "") < c["announced"] and covered.get(code, "") < c["period"]]
+    waiting = [c for c in waiting if affordable(c)]
+    strengths = [round(c["strength"], 2) for c in waiting]
+    rc_counts: dict[str, int] = {}
+    if len(strengths) != len(set(strengths)):
+        try:
+            window = sources.report_rc_window(today.isoformat(), days=90, max_calls=0, include_rows=True)
+            rc_counts = report_rc_counts(window.get("rows") or [])
+        except Exception as exc:
+            log.warning("event_discovery report_rc tie-breaker %s unavailable: %s", today, market.redact_error(exc))
+    return [c | {"windfall": pool[c["code"]]["windfall"]} for c in rank_candidates(waiting, rc_counts)]
+
+
 def weekly_activity(conn, *, at: str | None = None) -> dict:
-    """What a week of checks found, who still waits for a seat, and whose wait ran out this week."""
+    """What a week of checks found, what became of it, who still waits for a seat, and whose wait ran out this week."""
     today = datetime.fromisoformat(at or db.now()).date()
-    if not (days := _activity_days(today, 7)):
+    since = (today - timedelta(days=6)).isoformat()
+    days = conn.execute("SELECT * FROM discovery_days WHERE day BETWEEN ? AND ? ORDER BY day", (since, today.isoformat())).fetchall()
+    if not days:
         return dict(checks=0)
-    researched = research_queries.recent_blind_run_days(conn)
+    signals = {code: c for code, c in standing_signals(conn, (today - timedelta(days=BACKLOG_DAYS + 7)).isoformat()).items()
+               if affordable(c)}
+    latest = {row["company_key"]: row for row in conn.execute(
+        "SELECT u.company_key, max(u.id), substr(u.created_at,1,10) AS day, u.status FROM runs u "
+        f"WHERE {research_queries.RESEARCH_BLIND} GROUP BY u.company_key")}
 
-    def open_(candidates):
-        return {code for code, c in candidates.items() if researched.get(code, "") < c["announced"]}
+    def outcome(code):
+        run = latest.get(code)
+        if run is not None and run["day"] >= signals[code]["announced"]:
+            return run["status"] if run["status"] in ("done", "failed") else "running"
+        return "waiting" if signals[code]["announced"] >= oldest else "missed"
 
-    eligible = {code: c for day in days for code, c in day["eligible"].items()}
-    standing = _standing(_activity_days(today, BACKLOG_DAYS + 8))
-    waiting = open_(standing) & _backlog(today.isoformat()).keys()
+    oldest = (today - timedelta(days=BACKLOG_DAYS)).isoformat()
+    outcomes = {code: outcome(code) for code in signals}
+    week = {code for code, c in signals.items() if c["first_seen"] >= since}
     return dict(checks=sum(day["checks"] for day in days), failures=sum(day["failures"] for day in days),
-                checked_at=days[-1]["checked_at"], disclosed=len({code for day in days for code in day["disclosed"]}),
-                eligible=len(eligible), researched=len(eligible) - len(open_(eligible)), waiting=len(waiting),
-                missed=sorted(open_(standing) - waiting))
+                checked_at=days[-1]["checked_at"], disclosed=len({code for day in days for code in json.loads(day["disclosed"])}),
+                eligible=len(week), **{key: sum(outcomes[code] == key for code in week) for key in ("done", "running")},
+                **{key: sorted(code for code, value in outcomes.items() if value == key and (key == "missed" or code in week))
+                   for key in ("failed", "missed")},
+                waiting=sum(value == "waiting" for value in outcomes.values()))
 
 
 def recent_trade_days(pro, at: datetime) -> list[str]:
@@ -882,16 +831,21 @@ def _trigger_events(best: dict, *, announcements=None, as_of: date | None = None
     return [{"id": 0, "code": best["code"], "title": chosen.title, "announced": chosen.announced, "url": chosen.url, "kind": "forecast"}]
 
 
-def _queue_new(conn, latest_day: str, lookback_days: list[str], today_iso: str, at: datetime,
+def _queue_new(conn, pool: dict, latest_day: str, close_day: str | None, lookback_days: list[str], at: datetime,
                now: datetime | None, pro) -> bool:
-    """Queue the strongest newly disclosed earnings inflection."""
-    activity: dict = {}
-    ranked, daily_used = discover(
-        conn, latest_day, lookback_days=lookback_days, today_iso=today_iso, now=now, pro=pro, activity=activity,
-    )
-    if activity:
-        _record_activity(at, activity)
-    if not ranked or daily_used >= DAILY_CAP:
+    """Record what the window disclosed, then queue the strongest company waiting."""
+    market_values: dict[str, float] = {}
+    failures = 0
+    if close_day is not None:
+        try:
+            market_values = _fetch_market_values(pro, close_day)
+        except market.ScreenError as exc:
+            failures += 1
+            log.warning("event_discovery daily_basic %s failed: %s", close_day, market.redact_error(exc))
+    found = _judge_window(conn, pro, pool, latest_day, lookback_days, now, market_values)
+    _record_check(conn, at, found | dict(failures=found["failures"] + failures))
+    ranked = candidates(conn, pool, market_values, at.date())
+    if not ranked:
         return False
     best = ranked[0]
     ann_compact = best["announced"].replace("-", "")
@@ -904,7 +858,7 @@ def _queue_new(conn, latest_day: str, lookback_days: list[str], today_iso: str, 
     log.info(
         "event_discovery queued run %s for %s (%s) on %s (ann=%s): source=%s period=%s yoy=%.1f%% acc=%.1fpp pe=%.1f rc=%s (used=%s/%s)",
         run_id, best["code"], best["name"], latest_day, best["announced"], best["source"], best["period"],
-        best["yoy"] * 100, best["acceleration"] * 100, best["dynamic_pe"], best["rc_count"], daily_used + 1, DAILY_CAP,
+        best["yoy"] * 100, best["acceleration"] * 100, best["dynamic_pe"], best["rc_count"], daily_used(conn, at.date().isoformat()), DAILY_CAP,
     )
     return True
 
@@ -935,8 +889,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         for offset in range((at.date() - start_cal).days + 1)
     ]
     today_iso = at.date().isoformat()
-    _, daily_used = submitted_state(conn, lookback_days, pool.keys(), today_iso=today_iso)
-    if daily_used >= DAILY_CAP:
+    if daily_used(conn, today_iso) >= DAILY_CAP:
         return False
     close_day = (trade_days[-2] if len(trade_days) >= 2 else None) if (
         latest_day == at.strftime("%Y%m%d") and at.hour < 15
@@ -951,7 +904,7 @@ def tick(conn, *, now: datetime | None = None, pro=None) -> bool:
         )
 
     def queue_new() -> bool:
-        return bool(pool) and _queue_new(conn, latest_day, lookback_days, today_iso, at, now, pro)
+        return bool(pool) and _queue_new(conn, pool, latest_day, close_day, lookback_days, at, now, pro)
 
     order = (queue_ready, queue_new) if ready_used < READY_FIRST else (queue_new, queue_ready)
     if not any(queue() for queue in order):

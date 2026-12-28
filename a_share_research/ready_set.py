@@ -46,10 +46,10 @@ class PeriodEvidence:
             for c in self.cards)
 
     def confidence(self, close) -> str:
-        """How far a buy signal at this price rests on more than one report."""
+        """Whether this price passes one report or an independent pair; it says nothing about how right they are."""
         if self.status != '已独立二检':
-            return '单次结论，待独立二检'
-        return '两次独立研究一致' if self.is_ready(close) else '两次独立研究未同时支持现价'
+            return '尚无独立报告互证'
+        return '现价满足两份独立报告的买入门槛' if self.is_ready(close) else '两份独立报告未同时支持现价'
 
     def needs_check(self, close) -> bool:
         return (self.status in ('单卡待二检', '缺独立二检', '首卡未覆盖重大披露')
@@ -117,9 +117,9 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
                      and isolated)
         if not confirmed:
             # Only the next, independent card can confirm the latest ordinary continuation.
-            return PeriodEvidence(result, '缺独立二检', newest['finished_at'])
+            return PeriodEvidence(result, '缺独立二检', None if newest['intent'] == 'blind_second_check' else newest['finished_at'])
         if _older_missed_material_event(conn, card['code'], row['id'], row['period']):
-            # Another independent check pairs with the current newer card, which must itself have read the event.
-            return PeriodEvidence(result, '首卡未覆盖重大披露', newest['finished_at'])
+            # A check is shown only unsettled events, so another automatic one may miss this event again, without end.
+            return PeriodEvidence(result, '首卡未覆盖重大披露')
         return PeriodEvidence(result, '已独立二检')
     return PeriodEvidence(result, '单卡待二检', rows[0]['finished_at'])

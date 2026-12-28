@@ -322,10 +322,10 @@ def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
     after = card | {'status': '待复核', 'current': {'current_zone': '测算支持区'}}
     event = scans.normalize_announcements([ANNOUNCEMENTS[0]['raw']], '600900', NO_RISK)[0]
     event = event | {'id': 1, 'kind': 'major_risk', 'severity': 3}  # Severity mutation, not a captured risk assertion.
-    reasons = scans.notification_reasons(before, after, [event], [{'id': 1, 'status': 'failed', 'error': '复核失败'}])
-    assert {n['reason'] for n in reasons} == {'major_risk', 'pending_review', 'current_zone_changed', 'review_failed'}
+    reasons = scans.notification_reasons(before, after, [event])
+    assert {n['reason'] for n in reasons} == {'major_risk', 'pending_review', 'current_zone_changed'}
     # Severity 2 risks wait for their review outcome.
-    assert 'major_risk' not in {n['reason'] for n in scans.notification_reasons(before, after, [event | {'severity': 2}], [])}
+    assert 'major_risk' not in {n['reason'] for n in scans.notification_reasons(before, after, [event | {'severity': 2}])}
     for reason in reasons:
         item = reason | {'code': '603606'}
         history = [item | {'notified_at': '2026-09-30T18:00:00+08:00'}]
@@ -337,7 +337,7 @@ def test_notify_rules_cooldown_holidays_and_major_risk_exemption(conn):
     history = [item | {'notified_at': AT}]
     reverse = item | {'from_zone': item['to_zone'], 'to_zone': item['from_zone']}
     assert not scans.allow_notification(reverse, history, AT, DAYS)
-    assert scans.notification_reasons(before, before, [], []) == []
+    assert scans.notification_reasons(before, before, []) == []
 
 
 def test_scan_failure_recovery_and_unknown_scan(conn):
@@ -381,7 +381,7 @@ def test_owner_and_assistant_weekly_read_holdings_and_blind_scope_excludes_them(
         assert {item['code'] for item in view['scan_scope'] if 'holding' in item['origins']} == {'600001'}
 
 
-def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_db, tmp_path):
+def test_a_finished_review_reads_its_change_and_weekly_counts_current_agenda(scan_db, tmp_path):
     conn = scan_db
     load(conn, code='603606.SH')
     complete_cards_at(conn)
@@ -394,12 +394,12 @@ def test_judgment_change_is_notified_once_and_weekly_counts_current_agenda(scan_
     body = citing(body, first['events'])
     insert_captured_report(conn, run_id, RECORD['code'], RECORD['name'], RECORD['period'], True, RECORD['verdict'], body)
     db.update_run(conn, run_id, status='done', finished_at='2026-10-31T10:00:00+08:00')
-    second = run_scan(conn, at='2026-10-31T18:00:00+08:00')
-    notice = next(n for n in second['notify'] if n['reason'] == 'judgment_changed')
-    assert notice['change']['before']['zone'] is None
-    assert notice['change']['after']['zone'] == body['valuation_calc']['zone']
-    assert notice['card']['status'] == '有效'
-    assert notice['latencies'] and notice['path'] == '/stock/603606'
+    outcome, = scans.untold_reviews(conn)
+    assert outcome['change']['before']['zone'] is None
+    assert outcome['change']['after']['zone'] == body['valuation_calc']['zone']
+    assert outcome['unresolved'] == [] and not outcome['other_open']
+    # Its result belongs to the evening message, so scans do not announce it a second time.
+    assert not run_scan(conn, at='2026-10-31T18:00:00+08:00')['notify']
     third = run_scan(conn, at='2026-11-01T18:00:00+08:00')
     assert not third['notify']
     weekly = scans.weekly(conn, at='2026-11-01T18:00:00+08:00')

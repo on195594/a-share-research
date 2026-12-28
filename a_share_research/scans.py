@@ -62,8 +62,8 @@ def review_order(events: list[dict], scan_id: int, priority: set[str] | None = N
     return sorted(grouped, key=lambda code: (code not in (priority or set()), order(code)))
 
 
-def notification_reasons(before: dict | None, after: dict | None, events: list[dict],
-                         completions: list[dict], *, checks: list[dict] | None = None, new_checks: list[dict] | None = None,
+def notification_reasons(before: dict | None, after: dict | None, events: list[dict], *,
+                         checks: list[dict] | None = None, new_checks: list[dict] | None = None,
                          last_extreme_zone: str | None = None) -> list[dict]:
     reasons = []
     effective = disclosure_checks.latest(checks or [])
@@ -81,13 +81,6 @@ def notification_reasons(before: dict | None, after: dict | None, events: list[d
                             'detail': event['title'], 'bypass_cooldown': True})
     if after and after['status'] == '待复核' and (before or {}).get('status', '有效') == '有效':
         reasons.append({'kind': 'card_status', 'reason': 'pending_review', 'detail': '论点卡由有效变为待复核'})
-    for completion in completions:
-        if completion['status'] == 'failed':
-            reasons.append({'kind': 'review', 'reason': 'review_failed', 'run_id': completion['id'],
-                            'detail': completion['error'], 'bypass_cooldown': True})
-        elif completion['changed']:
-            reasons.append({'kind': 'review', 'reason': 'judgment_changed', 'run_id': completion['id'],
-                            'detail': '接续研究的参考区间、结论或立场变化', 'change': completion['change']})
     previous, current = (before or {}).get('current') or {}, (after or {}).get('current') or {}
     old, new = previous.get('current_zone'), current.get('current_zone')
     # On the same report, price must also cross the previous scan's already known boundary.
@@ -308,7 +301,7 @@ def normalize_close(row: dict, code: str, at: str) -> dict:
 
 
 def review_outcome(conn, run_id: int) -> dict:
-    """One automatic review: its status, and what the finished report changed against the one before it."""
+    """One automatic review: its status, what the report changed against the one before it, and what it left open."""
     row = conn.execute('SELECT id,code,name,status,error,finished_at FROM runs WHERE id=?', (run_id,)).fetchone()
     code = stock_codes.normalize_key(row['code'])
     item = dict(row) | {'code': code, 'changed': False}
@@ -323,7 +316,10 @@ def review_outcome(conn, run_id: int) -> dict:
                 'stance': (body['stance_calc'] or {}).get('action')}
 
     body = report_body.load_report_body(current['body'], conn)
-    item |= {'judgment': judgment(body), 'summary': body.get('summary')}
+    still_open = research_queries.open_events(conn, code)
+    item |= {'judgment': judgment(body), 'summary': body.get('summary'),
+             'unresolved': [e['title'] for e in still_open if e['run_id'] == run_id],
+             'other_open': any(e['run_id'] != run_id for e in still_open)}
     previous = conn.execute(
         "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
         f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
@@ -334,13 +330,16 @@ def review_outcome(conn, run_id: int) -> dict:
     return item
 
 
-def completed_reviews(conn, since: str | None, at: str) -> list[dict]:
-    rows = conn.execute("SELECT u.id,u.finished_at FROM runs u WHERE u.status IN ('done','failed') AND u.finished_at IS NOT NULL "
-                        f"AND (u.request_id GLOB '{HOLDING_REVIEW}*' OR EXISTS (SELECT 1 FROM scan_events e WHERE e.run_id=u.id)) "
-                        "ORDER BY u.id")
-    outcomes = [review_outcome(conn, row['id']) for row in rows if instant(row['finished_at']) <= instant(at)
-                and not (since and instant(row['finished_at']) <= instant(since))]
-    return [item for item in outcomes if item['status'] == 'failed' or 'judgment' in item]
+def untold_reviews(conn) -> list[dict]:
+    """Automatic reviews no delivered message has reported, finished or not; a retry stands in for the failed run."""
+    rows = conn.execute(f"""
+        WITH RECURSIVE review(id) AS (
+            SELECT u.id FROM runs u WHERE u.request_id GLOB '{HOLDING_REVIEW}*'
+            UNION SELECT run_id FROM scan_events WHERE run_id IS NOT NULL
+            UNION SELECT r.id FROM review v JOIN runs r ON r.request_id='web-retry:' || v.id)
+        SELECT id FROM review WHERE NOT EXISTS (SELECT 1 FROM review_deliveries d WHERE d.run_id=review.id)
+          AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.request_id='web-retry:' || review.id) ORDER BY id""").fetchall()
+    return [review_outcome(conn, row['id']) for row in rows]
 
 
 def check_detail(check: dict, item: dict, body: report_body.Report) -> str:
@@ -413,7 +412,7 @@ def _check_disclosures(conn, source, code: str, card: dict | None, scan_id: int,
     return inserted
 
 
-def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=frozenset(),
+def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=frozenset(), held=frozenset(),
               history: list[dict] | None = None) -> list[int]:
     scope = {stock_codes.normalize_key(code) for code in scope}
     with db.transaction(conn):
@@ -446,7 +445,8 @@ def _dispatch(conn, scan_id: int, at: str, scope: set[str], *, price_deferred=fr
         # Runs, rather than events, count toward the Shanghai calendar-day budget.
         used = sum(instant(r['created_at']).date() == instant(at).date() for r in conn.execute(
             'SELECT DISTINCT u.id,u.created_at FROM runs u JOIN scan_events e ON e.run_id=u.id'))
-        ordered = review_order(eligible, scan_id, priority)
+        # A holding's review can still inform tonight's decision, and one worker runs them in turn.
+        ordered = sorted(review_order(eligible, scan_id, priority), key=lambda code: code not in held)
         selected = ordered[:max(0, 5 - used)]
         risks = [e for e in eligible if e['scan_id'] == scan_id and e['kind'] == 'major_risk' and e['severity'] == 3]
         if selected and risks:
@@ -624,14 +624,14 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         notified_checks = {c['id'] for n in notices for c in n.get('checks', [])}
         notified_risks = {n['event_id'] for n in notices if n.get('reason') == 'major_risk' and 'event_id' in n}
         summary['queued_runs'] = _dispatch(conn, scan_id, fixed_at or db.now(), {s['code'] for s in scope},
-                                           price_deferred=price_deferred, history=history)
-        completed = completed_reviews(conn, previous['started_at'] if previous else None, at)
+                                           price_deferred=price_deferred, history=history,
+                                           held={s['code'] for s in scope if 'holding' in s['origins']})
         # Replay discoveries from failed scans, but not risk notices already saved with them.
         new_events = [e for e in events(conn) if e['scan_id'] > (previous['id'] if previous else 0)
                       and not (e['kind'] == 'major_risk' and e['id'] in notified_risks)]
         candidates = []
         observations = ScanHistory(conn, scan_id)
-        for code in {s['code'] for s in scope} | {stock_codes.normalize_key(r['code']) for r in completed}:
+        for code in {s['code'] for s in scope}:
             card = card_or_none(conn, code, scan_id=scan_id, history=observations)
             summary['cards'][code] = card
             before = (previous['summary'].get('cards', {}).get(code) if previous else None) or summary['before'].get(code)
@@ -641,14 +641,13 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
             if before and previous is None:
                 before = before | {'status': '有效'}
             related = [e for e in events(conn, code=code)
-                       if e['scan_id'] == scan_id or e['run_id'] in {r['id'] for r in completed}]
+                       if e['scan_id'] == scan_id]
             checks = stored_checks(conn, card['report_id']) if card else []
             if checks:
                 body = report_body.load_report_body(conn.execute('SELECT body FROM reports WHERE id=?', (card['report_id'],)).fetchone()['body'], conn)
                 items = {i['ref']: i for i in disclosure_checks.items(body)}
                 checks = [c | {'detail': check_detail(c, items[c['ref']], body)} for c in checks if c['ref'] in items]
             for reason in notification_reasons(before, card, [e for e in new_events if e['code'] == code],
-                                               [r for r in completed if stock_codes.normalize_key(r['code']) == code],
                                                checks=checks, new_checks=[c for c in checks if c['id'] not in notified_checks],
                                                last_extreme_zone=summary['last_extreme_zones'].get(code)):
                 if (code in entering or code in price_deferred) and reason['reason'] == 'pending_review':
@@ -674,7 +673,6 @@ def execute(conn, scan_id: int, *, source=None, at: str | None = None) -> None:
         for candidate in candidates:
             if not candidate.get('bypass_cooldown') and allow_notification(candidate, notices, at, trade_days):
                 summary['notify'].append(candidate)
-        summary['completed_runs'] = [r['id'] for r in completed]
         summary['backlog'] = [dict(e, **latency(e, at)) for e in events(conn)
                               if e['action'] == 'deferred' and e['code'] not in price_deferred]
         conn.execute("UPDATE scans SET status='done',finished_at=?,summary=? WHERE id=?",

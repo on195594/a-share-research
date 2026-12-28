@@ -73,7 +73,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 33
+        assert len(db.REQUIRED_TABLES) == 36
         load(conn)
         before = _content(conn)
     with closing(db.migrate_database(path)) as conn:
@@ -190,3 +190,22 @@ def test_future_schema_is_preserved_by_migration_and_rejected_at_startup(tmp_pat
     output = capsys.readouterr()
     assert not output.out
     assert f"数据库 schema 版本为 {future}" in output.err
+
+
+def test_upgrade_treats_reviews_before_the_last_delivered_message_as_told(tmp_path, monkeypatch):
+    from a_share_research import api_keys
+
+    path = tmp_path / 'app.db'
+    with monkeypatch.context() as old:
+        old.setattr(db, 'SCHEMA_VERSION', 49)
+        old.setattr(db, 'POST_BASELINE_MIGRATIONS', db.POST_BASELINE_MIGRATIONS[:5])
+        old.setattr(db, 'REQUIRED_TABLES', db.REQUIRED_TABLES - {'review_deliveries', 'discovery_candidates', 'discovery_days'})
+        with closing(db.migrate_database(path)) as conn:
+            key = api_keys.authenticate(conn, api_keys.create(conn, 'upgrade')).key_id
+            conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,acked_at) "
+                         "VALUES (?,'closing','2026-12-28','acked','x','2026-12-28T21:06:58+08:00')", (key,))
+            runs = [db.create_run(conn, '603501', f'holding-{i}', status='done') for i in range(2)]
+            for run, at in zip(runs, ('21:06:00', '21:07:30')):
+                db.update_run(conn, run, finished_at=f'2026-12-28T{at}+08:00')
+    with closing(db.migrate_database(path)) as conn:
+        assert [r[0] for r in conn.execute('SELECT run_id FROM review_deliveries')] == runs[:1]

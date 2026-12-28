@@ -1,6 +1,6 @@
 """Render scheduled advisor receipts for delivery by Hermes."""
 from collections import Counter
-from collections.abc import Sequence, Set
+from collections.abc import Sequence
 
 from a_share_research.policy import models
 
@@ -66,20 +66,21 @@ def review_text(outcomes: Sequence[dict], held_codes: set[str] | None) -> list[s
         elif 'judgment' in item and item['code'] in (held_codes or ()):
             now = '，'.join(filter(None, (item['judgment']['verdict'], item['judgment']['stance'])))
             lines.append(f"- {_who(item, held_codes)}自动复核完成{'，结论未变' if 'change' in item else ''}：{now}")
+        if titles := item.get('unresolved'):
+            lines.append(f"- {_who(item, held_codes)}复核后仍无法判断公告影响，继续待核实：{'；'.join(titles)}")
     if unfinished:
         lines.append(f"- 自动复核尚未完成：{'、'.join(unfinished)}；结论有变化会在下次消息说明")
     return lines
 
 
-def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence[dict] = (),
-              told: Set[int] = frozenset()) -> str:
+def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence[dict] = ()) -> str:
     """Notices from every scan not delivered yet, holdings first; a later scan replaces an earlier notice of the same kind.
 
-    `outcomes` are the reviews this message reports itself, `told` those an earlier delivered message already did.
+    `outcomes` are the automatic reviews no delivered message has reported.
     """
     lines, notices = [], {}
-    reviewed = {item['code'] for item in outcomes if item['status'] == 'done'}
-    reported = told | {item['id'] for item in outcomes}
+    # A finished review speaks for the events it was given, not for one that arrived after it.
+    reviewed = {item['code'] for item in outcomes if item['status'] == 'done' and not item.get('other_open')}
     for scan in found:
         summary = scan['summary']
         if scan['status'] == 'failed':
@@ -92,15 +93,15 @@ def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence
         if gaps := summary.get('coverage_gaps'):
             lines.append('- 距上次成功扫描超过 30 日，以下区间的公告未覆盖：' + '；'.join(
                 f"{g['code']} {g['uncovered_from']} 至 {g['uncovered_to']}" for g in gaps))
-        notices |= {(item['code'], item['reason']): item for item in scan['notify'] if item.get('run_id') not in reported
-                    and not (item['reason'] == 'pending_review' and item['code'] in reviewed)}
+        notices |= {(item['code'], item['reason']): item for item in scan['notify']
+                    if not (item['reason'] == 'pending_review' and item['code'] in reviewed)}
     order = sorted(notices.values(), key=lambda n: (n['code'] not in (held_codes or ()), n['reason'] != 'major_risk'))
     lines.extend(notice_line(item, held_codes) for item in order)
     lines.extend(review_text(outcomes, held_codes))
     return '\n'.join(lines)
 
 
-def decision_text(decision: dict, names: dict[str, str], error: str | None) -> str:
+def decision_text(decision: dict, names: dict[str, str], error: str | None, outside: Sequence[str] = ()) -> str:
     """The evening's ruling as the owner would place it; the page holds the reasons."""
     task = decision.get('task')
     if task is not None:
@@ -117,6 +118,8 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None) -> s
         price = f"，挂 {leg['order']['limit_price']} 元" if leg.get('order') and leg['executed_shares'] else ''
         shares = f"{leg['executed_shares']} 股" if leg['executed_shares'] else f"{leg['requested_shares']} 股（已拒绝）"
         lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}{price}")
+    if outside:
+        lines.append(f"- 注意：{'、'.join(names.get(code, code) for code in outside)} 的研究在决定之后完成或仍在进行，本次决定未纳入")
     if error:
         lines.append(f'- {error}')
     return '\n'.join(lines)
@@ -154,11 +157,14 @@ def weekly_monitor_text(result: dict) -> str:
 def discovery_line(activity: dict) -> str:
     if not activity['checks']:
         return '新公司发现：近 7 天没有检查记录，不代表没有合格公司'
+
+    def named(codes):
+        return f"{len(codes)} 家" + (f"（{'、'.join(codes[:10])}{' 等' if len(codes) > 10 else ''}）" if codes else '')
+
     line = (f"新公司发现：近 7 天检查 {activity['checks']} 次（最近 {activity['checked_at'][:16]}），"
-            f"{activity['disclosed']} 家候选公司有新业绩披露，{activity['eligible']} 家合格，已研究 {activity['researched']} 家，"
-            f"排队待研究共 {activity['waiting']} 家，过期未研究 {len(activity['missed'])} 家")
-    if activity['missed']:
-        line += '（' + '、'.join(activity['missed'][:10]) + (' 等' if len(activity['missed']) > 10 else '') + '）'
+            f"{activity['disclosed']} 家候选公司有新业绩披露，新增合格 {activity['eligible']} 家，其中研究完成 {activity['done']} 家、"
+            f"进行中 {activity['running']} 家、失败 {named(activity['failed'])}；排队待研究共 {activity['waiting']} 家，"
+            f"本周过期未研究 {named(activity['missed'])}")
     if activity['failures']:
         line += f"；{activity['failures']} 次取数不完整，可能漏检"
     return line

@@ -17,7 +17,7 @@ from a_share_research.core.market_data import SHANGHAI
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 49
+SCHEMA_VERSION = 50
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -27,7 +27,7 @@ REQUIRED_TABLES = frozenset({
     "account_batches", "account_journal", "account_voids", "account_observations",
     "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
-    "capital_corrections", "capital_simulations",
+    "capital_corrections", "capital_simulations", "review_deliveries", "discovery_candidates", "discovery_days",
 })
 
 BASELINE_SCHEMA = """
@@ -541,9 +541,39 @@ def _add_capital_corrections(conn: sqlite3.Connection) -> None:
             BEGIN SELECT RAISE(ABORT,'capital corrections are append-only'); END""")
 
 
+def _add_review_deliveries_and_discovery(conn: sqlite3.Connection) -> None:
+    """v50: which automatic reviews the owner has been told about, and what new-company discovery found."""
+    conn.execute("""CREATE TABLE review_deliveries (
+        run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+        scheduled_run_id INTEGER REFERENCES scheduled_runs(id),
+        delivered_at TEXT NOT NULL)""")
+    # Reviews finished before the last delivered evening message were covered by it or by an earlier one.
+    conn.execute("""INSERT INTO review_deliveries(run_id, delivered_at)
+        SELECT u.id, told.at FROM runs u, (SELECT max(acked_at) AS at FROM scheduled_runs
+                                           WHERE job IN ('closing','advisor_scan') AND status='acked') told
+        WHERE u.status IN ('done','failed') AND u.finished_at <= told.at
+          AND (u.request_id GLOB 'holding-*' OR EXISTS (SELECT 1 FROM scan_events e WHERE e.run_id=u.id))""")
+    # One row per disclosure judged: its signal, or none. Who still waits for research is derived, never stored.
+    conn.execute("""CREATE TABLE discovery_candidates (
+        code TEXT NOT NULL,
+        source TEXT NOT NULL CHECK(source IN ('forecast','express','periodic')),
+        period TEXT NOT NULL,
+        announced TEXT NOT NULL,
+        signal TEXT CHECK(signal IS NULL OR json_valid(signal)),
+        first_seen TEXT NOT NULL,
+        PRIMARY KEY(code, source, period, announced))""")
+    conn.execute("CREATE INDEX discovery_candidates_announced ON discovery_candidates(announced)")
+    conn.execute("""CREATE TABLE discovery_days (
+        day TEXT PRIMARY KEY,
+        checks INTEGER NOT NULL,
+        failures INTEGER NOT NULL,
+        disclosed TEXT NOT NULL CHECK(json_valid(disclosed)),
+        checked_at TEXT NOT NULL)""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews,
-    _add_capital_corrections)
+    _add_capital_corrections, _add_review_deliveries_and_discovery)
 
 
 def now() -> str:
@@ -749,7 +779,7 @@ def claim_run(conn: sqlite3.Connection, kind: str = "research") -> sqlite3.Row |
         UPDATE runs SET status='running', started_at=COALESCE(started_at, ?)
         WHERE id = (
             SELECT id FROM runs WHERE status='queued' AND request_id IS NOT NULL AND kind=?
-            ORDER BY id LIMIT 1
+            ORDER BY request_id GLOB 'holding-*' DESC, id LIMIT 1
         ) AND status='queued'
         RETURNING id, kind
     """, (now(), kind)).fetchone()
