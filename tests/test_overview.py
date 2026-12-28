@@ -467,27 +467,26 @@ def test_a_silenced_thesis_alert_leaves_one_line_for_the_missing_thesis(ledger_m
     assert sum('论点' in text for text in lines) == 1, lines
 
 
-@pytest.mark.parametrize(('thresholds', 'completed_at', 'notes'), [
-    ((234.0, 189.0), '2026-12-23T00:25:00+08:00', '未满足两研到价，研究在决定之后出现'),
-    ((234.0, 210.0), '2026-12-19T01:31:00+08:00', ''),
+@pytest.mark.parametrize(('thresholds', 'note'), [
+    ((234.0, 189.0), '未满足两研到价'),
+    ((234.0, 210.0), ''),
 ])
-def test_home_research_reminder_says_when_the_company_is_not_ready(monkeypatch, thresholds, completed_at, notes):
+def test_research_reminder_says_when_the_company_is_not_ready(monkeypatch, thresholds, note):
     from types import SimpleNamespace
 
     cards = [dict(stance_action='现在分批', threshold=t) for t in thresholds]
     monkeypatch.setattr(overview.research_queries, 'card_or_none',
-                        lambda *args, **kwargs: dict(status='有效', completed_at=completed_at))
+                        lambda *args, **kwargs: dict(status='有效'))
     monkeypatch.setattr(overview.research_queries, 'ScanHistory',
                         lambda conn: SimpleNamespace(close=lambda code: {'last_close': 207.76}))
     monkeypatch.setattr(overview.ready_set, 'period_evidence',
                         lambda *args: overview.ready_set.PeriodEvidence(cards, '已独立二检'))
     saved = SimpleNamespace(snapshot=SimpleNamespace(
         research={}, holdings=[], review_prompts=[dict(kind='research_opportunity', code='300750')]))
-    decided = research_queries.aware_shanghai('2026-12-22T22:37:00+08:00')
-    line, = overview._research_prompts(None, saved, decided)
-    assert line == dict(who='300750', text='进入测算支持区', notes=notes)
+    line, = overview._research_prompts(None, saved)
+    assert line == dict(who='300750', text='进入测算支持区', note=note)
     # A stale or missing evaluation has nothing to remind about.
-    assert overview._research_prompts(None, None, decided) == []
+    assert overview._research_prompts(None, None) == []
 
 
 @pytest.mark.parametrize(('scenario', 'conflict'), [
@@ -551,6 +550,27 @@ def test_home_projects_decision_responses_against_current_attention(ledger_monit
         assert note['response'] == response and all(page.count(part) == 1 for part in response.split('。'))
         assert note['conflict'] == conflict and (conflict is None or conflict in page)
         assert '决定回应' in page
+
+
+@pytest.mark.parametrize(('change', 'status', 'answered'), [
+    ('-3.5', 'current', True), ('-6.2', 'current', False), ('-3.5', 'expired', False)])
+def test_an_answered_alert_returns_once_its_figures_or_the_ruling_change(monkeypatch, change, status, answered):
+    from types import SimpleNamespace
+
+    def drop(pct):
+        return overview.models.DailyDropEscalation(code='600001', change_pct=pct)
+    stop = overview.models.PriceStopEscalation(code='600001', reason_code='price_stop_1', price='8', stop_price='9')
+    items = [dict(id=f'R{i}', code='600001', reason_code=s.reason_code, text=s.render_zh(), dedup_key=s.dedup_key)
+             for i, s in enumerate((drop('-3.5'), stop))]
+    recommendation = dict(changes=[], review_items=items, review_responses=dict(R0='维持', R1='维持'),
+                          applicability=dict(status=status))
+    monkeypatch.setattr(overview.models, 'monitor_attention_groups', lambda snapshot: dict(
+        urgent=[('甲', s.render_zh(), [s]) for s in (drop(change), stop)], review=[], watch=[]))
+    decided = research_queries.aware_shanghai('2026-12-22T22:37:00+08:00')
+    alerts, _ = overview._decision_attention(SimpleNamespace(snapshot=SimpleNamespace(as_of='2026-12-22T18:00:00+08:00')),
+                                             recommendation, decided)
+    # A broken stop stays listed whatever the ruling said about it.
+    assert [row['answered'] for row in alerts['urgent']] == [answered, False]
 
 
 def test_home_does_not_mix_two_policy_windows(scores_harness, monkeypatch):
@@ -914,11 +934,11 @@ def test_overview_without_active_policy_and_stale_monitor_controls(bound_book, w
 
 def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_claims():
     view = dict(account=None, policy=None, holdings=[], gaps=[], attention=None)
-    empty_home = render_template('home.html', view=view, active=[])
-    assert 'id="attention"' not in empty_home
+    empty_home = render_template('home.html', view=view, failed_runs=[])
+    assert '研究失败' not in empty_home
     assert 'action="/research"' not in empty_home and '在研究库查看全部公司' not in empty_home
-    queued_home = render_template('home.html', view=view, active=[{'id': 19, 'name': '新乳业', 'status': 'queued', 'step': None}])
-    assert 'id="attention"' in queued_home
+    failed_home = render_template('home.html', view=view, failed_runs=[{'id': 19, 'name': '新乳业', 'status': 'failed'}])
+    assert '/runs/19' in failed_home and '研究失败' in failed_home
 
     legacy_record = next(r['report'] for r in RECORDS if r['report']['id'] == 11)
     legacy_html = render_template(
@@ -980,9 +1000,9 @@ def test_home_still_reads_an_archived_daily_brief(ledger_monitor, web, owner_req
     figures = view['figures']
     assert [Decimal(str(figures[k])) for k in ('stock_value', 'fund_value', 'cash', 'total_assets')] == [900, 1100, 9000, 11000]
     # The brief carries no research comparison.
-    assert 'research_prompts' not in view
+    assert overview.research_reminders(conn) is None
     page = html(web.home(owner_request('/')))
-    assert '指数基金' in page and '止损价' in page and '待下次评估更新' not in page
+    assert '指数基金' in page and '距止损' in page and '待下次评估更新' not in page
     assert '需要处理' in html(web.monitor_detail(owner_request(f"/policy/evaluations/{brief['id']}"), brief['id']))
 
 
@@ -1025,7 +1045,7 @@ def test_posting_a_trade_keeps_dated_values_but_withholds_the_evaluations_judgme
     assert held['policy']['stop_price'] is held['policy']['stop_risk_pct'] is None and after['attention'] is None
     assert overview.company_overview(conn, '600001')['valuation'] == value
     page = html(web.home(owner_request('/')))
-    assert '1,900' in page and '10,900' in page and '止损价' not in page
+    assert '1,900' in page and '10,900' in page and '距止损' not in page
 
     # A payout after the close makes that price incomparable, so nothing is valued rather than guessed.
     payout = event('dividend', shares=0, price=0, cash='10', broker_id='payout',

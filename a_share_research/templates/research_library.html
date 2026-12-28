@@ -162,6 +162,21 @@
 {% set groups = dict(rows|groupby('group')) if rows and not recent else {} %}
 {% set group_labels = {'held': '持仓', 'near': '接近门槛', 'far': '其余'} %}
 {% for gap in gaps %}<p class="notice caution" role="status">{{ gap }}</p>{% endfor %}
+{% if active or reminders %}
+<section class="research-news" aria-labelledby="attention">
+  <h2 id="attention" tabindex="-1">研究动态</h2>
+  <ul class="todo-list">
+  {% for r in active or [] %}
+    <li><strong class="todo-who"><a href="/runs/{{ r.id }}">{{ r.name or r.code }}</a></strong>
+      <p class="{{ 'flag' if r.status == 'failed' else 'muted' }}">{{ steps.get(r.step, "排队中") if r.status == "running" else ("未完成 · 查看原因" if r.status == "failed" else "排队中") }}</p></li>
+  {% endfor %}
+  {% if reminders %}{% for item in reminders['items'] %}
+    <li><strong class="todo-who">{{ item.who }}</strong>
+      <p>{{ item.text }}{% if item.note %} <span class="muted">（{{ item.note }}）</span>{% endif %} <a href="{{ reminders.path }}" aria-label="查看{{ item.who }}提醒的依据">依据</a></p></li>
+  {% endfor %}{% endif %}
+  </ul>
+</section>
+{% endif %}
 {% if rows and not gaps %}
 {% set ready = rows|selectattr('ready')|list %}
 <div class="library-lede">

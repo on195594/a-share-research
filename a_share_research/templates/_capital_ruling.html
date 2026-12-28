@@ -43,21 +43,21 @@
 {% if leg.status == 'adjusted' %}<small class="flag">已调整，原申请 {{ leg.requested_shares }} 股</small>{% endif %}
 {%- endmacro %}
 {# Records frozen before orders carried prices have none. #}
-{% macro leg_order(leg) %}
+{% macro leg_order(leg, basis=true) %}
 {% if leg.order and leg.status != 'rejected' %}
 {% set o = leg.order %}
 <div class="leg-order">
   <p>挂单 <strong class="num">{{ o.limit_price }}</strong>{% if leg.side == 'buy' %} · 最高追到 <strong class="num">{{ o.worst_price }}</strong>{% elif o.worst_price %} · 最低接受 <strong class="num">{{ o.worst_price }}</strong>{% endif %}</p>
   <p class="small">{% if leg.side == 'buy' %}高于 {{ o.worst_price }} 不买，当晚重算；跌到 {{ o.review_price }} 或以下先停手，查有没有坏消息。{% elif o.worst_price %}低于 {{ o.worst_price }} 不卖，当晚重算。{% else %}跌了也要卖，没成交就尽快按现价处理。{% endif %}</p>
-  <p class="small muted">{{ o.basis }}</p>
+  {% if basis %}<p class="small muted">{{ o.basis }}</p>{% endif %}
 </div>
 {% endif %}
 {% endmacro %}
-{% macro worst_case(recommendation) %}
+{% macro worst_case(recommendation, only_problems=false) %}
 {% set worst = recommendation.worst_case %}
 {% if worst %}
 {% for item in worst.problems %}<p class="flag">按最差价成交时不成立 · {{ item.detail }}</p>{% endfor %}
-{% if not worst.problems %}<p class="small muted">全部按最差价成交，剩余现金 {{ worst.cash_after | decimal_format(',.0f') }} 元，组合止损风险 {{ worst.total_stop_risk_pct | decimal_format('.1f') }}%{% if worst.expected_net_diff_yuan is not none %}，扣费后预期比不动 {{ worst.expected_net_diff_yuan | decimal_format('+,.0f') }} 元{% endif %}。</p>{% endif %}
+{% if not worst.problems and not only_problems %}<p class="small muted">全部按最差价成交，剩余现金 {{ worst.cash_after | decimal_format(',.0f') }} 元，组合止损风险 {{ worst.total_stop_risk_pct | decimal_format('.1f') }}%{% if worst.expected_net_diff_yuan is not none %}，扣费后预期比不动 {{ worst.expected_net_diff_yuan | decimal_format('+,.0f') }} 元{% endif %}。</p>{% endif %}
 {% endif %}
 {% endmacro %}
 {% macro window(change) -%}

@@ -305,15 +305,17 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     assert ledger.submit(conn, actor, 'a', request, directory)['status'] == 'posted'
     assert analysis.request(conn, actor, request_id='missing')['stale']
     api_keys.enable_web_proxy(conn)
-    # An answer about an older ledger leaves the front page but opens in full, with its warning, from the list.
-    listed = BeautifulSoup(web.home(owner_request('/')).body, 'html.parser').select_one('#analysis')
+    # An answer about an older ledger leaves the top of the page but opens in full, with its warning, from the list.
+    listed = BeautifulSoup(web.analysis_page(owner_request('/portfolio/analysis')).body, 'html.parser').select_one('#analysis')
     assert listed.select_one('[role=alert]') is None
     assert listed.select_one('#analysis-history a')['href'] == result['path']
-    page = web.home(owner_request('/'), analysis=task['task_id'])
+    moved = web.home(owner_request('/'), analysis=task['task_id'])
+    assert moved.status_code == 301 and moved.headers['location'] == result['path']
+    page = web.analysis_detail(owner_request(result['path']), task['task_id'])
     section = BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
     alert = section.select_one('[role=alert]')
     assert '已过期' in alert.text and result['facts']['gaps'][0] in alert.text and not alert.find_parent('details', open=False)
-    assert '本次模型' not in section.text and '未调用模型' in section.select_one('details[open]').text
+    assert '本次模型' not in section.text and '未调用模型' in section.select_one('article').text
     assert '当日盈亏 未计算' in section.text
     analysis.request(conn, actor, request_id='empty')
     assert analysis.run_one(conn)
@@ -355,7 +357,7 @@ def test_question_reaches_the_author_and_past_answers_stay_reachable(web, owner_
     api_keys.enable_web_proxy(conn)
 
     def section(task_id):
-        page = web.home(owner_request('/'), analysis=task_id)
+        page = web.analysis_detail(owner_request(f'/portfolio/analysis/{task_id}'), task_id)
         return BeautifulSoup(page.body, 'html.parser').select_one('#analysis')
     old, new = section(general['task_id']), section(asked['task_id'])
     assert '该不该走' in new.select_one('.analysis-question').text and old.select_one('.analysis-question') is None

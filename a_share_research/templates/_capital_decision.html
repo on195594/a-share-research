@@ -6,12 +6,8 @@
 {% set priced = f.priced_at | shanghai_minute if f and f.priced_at else '' %}
 {% set risk_before = f.stop_risk_pct if live and priced[:10] == recommendation.close_day and priced[11:] >= '15:00' else none %}
 {% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}<span class="num">{{ after | decimal_format(spec) }}{{ unit if unit == '%' }}</span>{% if unit != '%' %} {{ unit }}{% endif %}{% endmacro %}
-{# The author's paragraphs run long: the first sentence states the case, the rest opens in place. #}
-{% macro reasoned(text) %}
-{% set lead, stop, detail = text.partition('。') %}
-<p>{{ lead }}{{ stop }}</p>
-{% if detail %}<details class="more-reason"><summary>完整理由</summary><p>{{ detail }}</p></details>{% endif %}
-{% endmacro %}
+{# Only what changes today's orders belongs on this card; everything it was weighed against is on /capital/{id}. #}
+{% macro lead(text) %}{% set first, stop, _ = text.partition('。') %}<p>{{ first }}{{ stop }}</p>{% endmacro %}
 <section class="decision{% if live %} live{% endif %}" aria-labelledby="decision-title">
 <div class="decision-head">
   <div class="decision-meta">
@@ -31,8 +27,8 @@
   <ul class="decision-calls">
     {% for change in changes %}
     <li>
-      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>{{ leg_order(leg) }}{% endfor %}
-        {% if change.legs | selectattr('order', 'defined') | map(attribute='side') | unique | list | length > 1 %}<p class="small">卖出成交后再买。</p>{% endif %}</div>
+      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>{{ leg_order(leg, basis=false) }}{% endfor %}
+        <p class="small">资金去向：{{ change.funding_source }} → {{ change.destination }}</p></div>
       {{ window(change) }}
     </li>
     {% endfor %}
@@ -40,16 +36,9 @@
   <ul class="decision-effects" aria-label="裁决后的变化">
     <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
     <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
-    {% if plan and plan.market_exposure_pct is defined %}
-    {% set keep = recommendation.comparison.keep %}
-    <li>股票和 ETF 合计仓位 {{ moved(keep.market_exposure_pct, plan.market_exposure_pct, '.1f', '%') }}</li>
-    {% if plan.fall_to_halt_pct is not none %}<li>持仓一起再跌多少触及停买线 {{ moved(keep.fall_to_halt_pct, plan.fall_to_halt_pct, '.1f', '%') }}</li>{% endif %}
-    {% endif %}
-    {% if plan and plan.comparable and plan.horizon_years %}
-    <li>扣费后预期比不动 <span class="num">{{ plan.expected_net_diff_yuan | decimal_format('+,.0f') }}</span> 元（{{ plan.horizon_years | decimal_format('.1f') }} 年，现金和 ETF 按零收益计，漂移 ±{{ plan.drift_3pp_yuan | decimal_format(',.0f') }}）</li>
-    {% endif %}
+    {% if plan and plan.market_exposure_pct is defined %}<li>股票和 ETF 合计仓位 {{ moved(recommendation.comparison.keep.market_exposure_pct, plan.market_exposure_pct, '.1f', '%') }}</li>{% endif %}
   </ul>
-  {{ worst_case(recommendation) }}
+  {{ worst_case(recommendation, only_problems=true) }}
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>
   <p class="decision-note">{{ applicability.reason }}</p>
@@ -59,22 +48,15 @@
 </div>
 {% if live %}
 <div class="decision-body">
-  {% if recommendation.decision == 'keep' %}{{ reasoned(recommendation.keep_reason) }}{% endif %}
+  {% if recommendation.decision == 'keep' %}{{ lead(recommendation.keep_reason) }}{% endif %}
   {% for change in changes %}
   <div class="decision-change-why">
     {% if changes | length > 1 %}<h3>{% for leg in change.legs %}{{ '、' if not loop.first }}{{ leg.name or leg.code }}{% endfor %}</h3>{% endif %}
     {% for leg in change.legs if leg.status != 'executable' %}
     <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
     {% endfor %}
-    {{ reasoned(change.reason_vs_keep) }}
+    {{ lead(change.reason_vs_keep) }}
     <dl class="change-reasons">
-      {% for leg in change.legs if plan and leg.code in plan.position_changes and leg.status != 'rejected' %}
-      {% set even = plan.position_changes[leg.code].benchmark_breakeven_annual_return %}
-      {% if even is defined and even is not none %}
-      <div><dt>与 ETF 比</dt><dd>{{ '卖出' if leg.side == 'sell' else '买入' }}{{ leg.name or leg.code }}，ETF 年化{{ '高于' if leg.side == 'sell' else '低于' }} <span class="num">{{ (even * 100) | decimal_format('.1f') }}%</span> 才划算</dd></div>
-      {% endif %}
-      {% endfor %}
-      <div><dt>资金去向</dt><dd>{{ change.funding_source }} → {{ change.destination }}</dd></div>
       <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
       {% for leg in change.legs if leg.latest_check is defined %}
       <div><dt>后续披露</dt><dd>{{ leg.name or leg.code }} · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</dd></div>

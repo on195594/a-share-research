@@ -157,9 +157,13 @@ class ValuationExitEscalation(_Signal):
 class AlertDueEscalation(_Signal):
     reason_code: Literal['alert_review_due'] = 'alert_review_due'
     alert_reason: str
+    # What the owner reads; evaluations saved before it was kept only have the identifier.
+    reason: str | None = None
     key_fields = ('alert_reason',)
 
     def render_zh(self) -> str:
+        if self.reason and self.alert_reason != 'price_stop2_liquidity_defer':
+            return f'预警已到复核日：{self.reason}'
         label = '第二档止损流动性延迟复核' if self.alert_reason == 'price_stop2_liquidity_defer' else self.alert_reason
         return f'预警「{label}」已到复核日'
 

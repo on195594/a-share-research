@@ -304,7 +304,7 @@ def _monitor_row(facts, quote, session, now, denominator, duplicate, industry, g
             continue
         due = bool(alert.review_due and date.fromisoformat(alert.review_due[:10]) <= now.date())
         if due:
-            escalations.append(models.AlertDueEscalation(code=code, alert_reason=alert.reason_code))
+            escalations.append(models.AlertDueEscalation(code=code, alert_reason=alert.reason_code, reason=alert.reason))
         alerts.append(dict(**alert.model_dump(mode='json', include={
             'level', 'category', 'reason_code', 'status', 'reason', 'review_due', 'evidence', 'opened_at', 'updated_at'}),
                            review_due_now=due))

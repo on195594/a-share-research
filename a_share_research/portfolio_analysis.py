@@ -49,7 +49,7 @@ def _load_instruction() -> str:
 
 
 def _path(task_id: int) -> str:
-    return f'/?analysis={task_id}#analysis'
+    return f'/portfolio/analysis/{task_id}'
 
 
 def _view(row, account, version):

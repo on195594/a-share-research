@@ -30,8 +30,8 @@
 {% set receipt = account.latest_receipt if account else none %}
 {% set unposted = receipt if receipt and receipt.status != 'posted' else none %}
 {% set alerts = view.attention %}
-{% set pending = view|pending_groups %}
-{% set todo_count = (1 if unposted else 0) + pending|sum(attribute='count') %}
+{% set pending = view|pending %}
+{% set todo_count = (1 if unposted else 0) + failed_runs|default([])|length + pending.groups|sum(attribute='count') %}
 {% set weighed = f and f.total_assets is not none %}
 <h1 class="page-title">我的组合</h1>
 {% if weighed %}
@@ -72,13 +72,22 @@
   {% if unposted %}<li><strong class="todo-who">账本</strong>
     <div><div class="todo-item"><p class="flag"><a href="{{ unposted.path }}">对账回执 #{{ unposted.id }}</a> {{ unposted.status|receipt_status }}，未入账
       <span class="small muted nowrap">{{ unposted.created_at|shanghai_minute }}{{ ' · 决定之后出现' if unposted.after_decision }}</span></p></div></div></li>{% endif %}
-  {% for group in pending %}
+  {% for run in failed_runs or [] %}<li><strong class="todo-who">{{ run.name or run.code }}</strong>
+    <div class="todo-item"><p class="flag">研究失败 · <a href="/runs/{{ run.id }}">查看原因</a></p></div></li>{% endfor %}
+  {% for group in pending.groups %}
   <li><strong class="todo-who">{% if group.path %}<a href="{{ group.path }}">{{ group.who }}</a>{% else %}{{ group.who }}{% endif %}</strong>
     <div>{% for item in group.shown %}{{ pending_item(item) }}{% endfor %}
     {% if group.folded %}<details class="small"><summary>另 {{ group.folded|length }} 项待核对</summary>{% for item in group.folded %}{{ pending_item(item) }}{% endfor %}</details>{% endif %}</div></li>
   {% endfor %}
 </ul>
 {% elif alerts %}<p class="muted">暂无待处理事项</p>
+{% endif %}
+{% if pending.answered %}
+<details class="watch-list small">
+  <summary>决定已回应 {{ pending.answered|length }} 项</summary>
+  <ul class="facts">{% for item in pending.answered %}<li>{{ item.who }} · {{ item.text }}
+    {% for note in item.notes %}<span class="block muted">{{ note.response }}</span>{% endfor %}</li>{% endfor %}</ul>
+</details>
 {% endif %}
 {% if alerts and alerts.watch %}
 <details class="watch-list small">
@@ -88,11 +97,11 @@
 {% endif %}
 </section>
 
-{# One line per holding, largest first; shares, cost, value and research live on the company page. #}
+{# One line per holding, largest first; prices, shares, cost and value live on the company page, thresholds in the library. #}
 <section class="holding-sheet" aria-labelledby="portfolio-holdings">
 <header class="section-head">
   <h2 id="portfolio-holdings" tabindex="-1">持仓{% if view.holdings %} <span class="count">{{ view.holdings|length }}</span>{% endif %}</h2>
-  {% if f and f.priced_at %}<p class="small muted">行情 <time datetime="{{ f.priced_at }}">{{ f.priced_at|shanghai_minute }}</time></p>{% endif %}
+  <p class="small muted">{% if f and f.priced_at %}行情 <time datetime="{{ f.priced_at }}">{{ f.priced_at|shanghai_minute }}</time> · {% endif %}<a href="/portfolio/analysis">AI 持仓分析</a></p>
 </header>
 {% if view.holdings %}
 {% set largest = view.holdings|map(attribute='valuation')|select|map(attribute='weight_pct')|select|max|default(0) %}
@@ -100,13 +109,11 @@
 {% set price_day = view.holdings|map(attribute='valuation')|select|map(attribute='as_of')|select|map('truncate', 10, true, '')|max|default('') if not evaluated else '' %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="holdings-table" id="holdings">
   <thead><tr><th scope="col">证券{% if weighed %}<small>仓位</small>{% endif %}</th>
-    <th scope="col" class="num">当日<small>现价</small></th><th scope="col" class="num">浮盈亏<small>金额</small></th>
-    {% if evaluated %}<th scope="col" class="num">距止损<small>止损价</small></th>{% endif %}<th scope="col" class="num">距加仓<small>门槛价</small></th></tr></thead>
+    <th scope="col" class="num">当日</th><th scope="col" class="num">浮盈亏</th>{% if evaluated %}<th scope="col" class="num">距止损</th>{% endif %}</tr></thead>
   <tbody>
   {% for company in view.holdings %}
     {% set v = company.valuation %}
     {% set p = company.policy if company.policy and company.policy.current else none %}
-    {% set r = company.research %}
     {# Caution colour is kept for what may need action; an ordinary loss reads from its sign. #}
     {% set gained = v and v.gain is not none and v.gain > 0 %}
     {% set sign = '+' if gained else '' %}
@@ -114,38 +121,13 @@
     {% set broken = p and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
     <tr><th scope="row"><div><a href="/stock/{{ company.code }}">{{ company.name or company.code }}</a>
         {% if weighed %}<small>{% if largest and v and v.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(v.weight_pct / largest * 100) }}%" height="4" rx="2"/></svg>{% endif %}{{ fmt(v.weight_pct, '.1f', '%') }}</small>{% endif %}</div></th>
-      <td class="num{% if dropped %} flag{% endif %}">{{ fmt(v.daily_change_pct, '+.1f', '%') }}<small>{{ fmt(v.price, '.2f') }}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %} <span class="nowrap">{{ v.as_of[5:10] }}</span>{% endif %}</small></td>
-      <td class="num{% if gained %} pos{% endif %}">{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}<small>{{ fmt(v.gain, sign ~ ',.0f') }}</small></td>
-      {% if evaluated %}<td class="num{% if broken %} flag{% endif %}">{% if broken %}<span class="broken">已破</span> {% endif %}{{ fmt(p.stop_distance_pct, '+.1f', '%') }}<small>{{ fmt(p.stop_price, '.2f') if p and p.stop_price is not none }}</small></td>{% endif %}
-      <td class="num">{{ fmt(r.add_distance_pct, '+.1f', '%') }}<small>{{ fmt(r.add_threshold, '.2f') if r and r.add_threshold }}</small></td></tr>
+      <td class="num{% if dropped %} flag{% endif %}">{{ fmt(v.daily_change_pct, '+.1f', '%') }}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %}<small class="nowrap">{{ v.as_of[5:10] }}</small>{% endif %}</td>
+      <td class="num{% if gained %} pos{% endif %}">{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}</td>
+      {% if evaluated %}<td class="num{% if broken %} flag{% endif %}">{% if broken %}<span class="broken">已破</span> {% endif %}{{ fmt(p.stop_distance_pct, '+.1f', '%') }}</td>{% endif %}</tr>
   {% endfor %}
   </tbody>
 </table></div>
 {% elif view.holdings is not none %}<p class="muted">当前空仓。</p>
 {% endif %}
 </section>
-
-{% if active or view.research_prompts %}
-<section class="research-news" aria-labelledby="attention">
-  <h2 id="attention" tabindex="-1">研究动态</h2>
-  <ul class="todo-list">
-  {% for r in active or [] %}
-    <li><strong class="todo-who"><a href="/runs/{{ r.id }}">{{ r.name or r.code }}</a></strong>
-      <p class="{{ 'flag' if r.status == 'failed' else 'muted' }}">{{ steps.get(r.step, "排队中") if r.status == "running" else ("未完成 · 查看原因" if r.status == "failed" else "排队中") }}</p></li>
-  {% endfor %}
-  {% if view.research_prompts %}{% for item in view.research_prompts['items'] %}
-    <li><strong class="todo-who">{{ item.who }}</strong>
-      <p>{{ item.text }}{% if item.notes %} <span class="muted">（{{ item.notes }}）</span>{% endif %} <a href="{{ view.research_prompts.path }}" aria-label="查看{{ item.who }}提醒的依据">依据</a></p></li>
-  {% endfor %}{% endif %}
-  </ul>
-</section>
-{% endif %}
-
-{% if analysis_request %}{% include "_portfolio_analysis.html" %}
-{% elif analysis_error %}<p id="analysis" class="flag">{{ analysis_error }}</p>{% endif %}
-
-<p class="home-foot small muted">
-  {%- if account %}账本最近记录 {{ account.source_updated_at|shanghai_minute }}
-  {%- if account.last_receipt %} · 最近入账 <a href="{{ account.last_receipt.path }}">回执 #{{ account.last_receipt.id }}</a>{% endif %}
-  {%- else %}<a href="/policy#policy-source">核对账户来源</a>{% endif %} · <a href="/policy">投资政策</a></p>
 {% endblock %}

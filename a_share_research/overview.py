@@ -793,11 +793,10 @@ _PROMPT_LABELS = {'research_opportunity': '进入测算支持区', 'opportunity_
                   'valuation_stretched': '持仓估值偏高'}
 
 
-def _research_prompts(conn, saved, decision_at):
+def _research_prompts(conn, saved):
     """One short line per research-driven reminder; the evaluation page keeps the full wording.
 
-    A buy reminder rests on the latest card alone, so it says when the research library would not call the
-    company ready, and when that card is newer than the decision shown beside it.
+    A buy reminder rests on the latest card alone, so it says when the library would not call the company ready.
     """
     if saved is None:
         return []
@@ -811,16 +810,26 @@ def _research_prompts(conn, saved, decision_at):
     history, day = research_queries.ScanHistory(conn), date.fromisoformat(db.now()[:10])
     lines = []
     for code, found in labels.items():
-        notes = []
+        note = ''
         if set(found) & {_PROMPT_LABELS['research_opportunity'], _PROMPT_LABELS['opportunity_cost']}:
             card = research_queries.card_or_none(conn, code, history=history)
             evidence = ready_set.period_evidence(conn, card, day)
             if not (card and card['status'] == '有效' and evidence.is_ready(history.close(code)['last_close'])):
-                notes.append('未满足两研到价')
-            if card and decision_at and research_queries.aware_shanghai(card['completed_at']) > decision_at:
-                notes.append('研究在决定之后出现')
-        lines.append(dict(who=names.get(code, code), text='、'.join(found), notes='，'.join(notes)))
+                note = '未满足两研到价'
+        lines.append(dict(who=names.get(code, code), text='、'.join(found), note=note))
     return lines
+
+
+def research_reminders(conn: sqlite3.Connection) -> dict | None:
+    with _read_transaction(conn):
+        saved = _account_state(conn).reminders
+        items = _research_prompts(conn, saved)
+        return dict(items=items, path=f"/policy/evaluations/{saved['id']}") if items else None
+
+
+def account_source(conn: sqlite3.Connection) -> dict | None:
+    with _read_transaction(conn):
+        return _account_state(conn).account
 
 
 def _decision_attention(saved, recommendation, decision_at):
@@ -834,6 +843,14 @@ def _decision_attention(saved, recommendation, decision_at):
     after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
     # A decision frozen without a monitor saw only price stops, so other alerts may well predate it.
     monitored = bool((recommendation.get('evidence_refs') or {}).get('monitor_evaluation_ids'))
+    live = recommendation['applicability']['status'] == 'current'
+
+    def answered(signal):
+        # The same alert with new figures is news again, and a broken stop never counts as dealt with.
+        item = reviewed.get(signal.dedup_key)
+        return bool(live and item and item['response'] and not item['conflict'] and item['text'] == signal.render_zh()
+                    and not isinstance(signal, models.PriceStopEscalation))
+
     matched = set()
     alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
     for group in ('urgent', 'review'):
@@ -851,6 +868,7 @@ def _decision_attention(saved, recommendation, decision_at):
                     notes.append(dict(who=subject, after_decision=True))
             if notes:
                 row['decision_notes'] = notes
+            row['answered'] = all(answered(signal) for signal in signals)
             alerts[group].append(row)
     return alerts, [item for key, item in reviewed.items() if key not in matched]
 
@@ -906,8 +924,6 @@ def home_overview(conn: sqlite3.Connection) -> dict:
             for company in view['holdings'] or []:
                 if company['code'] in flagged:
                     company['gaps'] = [g for g in company['gaps'] if g != _NO_THESIS]
-        if prompts := _research_prompts(conn, state.reminders, decision_at):
-            view['research_prompts'] = dict(items=prompts, path=f"/policy/evaluations/{state.reminders['id']}")
         if decision_at is None:
             return view | {'attention': attention(saved)}
         alerts, remaining = _decision_attention(saved, recommendation, decision_at)

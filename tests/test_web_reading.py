@@ -344,15 +344,23 @@ def test_pending_items_merge_by_company_without_hiding_a_stop_or_conflict():
     view = dict(holdings=[company], gaps=['600990 周期 event:abc123 待初始化政策框架', '账本待核对'],
                 attention=dict(urgent=[], review=[dict(who=None, text='现金偏低'), dict(who='甲公司', text='估值偏高')], watch=[]),
                 recommendation=dict(applicability=dict(status='current')), remaining_review_items=[stop, clash])
-    groups = {g['who']: g for g in template_filters.pending_groups(view)}
+    pending = template_filters.pending(view)
+    groups = {g['who']: g for g in pending['groups']}
     assert list(groups) == ['甲公司', '组合', '600991', '账户'] and [g['count'] for g in groups.values()] == [5, 1, 1, 1]
     first = groups['甲公司']
     assert first['path'] == '/stock/600990' and [i['text'] for i in first['shown']] == ['跌破第一档止损']
     assert [i['text'] for i in first['folded']] == ['估值偏高', '待初始化政策框架', '本次持仓周期缺少在仓论点', '重大合同公告']
     assert [i['text'] for i in groups['600991']['shown']] == ['论点待复核']
+    # A stop stays listed although the ruling answered it; anything else answered without a conflict is set apart.
+    assert pending['answered'] == []
+    drop = dict(code='600990', reason_code='daily_drop', text='当日跌 4%', response='维持', conflict=None)
+    view['remaining_review_items'] = [stop, clash, drop, drop | dict(text='无回应', response=None)]
+    pending = template_filters.pending(view)
+    assert [i['text'] for i in pending['answered']] == ['当日跌 4%']
+    assert '跌破第一档止损' in str(pending['groups']) and '无回应' in str(pending['groups'])
     # Responses to a ruling that no longer applies describe an old price, not today's work.
     view['recommendation']['applicability']['status'] = 'ledger_changed'
-    assert '跌破第一档止损' not in str(template_filters.pending_groups(view))
+    assert '跌破第一档止损' not in str(template_filters.pending(view))
 
 
 def _publish_candidate_report(conn, sample, request_id, *, run_request=UserQuestionRun(),

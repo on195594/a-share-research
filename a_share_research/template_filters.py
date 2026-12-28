@@ -81,8 +81,8 @@ def advice_review(scores: dict) -> dict:
         for day, trades in sorted(own.items(), reverse=True)])
 
 
-def pending_groups(view: dict) -> list[dict]:
-    """What awaits the owner, one group per company, urgent groups first.
+def pending(view: dict) -> dict:
+    """What awaits the owner, one group per company, urgent groups first, apart from what the ruling answered.
 
     Urgent items and conflicts with the ruling always show; of the rest only the first does, the others fold.
     """
@@ -91,19 +91,25 @@ def pending_groups(view: dict) -> list[dict]:
     paths = {name: f'/stock/{code}' for code, name in names.items()}
     alerts = view.get('attention') or {}
     groups: dict[str, list[dict]] = {}
+    answered = []
 
-    def add(who, text, *, urgent=False, notes=(), url=None):
-        groups.setdefault(who, []).append(dict(text=text, urgent=urgent, notes=notes, url=url))
+    def add(who, text, *, urgent=False, notes=(), url=None, done=False):
+        if done:
+            answered.append(dict(who=who, text=text, notes=notes))
+        else:
+            groups.setdefault(who, []).append(dict(text=text, urgent=urgent, notes=notes, url=url))
 
     for urgent in (True, False):
         for row in alerts.get('urgent' if urgent else 'review', ()):
-            add(row['who'] or '组合', row['text'], urgent=urgent, notes=row.get('decision_notes', ()))
+            add(row['who'] or '组合', row['text'], urgent=urgent, notes=row.get('decision_notes', ()),
+                done=row.get('answered', False))
     # Items the ruling answered that no current alert repeats, as when the monitor is missing or out of date.
     recommendation = view.get('recommendation')
     if recommendation and recommendation['applicability']['status'] == 'current':
         for item in view.get('remaining_review_items', ()):
-            add(names.get(item['code'], item['code'] or '组合'), item['text'], notes=[item],
-                urgent=item['reason_code'] in ('price_stop_1', 'price_stop_2'))
+            stop = item['reason_code'] in ('price_stop_1', 'price_stop_2')
+            add(names.get(item['code'], item['code'] or '组合'), item['text'], notes=[item], urgent=stop,
+                done=not stop and bool(item['response']) and not item['conflict'])
     for gap in view['gaps']:
         if cycle := _CYCLE_GAP.fullmatch(gap):
             add(names.get(cycle[1], cycle[1]), cycle[2])
@@ -117,7 +123,7 @@ def pending_groups(view: dict) -> list[dict]:
             if event['unresolved']:
                 add(who, event['title'], url=event['source_url'] or f"{paths[who]}#evidence-{company['code']}",
                     notes=[dict(after_decision=True)] if event.get('after_decision') else ())
-    result = []
+    result: list[dict] = []
     for who, items in groups.items():
         shown, folded = [], []
         for item in items:
@@ -126,7 +132,8 @@ def pending_groups(view: dict) -> list[dict]:
         if not shown:
             shown, folded = folded[:1], folded[1:]
         result.append(dict(who=who, path=paths.get(who), count=len(items), shown=shown, folded=folded))
-    return sorted(result, key=lambda group: not any(item['urgent'] for item in group['shown']))
+    result.sort(key=lambda group: not any(item['urgent'] for item in group['shown']))
+    return dict(groups=result, answered=answered)
 
 
 def _prompt_line(prompt, names):
@@ -229,4 +236,4 @@ def analysis_markdown(body: str) -> Markup:
 FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, plain_text=plain_text, excerpt=excerpt, monitor_page=monitor_page, receipt_status=models.receipt_status,
                receipt_changes=receipt_changes,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
-               monitor_lines=monitor_lines, pending_groups=pending_groups, advice_review=advice_review)
+               monitor_lines=monitor_lines, pending=pending, advice_review=advice_review)

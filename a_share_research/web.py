@@ -175,7 +175,7 @@ def connections_page(request: Request, session: str, status: int = 200, **fields
     label = edited.stage_model("announcement_label")
     generators = (*defaults.roles.values(), *edited.roles.values())
     classifiers = (*defaults.classifiers.values(), *edited.classifiers.values())
-    return render(request, "connections.html", session, status, clients=oauth_store.clients(conn),
+    return render(request, "connections.html", session, status, account=overview.account_source(conn), clients=oauth_store.clients(conn),
                   grants=oauth_store.mcp_grants(conn), resource=settings.base_url + "/mcp",
                   device_until=device_until, active_profile=current, models_revision=revision,
                   roles=edited.roles, defaults=defaults.roles, announcement_label=label,
@@ -320,33 +320,46 @@ def _owner_read(request, template, read, *args, extra=None, json_extra=None):
 @pages.get("/portfolio/overview")
 @pages.get("/")
 def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None):
-    def report(conn):
-        if not (actor := web_account.principal(conn)):
-            return {}
-        try:
-            task = (portfolio_analysis.request(conn, actor, task_id=analysis) if analysis is not None
-                    else portfolio_analysis.latest(conn, actor))
-        except LedgerError as exc:
-            return {"analysis_error": str(exc), "analysis_request": uuid.uuid4().hex if exc.status != 403 else None,
-                    "max_question": portfolio_analysis.MAX_QUESTION}
-        # An answer about an older ledger waits in the list; its own link still opens it in full.
-        if analysis is None and task and task["status"] == "done" and task["stale"]:
-            task = None
+    # Analyses were opened here before they had their own page; saved links still work.
+    if analysis is not None:
+        return RedirectResponse(f"/portfolio/analysis/{analysis}", status_code=301)
+    return _owner_read(request, "home.html", overview.home_overview, extra=lambda conn, _view: {
+        "failed_runs": [run for run in reading.active_runs(conn) if run["status"] == "failed"]})
+
+
+def _analysis_view(conn, task_id=None):
+    if not (actor := web_account.principal(conn)):
+        raise service.RequestError("持仓分析需要已配置的账户代理和绑定账本", 403)
+    try:
+        task = (portfolio_analysis.request(conn, actor, task_id=task_id) if task_id is not None
+                else portfolio_analysis.latest(conn, actor))
+        history = portfolio_analysis.history(conn, actor)
+    except LedgerError as exc:
+        raise service.RequestError(str(exc), exc.status) from exc
+    # An answer about an older ledger waits in the list; its own link still opens it.
+    if task_id is None and task and task["status"] == "done" and task["stale"]:
+        task = None
+    return dict(analysis=task, history=history)
+
+
+def _analysis_page(request, task_id=None):
+    def form(_conn, view):
+        task = view["analysis"]
         pending = task and task["status"] in ("queued", "running")
-        return dict(analysis=task, analysis_open=analysis is not None, analysis_request=uuid.uuid4().hex,
-                    analysis_history=portfolio_analysis.history(conn, actor), max_question=portfolio_analysis.MAX_QUESTION,
+        return dict(analysis_request=uuid.uuid4().hex, max_question=portfolio_analysis.MAX_QUESTION,
                     refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
-    def json_report(conn, _view):
-        if analysis is None:
-            return {}
-        data = report(conn)
-        return {key: data[key] for key in ("analysis", "analysis_error") if key in data}
+    return _owner_read(request, "analysis.html", _analysis_view, task_id, extra=form)
 
-    def dashboard(conn, _view):
-        return dict(**report(conn), active=reading.active_runs(conn))
 
-    return _owner_read(request, "home.html", overview.home_overview, extra=dashboard, json_extra=json_report)
+@pages.get("/portfolio/analysis")
+def analysis_page(request: Request):
+    return _analysis_page(request)
+
+
+@pages.get("/portfolio/analysis/{task_id}")
+def analysis_detail(request: Request, task_id: int):
+    return _analysis_page(request, task_id)
 
 
 @pages.post("/portfolio/analysis")
@@ -513,7 +526,8 @@ def _research_page(request, session, request_id, *, q, page=1, recent=False, sta
         if submission and submission.get("recent"):
             submission = submission | {"independent_rerun": candidates.rerun_is_independent(conn, submission["recent"]["code"])}
         return render(request, "research_library.html", session, status, q=q, recent=recent,
-                      request_id=request_id, submission=submission, **candidates.library(conn, recent=recent))
+                      request_id=request_id, submission=submission, active=reading.active_runs(conn),
+                      reminders=overview.research_reminders(conn), **candidates.library(conn, recent=recent))
     results = reading.library_results(conn, q, page=page)
     unresearched = _unresearched(q) if page == 1 and not results["companies"] else []
     return render(request, "research_library.html", session, q=q, page=page, **results,
