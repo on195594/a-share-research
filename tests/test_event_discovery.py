@@ -335,14 +335,36 @@ def test_a_week_of_checks_tells_no_match_from_no_check_and_names_what_left_the_w
     assert (found["checks"], found["disclosed"], found["eligible"], found["researched"], found["waiting"], found["missed"]) == (
         1, 3, 2, 1, 1, [])
 
-    # A later check whose window no longer reaches the disclosure.
+    # Its disclosure has left the window, yet it still takes the next free seat, priced at that day's value.
     failing.append(True)
-    event_discovery.discover(conn, "20261209", lookback_days=["20261207", "20261208", "20261209"], today_iso="2026-12-08",
-                             pro=StubPro(), activity=(later := {}))
-    event_discovery._record_activity(datetime.fromisoformat("2026-12-08T18:00:00+08:00"), later)
+    window = dict(lookback_days=["20261207", "20261208", "20261209"], pro=StubPro())
+
+    def check(day, **values):
+        monkeypatch.setattr(event_discovery, "_fetch_market_values", lambda pro, trade_day: values)
+        ranked, _ = event_discovery.discover(conn, "20261209", today_iso=day, activity=(seen := {}), **window)
+        event_discovery._record_activity(datetime.fromisoformat(f"{day}T18:00:00+08:00"), seen)
+        return ranked
+
+    late, = check("2026-12-08", **{"000002": 50.0})
+    assert (late["code"], late["announced"], late["dynamic_pe"]) == ("000002", "2026-12-02", 20.0)
+    assert late["strength"] == pytest.approx(1.5 + 0.5 * 1.45 - 0.2)
+    assert check("2026-12-08", **{"000002": 1000.0}) == []  # Too expensive by now.
     found = event_discovery.weekly_activity(conn, at="2026-12-08T19:00:00+08:00")
-    assert (found["checks"], found["waiting"], found["missed"]) == (2, 0, ["000002"]) and found["failures"]
-    assert "错过 1 家（000002）" in advisor_text.discovery_line(found) and "可能漏检" in advisor_text.discovery_line(found)
+    assert (found["waiting"], found["missed"]) == (1, []) and found["failures"]
+    assert "可能漏检" in advisor_text.discovery_line(found)
+    # The wait is bounded, and the week it runs out names the company.
+    assert check("2027-01-02", **{"000002": 50.0}) == []
+    found = event_discovery.weekly_activity(conn, at="2027-01-02T19:00:00+08:00")
+    assert (found["waiting"], found["missed"]) == (0, ["000002"])
+    assert "过期未研究 1 家（000002）" in advisor_text.discovery_line(found)
+
+
+def test_a_later_disclosure_without_a_signal_ends_the_wait():
+    signal = dict(code="000001", announced="2026-12-02")
+    first = dict(rejected=[], eligible={"000001": signal})
+    assert event_discovery._standing([first, dict(rejected=["000001"], eligible={})]) == {}
+    # Being put off by the fetch budget is not a verdict.
+    assert event_discovery._standing([first, dict(rejected=[], eligible={})]) == {"000001": signal}
 
 
 def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn, tmp_path, monkeypatch):
@@ -385,10 +407,20 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
     assert not tick()
     quote["close"] = body["valuation_calc"]["close"]
     assert tick()
-    request_id = f"ready:{code}:{report['period']}"
+    first_id, = conn.execute("SELECT id FROM reports WHERE run_id=?", (run,)).fetchone()
+    request_id = f"ready:{code}:{report['period']}:{first_id}"
     rerun = conn.execute("SELECT id,intent,request FROM runs WHERE request_id=?", (request_id,)).fetchone()
     assert rerun["intent"] == "blind_second_check" and json.loads(rerun["request"]) == {}
     db.update_run(conn, rerun["id"], status="failed")
+    assert not tick()
+    # Another ordinary report on the same period is a new judgment to confirm; the same one is not checked twice.
+    again = db.create_run(conn, code, status="done")
+    db.update_run(conn, again, finished_at=at.replace(hour=17, minute=30).isoformat())
+    insert_captured_report(conn, again, report["code"], report["name"], report["period"], True, report["verdict"], body)
+    assert tick()
+    second, = conn.execute("SELECT id FROM runs WHERE request_id GLOB 'ready:*' ORDER BY id DESC LIMIT 1").fetchone()
+    assert second != rerun["id"]
+    db.update_run(conn, second, status="failed")
     assert not tick()
     # Both discovery paths consume the same daily allowance, even after a failed run or worker restart.
     day = at.strftime("%Y%m%d")
@@ -398,7 +430,7 @@ def test_ready_tick_reuses_close_day_budget_and_period_request_outside_pool(conn
                                            run_request=DiscoveryScreenRun())
     submitted, used = event_discovery.submitted_state(conn, [day], codes, today_iso=at.date().isoformat())
     assert submitted == {(day, candidate) for candidate in codes}
-    assert used == 1 + len(codes)
+    assert used == 2 + len(codes)
 
 
 @pytest.mark.parametrize("ready_used,new,ready,expected", [

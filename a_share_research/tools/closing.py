@@ -5,13 +5,14 @@ Each call moves the run as far as finished work allows. Facts stay in their own 
 got, so pages never read it.
 """
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 import os
 from urllib.parse import urlsplit
 
 from a_share_research import (
-    capital_recommendations, capital_snapshot, daily_review, db, market, overview, research_queries, scans, service,
+    capital_recommendations, capital_snapshot, daily_review, db, market, overview, ready_set, research_queries, scans,
+    service,
 )
 from a_share_research.account import LedgerError
 from a_share_research.core.market_data import MarketDataError
@@ -130,6 +131,11 @@ def refresh(ctx, row) -> tuple[str, dict] | None:
     return _message(ctx, row, progress) if 'earlier' in progress else None
 
 
+def _confidence(conn, prompt: dict, day: str) -> str:
+    card = dict(code=prompt['code'], report_id=prompt['evidence']['report_id'])
+    return ready_set.period_evidence(conn, card, date.fromisoformat(day)).confidence(prompt['evidence']['close'])
+
+
 def _origin() -> str:
     url = urlsplit(os.environ.get('PUBLIC_BASE_URL', ''))
     return f'https://{url.netloc}' if url.scheme == 'https' and url.hostname and url.username is None else ''
@@ -174,9 +180,10 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                        for p in opportunities}
             seen = set(state.get('seen', []))
             state = state | {'seen': sorted(prompts)}
-            if new := [p['detail'] for key, p in prompts.items() if key not in seen]:
+            if new := [p for key, p in prompts.items() if key not in seen]:
                 # The first sentence carries the signal; its caveats and checkpoints stay on the research page.
-                sections.append('建仓机会（研究信号，不等于资金决定采纳）：\n' + '\n'.join(f"- {detail.split('。')[0]}" for detail in new))
+                sections.append('建仓机会（研究信号，不等于资金决定采纳）：\n' + '\n'.join(
+                    f"- {p['detail'].split('。')[0]}；{_confidence(conn, p, day)}" for p in new))
     # The next scan lists the same results again; the message after a delivered one leaves them out.
     state = state | {'reviews': [r['id'] for r in outcomes if r['status'] in ('done', 'failed')]}
     if not sections:

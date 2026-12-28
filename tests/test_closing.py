@@ -8,7 +8,7 @@ import pytest
 from a_share_research import capital_decide, db, market, scans, service, worker
 from a_share_research.core.market_data import MarketDataError
 from a_share_research.policy import account_view, registry, service as policy_service
-from a_share_research.tools import ToolError, advisor_text
+from a_share_research.tools import ToolError, advisor_text, closing
 from a_share_research.tools.registry import invoke
 from support.scans import CapturedSources
 from support.account_analysis import rewrite
@@ -319,3 +319,15 @@ def test_a_review_message_names_the_stance_change_and_stays_quiet_about_unheld_c
     assert advisor_text.scan_text([], set(), [kept]) == ''
     assert advisor_text.scan_text([], {'603501'}, [kept]) == '- 豪威集团（603501，持仓）自动复核完成，结论未变：需要谨慎，等证据'
     assert '自动复核未完成' in advisor_text.scan_text([], set(), [kept | dict(status='failed', error='材料不足')])
+
+
+def test_a_buy_signal_says_whether_an_independent_report_agrees(ready_account):  # noqa: F811
+    conn = ready_account[0].connection
+    report_id, = conn.execute("SELECT max(id) FROM reports WHERE code LIKE '601899%'").fetchone()
+
+    def confidence(close):
+        return closing._confidence(conn, dict(code='601899', evidence=dict(report_id=report_id, close=close)), DAY)
+
+    assert confidence(1.0) == '两次独立研究一致' and confidence(999.0) == '两次独立研究未同时支持现价'
+    conn.execute("UPDATE runs SET intent='continuation' WHERE id=(SELECT run_id FROM reports WHERE id=?)", (report_id,))
+    assert confidence(1.0) == '单次结论，待独立二检'

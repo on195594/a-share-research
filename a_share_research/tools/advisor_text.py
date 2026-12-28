@@ -156,7 +156,7 @@ def discovery_line(activity: dict) -> str:
         return '新公司发现：近 7 天没有检查记录，不代表没有合格公司'
     line = (f"新公司发现：近 7 天检查 {activity['checks']} 次（最近 {activity['checked_at'][:16]}），"
             f"{activity['disclosed']} 家候选公司有新业绩披露，{activity['eligible']} 家合格，已研究 {activity['researched']} 家，"
-            f"待研究 {activity['waiting']} 家，错过 {len(activity['missed'])} 家")
+            f"排队待研究共 {activity['waiting']} 家，过期未研究 {len(activity['missed'])} 家")
     if activity['missed']:
         line += '（' + '、'.join(activity['missed'][:10]) + (' 等' if len(activity['missed']) > 10 else '') + '）'
     if activity['failures']:

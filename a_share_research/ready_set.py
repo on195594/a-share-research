@@ -45,17 +45,23 @@ class PeriodEvidence:
             c['stance_action'] in OPENING_STANCES and stance.within_distance(close, c['threshold'], Decimal(0))
             for c in self.cards)
 
+    def confidence(self, close) -> str:
+        """How far a buy signal at this price rests on more than one report."""
+        if self.status != '已独立二检':
+            return '单次结论，待独立二检'
+        return '两次独立研究一致' if self.is_ready(close) else '两次独立研究未同时支持现价'
+
     def needs_check(self, close) -> bool:
         return (self.status in ('单卡待二检', '缺独立二检', '首卡未覆盖重大披露')
                 and self.cards[0]['stance_action'] in OPENING_STANCES
                 and stance.within_distance(close, self.cards[0]['threshold'], RERUN_DISTANCE))
 
     def auto_check_key(self, conn: sqlite3.Connection, code: str, now: str) -> str | None:
-        """Return an unused automatic slot for this coverage, independent of the quote."""
+        """Return the newest report's unused automatic slot, so a later report on the same coverage opens another."""
         # A tie cannot confirm the pair; wait rather than spending the only request key.
         if self.auto_after is None or now <= self.auto_after:
             return None
-        key = f"ready:{code}:{self.cards[0]['period']}"
+        key = f"ready:{code}:{self.cards[0]['period']}:{self.cards[0]['report_id']}"
         return None if conn.execute('SELECT 1 FROM runs WHERE request_id=?', (key,)).fetchone() else key
 
 
@@ -114,6 +120,6 @@ def period_evidence(conn: sqlite3.Connection, card: dict | None, day: date) -> P
             return PeriodEvidence(result, '缺独立二检', newest['finished_at'])
         if _older_missed_material_event(conn, card['code'], row['id'], row['period']):
             # Another independent check pairs with the current newer card, which must itself have read the event.
-            return PeriodEvidence(result, '首卡未覆盖重大披露')
+            return PeriodEvidence(result, '首卡未覆盖重大披露', newest['finished_at'])
         return PeriodEvidence(result, '已独立二检')
     return PeriodEvidence(result, '单卡待二检', rows[0]['finished_at'])
