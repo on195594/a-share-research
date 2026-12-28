@@ -5,6 +5,7 @@ got, so pages never read it.
 """
 from collections.abc import Callable
 from datetime import datetime, timedelta
+import json
 import os
 from urllib.parse import urlsplit
 
@@ -60,7 +61,24 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
             task = capital_recommendations.latest_task(conn, overview.bound_scope(conn), day)
         if task is not None and task['status'] in ('queued', 'running') and waited < DECISION_WAIT:
             return None
-    return _message(ctx, row, progress, closes if trading else None)
+    with db.transaction(conn):
+        if row['scan_id'] is None:
+            row = service.scheduled_run(conn, ctx.principal, row['id'])
+        # What this message covers is settled here; reading it again needs neither the market calendar nor a scan.
+        progress.update(scans=service.undelivered_scans(conn, ctx.principal, row),
+                        earlier=daily_review.streak_closes(conn, closes[:-1]) if trading else None)
+        if scans.completed_view(conn, row['scan_id']) is None:
+            # Leave it for the next message instead of marking it delivered with this one.
+            conn.execute('UPDATE scheduled_runs SET scan_id=NULL WHERE id=?', (row['id'],))
+            row = service.scheduled_run(conn, ctx.principal, row['id'])
+    return _message(ctx, row, progress)
+
+
+def refresh(ctx, row) -> tuple[str, dict] | None:
+    """Word an undelivered message again from local records: what it said may have stopped applying since."""
+    progress = json.loads(row['result'] or '{}')
+    # A message from before 2026-12-28 did not record what it covers and stays as it was worded.
+    return _message(ctx, row, progress) if 'earlier' in progress else None
 
 
 def _origin() -> str:
@@ -68,38 +86,42 @@ def _origin() -> str:
     return f'https://{url.netloc}' if url.scheme == 'https' and url.hostname and url.username is None else ''
 
 
-def _message(ctx, row, progress, closes) -> tuple[str, dict]:
+def _message(ctx, row, progress) -> tuple[str, dict]:
     conn, day = ctx.connection, row['slot']
-    with db.transaction(conn):
-        if row['scan_id'] is None:
-            row = service.scheduled_run(conn, ctx.principal, row['id'])
-        unfinished = scans.completed_view(conn, row['scan_id']) is None
-        found = [scans.view(conn, scan) for scan in service.undelivered_scans(conn, ctx.principal, row)]
-        if unfinished:
-            # Leave it for the next message instead of marking it delivered with this one.
-            conn.execute('UPDATE scheduled_runs SET scan_id=NULL WHERE id=?', (row['id'],))
+    trading, unfinished = progress['earlier'] is not None, row['scan_id'] is None
+    found = [scans.view(conn, scan) for scan in progress['scans']]
     try:
         held = set(account_view.current(conn, ctx.principal)['codes'])
     except registry.PolicyError:
         held = None
     with db.transaction(conn, immediate=False):
         state = service.previous_schedule_state(conn, row)
-        sections = []
-        if closes:
+        sections, opportunities = [], None
+        if trading:
             scope, account = overview.bound_scope(conn), account_view.bound_account_id(conn)
-            review = daily_review.read(conn, scope, account, day, closes[:-1])
+            review = daily_review.read(conn, scope, account, day, progress['earlier'])
             names = overview.code_names(conn, account, review['codes'])
-            sections += [advisor_text.decision_text(review['decision'], names, progress.get('decision_error')),
-                         advisor_text.reminder_text(review['evaluation'], names, progress.get('evaluation_error'))]
+            # The review is a record of the day; whether it still holds is asked of the rules every page uses.
+            decision, stale = review['decision'], None
+            if 'id' in decision:
+                advice = overview.capital_recommendation(conn, scope, decision['id'])['recommendation']
+                decision = decision | dict(stale_reason=advice['applicability']['reason'])
+            if (saved := account_view.closing_evaluation(conn, day)) is not None:
+                stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
+                                                          activation=account_view.active_activation(conn))
+                if stale is None:
+                    opportunities = [p for p in saved.monitoring['review_prompts'] if p['kind'] == 'research_opportunity']
+            sections += [advisor_text.decision_text(decision, names, progress.get('decision_error')),
+                         advisor_text.reminder_text(review['evaluation'] | dict(stale_reason=stale), names,
+                                                    progress.get('evaluation_error'))]
         disclosures = advisor_text.scan_text(found, held)
         if unfinished:
             disclosures = '\n'.join(filter(None, (disclosures, '- 今晚的公告扫描未完成，结果并入下次消息')))
         if disclosures:
             sections.append('公告与研究：\n' + disclosures)
-        if progress.get('evaluation_id'):
+        if opportunities is not None:
             prompts = {'|'.join(str(v) for v in (p['code'], *(p['evidence'].get(k) for k in ('report_id', 'stance_action', 'v2_zone')))): p
-                       for p in registry.evaluation(conn, ctx.principal, progress['evaluation_id'])['result']['review_prompts']
-                       if p['kind'] == 'research_opportunity'}
+                       for p in opportunities}
             seen = set(state.get('seen', []))
             state = {'seen': sorted(prompts)}
             if new := [p['detail'] for key, p in prompts.items() if key not in seen]:
@@ -108,5 +130,5 @@ def _message(ctx, row, progress, closes) -> tuple[str, dict]:
     if not sections:
         return '', state
     if origin := _origin():
-        sections.append(f'复盘：{origin}/account/nav?day={day}#daily' if closes else f'研究：{origin}/research-library')
-    return '\n\n'.join([f'📊 {"收盘复盘" if closes else "公告更新"} {day[5:]}', *sections]) + '\n', state
+        sections.append(f'复盘：{origin}/account/nav?day={day}#daily' if trading else f'研究：{origin}/research-library')
+    return '\n\n'.join([f'📊 {"收盘复盘" if trading else "公告更新"} {day[5:]}', *sections]) + '\n', state

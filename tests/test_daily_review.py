@@ -74,6 +74,9 @@ def test_a_reminder_counts_consecutive_closes_and_admits_missing_records(monkeyp
         SimpleNamespace(code=code, reason_code='price_stop_1') for code in codes])
     key = ('600001', 'price_stop_1')
     assert daily_review._streaks(None, {key}, DAYS[:-1]) == {key: expected}
+    # The closes kept for a later reading give the same count as the whole calendar.
+    kept = daily_review.streak_closes(None, ['2026-11-04', '2026-11-05', *DAYS[:-1]])
+    assert '2026-11-04' not in kept and daily_review._streaks(None, {key}, kept) == {key: expected}
 
 
 @pytest.mark.parametrize(('framework', 'price', 'expected'), [

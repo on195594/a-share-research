@@ -77,6 +77,8 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None) -> s
         error = f'资金决定未能发起：{error}'
     if 'id' not in decision:
         return '决定：' + (error or '没有资金决定')
+    if reason := decision.get('stale_reason'):
+        return '\n'.join(filter(None, (f"决定：#{decision['id']} 已不适用：{reason}", error and f'- {error}')))
     label = {'keep': '维持，不调仓', 'change': '调仓', 'rejected': '提出调仓，全部被政策拒绝'}[decision['status']]
     lines = [f"决定：{label}（#{decision['id']}）"]
     for leg in decision['legs']:
@@ -91,7 +93,11 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None) -> s
 def reminder_text(evaluation: dict, names: dict[str, str], error: str | None) -> str:
     if evaluation['status'] != 'ready':
         return f"持仓评估未完成，今晚没有风险提醒，不代表没有风险：{error or '未记录原因'}"
-    if not (reminders := evaluation['reminders']):
+    reminders = evaluation['reminders']
+    if reason := evaluation.get('stale_reason'):
+        earlier = f'；失效前有 {len(reminders)} 项提醒，见复盘' if reminders else ''
+        return f'持仓评估已失效，今晚没有当前有效的风险提醒，不代表没有风险：{reason}{earlier}'
+    if not reminders:
         return '持仓没有需处理的提醒。'
     lines = [f'需处理 {len(reminders)} 项：']
     for item in reminders:

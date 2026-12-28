@@ -40,6 +40,14 @@ def current_all(conn: sqlite3.Connection, account_id: str) -> dict[str, dict]:
     return {row['cycle_id']: _revision(row) for row in rows}
 
 
+def adds_paused(conn: sqlite3.Connection, account_id: str, code: str) -> bool:
+    """Whether the thesis conditions of this company's open cycle, as they stand now, stop further buying."""
+    projection, = conn.execute('SELECT cost_projection FROM account_books WHERE account_id=?', (account_id,)).fetchone()
+    return any(_snapshot(current(conn, account_id, cycle['cycle_id'])).adds_paused
+               for cycle in (json.loads(projection)['cycles'] if projection else ())
+               if cycle['code'] == code and cycle['exit_date'] is None)
+
+
 def history(conn: sqlite3.Connection, account_id: str, cycle_id: str, *, after_version: int = -1,
             limit: int = 100) -> dict:
     limit = page_limit(limit)

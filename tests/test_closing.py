@@ -4,19 +4,21 @@ import json
 
 import pytest
 
-from a_share_research import capital_decide, db, scans, service, worker
+from a_share_research import capital_decide, db, market, scans, service, worker
+from a_share_research.core.market_data import MarketDataError
 from a_share_research.policy import account_view, registry, service as policy_service
 from a_share_research.tools import ToolError, advisor_text
 from a_share_research.tools.registry import invoke
 from support.scans import CapturedSources
-from test_capital_decide import CLOSE, KEEP, account, offline_evaluation, scripted  # noqa: F401
+from support.account_analysis import rewrite
+from test_capital_decide import (  # noqa: F401
+    CLOSE, KEEP, account, buy, funded_account, offline_evaluation, owner_correction, post_transfer, priced_buy, ready_account, scripted,
+)
 
 DAY = CLOSE.date().isoformat()
 
 
-@pytest.fixture
-def evening(account, monkeypatch):  # noqa: F811
-    ctx, _ = account
+def nightly(ctx, monkeypatch):
     clock = [CLOSE.replace(hour=21, minute=0)]
     monkeypatch.setattr(db, 'now', lambda: clock[0].isoformat())
     monkeypatch.setenv('PUBLIC_BASE_URL', 'https://stock.test')
@@ -30,6 +32,31 @@ def evening(account, monkeypatch):  # noqa: F811
         scans.execute(ctx.connection, row[0], source=CapturedSources(), at=clock[0].isoformat())
 
     return ctx, step, scan
+
+
+@pytest.fixture
+def evening(account, monkeypatch):  # noqa: F811
+    return nightly(account[0], monkeypatch)
+
+
+def decide(ctx, step, scan, monkeypatch, proposal):
+    step()
+    scan()
+    assert step(minutes=1)['result']['decision_requested']
+    scripted(monkeypatch, [proposal])
+    assert worker.run_once(ctx.connection, 'fast')
+
+
+def applicability(ctx, web_module, owner_request):
+    """One answer from the home page and the external MCP."""
+    home = json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation']
+    assert invoke(ctx, 'capital_recommendation', {})['data']['recommendation'] == home
+    return home['applicability']
+
+
+def work(conn):
+    return [conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+            for table in ('policy_evaluations', 'capital_decision_tasks', 'scans')]
 
 
 def test_each_step_waits_for_the_one_before_and_one_message_ends_the_evening(evening, monkeypatch):
@@ -79,6 +106,10 @@ def test_failed_steps_are_named_and_a_failed_decision_is_not_paid_for_again(even
 def test_a_stuck_scan_neither_blocks_the_decision_nor_loses_its_notices(evening, monkeypatch):
     ctx, step, scan = evening
     conn = ctx.connection
+
+    def unavailable(*args):
+        raise MarketDataError('交易日历暂不可用')
+
     scan_id = step()['scan_id']
     assert step(minutes=29)['result'] is None
     assert step(minutes=2)['result']['decision_requested']
@@ -86,8 +117,13 @@ def test_a_stuck_scan_neither_blocks_the_decision_nor_loses_its_notices(evening,
     assert worker.run_once(conn, 'fast')
     done = step(minutes=1)
     assert done['status'] == 'ready' and '公告扫描未完成' in done['text'] and done['scan_id'] is None
-    invoke(ctx, 'schedule_ack', dict(run_id=done['run_id']))
     scan()
+    # Read again after the scan ended and without a market calendar, it still covers exactly what it covered.
+    with monkeypatch.context() as offline:
+        offline.setattr(market.CloseHistory, 'trading_days', unavailable)
+        assert step(minutes=1) == done
+    acked = invoke(ctx, 'schedule_ack', dict(run_id=done['run_id']))['data']
+    assert step(minutes=1) == acked
     # The next evening still covers it, because nothing recorded it as delivered.
     row = dict(scan_id=scan_id)
     assert service.undelivered_scans(conn, ctx.principal, row) == [scan_id]
@@ -127,3 +163,76 @@ def test_a_call_before_the_evening_cannot_use_up_its_scan_or_its_waits(evening):
         step(hours=-9)
     assert not ctx.connection.execute('SELECT 1 FROM scheduled_runs UNION ALL SELECT 1 FROM scans').fetchone()
     assert step(hours=9)['status'] == 'running'
+
+
+@pytest.mark.parametrize('ready_first', [False, True])
+@pytest.mark.parametrize('change', ['posting', 'reactivation'])
+def test_an_undelivered_message_stops_repeating_what_no_longer_applies(ready_account, monkeypatch, web_module, owner_request,  # noqa: F811
+                                                                       change, ready_first):
+    ctx, step, scan = nightly(ready_account[0], monkeypatch)
+    conn = ctx.connection
+    decide(ctx, step, scan, monkeypatch, priced_buy(100))
+    if ready_first:
+        ready = step(minutes=1)
+        assert '挂 29.25 元' in ready['text'] and '持仓没有需处理的提醒。' in ready['text']
+        assert step(minutes=1) == ready
+    done, frozen = work(conn), tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations').fetchone())
+    if change == 'posting':
+        post_transfer(ctx, 0, [dict(kind='deposit', cash=123, occurred_at=CLOSE.replace(hour=14))], [], 15123)
+    else:
+        active = account_view.active_activation(conn)
+        registry.activate(conn, active['identity'], expected_id=active['id'], request_id='again', reason='fixture')
+    reason = applicability(ctx, web_module, owner_request)['reason']
+    told = step(minutes=1)
+    assert told['status'] == 'ready' and f'决定：#1 已不适用：{reason}' in told['text'] and '挂 ' not in told['text']
+    assert '持仓评估已失效' in told['text'] and '持仓没有需处理的提醒' not in told['text']
+    # Reading it again before the next open changes nothing, and neither reading started any work.
+    assert step(hours=11) == told and work(conn) == done
+    assert tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations').fetchone()) == frozen
+    acked = invoke(ctx, 'schedule_ack', dict(run_id=told['run_id']))['data']
+    assert step(minutes=1) == acked
+
+
+def test_an_undelivered_message_follows_the_owner_correction(ready_account, monkeypatch):  # noqa: F811
+    ctx, step, scan = nightly(ready_account[0], monkeypatch)
+    decide(ctx, step, scan, monkeypatch, priced_buy(100))
+    assert '挂 29.25 元' in step(minutes=1)['text']
+    invoke(ctx, 'capital_decision_correct', owner_correction())
+    corrected = step(minutes=1)['text']
+    assert '决定：调仓（#2）' in corrected and '200 股，挂 10.0 元' in corrected and '29.25' not in corrected
+
+
+@pytest.mark.parametrize('side,code,holds', [('buy', '600990', False), ('sell', '600990', True), ('buy', '601899', True)])
+def test_a_thesis_condition_under_watch_withdraws_only_plans_that_add_to_it(funded_account, monkeypatch, web_module, owner_request,  # noqa: F811
+                                                                            side, code, holds):
+    ctx, step, scan = nightly(funded_account(), monkeypatch)
+    conn = ctx.connection
+    cycle, sha = conn.execute('SELECT cycle_id, opening_evidence FROM account_analysis_history JOIN account_books USING(account_id)').fetchone()
+
+    def update(change):
+        version = invoke(ctx, 'account_cycle_analysis_current', dict(cycle_id=cycle))['data']['version']
+        return invoke(ctx, 'account_cycle_analysis_update', dict(cycle_id=cycle, update=dict(
+            expected_version=version, evidence_hashes=[sha], reason='structural', changes=[change])))['data']
+
+    def refresh_monitor(request_id):
+        invoke(ctx, 'policy_monitor', dict(request_id=request_id, expected_activation_id=account_view.active_activation(conn)['id']))
+
+    condition = update(rewrite(retire_l3_ids=[]))['snapshot']['l3_conditions'][0]
+    proposal = buy(100)
+    proposal['holdings'] = {'600990': dict(reason='核验')}
+    proposal['changes'][0]['legs'] = [dict(side=side, code=code, shares=100)]
+    decide(ctx, step, scan, monkeypatch, proposal)
+    assert applicability(ctx, web_module, owner_request)['status'] == 'current'
+    assert '决定：调仓（#1）' in step(minutes=1)['text']
+
+    for status in ('watch', 'triggered'):
+        update(dict(kind='l3', id=condition['id'], status=status, as_of=DAY, evidence='structural', evidence_cadence='quarterly'))
+        assert '持仓评估已失效' in step(minutes=1)['text']
+        refresh_monitor(status)
+        now, text = applicability(ctx, web_module, owner_request), step(minutes=1)['text']
+        assert '持仓评估已失效' not in text  # The day's newer evaluation speaks again; the plan still may not.
+        if holds:
+            assert now == dict(status='current', reason=None) and '决定：调仓（#1）' in text
+        else:
+            assert now['status'] == 'ledger_changed' and '暂停加仓' in now['reason']
+            assert f"决定：#1 已不适用：{now['reason']}" in text and '挂 ' not in text

@@ -38,6 +38,14 @@ def _streaks(conn: sqlite3.Connection, keys: set[tuple], earlier: Sequence[str])
     return {key: (count, False) for key, count in counts.items()}
 
 
+def streak_closes(conn: sqlite3.Connection, earlier: Sequence[str]) -> Sequence[str]:
+    """The latest closes that settle every streak of the next day, whatever that day's evaluation turns out to raise."""
+    snapshot = _snapshot(conn, earlier[-1]) if earlier else None
+    streaks = _streaks(conn, _reminder_keys(snapshot), earlier[:-1]) if snapshot else {}
+    # One more close shows whether the longest streak ended there or its record is missing.
+    return earlier[-1 - max((count for count, _ in streaks.values()), default=0):]
+
+
 def _evaluation(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> dict:
     # Until 2026-12-25 a post-close brief was delivered; its text stays readable for those days.
     brief = conn.execute("SELECT text, created_at FROM scheduled_runs WHERE job='daily_brief' AND slot=? AND text!='' "

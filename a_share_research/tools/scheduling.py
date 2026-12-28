@@ -239,9 +239,12 @@ def run(ctx: Context, job: str, slot: str) -> dict:
             row, start = _accept(ctx, job, slot, datetime.fromisoformat(db.now()))
             if row['status'] == 'running':
                 _complete(ctx, row, start)
+            refreshed = closing.refresh(ctx, row) if job == 'closing' and row['status'] == 'ready' else None
             conn = ctx.connection
             with db.transaction(conn):
                 registry.authorize(conn, ctx.principal)
+                if refreshed is not None:
+                    service.reword_scheduled_run(conn, row['id'], *refreshed)
                 row = service.scheduled_run(conn, ctx.principal, row['id'])
                 return _view(row)
     except BlockingIOError:

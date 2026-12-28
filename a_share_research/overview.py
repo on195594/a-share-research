@@ -12,7 +12,7 @@ from a_share_research import (
     capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
-from a_share_research.account import ledger
+from a_share_research.account import cycle_store, ledger
 from a_share_research.account.reconciliation import money
 from a_share_research.evidence import safe_url
 from a_share_research.policy import account_view, models, registry as policies, research_cards, risk
@@ -171,6 +171,12 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         applicability = dict(status='policy_unavailable', reason='无法核实原建议与当前生效政策，请先核对政策。')
     elif activation['id'] != snapshot['activation_id'] or activation['identity'] != snapshot['identity']:
         applicability = dict(status='policy_changed', reason='建议生成后政策已切换或重新启用，原裁决仅供复盘。')
+    elif paused := [code for code, side in capital_recommendations.executed_by_side(ruling['legs'])
+                    if side == 'buy' and row['account_id'] and cycle_store.adds_paused(conn, row['account_id'], code)]:
+        # Thesis conditions belong to the account's books, so this is a ledger change to existing readers.
+        applicability = dict(status='ledger_changed', reason=(
+            f"{'、'.join(names.get(code) or code for code in paused)} 有持仓论点条件在观察期或已触发，暂停加仓；"
+            '整案按一次裁决，不能照做。'))
     else:
         applicability = dict(status='current', reason=None)
     result['recommendation'] = dict(

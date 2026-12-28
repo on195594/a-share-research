@@ -743,6 +743,12 @@ def finish_scheduled_run(conn, run_id, *, status, evaluation_id, finished_at, er
                   gate.canonical(state), gate.canonical(result), text, run_id))
 
 
+def reword_scheduled_run(conn, run_id, text, state):
+    # An acknowledgement may land while the message is worded again; what was delivered stays as it was.
+    conn.execute("UPDATE scheduled_runs SET text=?,state=? WHERE id=? AND status='ready'",
+                 (text, gate.canonical(state), run_id))
+
+
 def ack_scheduled_run(conn, principal, run_id):
     row = scheduled_run(conn, principal, run_id)
     if row is None:
