@@ -37,7 +37,7 @@ def changes(conn: sqlite3.Connection, account_scope: str | None, *,
                r.proposal -> '$.changes' AS changes, r.ruling -> '$.legs' AS legs,
                r.ruling -> '$.origin' AS origin_json,
                r.ruling -> '$.reductions' AS reductions, r.snapshot -> '$.holdings' AS holdings,
-               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.state, s.error,
+               r.snapshot ->> '$.total_assets' AS total_assets, r.snapshot ->> '$.cash' AS cash, s.result, s.error,
                c.corrects_id, c.reason AS correction_reason, by.recommendation_id AS corrected_by
         FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
         LEFT JOIN capital_corrections c ON c.recommendation_id=r.id

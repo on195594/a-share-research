@@ -125,8 +125,7 @@ def scores_harness(bound_book):
                 )
             if sim_result is not None:
                 conn.execute('INSERT INTO capital_simulations(recommendation_id, account_id, state) VALUES (?,?,?)',
-                             (saved['id'], 'a', gate.canonical(dict(result=sim_result, paths=dict.fromkeys(
-                                 ('adopt', 'hold'), dict(cash='0', realized_adjustment='0', positions={}))))))
+                             (saved['id'], 'a', gate.canonical(dict(result=sim_result))))
             return saved
 
         def post(self, events: list, *, voids: tuple[int, ...] = (), price: Decimal = Decimal('10')):
@@ -596,7 +595,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
 
     def sim(mark_date: str, adopt_assets: str, hold_assets: str, diff: str, *, checkpoints: dict | None = None):
         return dict(
-            legs=[dict(index=0, side='sell', code='600001', shares=100, price='10', status='filled')],
+            legs=[dict(index=0, side='sell', code='600001', shares=100, status='filled')],
             trades=[], first_fill=mark_date, finished=False,
             mark=dict(date=mark_date, adopt_assets=adopt_assets, hold_assets=hold_assets, difference=diff),
             checkpoints=checkpoints or {},
@@ -643,6 +642,7 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     for horizon in ['latest', *scores['horizons']]:
         assert sum(v.get(horizon, 0) for v in scores['execution_totals'].values()) == sum(
             v.get(horizon, 0) for v in scores['totals'].values())
+    assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
     assert scores['weighted_mean_pct']['host']['latest'] == Decimal('1')
     assert scores['weighted_mean_pct']['ai']['latest'] == Decimal('1.5')
     assert scores['weighted_mean_pct']['ai']['3m'] == Decimal('0.5')
@@ -656,90 +656,6 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     assert activity['execution_basis_gap'] is None
     assert activity['execution_basis_gap_reason'] == '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
     assert overview.capital_scores(h.conn, 'real')['owner_activity']['execution_basis_gap'] is None
-
-    # Nav page rendering for weighted mean, owner activity suppression, and execution basis gap when followed.
-    nav_html = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
-    soup = BeautifulSoup(nav_html, 'html.parser')
-    lead = soup.select_one('.lead').get_text(strip=True)
-    assert lead == '2 次建议，2 次照做更赚，0 次不动更赚最好的一次多赚 500 元。满 6 个月才能下结论，现在最久的一次才 0 天。'
-    section_text = soup.find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    # The repeat sits inside the change that counts, with its own execution and result; it adds no entry.
-    assert [r['group'] for r in scores['rows']] == [partial['id'], first['id'], first['id'], missed['id']]
-    entries = soup.select('#score-rows > li')
-    assert [(entry.select_one('.advice-date .date').get_text(), entry.select_one('.advice-you').get_text(),
-             entry.select_one('summary .advice-result').get_text(' ', strip=True)) for entry in entries] == [
-        (partial['close_day'][5:], '做了部分', '多赚 500 元'), (first['close_day'][5:], '做了', '多赚 100 元'),
-        (missed['close_day'][5:], '没做', '多赚 100 元')]
-    assert [link.get_text() for link in entries[1].select('.advice-others a')] == [repeat['close_day'][5:]]
-    assert '满 3 个月 +50 元' in entries[1].get_text(' ', strip=True)
-    assert '风控规则' in entries[2].summary.get_text() and '风控规则' not in entries[0].summary.get_text()
-    # A partly followed plan says trade by trade what was left undone.
-    assert [(row.th.get_text(' ', strip=True), row.td.get_text()) for row in entries[0].select('.advice-table tbody tr')] == [
-        ('卖出 600001 100 股', '做了'), ('买入 600002 200 股', '没做')]
-    assert '执行与模拟口径差' not in section_text
-
-    # When followed without unmatched trades or pending legs, nav.html renders execution basis gap.
-    followed_scores = overview.capital_scores(h.conn, 'real', nav_view=nav_view) | {
-        'owner_activity': {
-            **activity,
-            'unmatched_trades': dict(count=0, total_amount=Decimal('0.00'), items=[]),
-            'unexecuted_legs_count': 0,
-            'execution_basis_gap': dict(
-                label='执行与模拟口径差', start_date='2026-11-17', end_date='2026-11-20',
-                actual_change=Decimal('850.00'), adopt_change=Decimal('500.00'), gap=Decimal('350.00'),
-                known_differences=[
-                    '闲置现金模拟自动停放 515800，实盘未买入部分',
-                    '第二档价格自动模拟止损',
-                    '复权分红不含红利税',
-                    '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差',
-                ],
-            ),
-            'execution_basis_gap_reason': None,
-        },
-    }
-    followed_html = render_template('nav.html', view=None, scores=followed_scores, error=None, start='', end='', session=None)
-    followed_text = BeautifulSoup(followed_html, 'html.parser').find(attrs={'aria-labelledby': 'score-title'}).get_text(' ', strip=True)
-    assert '建议之外' not in followed_text and '执行与模拟口径差 · +350.00 元' in followed_text
-    for gap_name in ('闲置现金模拟自动停放 515800，实盘未买入部分', '第二档价格自动模拟止损', '复权分红不含红利税', '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差'):
-        assert gap_name in followed_text
-
-
-def test_advice_explains_its_result_and_keeps_every_owner_version():
-    from a_share_research.template_filters import advice_review
-
-    def row(id, group, legs, *, amounts=None, corrects=None, trades=()):
-        gain = sum((amounts or {}).values(), Decimal(0))
-        return dict(id=id, group=group, counted=group == id, origin='owner' if corrects else 'ai', fills=[],
-                    legs=[dict(index=i, code=c, side=s, executed_shares=n) for i, (c, s, n) in enumerate(legs)],
-                    simulation=dict(first_fill='2026-11-16', mark=dict(date='2026-11-20', difference=str(gain)), trades=trades,
-                                    legs=[dict(index=i, code=c, side=s, shares=n, price='10', status='filled')
-                                          for i, (c, s, n) in enumerate(legs) if n]),
-                    parts=dict(by_code=amounts or {}, closes={}, distributions=Decimal(0)),
-                    correction=corrects and dict(corrects_id=corrects, reason='改'))
-
-    swap = [('600001', 'sell', 100), ('600002', 'buy', 100), ('600003', 'buy', 0)]
-    effect = {'600001': Decimal(50), '600002': Decimal(-80), '600009': Decimal(7)}
-    review = advice_review(dict(rows=[
-        row(9, 9, swap[:1], corrects=8),  # 8 was a decision to hold, which is not advice to trade.
-        row(5, 5, swap[:1], corrects=4),
-        row(4, 1, swap[:1]),
-        row(3, 3, swap[:1], corrects=2),
-        row(2, 2, swap[:1], corrects=1),
-        row(1, 1, swap, amounts=effect),
-    ]))
-    assert [entry['id'] for entry in review['entries']] == [9, 1]
-    advised = review['entries'][1]
-    assert [v['id'] for v in advised['versions']] == [2, 3] and [v['id'] for v in advised['later']] == [4, 5]
-    assert (review['total'], review['better'], review['worse'], review['worst']) == (1, 0, 1, Decimal(-23))
-    # Largest effect first; a gain on a sale means the price fell, and a refused trade is not part of the summary.
-    assert [(line['code'], line['moved']) for line in advised['gist']] == [('600002', -8), ('600001', -5)]
-    assert advised['rest'] == 7 and [line['amount'] for line in advised['lines']] == [-80, 50, None]
-    # Two trades of one stock, or a stop, leave no single price move to report.
-    twice = advice_review(dict(rows=[row(1, 1, [swap[0], ('600001', 'buy', 100)], amounts={'600001': Decimal(9)})]))['entries'][0]
-    assert [line['amount'] for line in twice['lines']] == [None, None] and twice['rest'] == 9
-    halved = advice_review(dict(rows=[row(1, 1, swap[1:2], amounts={'600002': Decimal(-80)},
-                                          trades=[dict(code='600002', source='stop')])]))['entries'][0]
-    assert halved['lines'][0]['amount'] == -80 and halved['lines'][0]['moved'] is None
 
 
 def test_new_volume_cannot_inherit_an_earlier_fill_or_spend_one_trade_twice(scores_harness):
@@ -821,13 +737,9 @@ def test_capital_scores_split_partial_pending_and_strict_basis_gap(scores_harnes
     assert activity['execution_basis_gap_reason'] is None
 
 
-def test_review_page_names_securities_known_only_to_the_ledger(server, scores_harness):
-    conn, client, url = server
-    h = scores_harness
-    name = overview.ledger.holding_names(conn, 'a')['600001']
-    h.save('2026-11-12', [dict(side='sell', code='600001', shares=100)])
-    client.post('/auth/dev', headers={'Origin': url})
-    assert f'{name} 100 股' in BeautifulSoup(client.get('/account/nav').text, 'html.parser').get_text(' ', strip=True)
+def test_code_names_fall_back_to_the_ledger(server, scores_harness):
+    conn, _, _ = server
+    assert overview.code_names(conn, 'a', {'600001'}) == {'600001': overview.ledger.holding_names(conn, 'a')['600001']}
 
 
 def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(server, scores_harness, monkeypatch):
@@ -846,7 +758,7 @@ def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(se
     report()
     buy = [dict(side='buy', code='600002', shares=200, framework='A')]
     saved = h.save('2026-11-12', buy, difference='-15.30', valid_until='2026-11-13',
-                   refs={'candidate_report_ids': [original]}, sim_legs=[dict(index=0, shares=100, price='10', status='filled')])
+                   refs={'candidate_report_ids': [original]}, sim_legs=[dict(status='filled')])
     other = h.save('2026-11-12', buy, scope='other')
     monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-16T16:00:00+08:00')
     later = report()
@@ -864,15 +776,16 @@ def test_capital_detail_reads_only_the_bound_original_and_subsequent_evidence(se
     headers = {'Accept': 'application/json'}
     assert client.get(path, headers=headers).headers['location'] == '/login'
     client.post('/auth/dev', headers={'Origin': url})
-    assert path in client.get('/account/nav').text
+    assert path not in client.get('/account/nav').text
     home = client.get('/').text
     assert f"/capital/{latest['id']}" in home and '排队中' in home
     before = overview.capital_scores(conn, 'real')
     page = client.get(path)
     assert page.status_code == 200 and 'Accept' in page.headers['vary'] and '排队中' not in page.text
     assert '部分执行 100/200 股' in BeautifulSoup(page.text, 'html.parser').get_text(' ', strip=True)
-    assert all(text in page.text for text in ('-15.30', '示例',
-                                                f'/reports/{original}', f'/reports/{later}', 'https://example.org/d'))
+    # A result short of its first horizon says nothing yet about the advice.
+    assert '-15.30' not in page.text
+    assert all(text in page.text for text in ('示例', f'/reports/{original}', f'/reports/{later}', 'https://example.org/d'))
     data = client.get(path, headers=headers).json()
     assert 'task' not in data and data['recommendation']['id'] == saved['id']
     assert data['execution'] == before['rows'][-1]['execution']

@@ -1,5 +1,4 @@
 """Pre-trade records for an inline fictional account."""
-import asyncio
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
@@ -255,9 +254,6 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     assert all(change[field] in text for field in ('funding_source', 'destination', 'reason_vs_keep', 'invalidating_evidence'))
     assert '订单仍按期交付' in text
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
-    nav = asyncio.run(web.account_nav(owner_request('/account/nav')))
-    scored = BeautifulSoup(nav.body, 'html.parser').select_one('#score-rows .advice-table').get_text(' ', strip=True)
-    assert '买入 000982 10000 股（已拒绝）' in scored and '卖出 600981 100 股' in scored and '101 股' not in scored
 
     client, _ = mcp_http
     foreign = save_for_close(conn, creator, replace(snapshot, account_scope=snapshot.account_scope + ':secondary'),

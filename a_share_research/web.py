@@ -446,9 +446,7 @@ async def account_nav(request: Request, day: date | None = None):
             context["closed_error"] = str(exc)
     with db.transaction(conn, immediate=False):
         scope = overview.bound_scope(conn)
-        scores = overview.capital_scores(conn, scope, nav_view=context["view"])
-        codes = ({leg["code"] for row in scores["rows"] for leg in row["legs"]}
-                 | {item["code"] for item in scores["owner_activity"]["unmatched_trades"]["items"]})
+        codes: set[str] = set()
         if view := context["view"]:
             shown = view["day"]
             closes = [item["date"] for item in view["days"]] + view["pending_days"]
@@ -461,7 +459,7 @@ async def account_nav(request: Request, day: date | None = None):
             codes |= {item["code"] for item in (shown["result"] or {}).get("contributions", ())}
         names = overview.code_names(conn, ledger.bound_account(conn)["account_id"], codes) if codes else {}
     trend = _nav_chart(context["view"]["days"]) if context["view"] else None
-    return render(request, "nav.html", session, scores=scores, names=names, trend=trend, **context)
+    return render(request, "nav.html", session, names=names, trend=trend, **context)
 
 
 def _policy_page(request: Request, session: str, status: int = 200, **extra):

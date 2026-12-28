@@ -31,7 +31,6 @@ from support.policy import bind_empty_ledger, initialize_open_baselines
 from a_share_research.core.providers.sina_quotes import PriceQuote
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
-from support.templates import render as render_template
 
 CLOSE = datetime.fromisoformat('2026-11-27T16:47:00+08:00')
 MONDAY = CLOSE + timedelta(days=3)
@@ -1420,12 +1419,6 @@ def test_owner_correction_replaces_the_advice_and_keeps_both_results(ready_accou
     assert '已被 #2 更正：不该追这只个股' in page and 'href="/capital/2"' in page
     page = web_module.capital_detail(owner_request('/capital/2'), 2).body.decode()
     assert '你更正了' in page and '不是 AI 生成' in page
-    page = render_template('nav.html', view=None, scores=scores, error=None, start='', end='', session=None)
-    from bs4 import BeautifulSoup
-    entry, = BeautifulSoup(page, 'html.parser').select('#score-rows > li')
-    assert entry.select_one('.advice-you').get_text() == '你改了'
-    version = entry.select_one('.advice-others').get_text(' ', strip=True)
-    assert '你的理由：不该追这只个股' in version and '比改之前少赚' in version
 
 
 @pytest.mark.parametrize('case,problem', [

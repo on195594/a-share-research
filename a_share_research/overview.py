@@ -9,8 +9,7 @@ import sqlite3
 from typing import get_args
 
 from a_share_research import (
-    capital_execution, capital_recommendations, capital_simulation, db, holdings_context, reading, ready_set, report,
-    research_queries, stance,
+    capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store, ledger
@@ -344,8 +343,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                          corrected_by=row['corrected_by'],
                          correction=None if row['corrects_id'] is None else dict(
                              corrects_id=row['corrects_id'], reason=row['correction_reason'])))
-        records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation,
-                                  parts=None if simulation is None else capital_simulation.contributions(json.loads(row['state']))))
+        records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation))
     live = [rec for rec in records if rec['corrected_by'] is None]
     matches = capital_execution.match(conn, account_scope, live)
     owner_activity = _owner_activity(matches, live, nav_view)
@@ -356,7 +354,6 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                      dict(status='corrected', reason=f"已被 #{rec['corrected_by']} 更正，未参与成交匹配"))
         item['execution'] = execution | dict(repeat_of=rec['repeat_of'])
         item['fills'] = matches.fills(rec)
-        item['parts'] = rec['parts']
         outcome = execution['status']
         execution_counts[outcome] += 1
         simulation = item['simulation']
@@ -514,15 +511,13 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
     row = next((r for r in scores['rows'] if r['id'] == recommendation_id), None)
     if row:
         execution = row['execution']
-        status = row['status']
     else:
         executable = any(leg['executed_shares'] for change in recommendation['changes'] for leg in change['legs'])
         execution = (dict(status='unknown', reason='已被同一收盘日的后续建议替代，未参与成交匹配')
                      if executable else dict(status='no_trade'))
-        status = _simulation_status(recommendation['simulation'], executable)
     return dict(recommendation=recommendation, remaining_review_items=list(_reviewed_items(recommendation).values()),
                 execution=execution,
-                latest_trade_date=scores['owner_activity']['latest_trade_date'], simulation_status=status,
+                latest_trade_date=scores['owner_activity']['latest_trade_date'],
                 companies=_capital_research(conn, recommendation, decision_at),
                 trail=_capital_trail(conn, recommendation))
 

@@ -583,7 +583,6 @@ form.inline { display: inline; margin: 0; }
 .nav-performance .figure { padding-bottom: 0; }
 .lead, .nav-performance .lead { margin: 6px 0 2px; font-size: 1.375rem; font-weight: 650; line-height: 1.4; }
 .lead strong { font-size: 1.75rem; }
-.lead .lead-note { display: block; color: var(--muted); font-size: var(--text-sm); font-weight: 400; }
 .period-table { margin-top: 12px; }
 .period-table thead th { background: none; }
 .period-table tr:last-child > * { border-bottom: 0; }
@@ -599,33 +598,6 @@ form.inline { display: inline; margin: 0; }
   .nav-performance { padding: 14px 12px; }
   .lead, .nav-performance .lead { font-size: var(--text-heading); }
 }
-.plans { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; overflow: hidden; }
-.plans ul { margin: 0; padding: 0; list-style: none; }
-.plans li { margin: 0; }
-:is(.period-table, .lead) .nowrap { white-space: nowrap; }
-.plans-older { margin: 0; }
-.plans > ul > li + li, .plans-older, .plans-older > ul { border-top: 1px solid var(--line); }
-.lead + .plans, .lead + .notice + .plans { margin-top: 12px; }
-.plans summary { min-height: 44px; padding: 10px 14px; }
-.plans-older > summary { color: var(--muted); font-size: var(--text-sm); }
-.advice-head, .plans .advice > summary { display: grid; grid-template-columns: 5.5rem minmax(0, 1fr) 5rem 9rem; gap: 2px 16px; align-items: center; }
-.advice-head { min-height: 40px; padding-inline: 14px; background: var(--band); color: var(--muted); font-size: var(--text-sm); }
-.advice-head span:last-child, .advice-result { text-align: right; }
-.advice { margin: 0; }
-.plans .advice > summary { width: 100%; min-height: 60px; color: var(--ink); font-weight: 400; cursor: pointer; list-style: none; }
-.plans .advice > summary::before, .plans .advice > summary::-webkit-details-marker { display: none; }
-.advice[open] > summary { background: var(--accent-tint); }
-.advice[open] { border-bottom: 2px solid var(--line); }
-.advice-date small { display: block; color: var(--muted); }
-.advice-you { font-size: var(--text-sm); }
-.advice-result { white-space: nowrap; }
-.advice-body { padding: 4px 14px 10px; border-top: 1px solid var(--line); font-size: var(--text-sm); }
-.advice-body h4 { margin: 14px 0 4px; font-size: var(--text-sm); }
-.advice-body p { margin: 8px 0 0; }
-.advice-table { width: 100%; }
-.advice-table th { font-weight: 400; }
-.plans .advice-others li { display: grid; grid-template-columns: 3.5rem minmax(0, 1fr) 5rem 8rem; gap: 2px 12px; align-items: center; padding: 4px 0; border-top: 1px solid var(--line); }
-.advice-others a { display: inline-flex; min-height: 44px; align-items: center; }
 .day-nav { display: flex; gap: 16px; }
 .day-nav a, .series-table th a { display: inline-flex; min-height: 44px; align-items: center; }
 .series-table th a[aria-current] { font-weight: 700; }
@@ -646,15 +618,6 @@ form.inline { display: inline; margin: 0; }
 .closed-detail { font-size: var(--text-sm); }
 @media (max-width: 600px) {
   .capital-results { grid-template-columns: 1fr; }
-  .advice-head { grid-template-columns: minmax(0, 1fr) auto; }
-  .advice-head span:nth-child(odd) { display: none; }
-  .plans .advice > summary { grid-template-columns: auto auto minmax(0, 1fr); row-gap: 4px; }
-  .advice-date small { display: inline; margin-left: 6px; }
-  .advice-gist { grid-column: 1 / -1; grid-row: 2; }
-  .advice-body { padding-inline: 10px; }
-  .advice-table :is(td, th) { padding-inline: 4px; }
-  .plans .advice-others li { grid-template-columns: auto auto minmax(0, 1fr); }
-  .advice-others li > span:nth-of-type(1) { grid-column: 1 / -1; grid-row: 2; padding-bottom: 6px; }
 }
 /* Each cell leads with a percentage that compares down the column; its amount follows in grey. */
 .holdings-table { border-top: 1px solid var(--line); }

@@ -375,7 +375,7 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             nav_market['index'].clear()
             failed = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
             assert failed.select_one('.notice.caution[role="alert"]').get_text(strip=True)
-            assert not failed.select('.nav-performance') and failed.select_one('#score-title')
+            assert not failed.select('.nav-performance')
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url=web.settings.base_url) as anonymous:
             assert (await anonymous.get('/account/nav')).headers['location'] == '/login'
 
