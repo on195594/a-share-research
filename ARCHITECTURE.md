@@ -5,8 +5,8 @@
 **Python 负责授权、事实、计算、裁决和发布。TypeScript 通过 Pi 执行模型任务。** 更换模型不改变判断归属。
 
 - [外部 MCP](a_share_research/tools/remote_mcp.py)负责认证、传输和审计，[注册表](a_share_research/tools/registry.py)核对权限并分派。
-- [任务 MCP](a_share_research/runner_process.py)不继承外部授权，由宿主限定工具和预算。只有核验通过的结果进入下游。
-- [能力目录](a_share_research/prompts/)集中存放指令、判据和说明。措辞改动单独[试跑](README.md#能力试跑)和提交。
+- [任务 MCP](a_share_research/runner_mcp.py)不继承外部授权。[宿主](a_share_research/runner_process.py)隔离进程环境，各任务限定工具和预算。只有核验通过的结果进入下游。
+- [能力目录](a_share_research/prompts/)存放业务指令、判据和工具说明，[runner 提示](agent-runner/prompts/)负责预算提醒和收尾。措辞改动单独[试跑](README.md#能力试跑)和提交。
 
 ## 投资决策的判断归属
 
@@ -19,11 +19,12 @@
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py) | 按评级含义判断，与展示顺序无关 |
 | 何时补研、是否互证 | [ready_set](a_share_research/ready_set.py) | 只用于派研和标注，不是买入许可 |
 | 买卖标的与现金留存 | [资金提案](a_share_research/capital_decide.py) | 分档、门槛价、排序和互证只供参考 |
-| 可执行数量 | [政策裁决](a_share_research/policy/portfolio_scenario.py)、[政策规则](a_share_research/policy/RULES.md) | 逐笔裁决申请量 |
+| 当时获准的数量 | [政策裁决](a_share_research/policy/portfolio_scenario.py)、[政策规则](a_share_research/policy/RULES.md) | 按冻结快照逐笔裁决，历史原件不重算 |
+| 现在能否照做 | [建议适用性](a_share_research/overview.py) | 按整案判断；[逐日复盘](a_share_research/daily_review.py)只还原当日记录，不提供执行许可 |
 | 清仓后学到什么 | [清仓复盘](a_share_research/cycle_review.py) | 所有者确认后追加；资金决定只当个案参考，盲研不可见 |
 | 成效 | [实盘净值](a_share_research/account/nav.py)、[建议增值](docs/judgment-validation.md#资金建议) | 按[成功标准](DESIGN.md#产品目标与成功标准)分别核验 |
 
-各入口可按权限裁剪展示，同一时点的事实和行动条件不得因入口而异。
+各入口可按权限裁剪展示，同一时点的事实和行动条件不得因入口而异。[收盘调度](a_share_research/tools/closing.py)负责推进任务和汇总消息，送达回执不代表建议或监控仍有效。
 
 ## 不变量
 
@@ -55,12 +56,12 @@
 
 ## 资金决定回路
 
-- 每个资金范围、每个收盘日一项任务，不派研。决定前须有当天收盘后、与现账本和政策相符的持仓评估，缺则先做，做不成就不决定。完成后只有新入账或冲销才追加，另有所有者更正：须写明原因，只限最近收盘日的最新决定，程序照常裁决。
-- 更正追加新决定，不改原件。成交只对更正后的决定匹配；两份都继续模拟，原决定归原作者，更正归所有者。
-- 模型可见全部已研究公司，能查阅本次冻结的独立二检配对报告与终稿复核意见，可不同意研究结论。只有取代同日建议时才提供该建议，不回传历次建议和成交明细。**维持始终可选。** 换案须写明理由，频繁换案留待复盘，不加举证门禁。
-- 试算、主案和备选共用裁决，按当时持仓判断，不假定前一笔获准。行业框架未确认不开仓。
-- 价格由模型定，默认追价约 1.5% 只是参考。程序把每笔放到允许的最差价再裁决一次，不另设价格规则。模拟按同一组价格成交，早于此的建议仍按次日开盘价。
-- 当前适用性看最新账本和政策，历史按编号取原件，模拟沿用原建议。重新激活同一政策也会使旧监控失效，失效后仍按账本算风险。
+- [接单](a_share_research/service.py)按资金范围和收盘日去重，不派研。决定前须有最近收盘后、与现账本和政策相符的持仓评估，缺则先做，做不成就不决定。完成后只有新入账或冲销才重跑。
+- 所有者可写明原因，更正最近收盘日的最新决定。更正照常裁决，追加而不改原件。[成交匹配](a_share_research/capital_execution.py)只认同日最新版；[记分](a_share_research/capital_scoring.py)保留被更正的原案，更正归所有者。同日按新账本重跑后，旧账本上的方案不再参与记分。
+- [资金材料](a_share_research/capital_material.py)分列持仓与候选。持仓可没有研究卡；持仓外的个股须有盲研正式卡、可交易报价且板块允许买入。模型可查冻结的配对报告和终稿复核意见，也可不同意研究结论。只在取代同日建议时提供该建议，不回传历次建议和成交明细。**维持始终可选。** 换案须写明理由，频繁换案留待复盘，不加举证门禁。
+- 试算、主案和备选各从同一快照出发。案内先卖后买，只有获准的数量改变后续可用现金和风险。新开个股须确认行业框架。
+- 主案由提案人定价，[默认追价幅度](a_share_research/prompts/capital/tools/proposal.fields.json)只供参考。程序按允许的最差价再裁决整案。任一笔被拒、数量被调整或最差价复核不通过，整案退回，不发布剩余部分。[模拟](a_share_research/capital_simulation.py)沿用原单价格条件，无挂单价的历史建议按有效期内可成交的开盘价模拟。
+- 建议是否适用看同日替代关系、账本入账、整案有效期和生效政策。获准加仓的标的若已被[持仓论点](a_share_research/account/cycle_models.py)暂停加仓，整案也不能照做，不改历史记分。重新激活同一政策也会使旧建议和监控失效，失效后仍按账本算风险。
 
 ## 行情网关与 TuShare Provider
 
