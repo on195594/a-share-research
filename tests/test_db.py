@@ -212,3 +212,17 @@ def test_upgrade_treats_only_the_reviews_a_delivered_message_covered_as_told(tmp
                 db.update_run(conn, run, finished_at=f'2026-12-28T{at}+08:00')
     with closing(db.migrate_database(path)) as conn:
         assert [r[0] for r in conn.execute('SELECT run_id FROM review_deliveries ORDER BY run_id')] == runs[:2]
+
+
+@pytest.mark.parametrize('steps', range(len(db.POST_BASELINE_MIGRATIONS) + 1))
+def test_the_pre_release_backup_of_any_supported_version_passes_integrity(tmp_path, monkeypatch, steps):
+    from a_share_research import integrity
+
+    path = tmp_path / 'app.db'
+    with monkeypatch.context() as old:
+        old.setattr(db, 'POST_BASELINE_MIGRATIONS', db.POST_BASELINE_MIGRATIONS[:steps])
+        old.setattr(db, 'check_ready', lambda conn: db.BASELINE_VERSION + steps)
+        db.migrate_database(path).close()
+    for folder in ('pdf', 'account-evidence'):
+        (tmp_path / folder).mkdir()
+    assert integrity.check(path, tmp_path / 'pdf')[0] == []
