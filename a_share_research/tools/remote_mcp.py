@@ -233,8 +233,8 @@ class _Transport:
         await self.manager.handle_request(scope, replay, send)
 
 
-def mcp_router(resource: str, connection, context, gate: Gate, *, log_dir: Path | None = None) -> APIRouter:
-    target_log_dir = Path(log_dir) if log_dir is not None else db.DATA / 'mcp-calls'
+def mcp_router(resource: str, connection, context, gate: Gate, *, log_dir: Path) -> APIRouter:
+    target_log_dir = Path(log_dir)
     url = urlsplit(resource)
     if (url.scheme not in ('https', 'http') or not url.hostname or url.username is not None
             or url.path != '/mcp' or '?' in resource or '#' in resource):
