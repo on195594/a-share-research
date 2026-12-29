@@ -25,8 +25,6 @@ from a_share_research.research_tools import method_cards_dir, run_method_catalog
 
 log = logging.getLogger(__name__)
 
-EVAL_SET = ["600519", "000858", "600900", "601088", "000333", "002236", "603606", "600276", "002594", "600309", "600036"]
-
 
 def _mode(holdings: bool) -> str:
     """Automatic inputs (prior, feedback context) come from the run's own input mode."""
@@ -482,14 +480,14 @@ def _record_failure(conn, run_id: int, attempt: _Attempt, exc: Exception) -> Non
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Research one or more companies and store the reports.")
-    parser.add_argument("codes", nargs="*", help="6-digit codes; default: the eval set")
+    parser.add_argument("codes", nargs="+", help="6-digit stock codes")
     parser.add_argument("--question", default="", help="a research question, also available on the web and API")
     args = parser.parse_args()
     database = db.DATA / "app.db"
     conn = db.open(database) if database.exists() else db.migrate_database(database)
     request = report_body.UserQuestionRun(question=args.question) if args.question else report_body.ContinuationRun()
     run_ids = []
-    for code in args.codes or EVAL_SET:
+    for code in args.codes:
         started = time.monotonic()
         # Never 'queued', so a worker cannot also pick it up.
         run_id = db.create_run(conn, code, status="running", **request.db_fields())

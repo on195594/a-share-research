@@ -35,3 +35,32 @@ def test_report_compares_real_calls_by_company(tmp_path, monkeypatch, capsys):
     assert other["steps"]["repair"]["calls"] == 5
     assert "8 (+1)" in text and "7 (+1)/176.094 (-17.691)" in text
     assert "104332 (+3022)" in text and "7932 (-1021)" in text and "219904 (+29184)" in text
+
+
+@pytest.mark.parametrize("args", [[], ["--question", "回款如何？"]])
+def test_research_requires_explicit_codes_before_opening_database(monkeypatch, args):
+    from a_share_research import research
+
+    monkeypatch.setattr(sys, "argv", ["research", *args])
+    for name in ("open", "migrate_database"):
+        monkeypatch.setattr(db, name, lambda *_: pytest.fail("未指定公司时不应打开数据库"))
+    with pytest.raises(SystemExit) as exc:
+        research.main()
+    assert exc.value.code == 2
+
+
+def test_research_runs_only_named_companies(monkeypatch):
+    from a_share_research import research
+
+    seen = []
+
+    def capture(conn, run_id):
+        row = conn.execute("SELECT code, request FROM runs WHERE id=?", (run_id,)).fetchone()
+        seen.append((row["code"], json.loads(row["request"] or "{}")))
+
+    monkeypatch.setattr(research, "execute", capture)
+    monkeypatch.setattr(eval_report, "report_runs", lambda _: None)
+    for args in (["600519"], ["000858", "600036", "--question", "回款如何？"]):
+        monkeypatch.setattr(sys, "argv", ["research", *args])
+        research.main()
+    assert seen == [("600519", {}), ("000858", {"question": "回款如何？"}), ("600036", {"question": "回款如何？"})]
