@@ -52,7 +52,9 @@
 <div class="overview">
   <p><a class="link" href="/account/nav#daily">返回复盘</a></p>
   <h1 class="page-title">{{ recommendation.close_day }} 资金建议</h1>
-  {% if recommendation.superseded_by %}<p class="notice caution">{{ recommendation.applicability.reason }} <a href="/capital/{{ recommendation.superseded_by }}">看 #{{ recommendation.superseded_by }}</a></p>{% endif %}
+  {% if recommendation.superseded_by %}<p class="notice caution">{{ recommendation.applicability.reason }} <a href="/capital/{{ recommendation.superseded_by }}">看 #{{ recommendation.superseded_by }}</a></p>
+  {% elif recommendation.changes|rejectattr('expired')|list and recommendation.applicability.reason %}<p class="notice caution">现在不能照做：{{ recommendation.applicability.reason }}</p>
+  {% elif recommendation.trade_notice and recommendation.applicability.status == 'current' %}<p class="notice">{{ recommendation.trade_notice }}</p>{% endif %}
   {% if recommendation.correction %}<p class="notice">你更正了 <a href="/capital/{{ recommendation.correction.corrects_id }}">#{{ recommendation.correction.corrects_id }}</a>：{{ recommendation.correction.reason }}</p>{% endif %}
   <dl class="stat-cards capital-results">
     <div><dt>实盘执行</dt><dd>{{ execution(view.execution) }}</dd>

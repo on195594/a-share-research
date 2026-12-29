@@ -24,10 +24,13 @@
   {% if live and recommendation.decision == 'keep' %}
   <p class="decision-call">维持现状</p>
   {% elif live %}
+  {% if recommendation.trade_notice %}<p class="decision-note">{{ recommendation.trade_notice }}</p>{% endif %}
   <ul class="decision-calls">
     {% for change in changes %}
     <li>
-      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>{{ leg_order(leg, basis=false) }}{% endfor %}
+      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>
+        {%- if leg.filled_shares %}<p class="small"><strong>已成交 {{ leg.filled_shares }} 股{{ '，还剩 ' ~ (leg.executed_shares - leg.filled_shares) ~ ' 股' if leg.filled_shares < leg.executed_shares }}</strong></p>{% endif %}
+        {%- if not leg.filled_shares or leg.filled_shares < leg.executed_shares %}{{ leg_order(leg, basis=false) }}{% endif %}{% endfor %}
         <p class="small">资金去向：{{ change.funding_source }} → {{ change.destination }}</p></div>
       {{ window(change) }}
     </li>

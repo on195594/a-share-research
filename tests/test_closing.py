@@ -79,7 +79,7 @@ def test_each_step_waits_for_the_one_before_and_one_message_ends_the_evening(eve
     assert conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()[0] == 1
     done = step(minutes=1)
     assert done['status'] == 'ready' and done['evaluation_id'] == deciding['result']['evaluation_id']
-    assert done['text'].startswith(f'📊 收盘复盘 {DAY[5:]}\n\n决定：维持，不调仓（#1）\n\n持仓没有需处理的提醒。')
+    assert done['text'].startswith(f'📊 收盘复盘 {DAY[5:]}\n\n决定：维持，不调仓（#1）\n账本：没有今天的成交；如有遗漏，补录后需重新发起决定\n\n持仓没有需处理的提醒。')
     assert done['text'].endswith(f'复盘：https://stock.test/account/nav?day={DAY}#daily\n')
     assert '15000' not in done['text']
     acked = invoke(ctx, 'schedule_ack', dict(run_id=done['run_id']))['data']
@@ -546,3 +546,26 @@ def test_only_an_ordinary_report_opens_an_automatic_check(ready_account, monkeyp
     assert slot()[1] is None
     db.update_run(conn, check, identity='{"contract":35}')
     assert slot() == ('首卡未覆盖重大披露', None)
+
+
+def test_ledger_reminder_asks_only_when_advice_was_open_and_no_trade_is_posted(evening, monkeypatch):
+    ctx, step, scan = evening
+    conn = ctx.connection
+
+    def remind(day):
+        return invoke(ctx, 'schedule_run', dict(job='ledger_check', slot=day))['data']['text']
+
+    monkeypatch.setattr(closing, '_closes', lambda conn: [DAY, '2026-11-30'])
+    advice = dict(decision='change', changes=[dict(valid_until='2026-11-30')])
+    assert closing.ledger_reminder(conn, '2026-11-30') == ''  # Nothing was advised.
+    scope, = conn.execute('SELECT account_scope FROM account_books').fetchone()
+    active = registry.read_activation(conn)
+    snapshot = dict(account_scope=scope, identity=active['identity'], activation_id=active['id'])
+    conn.execute("INSERT INTO capital_recommendations(request_id,created_at,created_by,snapshot,proposal,ruling,close_day) "
+                 "VALUES ('r',?,?,?,?,'{}',?)",
+                 (db.now(), ctx.principal.key_id, json.dumps(snapshot), json.dumps(advice), DAY))
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T19:40:00+08:00')
+    assert '没有今天的成交' in remind('2026-11-30')
+    assert closing.ledger_reminder(conn, '2026-12-01') == ''  # Not a close.
+    monkeypatch.setattr(closing, '_trade_days', lambda *args: ['2026-11-30'])
+    assert closing.ledger_reminder(conn, '2026-11-30') == ''

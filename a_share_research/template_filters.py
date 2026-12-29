@@ -5,7 +5,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 from pydantic import TypeAdapter
 
-from a_share_research import reading
+from a_share_research import overview, reading
 from a_share_research.policy import models
 from a_share_research.research_queries import aware_shanghai as instant
 
@@ -62,7 +62,7 @@ def pending(view: dict) -> dict:
     paths = {name: f'/stock/{code}' for code, name in names.items()}
     alerts = view.get('attention') or {}
     groups: dict[str, list[dict]] = {}
-    answered = []
+    answered, standing = [], []
 
     def add(who, text, *, urgent=False, notes=(), url=None, done=False):
         if done:
@@ -89,7 +89,10 @@ def pending(view: dict) -> dict:
     for company in holdings:
         who = names[company['code']]
         for gap in company['gaps']:
-            add(who, gap)
+            if gap == overview.UNSUPPORTED_RESEARCH:
+                standing.append(dict(who=who, text=gap))
+            else:
+                add(who, gap)
         for event in company['announcements']:
             if event['unresolved']:
                 add(who, event['title'], url=event['source_url'] or f"{paths[who]}#evidence-{company['code']}",
@@ -104,7 +107,7 @@ def pending(view: dict) -> dict:
             shown, folded = folded[:1], folded[1:]
         result.append(dict(who=who, path=paths.get(who), count=len(items), shown=shown, folded=folded))
     result.sort(key=lambda group: not any(item['urgent'] for item in group['shown']))
-    return dict(groups=result, answered=answered)
+    return dict(groups=result, answered=answered, standing=standing)
 
 
 def _prompt_line(prompt, names):

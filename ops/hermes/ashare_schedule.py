@@ -12,7 +12,7 @@ import time
 from zoneinfo import ZoneInfo
 
 
-JOBS = ('stop_alert', 'closing', 'advisor_weekly', 'annual_submit', 'annual_status')
+JOBS = ('stop_alert', 'ledger_check', 'closing', 'advisor_weekly', 'annual_submit', 'annual_status')
 # The service queues its steps on workers and bounds how long it waits for them, so running is not a failure. Cron
 # triggers it every ten minutes from 21:00; a slot already delivered stays silent and only the last trigger reports.
 POLLED = ('closing',)

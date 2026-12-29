@@ -89,10 +89,11 @@
     {% for note in item.notes %}<span class="block muted">{{ note.response }}</span>{% endfor %}</li>{% endfor %}</ul>
 </details>
 {% endif %}
-{% if alerts and alerts.watch %}
+{% set watch = (alerts.watch if alerts else [])|list + pending.standing %}
+{% if watch %}
 <details class="watch-list small">
-  <summary>观察中 · {{ alerts.watch|length }} 项</summary>
-  <ul class="facts muted">{% for item in alerts.watch %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}</ul>
+  <summary>观察中 · {{ watch|length }} 项</summary>
+  <ul class="facts muted">{% for item in watch %}<li>{% if item.who %}{{ item.who }} · {% endif %}{{ item.text }}</li>{% endfor %}</ul>
 </details>
 {% endif %}
 </section>

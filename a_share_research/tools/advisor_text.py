@@ -135,6 +135,14 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
     return '\n'.join(lines)
 
 
+def ledger_line(trade_days: Sequence[str], day: str) -> str:
+    """Which trades the evening knew of; one the owner forgot to post is invisible to every figure above it."""
+    if today := trade_days.count(day):
+        return f'账本：今天已入账 {today} 笔成交；如有遗漏，补录后需重新发起决定'
+    last = f'，最近一笔在 {trade_days[-1][5:]}' if trade_days else ''
+    return f'账本：没有今天的成交{last}；如有遗漏，补录后需重新发起决定'
+
+
 def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, behind: Sequence[str] = ()) -> str:
     if evaluation['status'] != 'ready':
         return f"持仓评估未完成，今晚没有风险提醒，不代表没有风险：{error or '未记录原因'}"

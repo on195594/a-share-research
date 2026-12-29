@@ -645,7 +645,7 @@ def scheduled_run(conn, principal, run_id):
 
 
 def expire_scheduled_run(conn, row):
-    text = '' if row['job'] in ('stop_alert', 'annual_submit') else f"{row['slot']} 的定时任务已跨日过期，本次未推送原时段正文。\n"
+    text = '' if row['job'] in ('stop_alert', 'ledger_check', 'annual_submit') else f"{row['slot']} 的定时任务已跨日过期，本次未推送原时段正文。\n"
     return conn.execute("""UPDATE scheduled_runs SET status='expired',finished_at=?,text=?,result=NULL,state=NULL,
                            error=NULL,error_code=NULL WHERE id=? RETURNING *""", (db.now(), text, row['id'])).fetchone()
 

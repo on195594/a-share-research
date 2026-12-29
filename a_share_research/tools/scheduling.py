@@ -61,7 +61,8 @@ def _annual_status(conn, slot, previous):
 
 
 _SLOT_FORMAT = {
-    'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'closing': 'YYYY-MM-DD（当日 21:00 起受理）', 'advisor_weekly': 'GGGG-Www',
+    'stop_alert': 'YYYY-MM-DDTHH:MM（5 分钟整点）', 'ledger_check': 'YYYY-MM-DD',
+    'closing': 'YYYY-MM-DD（当日 21:00 起受理）', 'advisor_weekly': 'GGGG-Www',
     'annual_submit': 'YYYY-MM-DD', 'annual_status': 'YYYY-MM-DDTHH',
 }
 
@@ -100,7 +101,7 @@ def _expired(row, start, now):
         return False
     if job == 'advisor_weekly':
         return now >= start + timedelta(weeks=1) and 'weekly' not in json.loads(row['result'] or '{}')
-    return job in ('closing', 'annual_submit') and start.date() != now.date()
+    return job in ('ledger_check', 'closing', 'annual_submit') and start.date() != now.date()
 
 
 def _view(row):
@@ -206,6 +207,8 @@ def _complete(ctx, row, start):
                 return
             text, state = message
             evaluation_id = result.get('evaluation_id')
+        elif job == 'ledger_check':
+            text = closing.ledger_reminder(conn, row['slot'])
         elif job == 'annual_submit':
             result = service.annual_batch(conn, row['slot'][:4], submit=True, principal=ctx.principal)
         elif job == 'annual_status':

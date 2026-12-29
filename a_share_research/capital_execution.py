@@ -164,6 +164,50 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
     return Matches(None if trades else '首份改变建议后缺少已入账成交记录', trades, dict(by_root))
 
 
+def followed(conn: sqlite3.Connection, account_id: str | None, snapshot: dict, legs: list[dict],
+             changes: list[dict]) -> dict[int, int] | None:
+    """Shares filled per ruled leg while every posting since the freeze carried out this plan, else None.
+
+    The plan was ruled as a whole down to its worst prices, so the rest of it still stands only when nothing else
+    moved: any other entry, a quantity or price outside the ruling, or a void of an earlier entry ends that.
+    """
+    # Records from before the watermark was frozen cannot be told apart from later postings.
+    if account_id is None or (since := snapshot.get('posted_batch_id')) is None:
+        return None
+    if conn.execute("""SELECT 1 FROM account_voids v JOIN account_journal j ON j.id=v.event_id
+                       WHERE j.account_id=? AND v.batch_id>? AND j.batch_id<=? LIMIT 1""",
+                    (account_id, since, since)).fetchone():
+        return None
+    plan = [(leg, valid_until, proposed.get('order'), int(leg['executed_shares']))
+            for leg, _, valid_until, proposed in capital_recommendations.joined_executions(legs, changes)]
+    filled = {int(leg['index']): 0 for leg, *_ in plan}
+    frozen = research_queries.aware_shanghai(snapshot['as_of'])
+    for raw, in conn.execute("""SELECT j.event FROM account_journal j JOIN account_batches b ON b.id=j.batch_id
+                                WHERE j.account_id=? AND b.status='posted' AND b.id>?
+                                  AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id=j.id)
+                                ORDER BY j.occurred_at, j.id""", (account_id, since)):
+        event = json.loads(raw)
+        if event['kind'] not in ('buy', 'sell'):
+            return None
+        at = research_queries.aware_shanghai(event['occurred_at'])
+        if at <= frozen:
+            return None
+        left, price = int(event['shares']), Decimal(str(event['price']))
+        for leg, valid_until, order, shares in plan:
+            if (leg['side'], leg['code']) != (event['kind'], event['code']) or at.date().isoformat() > valid_until or order is None:
+                continue
+            worst = order.get('worst_price')  # Only a sale may have none: it goes through at any price.
+            if worst is not None and (price > Decimal(str(worst)) if leg['side'] == 'buy' else price < Decimal(str(worst))):
+                continue
+            index = int(leg['index'])
+            taken = min(left, shares - filled[index])
+            filled[index] += taken
+            left -= taken
+        if left:
+            return None
+    return filled
+
+
 def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
     """Only a same-close rerun needs the recommendation it supersedes."""
     row = conn.execute("""

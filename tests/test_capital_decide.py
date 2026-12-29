@@ -1579,3 +1579,87 @@ def test_a_failed_replay_stops_reporting_once_the_ledger_is_back(pending_change,
         assert score()['error']
     post_transfer(ctx, 2, [], booked()[-1:], 2000)
     assert score() == unfilled
+
+
+def trade(ctx, version, shares, price, *, side='buy', at='2026-11-30T10:00:00+08:00', held=None, cash=None, extra=(), void=()):
+    sha, = ctx.connection.execute('SELECT opening_evidence FROM account_books').fetchone()
+    held = shares if held is None else held
+    posted = ledger.submit(ctx.connection, ctx.principal, 'fictional-asset-book', dict(
+        expected_version=version, evidence_hashes=[sha], void_event_ids=list(void),
+        events=[*([dict(kind=side, code='601899', shares=shares, price=price, occurred_at=at)] if shares else []), *extra],
+        snapshot=dict(positions={'601899': held} if held else {}, market_values={'601899': held * 29} if held else {},
+                      cash=cash, total_assets=cash + held * 29)), ctx.database.parent / 'account-evidence')
+    assert posted['status'] == 'posted', posted['problems']
+    return posted
+
+
+@pytest.fixture
+def advised(ready_account, monkeypatch, web_module, owner_request):
+    """Advice to buy 100 shares at up to 29.68, read the next morning on every entry point."""
+    ctx, _ = ready_account
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [priced_buy(100)])
+    assert worker.run_once(ctx.connection, 'fast')
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T11:00:00+08:00')
+
+    def read():
+        rec = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
+        page = web_module.home(owner_request('/')).body.decode()
+        web_module.capital_detail(owner_request(f"/capital/{rec['id']}"), rec['id'])
+        assert ('这份建议已不适用' in page) == (rec['applicability']['status'] != 'current')
+        return rec, page
+    return ctx, read
+
+
+def test_the_rest_of_a_plan_stands_after_part_of_it_is_carried_out(advised):
+    ctx, read = advised
+    assert 'filled_shares' not in read()[0]['changes'][0]['legs'][0]
+    trade(ctx, 0, 50, 29.5, cash=15000 - 1475)
+    rec, page = read()
+    assert rec['applicability'] == dict(status='current', reason=None)
+    assert rec['changes'][0]['legs'][0]['filled_shares'] == 50
+    assert '已成交 50 股，还剩 50 股' in page and '最高追到' in page
+    trade(ctx, 1, 50, 29.68, held=100, cash=15000 - 1475 - 1484, at='2026-11-30T10:30:00+08:00')
+    rec, page = read()
+    assert rec['trade_notice'] == '建议已全部按原案成交，无需再下单'
+    assert '已成交 100 股' in page and '最高追到' not in page
+
+
+@pytest.mark.parametrize('case', [
+    dict(shares=100, price=29.69), dict(shares=200, price=29), dict(shares=100, price=29, at='2026-11-27T14:00:00+08:00'),
+    dict(shares=100, price=29, extra=[dict(kind='deposit', cash=1, occurred_at='2026-11-30T10:00:00+08:00')]),
+], ids=['price', 'shares', 'before the freeze', 'other entry'])
+def test_anything_outside_the_ruling_ends_the_whole_plan(advised, case):
+    ctx, read = advised
+    trade(ctx, 0, cash=15000 + len(case.get('extra', ())) - case['shares'] * case['price'], **case)
+    assert read()[0]['applicability']['status'] == 'ledger_changed'
+
+
+def test_a_corrected_entry_is_judged_by_its_correction(advised):
+    ctx, read = advised
+    trade(ctx, 0, 100, 29.9, cash=15000 - 2990)
+    assert read()[0]['applicability']['status'] == 'ledger_changed'
+    event, = ctx.connection.execute('SELECT id FROM account_journal').fetchone()
+    trade(ctx, 1, 100, 29.5, cash=15000 - 2950, void=[event])
+    assert read()[0]['changes'][0]['legs'][0]['filled_shares'] == 100
+
+
+def test_posting_refreshes_the_monitor_and_survives_a_failed_capture(ready_account, monkeypatch):
+    from a_share_research.policy import registry as policies
+
+    ctx, _ = ready_account
+    conn = ctx.connection
+    sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+    batch = dict(expected_version=0, evidence_hashes=[sha],
+                 events=[dict(kind='buy', code='601899', shares=100, price=29, occurred_at=CLOSE.replace(hour=14).isoformat())],
+                 snapshot=dict(positions={'601899': 100}, market_values={'601899': 2900}, cash=12100, total_assets=15000))
+    with monkeypatch.context() as offline:
+        def unavailable(*args):
+            raise policies.PolicyError('行情输入采集失败', 503)
+        offline.setattr(policy_service, '_bounded_collect', unavailable)
+        failed = invoke(ctx, 'account_submit', {'batch': batch})['data']
+    assert failed['status'] == 'posted' and failed['monitor'] == dict(evaluation_id=None, error='行情输入采集失败')
+    again = invoke(ctx, 'account_submit', {'batch': batch})['data']
+    assert again['receipt_id'] == failed['receipt_id'] and again['monitor']['error'] is None
+    assert overview.home_overview(conn)['policy']['current']
+    assert invoke(ctx, 'account_submit', {'batch': batch})['data'] == again

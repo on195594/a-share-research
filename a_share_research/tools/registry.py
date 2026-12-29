@@ -19,8 +19,9 @@ from a_share_research import api_keys, batches, capital_decide, cycle_review, db
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
 from a_share_research.core import trading_costs
-from a_share_research.core.market_data import ProviderTransportError
+from a_share_research.core.market_data import MarketDataError, ProviderTransportError
 from a_share_research.industry import industry_cache_path
+from a_share_research.market import redact_error
 from a_share_research.policy import account_view, registry as policies, service as policy_service
 from a_share_research.prompts import load_texts, schema_for, tool_wording
 from a_share_research.tools import scheduling
@@ -108,7 +109,7 @@ class ScanRead(ScanView):
 
 
 class ScheduleRun(Arguments):
-    job: Literal['stop_alert', 'closing', 'advisor_weekly', 'annual_submit', 'annual_status']
+    job: Literal['stop_alert', 'ledger_check', 'closing', 'advisor_weekly', 'annual_submit', 'annual_status']
     slot: str = Field(min_length=1, max_length=16)
 
 
@@ -953,12 +954,26 @@ def _store_evidence(ctx: Context, args: EvidenceUpload) -> Payload:
     return Payload(data={'sha256': evidence.store(_evidence_directory(ctx), content)})
 
 
+def _evaluate_posting(ctx: Context, receipt_id: int) -> dict:
+    """Bring stops and reminders up to a posting. It is already durable, so a failed capture is only reported."""
+    try:
+        activation = policies.read_activation(ctx.connection)
+        if activation is None:
+            raise policies.PolicyError('生效政策尚未启用')
+        saved = policy_service.evaluate_monitor(ctx.connection, ctx.principal, ctx.database,
+                                                f"posting:{receipt_id}:{activation['id']}", activation['id'])
+    except (policies.PolicyError, ledger.LedgerError, MarketDataError, ProviderTransportError) as exc:
+        return dict(evaluation_id=None, error=redact_error(exc))
+    return dict(evaluation_id=saved['id'], error=None)
+
+
 def _account_submit(ctx: Context, args: AccountSubmit) -> Payload:
     result = ledger.submit(ctx.connection, ctx.principal, args.bound_id, args.batch, _evidence_directory(ctx))
     if result['status'] == 'posted':
         result |= policy_service.register_new_baselines(
             ctx.connection, ctx.principal, args.bound_id, result['receipt_id'],
             industry_cache_path(ctx.database.resolve().parent))
+        result['monitor'] = _evaluate_posting(ctx, result['receipt_id'])
     return Payload(data=result)
 
 
@@ -1021,7 +1036,7 @@ _TOOLS = (
     _tool('account_evidence', EvidenceUpload, Payload, _store_evidence, access='write'),
     _tool('account_state', Account, AccountStateData,
           partial(_authorized_read, ledger.state)),
-    _tool('account_submit', AccountSubmit, Payload, _account_submit, access='write', destructive=True),
+    _tool('account_submit', AccountSubmit, Payload, _account_submit, access='write', collects=True, destructive=True),
     _tool('account_events', AccountEvents, AccountEventsData,
           partial(_authorized_read, ledger.events)),
     _tool('account_receipt', AccountReceipt, AccountReceiptData,

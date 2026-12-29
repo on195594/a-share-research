@@ -15,7 +15,7 @@ from a_share_research import (
     capital_recommendations, capital_snapshot, daily_review, db, market, overview, ready_set, research_queries, scans,
     service,
 )
-from a_share_research.account import LedgerError
+from a_share_research.account import LedgerError, position_store
 from a_share_research.core.market_data import MarketDataError
 from a_share_research.policy import account_view, domain, models, registry
 from a_share_research.report import BlindSecondCheckRun
@@ -39,6 +39,28 @@ def _closes(conn) -> list[str]:
     opened, = conn.execute('SELECT opened_at FROM account_books WHERE account_id=?', (account,)).fetchone()
     days = capital_snapshot.trading_days(opened, datetime.fromisoformat(db.now()), market.CloseHistory())
     return [day.isoformat() for day in sorted(days)]
+
+
+def _trade_days(conn, account: str) -> list[str]:
+    events = (json.loads(row['event']) for row in position_store.active_journal(conn, account))
+    return sorted(e['occurred_at'][:10] for e in events if e['kind'] in ('buy', 'sell'))
+
+
+def ledger_reminder(conn, day: str) -> str:
+    """Ask before the evening decision for trades the ledger may lack, only on a day that had advice to act on."""
+    if _closes(conn)[-1] != day:
+        return ''
+    account = account_view.bound_account_id(conn)
+    unposted = conn.execute("SELECT id, status, created_at FROM account_batches WHERE account_id=? ORDER BY id DESC LIMIT 1", (account,)).fetchone()
+    if unposted is not None and unposted['status'] != 'posted' and unposted['created_at'][:10] == day:
+        return f"🧾 对账回执 #{unposted['id']} 还没入账。21:00 前补好，今晚的资金决定才会按最新持仓计算。\n"
+    if day in _trade_days(conn, account):
+        return ''
+    advice = conn.execute("""SELECT 1 FROM capital_recommendations r, json_each(r.proposal, '$.changes') c
+                             WHERE r.account_scope=? AND r.close_day<? AND c.value ->> '$.valid_until'>=? LIMIT 1""",
+                          (overview.bound_scope(conn), day, day)).fetchone()
+    return ('🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的资金决定才会按最新持仓计算；没有就不用管。\n'
+            if advice else '')
 
 
 def _held(conn) -> set[str]:
@@ -223,7 +245,8 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                     # A newer report has withdrawn the one this signal was read from.
                     opportunities = [p for p in saved.monitoring['review_prompts'] if p['kind'] == 'research_opportunity'
                                      and _still_current(conn, p)]
-            sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside),
+            sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside)
+                         + '\n' + advisor_text.ledger_line(_trade_days(conn, account), day),
                          advisor_text.reminder_text(review['evaluation'] | dict(stale_reason=stale), names,
                                                     progress.get('evaluation_error'), behind)]
         disclosures = advisor_text.scan_text(found, held, outcomes)
