@@ -260,17 +260,31 @@ def review_prompt(material: Material, submission: Submission, *, draft: dict, do
     """The first round gives the whole frozen memo; later rounds in the same session add the prior issues."""
     template = "research/review.j2" if previous is None else "research/review_followup.j2"
     summary = valuation.program_summary(draft.get("valuation"), material.table, material.market_date)
+    changes, restored = _draft_revisions(draft, summary, material)
     return {"system_prompt": render_prompt("research/review_system.j2"),
             "prompt": render_prompt(template, memo=submission.memo, decision=submission.decision,
-                                    summary=summary, revisions=_draft_revisions(draft, summary, material), doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
+                                    summary=summary, revisions=changes, restored=restored, reviewer_only=_prior_numbers(material),
+                                    hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}",
+                                    researched=(material.extra.get("prior") or {}).get("researched"),
+                                    doubts=doubts, reasons=DOUBT_TEXTS, previous=previous or [],
                                     responses=responses or [], holdings=_holdings_status(material),
                                     searches=material.extra.get("announcement_searches") or [])}
 
 
-def _draft_revisions(draft: dict, summary: dict | None, material: Material) -> revisions.Revisions | None:
+def _prior_numbers(material: Material) -> bool:
+    """Whether the reviewer is shown previous assumptions, which a blind author must not inherit."""
+    prior = material.extra.get("prior") or {}
+    return bool(prior.get("valuation") or prior.get("forecasts"))
+
+
+def _draft_revisions(draft: dict, summary: dict | None, material: Material,
+                     ) -> tuple[revisions.Revisions | None, revisions.Restorations | None]:
+    """The comparison readers also get, and the one-assumption restorations only the reviewer sees."""
     if not (prior := material.extra.get("prior")):
-        return None
-    return revisions.compare(prior, revisions.terms(draft, (summary or {}).get("hurdle_price")), material.table)
+        return None, None
+    terms = revisions.terms(draft, (summary or {}).get("hurdle_price"))
+    return (revisions.compare(prior, terms, material.table),
+            revisions.restorations(prior, terms, material.table, material.market_date))
 
 
 def _batches(questions: dict[str, dict], state: dict[str, dict]) -> list[dict]:
@@ -289,8 +303,7 @@ def _support_questions(entries: dict[str, memo.Entry], uncited: dict[str, memo.E
                       "instructions": render_prompt("research/classify_support_uncited.j2", key=k).rstrip("\n"),
                       "criteria": UNCITED_CRITERIA} for k in uncited}
     return _batches(questions, {
-        "claims": {k: e.text for k, e in entries.items()},
-        "evidence": {k: memo.evidence_text(e.cites, material) for k, e in entries.items()},
+        "items": {k: {"claim": e.text, "evidence": memo.evidence_text(e.cites, material)} for k, e in entries.items()},
         "sentences": {k: e.text for k, e in uncited.items()}})
 
 
@@ -399,7 +412,11 @@ class ResearchSession:
         # Only a settled blocking round was disclosed. Never fall back to an unfinished critique.
         last = next(r for r in reversed(self.review_rounds)
                     if any(issue["id"] == self.blocking[0]["id"] for issue in r["issues"]))
-        return {"critique": last["critique"], "problems": _public_blocking(self.blocking)}
+        return self._author_critique(last) | {"problems": _public_blocking(self.blocking)}
+
+    def _author_critique(self, round_: dict) -> dict:
+        """A critique that may weigh the previous assumptions stays with the reviewer and the readers."""
+        return {} if _prior_numbers(self.material) else {"critique": round_["critique"]}
 
     def _context(self):
         limits = self.active_profile.profile.limits
@@ -546,8 +563,7 @@ class ResearchSession:
             self._stage("failed")
             return {"status": "failed", "problems": public}
         self._stage("author")
-        return {"status": "rejected", "stage": "review", "problems": public,
-                "critique": self.review_rounds[-1]["critique"]}
+        return {"status": "rejected", "stage": "review", "problems": public} | self._author_critique(self.review_rounds[-1])
 
     def _classify_result(self, args: dict) -> dict:
         if self._pending is None:

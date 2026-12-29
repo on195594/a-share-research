@@ -11,6 +11,7 @@ from a_share_research import db, memo, research, research_mcp, research_queries,
 from a_share_research.material import Material
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research.research_mcp import ResearchSession
+from a_share_research.research_tools import calculate
 from a_share_research.sources import Document
 from support import memos
 from support.reports import MATERIAL as MOUTAI
@@ -138,12 +139,12 @@ def submit(session, text: str, decision: dict = DECISION):
 
 def answers(request: dict, contradicted: float = 0.02, absent: float = 0.02, uncited: float = 0.1, only: str = "") -> dict:
     """The given verdict for cited sentences containing `only`, consistent for the others."""
-    claims = request["context"]["state"].get("claims", {})
+    items = request["context"]["state"]["items"]
 
     def answer(key: str, question: dict) -> dict:
         if question["type"] == "bool":
             return {"type": "bool", "probability": uncited}
-        c, a = (contradicted, absent) if only in claims[key] else (0.02, 0.02)
+        c, a = (contradicted, absent) if only in items[key]["claim"] else (0.02, 0.02)
         return {"type": "choice", "choice": "consistent", "confidence": 0.5,
                 "probabilities": {"consistent": 1 - c - a, "contradicted": c, "absent": a}}
     return {"answers": {k: answer(k, q) for k, q in request["context"]["questions"].items()},
@@ -152,6 +153,77 @@ def answers(request: dict, contradicted: float = 0.02, absent: float = 0.02, unc
 
 def failed_classifier() -> dict:
     return {"answers": None, "stop_reason": "error", "error": "down", "usage": None, "seconds": 0.1, "identity": {}}
+
+
+def asked(receipt: dict, sentence: str) -> str:
+    """The evidence sent to the classifier with the one cited claim containing `sentence`."""
+    states = [r["context"]["state"] for r in receipt["requests"]]
+    [found] = [item["evidence"] for s in states for item in s["items"].values() if sentence in item["claim"]]
+    return found
+
+
+def test_table_evidence_names_the_subject_and_what_each_date_covers(session):
+    # 工业富联: correct cumulative margins were called a conflict because the row gave only period-end dates.
+    session.material.table += [
+        {"id": "T.gross_margin", "label": "毛利率", "unit": "%",
+         "values": {"2026-03-31": "7.35", "2026-06-30": "7.15", "2026-09-30": "7.09"}},
+        {"id": "T.revenue_q", "label": "营业总收入（单季，本期累计减上季累计）", "unit": "亿元", "values": {"2026-09-30": "1210.89"}},
+        {"id": "T.inventory", "label": "存货", "unit": "亿元", "values": {"2026-09-30": "35.20"}}]
+    margin = "今年一季度、上半年、前三季度累计毛利率为 7.35%、7.15%、7.09%。"
+    mixed = "第三季度收入 1210.89 亿元，期末存货 35.20 亿元。"
+    receipt = submit(session, memo_text().replace(
+        "## 经营\n", f"## 经营\n{margin}[T.gross_margin]\n{mixed}[T.revenue_q 2026-09-30; T.inventory 2026-09-30]\n"))
+    lines = asked(receipt, margin)
+    assert "中国电信·毛利率" in lines
+    for covered, value in (("2026年一季度累计", "7.35"), ("2026年上半年累计", "7.15"), ("2026年前三季度累计", "7.09")):
+        assert any(covered in part and value in part for part in lines.split("；"))
+    quarter, balance = asked(receipt, mixed).splitlines()
+    assert "2026年第三季度单季" in quarter and "2026-09-30 期末" in balance and "累计（" not in balance
+
+
+SUBSIDIARY = """被担保人为公司全资子公司沪士泰国。
+单位：万元
+项目        2026年1-11月    2026年1-6月
+营业收入      210,000.00      90,000.00
+净利润         51,234.56      18,449.79"""
+
+
+def test_calculation_evidence_reaches_the_source_of_every_input(session):
+    # 沪电股份: eleven months less the first half is July to November, but the evidence showed two bare amounts.
+    m = session.material
+    m.extra["sources"]["D1"]["pages"][2] = m.extra["sources"]["D1"]["raw_pages"][2] = SUBSIDIARY
+    line = {"source": "D1", "page": 2, "line": 5, "unit": "万元"}
+    m.table.append(calculate(m.table, "差额用途", "difference", line | {"value": "51234.56", "label": "泰国净利润", "period": "前11月"},
+                             line | {"value": "18449.79", "label": "泰国净利润", "period": "上半年"}, material=m))
+    m.table.append(calculate(m.table, "占比用途", "ratio_pct", {"ref": "C.1"}, {"ref": "T.net_profit", "period": "2026-09-30"}, material=m))
+    assert m.table[-2]["values"] == {"result": "32784.77"}
+    claim, share = "泰国子公司 7—11 月净利润 32784.77 万元。", "这相当于前三季度归母净利润的 1.25%。"
+    receipt = submit(session, memo_text().replace("## 经营\n", f"## 经营\n{claim}[C.1]\n{share}[C.2]\n"))
+    shown = asked(receipt, claim)
+    result, left, right = shown.index("32784.77"), shown.index("left：51234.56万元"), shown.index("right：18449.79万元")
+    assert result < left < right
+    for operand in (shown[left:right], shown[right:]):
+        # The header and subject come from the disclosure; the author's own period is marked as a claim.
+        assert "2026年1-11月    2026年1-6月" in operand and "沪士泰国" in operand and "2026年第三季度报告》第2页" in operand
+        assert "作者标注「泰国净利润，" in operand
+    assert "差额用途" not in shown
+    # A calculation built on another one carries that one's inputs too.
+    chained = asked(receipt, share)
+    assert "中国电信·归母净利润，2026年前三季度累计" in chained and "left：51234.56万元" in chained
+
+
+def test_a_wider_population_with_the_same_figure_is_still_judged_and_reaches_the_reviewer(session):
+    # 万辰集团: a figure about members who bought in the month was written as one about all members.
+    source = "第三季度各月交易会员的人均购买次数均超过 3 次，同比增长 14.84%。"
+    m = session.material
+    m.extra["sources"]["D1"]["pages"][2] = m.extra["sources"]["D1"]["raw_pages"][2] = source
+    claim = "三季度全体会员人均每月购买超过 3 次，同比增长 14.84%。"
+    receipt = submit(session, memo_text().replace("## 经营\n", f"## 经营\n{claim}[D1 p2 L1]\n"))
+    assert receipt["status"] == "classify" and source in asked(receipt, claim)
+    receipt = session._classify_result({"results": [answers(r, contradicted=0.9, only=claim) for r in receipt["requests"]]})
+    [doubt] = session.doubts
+    assert doubt["sentence"] == claim and doubt["reason"] == "contradicted"
+    assert source in receipt["prompt"] and memo_text().splitlines()[1] in receipt["prompt"]
 
 
 def test_uncited_figure_cannot_borrow_its_neighbours_citation(session):

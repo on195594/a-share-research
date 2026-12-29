@@ -66,10 +66,10 @@ sources
 # 上次复核退回（中断恢复）
 工作区中的 report.md 与 decision.json 已恢复到上次冻结提交稿。请按复核退回规则处理以下已公开意见与阻断问题后重新提交：
 
-复核意见：
+{% if last_rejection.critique is defined %}复核意见：
 {{ last_rejection.critique }}
 
-阻断问题：
+{% endif %}阻断问题：
 {% for p in last_rejection.problems %}- {{ p.id }}：{{ p.problem }}{% if p.evidence %}（依据：{{ p.evidence }}）{% endif %}
 {% endfor %}
 {%- endif %}

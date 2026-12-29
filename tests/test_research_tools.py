@@ -261,7 +261,7 @@ def test_research_session_hands_frozen_submission_to_review_without_author_metho
         memos.write(session, memos.TEXT.replace('现金转化仍需核对', '提交后的改写'), forecasts=[])
         answers = memos.classified(receipt)
         [(batch, key)] = [(batch, key) for request, batch in zip(receipt['requests'], answers['results'], strict=True)
-                          for key, claim in request['context']['state']['claims'].items() if '现金转化仍需核对' in claim]
+                          for key, item in request['context']['state']['items'].items() if '现金转化仍需核对' in item['claim']]
         batch['answers'][key] = {'choice': 'contradicted',
                                  'probabilities': {'consistent': 0.02, 'contradicted': 0.96, 'absent': 0.02}}
         result = session._call("classify_result", answers).structured_content

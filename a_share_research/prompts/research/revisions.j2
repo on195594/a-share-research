@@ -4,3 +4,20 @@
 {% else %}所比较的数字没有变化。
 {% endfor %}{% for reason in revisions.not_compared %}未比较：{{ reason }}。
 {% endfor %}
+{% if reviewer_only %}
+## 假设还原（仅供复核：按本稿价格、期限，每次只换回上次的一项假设。“三情景”指同一指标一起换回，不与单项叠加）
+{% macro result(o) %}门槛价 {{ "%.2f" | format(o.hurdle_price) }} 元，期望年化 {{ "%.2f" | format(o.annual_return_pct) }}%，{{ "达到" if o.meets else "未达" }} {{ hurdle_pct }}% 门槛{% endmacro %}
+{%- if restored %}本稿：{{ result(restored.current) }}。
+{% for i in restored["items"] if i.crosses or not i.outcome %}- {% if i.crosses %}【跨线】{% endif %}{{ i.item }}：本稿 {{ i.after }}，换回上次的 {{ i.before }}，{% if i.outcome %}{{ result(i.outcome) }}{% else %}无法测算{% endif %}。
+{% else %}未发现还原后跨线的假设。
+{% endfor %}
+{%- if restored["items"] | selectattr("crosses") | list %}【跨线】表示单凭这一项的改动，现价就换到了门槛的另一边。按本期证据核查跨线项，在 critique 说明依据，区分：
+- 新事实：上次研究{% if researched %}（{{ researched }}）{% endif %}之后才披露或发生，并且足以支撑改动的幅度。写出是哪一条。
+- 重估：上次已有的事实，这次换了判断。写明理由站不站得住。
+- 缺依据：稿件未给出支持新假设的证据。看不出变化原因时说无法判断，不猜作者动机。
+改动本身和缺依据都不是退回理由，只有查实的错误才进 issues。
+{% endif %}
+{%- else %}两次没有同口径、同年度的估值，未作还原。
+{% endif %}
+作者看不到上次的数字。issues 会原样退给作者，只写本期证据和错误，不提上次的假设、门槛价和还原结果；也不要用 calculate 重算它们，计算行会进作者工作区。critique 不退给作者，要改的错误都写进 issues。
+{% endif %}

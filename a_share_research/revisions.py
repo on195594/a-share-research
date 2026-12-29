@@ -21,6 +21,22 @@ class Revisions(TypedDict):
     not_compared: list[str]  # Why some numbers are missing here; an empty `changed` says nothing about those.
 
 
+class Outcome(TypedDict):
+    hurdle_price: float
+    annual_return_pct: float
+    meets: bool  # Judged before rounding, so it can disagree with what the two rounded numbers suggest.
+
+
+class Restored(Change):
+    outcome: Outcome | None  # None when the previous number cannot be priced here.
+    crosses: bool
+
+
+class Restorations(TypedDict):
+    current: Outcome
+    items: list[Restored]
+
+
 def pricing(value, hurdle) -> dict | None:
     """The assumptions behind a price, or None when the report did not price or an old record is incomplete."""
     if not isinstance(value, Mapping) or "not_priced" in value or hurdle is None or hurdle <= 0:
@@ -106,3 +122,49 @@ def compare(before: Mapping, after: Mapping, table: list) -> Revisions:
     return {"changed": [{"item": k, "before": old.get(k, "未设"), "after": new.get(k, "未设")}
                         for k in old | new if old.get(k) != new.get(k)],
             "not_compared": not_compared}
+
+
+def _outcome(priced: Mapping, table: list, market_date: str) -> Outcome:
+    calc = valuation.compute_validated(priced, table, market_date)
+    v2 = calc["v2"]
+    return {"hurdle_price": round(v2["support_below"], 2), "annual_return_pct": round(v2["annual_return"] * 100, 2),
+            "meets": calc["close"] <= v2["support_below"]}
+
+
+def restorations(before: Mapping, after: Mapping, table: list, market_date: str) -> Restorations | None:
+    """Put one changed assumption at a time back into this draft's pricing, at the same price and horizon.
+
+    For the reviewer only. None when the two reports did not price the same basis and years: a multiple or a
+    probability then belongs to another exit.
+    """
+    was, now = before.get("valuation"), after.get("valuation")
+    if not was or not now or (was["basis"], was["years"]) != (now["basis"], now["years"]):
+        return None
+    scenarios, old = now["scenarios"], was["scenarios"]
+    span = f"{now['years'][0]}–{now['years'][-1]}"
+    variants = {"派息率": now | {"payout_pct": was["payout_pct"]}}
+    texts = [_pricing_items(side, side["years"], True) for side in (was, now)]
+    # Probabilities must move together. Multiple profit (or PE) revisions can jointly cross
+    # the hurdle even if no one scenario does. Avoid repeating a single changed scenario.
+    for key, label in (("probability", "概率"), ("profit", f" {span} 年利润"), ("exit_pe", "退出市盈率")):
+        changed = {n: s | {key: old[n][key]} for n, s in scenarios.items() if s[key] != old[n][key]}
+        if key != "probability":
+            for name, replacement in changed.items():
+                variants[f"{name}情景{label}"] = now | {"scenarios": scenarios | {name: replacement}}
+        if len(changed) > 1:
+            group = f"三情景{label}"
+            variants[group] = now | {"scenarios": scenarios | changed}
+            for shown in texts:
+                shown[group] = " / ".join(f"{n} {shown[f'{n}情景{label}']}" for n in valuation.SCENARIOS)
+    current = _outcome(now, table, market_date)
+    items: list[Restored] = []
+    for label, priced in variants.items():
+        if priced == now:
+            continue
+        try:
+            outcome = _outcome(priced, table, market_date)
+        except valuation.CalculationError:
+            outcome = None
+        items.append({"item": label, "before": texts[0][label], "after": texts[1][label], "outcome": outcome,
+                      "crosses": outcome is not None and outcome["meets"] != current["meets"]})
+    return {"current": current, "items": items}

@@ -9,7 +9,8 @@ import re
 from dataclasses import dataclass, field
 
 from a_share_research import evidence
-from a_share_research.material import Material
+from a_share_research.core.market_data import QUARTER_ENDS
+from a_share_research.material import METRICS, Material
 from a_share_research.report import VERDICTS
 from a_share_research.workspace import MAX_LINES, page_text
 
@@ -21,6 +22,13 @@ REF_CITE = re.compile(r"((?:[TMCX]|P\d{6})\.[^\s;；,，]+)(?:\s+([^\s;；,，]+
 HEADING = re.compile(r"^##\s+(.+?)\s*$", re.M)
 LIST_ITEM = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.、)])\s+")
 SENTENCE = re.compile(r"[^。！？!?\n]+[。！？!?]*")
+STATEMENT_REF = re.compile(r"(?:P\d{6}\.)?T\.([a-z_]+?)(_q)?")
+BALANCES = {key for key, _, _, statement, *_ in METRICS if statement == "balance"} | {
+    "bps", "debt_ratio", "minority_equity", "invested_capital"}
+FLOWS = {key for key, *_ in METRICS} - BALANCES | {"ebit", "roic"}
+CUMULATIVE = ("一季度", "上半年", "前三季度", "全年")
+# A calculation operand cites one table line; its column periods and units stand in the lines above it.
+HEADER_LINES = 8
 
 
 @dataclass
@@ -259,25 +267,69 @@ def issue_locations(index: list[dict], cites: list[dict]) -> list[int]:
     return [i for i, item in enumerate(index) if any(overlaps(c, r) for c in item["cites"] for r in cites)]
 
 
+def _period(ref: str, period: str) -> str:
+    """Name what a statement date covers: the same date ends a cumulative flow, a single quarter or a balance."""
+    metric = STATEMENT_REF.fullmatch(ref)
+    if period[5:] not in QUARTER_ENDS:
+        return period
+    year, quarter = period[:4], QUARTER_ENDS.index(period[5:])
+    if metric and metric[2]:
+        return f"{year}年第{'一二三四'[quarter]}季度单季（{period}）"
+    if metric and metric[1] in BALANCES:
+        return f"{period} 期末"
+    if metric and metric[1] in FLOWS or ref.startswith(("X.forecast.", "X.express.")):
+        return f"{year}年{CUMULATIVE[quarter]}累计（{period}）"
+    return period
+
+
+def _subject(ref: str, material: Material) -> str:
+    """Peer and industry labels already carry their name; the company's own rows do not."""
+    return f"{material.name}·" if ref.startswith(("T.", "M.")) else ""
+
+
+def _operand_text(item: dict, titles: dict[str, str], material: Material) -> str:
+    """One input of a calculation with its own source. The author's label and period are claims, not evidence."""
+    value = f"{item.get('value', '')}{item.get('unit', '')}"
+    if "assumption" in item:
+        return f"{value}，作者假设「{item['assumption']}」"
+    if "quote" not in item:
+        ref, period = item.get("ref", ""), item.get("period", "")
+        return f"{value}，[{ref}] {_subject(ref, material)}{item.get('label', '')}" + (f"，{_period(ref, period)}" if period != "result" else "")
+    source, page, line = item["source"], item["page"], item.get("line", 1)
+    above = evidence.cited_lines(page_text(material, source, page) or "", max(1, line - HEADER_LINES), line - 1)
+    return (f"{value}，作者标注「{item.get('label', '')}，{item.get('period', '')}」，"
+            f"{source}《{titles.get(source, '')}》第{page}页原文：{item['quote']}" + (f"\n  上文：{above}" if above else ""))
+
+
 def evidence_text(cites: list[dict], material: Material) -> str:
-    """What the classifier reads as support: cited lines, the cited table periods, calculation results."""
+    """What the classifier reads as support: cited lines, the cited table periods, and calculations down to
+    the source of every input, so it can judge what a figure measures without redoing the arithmetic."""
     rows = {r["id"]: r for r in material.table}
-    sources = material.source_registry()
-    parts = []
-    for cite in cites:
+    titles: dict[str, str] = {}
+    for key, source in material.source_registry().items():
+        doc = source["document"]
+        titles[key] = " ".join(filter(None, (doc.get("name"), doc.get("title"))))
+    parts, shown = [], set()
+    pending = list(cites)
+    for cite in pending:  # grows with the calculations that a cited one builds on
         if "quote" in cite:
-            title = sources.get(cite["source"], {}).get("document", {}).get("title", "")
-            parts.append(f"{cite['source']}《{title}》第{cite['page']}页原文：{cite['quote']}")
+            parts.append(f"{cite['source']}《{titles.get(cite['source'], '')}》第{cite['page']}页原文：{cite['quote']}")
             continue
-        row = rows.get(cite["ref"])
-        if row is None:
+        ref, row = cite["ref"], rows.get(cite["ref"])
+        values = (row or {}).get("values", {})
+        period = cite.get("period") if cite.get("period") in values else None
+        if row is None or (ref, period) in shown:
             continue
-        values = row.get("values", {})
-        if cite.get("period") in values:
-            values = {cite["period"]: values[cite["period"]]}
-        shown = "；".join(f"{k} {v}" for k, v in values.items())
-        calc = row.get("calculation")
-        detail = f"（计算：{calc.get('formula', '')}；输入：" + "；".join(
-            f"{i.get('label', '')} {i.get('value', '')}{i.get('unit', '')}" for i in calc.get("inputs", [])) + "）" if calc else ""
-        parts.append(f"[{cite['ref']}] {row.get('label', '')}（{row.get('unit', '')}）：{shown}{detail}")
+        shown.add((ref, period))
+        text = "；".join(str(v) if k == "result" else f"{_period(ref, k)} {v}"
+                        for k, v in values.items() if period in (None, k))
+        parts.append(f"[{ref}] {_subject(ref, material)}{row.get('label', '')}（{row.get('unit', '')}）：{text}")
+        if calc := row.get("calculation"):
+            formula, inputs = calc.get("formula", ""), calc.get("inputs", [])
+            names = ["left", "right"] if "left" in formula else []
+            parts[-1] += f"（程序已验算：{formula}）"
+            for i, item in enumerate(inputs):
+                name = names[i] if i < len(names) else f"输入{i + 1}"
+                parts.append(f"  {name}：{_operand_text(item, titles, material)}")
+            pending += [{"ref": i["ref"]} for i in inputs if i.get("ref", "").startswith("C.")]
     return "\n".join(parts)
