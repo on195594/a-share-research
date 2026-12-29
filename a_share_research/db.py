@@ -717,13 +717,11 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT scope,close_day,ledger_version FROM capital_decision_tasks",
                   "SELECT question FROM portfolio_analysis_tasks",
                   "SELECT kind,id,status FROM fast_task_activity",
-                  "SELECT close_day,ledger_version FROM capital_recommendations"):
+                  "SELECT close_day,ledger_version FROM capital_recommendations",
+                  "SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses",
+                  "SELECT account_id,cycle_id,code,status,stop_price,reason,review_on,recheck_price,created_by,created_at "
+                  "FROM stop_acknowledgements"):
         conn.execute(query + " LIMIT 1").fetchone()
-    if "capital_responses" in REQUIRED_TABLES:
-        conn.execute("SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses LIMIT 1").fetchone()
-    if "stop_acknowledgements" in REQUIRED_TABLES:
-        conn.execute("SELECT account_id,cycle_id,code,status,stop_price,reason,review_on,recheck_price,created_by,created_at "
-                     "FROM stop_acknowledgements LIMIT 1").fetchone()
     return version
 
 
