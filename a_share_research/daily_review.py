@@ -63,10 +63,8 @@ def _evaluation(conn: sqlite3.Connection, day: str, earlier: Sequence[str]) -> d
     reminders = []
     for code, reason, text, urgent in items:
         days, at_least = streaks.get((code, reason), (1, False))
-        reminders.append(dict(code=code, name=names.get(code), text=text, urgent=urgent, days=days,
-                              at_least=at_least, reason_code=reason))
-    reminders += [dict(code=code, name=names.get(code), text=text, urgent=False, days=1,
-                       at_least=False, reason_code=None)
+        reminders.append(dict(code=code, name=names.get(code), text=text, urgent=urgent, days=days, at_least=at_least))
+    reminders += [dict(code=code, name=names.get(code), text=text, urgent=False, days=1, at_least=False)
                   for code, text in models.dividend_lines(snapshot)]
     return result | dict(status='ready', at=saved['created_at'], evaluation_id=saved['id'], reminders=reminders)
 

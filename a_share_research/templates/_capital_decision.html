@@ -17,7 +17,7 @@
     <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
     {% if recommendation.decision == 'change' %}
     {% if recommendation.owner_response %}<p class="small muted">处理记录：{{ recommendation.owner_response.label }}{% if recommendation.owner_response.note %} · {{ recommendation.owner_response.note }}{% endif %}</p>
-    {% elif not recommendation.superseded_by %}<p class="small"><a href="/capital/{{ recommendation.id }}#response">登记处理结果</a></p>{% endif %}
+    {% elif not recommendation.superseded_by %}<p class="small"><a href="/capital/{{ recommendation.id }}#response">没照做？记下原因</a></p>{% endif %}
     {% endif %}
     {% endif %}
   </div>

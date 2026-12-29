@@ -69,44 +69,6 @@
   <p>{{ thesis.l1 }}</p><p>{{ thesis.l2 }}</p>{% endfor %}</details>
 {% endif %}
 {% if policy_current %}{{ monitor_items(company.policy, code) }}{% endif %}
-{% set ack = company.stop_acknowledgement %}
-{% if ack and (ack.record or ack.can_acknowledge) %}
-<section class="policy-section" id="stop-ack" aria-labelledby="stop-ack-title">
-  <h2 id="stop-ack-title">第一档止损处理登记</h2>
-  {% if ack.record %}
-  {% if ack.active %}
-  <p>当前<strong>观察中</strong>：止损线 <span class="num">{{ ack.record.stop_price }}</span> · 理由：{{ ack.record.reason }} · 复核日 <span class="date">{{ ack.record.review_on }}</span>{% if ack.record.recheck_price %} · 重检价 <span class="num">{{ ack.record.recheck_price }}</span>{% endif %} <span class="small muted date">{{ ack.record.created_at | shanghai_minute }}</span></p>
-  {% if holdings_actions %}
-  <details class="block"><summary>撤销第一档止损观察登记</summary>
-    <form class="search narrow" method="post" action="/stock/{{ code }}/stop-acknowledgement">
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <input type="hidden" name="action" value="withdraw">
-      <label for="stop-ack-withdraw-reason">撤销备注（可选）</label>
-      <input id="stop-ack-withdraw-reason" type="text" name="reason" maxlength="{{ ack.max_reason }}" placeholder="例如：情况变化，恢复提醒">
-      <div class="actions"><button class="btn secondary" type="submit">撤销登记，恢复提醒</button></div>
-    </form>
-  </details>
-  {% endif %}
-  {% elif ack.inactive_reason %}
-  <p class="small muted">最近登记已失效（{{ ack.inactive_reason }}）{% if ack.record.reason %} · 原理由：{{ ack.record.reason }}{% endif %}</p>
-  {% endif %}
-  {% endif %}
-  {% if ack.can_acknowledge and holdings_actions and not ack.active %}
-  <form class="search narrow" method="post" action="/stock/{{ code }}/stop-acknowledgement">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="action" value="acknowledge">
-    <p class="small muted">当前第一档止损线 <span class="num">{{ ack.stop_price }}</span>{% if ack.current_price %}，现价 <span class="num">{{ ack.current_price }}</span>{% endif %}。登记只将展示与盘中第一档提醒移至观察中，不改政策计算、第二档止损或资金决定待复查项。</p>
-    <label for="stop-ack-reason">处理理由（必填）</label>
-    <input id="stop-ack-reason" type="text" name="reason" maxlength="{{ ack.max_reason }}" required placeholder="例如：等待中报验证，暂不处理第一档提醒">
-    <label for="stop-ack-review-on">复核日（必填，晚于今天且不超过 30 天）</label>
-    <input id="stop-ack-review-on" type="date" name="review_on" min="{{ ack.min_review_on }}" max="{{ ack.max_review_on }}" value="{{ ack.default_review_on }}" required>
-    <label for="stop-ack-recheck">重检价（可选，须低于当前现价；跌到或跌破即重新报警）</label>
-    <input id="stop-ack-recheck" type="number" step="any" min="0.0001" name="recheck_price" placeholder="例如：16.20">
-    <div class="actions"><button class="btn" type="submit">登记观察</button></div>
-  </form>
-  {% endif %}
-</section>
-{% endif %}
 {% endif %}
 {% if not card and reports %}
 <p class="notice" role="status">暂无盲研究论点卡。知仓研究可从下方研究记录打开。</p>

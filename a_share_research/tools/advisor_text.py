@@ -143,8 +143,7 @@ def ledger_line(trade_days: Sequence[str], day: str) -> str:
     return f'账本：没有今天的成交{last}；如有遗漏，补录后需重新发起决定'
 
 
-def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, behind: Sequence[str] = (),
-                  *, watching: Sequence[tuple[str, str]] = ()) -> str:
+def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, behind: Sequence[str] = ()) -> str:
     if evaluation['status'] != 'ready':
         return f"持仓评估未完成，今晚没有风险提醒，不代表没有风险：{error or '未记录原因'}"
     reminders = evaluation['reminders']
@@ -156,28 +155,19 @@ def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, be
         who = item['name'] or names.get(item['code']) or item['code'] or '组合'
         streak = f"（{'至少' if item['at_least'] else ''}连续 {item['days']} 个交易日）" if item['days'] > 1 else ''
         lines.append(f"- {'🚨 ' if item['urgent'] else ''}{who}：{item['text']}{streak}")
-    if watching:
-        lines.append('观察中：')
-        for who, text in watching:
-            lines.append(f'- {who}：{text}')
     if behind:
         lines.append(f"- 注意：{'、'.join(behind)} 在评估之后有了新报告，以上提醒未纳入")
     return '\n'.join(lines)
 
 
-def weekly_monitor_text(result: dict, *, active_acks: dict | None = None) -> str:
-    from a_share_research import stop_acknowledgements
-
+def weekly_monitor_text(result: dict) -> str:
     snapshot = models.MonitorSnapshot.model_validate(result)
     if not snapshot.holdings:
         return ''
-    names = models.monitor_names(snapshot.research, ((h.code, h.name) for h in snapshot.holdings))
-    groups = stop_acknowledgements.apply_to_attention_groups(
-        models.monitor_attention_groups(snapshot), active_acks or {}, names)
+    attention = models.monitor_attention(snapshot)
     lines = []
     for group, label in [('urgent', '优先核对'), ('review', '待复核'), ('watch', '观察')]:
-        for entry in groups[group]:
-            who, signal = entry[0], entry[1]
+        for who, signal in attention[group]:
             lines.append(f"{label} · {who or '账户'}：{signal}")
     return '\n'.join(lines)
 

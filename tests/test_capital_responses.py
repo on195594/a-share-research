@@ -85,11 +85,10 @@ def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path):
         rec_id = _seed_change(conn, owner)
         saved = recs.record_response(conn, 'fixture-pool', rec_id, 'waiting', '等挂单价', created_by=owner.key_id)
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
-            conn.execute("UPDATE capital_responses SET response='followed' WHERE id=?", (saved['id'],))
+            conn.execute("UPDATE capital_responses SET response='missed' WHERE id=?", (saved['id'],))
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute('DELETE FROM capital_responses WHERE id=?', (saved['id'],))
         # Simulate upgrading a v50 database by dropping v51+ artifacts and setting user_version=50.
-        conn.execute('DROP TABLE stop_acknowledgements')
         conn.execute('DROP TABLE capital_responses')
         conn.execute('PRAGMA user_version = 50')
     with closing(db.migrate_database(path)) as conn:
@@ -128,7 +127,7 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     # Reject keep decision.
     keep_rec = _seed_change(conn, ctx.principal, close_day='2026-12-03', scope=scope, decision='keep', code=code)
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': keep_rec, 'response': 'followed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': keep_rec, 'response': 'missed'})
     assert exc.value.status == 409
 
     # Reject foreign scope and nonexistent id.
@@ -142,9 +141,9 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     old_same_day = _seed_change(conn, ctx.principal, close_day='2026-12-05', scope=scope, code=code)
     new_same_day = _seed_change(conn, ctx.principal, close_day='2026-12-05', scope=scope, code=code)
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': old_same_day, 'response': 'followed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': old_same_day, 'response': 'missed'})
     assert exc.value.status == 409
-    assert invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'followed'})['data']['response'] == 'followed'
+    assert invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'missed'})['data']['response'] == 'missed'
 
     # Reject corrected recommendation.
     orig = _seed_change(conn, ctx.principal, close_day='2026-12-06', scope=scope, code=code)
@@ -156,7 +155,7 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
 
     # Reject invalid choice and overly long note.
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'unknown'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'followed'})
     assert exc.value.status == 422
     with pytest.raises(ToolError) as exc:
         invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'waiting', 'note': 'x' * 301})
@@ -167,7 +166,7 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     api_keys.revoke(conn, revoked.key_id)
     with pytest.raises(ToolError) as exc:
         invoke(Context(conn, ctx.database, revoked), 'capital_decision_respond',
-               {'recommendation_id': new_same_day, 'response': 'followed'})
+               {'recommendation_id': new_same_day, 'response': 'missed'})
     assert exc.value.status == 403
 
 

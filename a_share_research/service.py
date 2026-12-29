@@ -667,44 +667,21 @@ def previous_schedule_state(conn, row):
                              (*args, row['slot'][:4] + '-*')).fetchone()
         return json.loads(found[0]) if found else {}
     if row['job'] == 'stop_alert':
-        from a_share_research import stop_acknowledgements
-        from a_share_research.policy import account_view, models, registry
-
-        try:
-            account_id = account_view.bound_account_id(conn)
-        except registry.PolicyError:
-            account_id = None
-        cutoffs = stop_acknowledgements.latest_action_times(conn, account_id)
-
-        def cleared(code, level, delivered_at):
-            cutoff = cutoffs.get(code)
-            return level == 'stop1' and cutoff is not None and (not delivered_at or delivered_at <= cutoff)
+        from a_share_research.policy import models
 
         levels = get_args(models.StopLevel)
         day = row['slot'][:10]
         delivered = {}
         # The newest delivered check carries what each holding last read, across days as well.
-        newest = conn.execute(
-            query.replace('SELECT state', 'SELECT state, coalesce(finished_at, acked_at)')
-            + ' AND slot<? ORDER BY slot DESC LIMIT 1',
-            (*args, row['slot']),
-        ).fetchone()
+        newest = conn.execute(query + ' AND slot<? ORDER BY slot DESC LIMIT 1', (*args, row['slot'])).fetchone()
         previous = models.StopState.model_validate_json(newest[0]) if newest else models.StopState()
-        newest_at = newest[1] if newest else None
-        for raw, delivered_at in conn.execute(
-            query.replace('SELECT state', 'SELECT state, coalesce(finished_at, acked_at)')
-            + ' AND slot BETWEEN ? AND ?',
-            (*args, day + 'T00:00', day + 'T23:55'),
-        ):
+        for (raw,) in conn.execute(query + ' AND slot BETWEEN ? AND ?', (*args, day + 'T00:00', day + 'T23:55')):
             state = models.StopState.model_validate_json(raw)
             if state.date and state.date.isoformat() == day:
                 for code, level in state.levels.items():
-                    if cleared(code, level, delivered_at):
-                        continue
                     if code not in delivered or levels.index(level) > levels.index(delivered[code]):
                         delivered[code] = level
-        raw_last = previous.levels if previous.last is None else previous.last
-        last = {code: level for code, level in raw_last.items() if not cleared(code, level, newest_at)}
+        last = previous.levels if previous.last is None else previous.last
         return models.StopState(date=day, levels=delivered, last=last).model_dump(mode='json') if delivered or last else {}
     if row['job'] == 'closing':
         # Opportunities already sent by the evening scan, which this job replaced, are not news either.

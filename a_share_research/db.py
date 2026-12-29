@@ -17,7 +17,7 @@ from a_share_research.core.market_data import SHANGHAI
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 52
+SCHEMA_VERSION = 53
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -28,7 +28,6 @@ REQUIRED_TABLES = frozenset({
     "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_corrections", "capital_responses", "capital_simulations", "review_deliveries", "discovery_candidates", "discovery_days",
-    "stop_acknowledgements",
 })
 
 BASELINE_SCHEMA = """
@@ -614,10 +613,29 @@ def _add_stop_acknowledgements(conn: sqlite3.Connection) -> None:
             BEGIN SELECT RAISE(ABORT,'stop acknowledgements are append-only'); END""")
 
 
+def _reuse_alerts_and_drop_followed(conn: sqlite3.Connection) -> None:
+    """v53: holding through a stop is an ordinary cycle alert, and trades that followed advice are in the ledger."""
+    for table in ('stop_acknowledgements', 'capital_responses'):
+        if conn.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone():
+            raise RuntimeError(f'{table} 已有记录，不能直接改表')
+        conn.execute(f'DROP TABLE {table}')
+    conn.execute("""CREATE TABLE capital_responses (
+        id INTEGER PRIMARY KEY,
+        recommendation_id INTEGER NOT NULL REFERENCES capital_recommendations(id),
+        response TEXT NOT NULL CHECK(response IN ('waiting', 'disagreed', 'missed')),
+        note TEXT CHECK(note IS NULL OR (length(trim(note)) > 0 AND length(note) <= 300)),
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX capital_responses_by_rec ON capital_responses(recommendation_id, id)")
+    for action in ('UPDATE', 'DELETE'):
+        conn.execute(f"""CREATE TRIGGER capital_responses_no_{action.lower()} BEFORE {action} ON capital_responses
+            BEGIN SELECT RAISE(ABORT,'capital responses are append-only'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews,
     _add_capital_corrections, _add_review_deliveries_and_discovery, _add_capital_responses,
-    _add_stop_acknowledgements)
+    _add_stop_acknowledgements, _reuse_alerts_and_drop_followed)
 
 
 def now() -> str:
@@ -718,9 +736,7 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT question FROM portfolio_analysis_tasks",
                   "SELECT kind,id,status FROM fast_task_activity",
                   "SELECT close_day,ledger_version FROM capital_recommendations",
-                  "SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses",
-                  "SELECT account_id,cycle_id,code,status,stop_price,reason,review_on,recheck_price,created_by,created_at "
-                  "FROM stop_acknowledgements"):
+                  "SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses",):
         conn.execute(query + " LIMIT 1").fetchone()
     return version
 

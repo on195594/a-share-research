@@ -597,12 +597,24 @@ def monitor_attention(policy: MonitorSnapshot) -> dict:
     return result
 
 
+def stops_under_review(policy: MonitorSnapshot) -> dict[str, dict]:
+    """First-tier stops the owner chose to hold through, by code, each with its alert until the review falls due.
+
+    Presentation only: the stop itself stays in the evaluation for risk, research and the capital decision.
+    """
+    stopped = {e.code for e in policy.escalations if e.reason_code == 'price_stop_1'}
+    return {h.code: alert for h in policy.holdings if h.code in stopped for alert in h.alerts
+            if alert['reason_code'] == 'price_stop_1' and alert['review_due'] and not alert['review_due_now']}
+
+
 def monitor_attention_groups(policy: MonitorSnapshot) -> dict:
     """Keep the typed items behind each pending line for readers that need their identity."""
     names = monitor_names(policy.research, ((h.code, h.name) for h in policy.holdings))
 
+    held = stops_under_review(policy)
     escalations = list(reminded_escalations(policy))
-    urgent = sorted((e for e in escalations if e.reason_code in _URGENT), key=lambda e: _URGENT.index(e.reason_code))
+    urgent = sorted((e for e in escalations if e.reason_code in _URGENT
+                     and not (e.reason_code == 'price_stop_1' and e.code in held)), key=lambda e: _URGENT.index(e.reason_code))
     review = [e for e in escalations if e.reason_code not in (*_URGENT, 'l3_watch')]
     watch = []
     for item in policy.account.concentration:
@@ -613,6 +625,8 @@ def monitor_attention_groups(policy: MonitorSnapshot) -> dict:
             parts.append(f'止损风险 {item.stop_risk_pct:.1f}% / 提示线 {_significant(item.stop_risk_limit_pct)}%')
         label = f'行业集中 {item.industry}'
         watch.append(('、'.join(names.get(c, c) for c in item.codes), f"{label}：{'，'.join(parts)}" if parts else label))
+    watch.extend((names.get(code, code), f"已破第一档止损，{alert['review_due'][:10]} 复核：{alert['reason']}")
+                 for code, alert in held.items())
     watch.extend(group_monitor_lines((e for e in escalations if e.reason_code == 'l3_watch'), names))
     unverified = [] if policy.data_gaps else list(dict.fromkeys(
         names.get(e.code, e.code) for e in escalations if e.reason_code == 'l3_candidate'))

@@ -470,9 +470,9 @@ def record_correction(conn: sqlite3.Connection, recommendation_id: int, corrects
                  'VALUES (?,?,?,?,?)', (recommendation_id, corrects_id, reason, created_by, db.now()))
 
 
-ResponseChoice = Literal['followed', 'waiting', 'disagreed', 'missed']
+# Trades that followed the advice are read from the ledger, never declared.
+ResponseChoice = Literal['waiting', 'disagreed', 'missed']
 RESPONSE_LABELS: dict[str, str] = {
-    'followed': '照做',
     'waiting': '等价格',
     'disagreed': '不同意',
     'missed': '没来得及',
@@ -507,18 +507,6 @@ def response_history(conn: sqlite3.Connection, recommendation_id: int) -> list[d
         (recommendation_id,),
     ).fetchall()
     return [_response_row(row) for row in rows]
-
-
-def latest_responses(conn: sqlite3.Connection, recommendation_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
-    if not recommendation_ids:
-        return {}
-    rows = conn.execute(
-        'SELECT r.id, r.recommendation_id, r.response, r.note, r.created_at FROM capital_responses r '
-        'WHERE r.id IN (SELECT max(id) FROM capital_responses WHERE recommendation_id IN '
-        '(SELECT value FROM json_each(?)) GROUP BY recommendation_id)',
-        (json.dumps(list(recommendation_ids)),),
-    ).fetchall()
-    return {row['recommendation_id']: _response_row(row) for row in rows}
 
 
 def _response_check(conn: sqlite3.Connection, scope: str | None, recommendation_id: int) -> tuple[int, str | None]:

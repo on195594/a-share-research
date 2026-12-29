@@ -216,9 +216,6 @@ def test_a_thesis_condition_under_watch_withdraws_only_plans_that_add_to_it(fund
         return invoke(ctx, 'account_cycle_analysis_update', dict(cycle_id=cycle, update=dict(
             expected_version=version, evidence_hashes=[sha], reason='structural', changes=[change])))['data']
 
-    def refresh_monitor(request_id):
-        invoke(ctx, 'policy_monitor', dict(request_id=request_id, expected_activation_id=account_view.active_activation(conn)['id']))
-
     condition = update(rewrite(retire_l3_ids=[]))['snapshot']['l3_conditions'][0]
     proposal = buy(100)
     proposal['holdings'] = {'600990': dict(reason='核验')}
@@ -229,10 +226,8 @@ def test_a_thesis_condition_under_watch_withdraws_only_plans_that_add_to_it(fund
 
     for status in ('watch', 'triggered'):
         update(dict(kind='l3', id=condition['id'], status=status, as_of=DAY, evidence='structural', evidence_cadence='quarterly'))
-        assert '持仓评估已失效' in step(minutes=1)['text']
-        refresh_monitor(status)
         now, text = applicability(ctx, web_module, owner_request), step(minutes=1)['text']
-        assert '持仓评估已失效' not in text  # The day's newer evaluation speaks again; the plan still may not.
+        assert '持仓评估已失效' not in text  # The update refreshed the evaluation; the plan still may not be placed.
         if holds:
             assert now == dict(status='current', reason=None) and '决定：调仓（#1）' in text
         else:

@@ -567,7 +567,7 @@ def test_an_answered_alert_returns_once_its_figures_or_the_ruling_change(monkeyp
     monkeypatch.setattr(overview.models, 'monitor_attention_groups', lambda snapshot: dict(
         urgent=[('甲', s.render_zh(), [s]) for s in (drop(change), stop)], review=[], watch=[]))
     decided = research_queries.aware_shanghai('2026-12-22T22:37:00+08:00')
-    alerts, _ = overview._decision_attention(SimpleNamespace(snapshot=SimpleNamespace(as_of='2026-12-22T18:00:00+08:00')),
+    alerts, _ = overview._decision_attention(SimpleNamespace(snapshot=SimpleNamespace(as_of='2026-12-22T18:00:00+08:00', escalations=[], holdings=[])),
                                              recommendation, decided)
     # A broken stop stays listed whatever the ruling said about it.
     assert [row['answered'] for row in alerts['urgent']] == [answered, False]

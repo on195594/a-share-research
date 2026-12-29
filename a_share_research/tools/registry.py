@@ -17,7 +17,7 @@ from pydantic.json_schema import GenerateJsonSchema
 
 from a_share_research import (
     api_keys, batches, capital_decide, capital_recommendations, cycle_review, db, overview, portfolio_analysis, reading,
-    research_queries, scans, service, stop_acknowledgements,
+    research_queries, scans, service,
 )
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
@@ -202,25 +202,6 @@ class AccountNav(Account):
     start: Annotated[date, Field(strict=False)] | None = None
     end: Annotated[date, Field(strict=False)] | None = None
     day: Annotated[date, Field(strict=False)] | None = None
-
-
-class AccountStopAcknowledge(Account):
-    action: Literal['acknowledge', 'withdraw'] = 'acknowledge'
-    code: str = Field(pattern=r'^[0-9]{6}$')
-    reason: str | None = Field(default=None, max_length=stop_acknowledgements.MAX_REASON)
-    review_on: Annotated[date, Field(strict=False)] | None = None
-    recheck_price: Annotated[Decimal, Field(strict=False, gt=0)] | None = None
-
-    @model_validator(mode='after')
-    def _validate_action(self):
-        if self.action == 'acknowledge':
-            if not (self.reason or '').strip():
-                raise ValueError('登记第一档止损观察须填写理由')
-            if self.review_on is None:
-                raise ValueError('登记第一档止损观察须填写复核日 review_on')
-        elif self.review_on is not None or self.recheck_price is not None:
-            raise ValueError('撤销登记时不得填写 review_on 或 recheck_price')
-        return self
 
 
 class CycleAnalysis(Account):
@@ -773,7 +754,6 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_request": (service.ResearchRequest, ("question", "independent")),
     "research_status": (ResearchStatus, ("run_id", "request_id")),
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
-    "account_stop_acknowledge": (AccountStopAcknowledge, ("action", "review_on", "recheck_price")),
     "capital_decision_respond": (CapitalDecisionRespond, ("response", "note")),
     "capital_recommendation": (CapitalRecommendation, ("compact",)),
     "capital_scores": (CapitalScores, ("compact", "recommendation_id")),
@@ -963,8 +943,8 @@ def _bound_write(ctx: Context, account_id: str):
 
 def _cycle_update(ctx: Context, args: CycleAnalysisUpdate) -> Payload:
     with _bound_write(ctx, args.bound_id):
-        return Payload(data=cycle_store.update(ctx.connection, args.bound_id, args.cycle_id, args.update,
-                                               actor_key_id=ctx.principal.key_id))
+        saved = cycle_store.update(ctx.connection, args.bound_id, args.cycle_id, args.update, actor_key_id=ctx.principal.key_id)
+    return Payload(data=saved | dict(monitor=_refresh_monitor(ctx, f"analysis:{args.cycle_id}:{saved['version']}")))
 
 
 def _cycle_review(ctx: Context, args: CycleReviewRead) -> Payload:
@@ -981,18 +961,6 @@ def _cycle_review_save(ctx: Context, args: CycleReviewSave) -> Payload:
         return Payload(data=cycle_review.save(ctx.connection, args.bound_id, args.cycle_id, args.review,
                                               expected_version=args.expected_version,
                                               actor_key_id=ctx.principal.key_id))
-
-
-def _stop_acknowledge(ctx: Context, args: AccountStopAcknowledge) -> Payload:
-    if args.action == 'withdraw':
-        data = stop_acknowledgements.withdraw(
-            ctx.connection, ctx.principal, code=args.code, reason=args.reason, account_id=args.bound_id)
-    else:
-        assert args.reason is not None and args.review_on is not None
-        data = stop_acknowledgements.acknowledge(
-            ctx.connection, ctx.principal, code=args.code, reason=args.reason,
-            review_on=args.review_on, recheck_price=args.recheck_price, account_id=args.bound_id)
-    return Payload(data=data)
 
 
 def _capital_respond(ctx: Context, args: CapitalDecisionRespond) -> Payload:
@@ -1026,14 +994,14 @@ def _store_evidence(ctx: Context, args: EvidenceUpload) -> Payload:
     return Payload(data={'sha256': evidence.store(_evidence_directory(ctx), content)})
 
 
-def _evaluate_posting(ctx: Context, receipt_id: int) -> dict:
-    """Bring stops and reminders up to a posting. It is already durable, so a failed capture is only reported."""
+def _refresh_monitor(ctx: Context, change: str) -> dict:
+    """Bring stops and reminders up to a saved change. It is already durable, so a failed capture is only reported."""
     try:
         activation = policies.read_activation(ctx.connection)
         if activation is None:
             raise policies.PolicyError('生效政策尚未启用')
         saved = policy_service.evaluate_monitor(ctx.connection, ctx.principal, ctx.database,
-                                                f"posting:{receipt_id}:{activation['id']}", activation['id'])
+                                                f"{change}:{activation['id']}", activation['id'])
     except (policies.PolicyError, ledger.LedgerError, MarketDataError, ProviderTransportError) as exc:
         return dict(evaluation_id=None, error=redact_error(exc))
     return dict(evaluation_id=saved['id'], error=None)
@@ -1045,7 +1013,7 @@ def _account_submit(ctx: Context, args: AccountSubmit) -> Payload:
         result |= policy_service.register_new_baselines(
             ctx.connection, ctx.principal, args.bound_id, result['receipt_id'],
             industry_cache_path(ctx.database.resolve().parent))
-        result['monitor'] = _evaluate_posting(ctx, result['receipt_id'])
+        result['monitor'] = _refresh_monitor(ctx, f"posting:{result['receipt_id']}")
     return Payload(data=result)
 
 
@@ -1099,7 +1067,7 @@ _TOOLS = (
           lambda c, a: Payload(data=cycle_store.history(
               c.connection, a.bound_id, a.cycle_id, after_version=a.after_version, limit=a.limit))),
     _tool('account_cycle_analysis_update', CycleAnalysisUpdate, Payload,
-          _cycle_update, access='write'),
+          _cycle_update, access='write', collects=True),
     _tool('account_cycle_review', CycleReviewRead, CycleReviewData, _cycle_review, collects=True),
     _tool('account_cycle_review_save', CycleReviewSave, Payload, _cycle_review_save, access='write'),
     _tool('account_positions', Account, AccountPositionsData,
@@ -1116,8 +1084,6 @@ _TOOLS = (
     _tool('account_observe', AccountObserve, Payload,
           lambda c, a: Payload(data=ledger.observe(c.connection, c.principal, a.bound_id, a.observation,
                                                   _evidence_directory(c), a.evidence_hash)), access='write'),
-    _tool('account_stop_acknowledge', AccountStopAcknowledge, Payload, _stop_acknowledge,
-          access='write', idempotent=True),
     _tool('research_search', ResearchSearch, ResearchSearchData,
           lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
     _tool('capital_decision_request', Arguments, Payload,

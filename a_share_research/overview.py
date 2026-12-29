@@ -9,8 +9,7 @@ import sqlite3
 from typing import get_args
 
 from a_share_research import (
-    capital_execution, capital_recommendations, companies, db, holdings_context, reading, ready_set, report,
-    research_queries, stance, stop_acknowledgements,
+    capital_execution, capital_recommendations, companies, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store, ledger
@@ -735,8 +734,7 @@ def _announcements(events, reviews, path, *, decision_at=None):
     return announcements
 
 
-def _company(conn, code, held, position, valuation, saved, history, *,
-             account_id=None, monitor_current=False, stale_reason=None, decision_at=None):
+def _company(conn, code, held, position, valuation, saved, history, *, monitor_current=False, stale_reason=None, decision_at=None):
     from a_share_research.policy.domain import BENCHMARK
     benchmark = code == BENCHMARK  # quasi-cash fund: no research report or position thesis to expect
     events = research_queries.events(conn, code=code)
@@ -787,9 +785,7 @@ def _company(conn, code, held, position, valuation, saved, history, *,
                 evidence_path=f'{path}#evidence-{code}',
                 held=held, position=position, valuation=valuation, research=research, holdings_research=holdings_research,
                 announcements=_announcements(events, reviews, path, decision_at=decision_at),
-                policy=policy, gaps=gaps,
-                stop_acknowledgement=stop_acknowledgements.company_state(
-                    conn, account_id, code, position, saved, monitor_current=monitor_current))
+                policy=policy, gaps=gaps)
 
 
 @dataclass(frozen=True)
@@ -812,10 +808,8 @@ class _AccountState:
 
     def company(self, conn, code, history, valuations, *, decision_at=None):
         held = code in self.current['codes'] if self.current else None
-        account_id = self.account['account_id'] if self.account else None
         return _company(conn, code, held, self.positions.get(code), valuations.get(code), self.saved, history,
-                        account_id=account_id, monitor_current=self.monitor_current, stale_reason=self.stale_reason,
-                        decision_at=decision_at)
+                        monitor_current=self.monitor_current, stale_reason=self.stale_reason, decision_at=decision_at)
 
 
 def _read_transaction(conn):
@@ -939,7 +933,7 @@ def account_source(conn: sqlite3.Connection) -> dict | None:
         return _account_state(conn).account
 
 
-def _decision_attention(saved, recommendation, decision_at, *, active_acks=None):
+def _decision_attention(saved, recommendation, decision_at):
     """Current alerts annotated with the decision's responses, and the review items no alert matches."""
     reviewed = _reviewed_items(recommendation)
     if saved is None:
@@ -947,9 +941,6 @@ def _decision_attention(saved, recommendation, decision_at, *, active_acks=None)
     snapshot = saved.snapshot
     assert snapshot is not None
     groups = models.monitor_attention_groups(snapshot)
-    if active_acks:
-        names = models.monitor_names(snapshot.research, ((h.code, h.name) for h in snapshot.holdings))
-        groups = stop_acknowledgements.apply_to_attention_groups(groups, active_acks, names)
     after_decision = research_queries.aware_shanghai(snapshot.as_of) > decision_at
     # A decision frozen without a monitor saw only price stops, so other alerts may well predate it.
     monitored = bool((recommendation.get('evidence_refs') or {}).get('monitor_evaluation_ids'))
@@ -961,11 +952,9 @@ def _decision_attention(saved, recommendation, decision_at, *, active_acks=None)
         return bool(live and item and item['response'] and not item['conflict'] and item['text'] == signal.render_zh()
                     and not isinstance(signal, models.PriceStopEscalation))
 
-    # Actively acknowledged first-tier stops move to watch unless the ruling conflicts with the stop.
-    matched = {
-        (code, 'price_stop_1') for code in (active_acks or ())
-        if not (reviewed.get((code, 'price_stop_1')) or {}).get('conflict')
-    }
+    # A stop under review is listed as watched, unless the ruling adds to that holding.
+    held = ((code, 'price_stop_1') for code in models.stops_under_review(snapshot))
+    matched = {key for key in held if not (reviewed.get(key) or {}).get('conflict')}
     alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
     for group in ('urgent', 'review'):
         alerts[group] = []
@@ -987,20 +976,13 @@ def _decision_attention(saved, recommendation, decision_at, *, active_acks=None)
     return alerts, [item for key, item in reviewed.items() if key not in matched]
 
 
-def attention(saved, *, active_acks=None):
+def attention(saved):
     """The saved evaluation's alerts grouped by urgency, worded as the evaluation page words them."""
     if saved is None:
         return None
     snapshot = saved.snapshot if isinstance(saved, policies.Evaluation) else models.MonitorSnapshot.model_validate(saved['result'])
-    groups = models.monitor_attention_groups(snapshot)
-    if active_acks:
-        names = models.monitor_names(snapshot.research, ((h.code, h.name) for h in snapshot.holdings))
-        groups = stop_acknowledgements.apply_to_attention_groups(groups, active_acks, names)
-    return {
-        'urgent': [{'who': who, 'text': text} for who, text, _ in groups['urgent']],
-        'review': [{'who': who, 'text': text} for who, text, _ in groups['review']],
-        'watch': [{'who': who, 'text': text} for who, text in groups['watch']],
-    }
+    groups = models.monitor_attention(snapshot)
+    return {k: [{'who': who, 'text': text} for who, text in groups[k]] for k in ('urgent', 'review', 'watch')}
 
 
 def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> dict:
@@ -1019,10 +1001,7 @@ def company_overview(conn: sqlite3.Connection, code: str, *, history=None) -> di
 def portfolio_overview(conn: sqlite3.Connection) -> dict:
     with _read_transaction(conn):
         state = _account_state(conn)
-        saved = state.saved if state.monitor_current else None
-        active_acks = (stop_acknowledgements.active_for_snapshot(conn, state.account['account_id'], saved.snapshot)
-                       if saved is not None and state.account else {})
-        return _portfolio(conn, state) | {'attention': attention(saved, active_acks=active_acks)}
+        return _portfolio(conn, state) | {'attention': attention(state.saved if state.monitor_current else None)}
 
 
 def home_overview(conn: sqlite3.Connection) -> dict:
@@ -1043,16 +1022,14 @@ def home_overview(conn: sqlite3.Connection) -> dict:
         if capital['task'] is not None:
             view['task'] = capital['task']
         saved = state.saved if state.monitor_current else None
-        active_acks = (stop_acknowledgements.active_for_snapshot(conn, state.account['account_id'], saved.snapshot)
-                       if saved is not None and state.account else {})
         if saved is not None:
             flagged = models.thesis_listed_codes(saved.snapshot)
             for company in view['holdings'] or []:
                 if company['code'] in flagged:
                     company['gaps'] = [g for g in company['gaps'] if g != _NO_THESIS]
         if decision_at is None:
-            return view | {'attention': attention(saved, active_acks=active_acks)}
-        alerts, remaining = _decision_attention(saved, recommendation, decision_at, active_acks=active_acks)
+            return view | {'attention': attention(saved)}
+        alerts, remaining = _decision_attention(saved, recommendation, decision_at)
         if remaining:
             view['remaining_review_items'] = remaining
         return view | {'attention': alerts}
