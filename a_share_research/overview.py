@@ -954,8 +954,11 @@ def _decision_attention(saved, recommendation, decision_at, *, active_acks=None)
         return bool(live and item and item['response'] and not item['conflict'] and item['text'] == signal.render_zh()
                     and not isinstance(signal, models.PriceStopEscalation))
 
-    # Actively acknowledged first-tier stops moved to watch and must not leak back via remaining_review_items.
-    matched = {(code, 'price_stop_1') for code in (active_acks or ())}
+    # Actively acknowledged first-tier stops move to watch unless the ruling conflicts with the stop.
+    matched = {
+        (code, 'price_stop_1') for code in (active_acks or ())
+        if not (reviewed.get((code, 'price_stop_1')) or {}).get('conflict')
+    }
     alerts = dict(watch=[dict(who=who, text=text) for who, text in groups['watch']])
     for group in ('urgent', 'review'):
         alerts[group] = []

@@ -413,3 +413,55 @@ def test_unsuppressed_other_holding_still_saves_stop_alert_evaluation(tmp_path, 
     assert r['status'] == 'ready' and '600991' in r['text'] and '600990' not in r['text']
     after, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
     assert after == before + 1
+
+
+def test_acknowledged_stop1_keeps_add_conflict_visible_on_home(tmp_path, web_module, monkeypatch):
+    from a_share_research import capital_recommendations as cap_rec
+
+    web = web_module
+    ctx, _owner, active, _saved, now_dt = _setup_holding(tmp_path, monkeypatch, quote_price='10.00')
+    conn = ctx.connection
+    scope = overview.bound_scope(conn)
+    item = cap_rec.ReviewItem('R1', '600990', 'price_stop_1', '跌破第一档止损', ('600990', 'price_stop_1'))
+    snapshot = cap_rec.Snapshot(
+        as_of=now_dt, account_scope=scope, cash=Decimal('10000'),
+        total_assets=Decimal('11000'), pool_high_water=Decimal('12000'), pool_drawdown=Decimal('0'),
+        holdings={'600990': cap_rec.PricedHolding(100, 100, Decimal('12'), 'A', Decimal('10'))},
+        candidate_closes={}, identity=active['identity'], activation_id=active['id'],
+        evidence_refs={'report_ids': [], 'monitor_evaluation_ids': []}, review_items=(item,),
+    )
+    leg = dict(side='buy', code='600990')
+    proposal = dict(
+        decision='change', holdings={'600990': dict(reason='仍看好')}, review_responses={'R1': '继续加仓'},
+        changes=[dict(legs=[leg | {'shares': 100}], funding_source='现金', destination='补仓',
+                      reason_vs_keep='低估', invalidating_evidence='跌破', valid_until='2027-01-05')],
+    )
+    ruling = dict(legs=[leg | dict(index=0, requested_shares=100, executed_shares=100, status='executable')],
+                  cash_after=9000, total_stop_risk_pct=1)
+    cap_rec.save(conn, request_id='conflict-rec', created_by=ctx.principal.key_id, snapshot=snapshot,
+                 candidate_codes=(), close_day='2026-12-29', ruling=ruling, proposal=proposal)
+    invoke(ctx, 'account_stop_acknowledge', {'code': '600990', 'reason': '等中报', 'review_on': '2027-01-05'})
+
+    api_keys.enable_web_proxy(conn)
+    session = secrets.token_urlsafe(32)
+    oauth_store.save_session(conn, oauth_store.token_hash(session), time.time() + 3600)
+    app = web.create_app(ctx.database, settings_override=web.settings)
+    with TestClient(app, base_url=web.settings.base_url) as client:
+        client.cookies.set(SESSION_COOKIE, session)
+        view = overview.home_overview(conn)
+        conflicts = [r for r in view.get('remaining_review_items', ()) if r['code'] == '600990' and r['reason_code'] == 'price_stop_1']
+        assert len(conflicts) == 1 and conflicts[0]['conflict'] == '已破止损，裁决仍为加仓'
+        page = client.get('/').text
+        assert '已破止损，裁决仍为加仓' in page
+        assert any('等中报' in w['text'] for w in view['attention']['watch'])
+
+    # Without a conflict (keep decision), acknowledged stop1 stays only in watch.
+    cap_rec.save(conn, request_id='keep-rec', created_by=ctx.principal.key_id, snapshot=snapshot,
+                 candidate_codes=(), close_day='2026-12-29',
+                 ruling=dict(legs=[], cash_after=10000, total_stop_risk_pct=1),
+                 proposal=dict(decision='keep', keep_reason='观望', changes=[],
+                               holdings={'600990': dict(reason='观望')}, review_responses={'R1': '观察'}))
+    clean_view = overview.home_overview(conn)
+    assert not clean_view.get('remaining_review_items')
+    assert not any('第一档止损' in u['text'] for u in clean_view['attention']['urgent'])
+    assert any('等中报' in w['text'] for w in clean_view['attention']['watch'])
