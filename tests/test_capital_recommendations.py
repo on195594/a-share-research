@@ -394,7 +394,8 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     # Default compact=true trims heavy blobs while keeping totals, execution match, checkpoint differences and conflicts.
     compact_scores = tool_data(mcp_http[0], token, 'capital_scores')['data']
     assert 'selection' not in compact_scores
-    assert set(compact_scores) == set(scores) - {'selection'}
+    assert set(compact_scores) == (set(scores) - {'selection'}) | {'omitted_rows'}
+    assert compact_scores['omitted_rows'] == 0
     assert compact_scores['totals'] == scores['totals']
     assert all('legs' not in row and 'fills' not in row and 'selection' not in row for row in compact_scores['rows'])
     compact_source = next(row for row in compact_scores['rows'] if row['id'] == first)
@@ -589,3 +590,49 @@ def test_historical_recommendation_exceeding_current_limits_is_read_only(account
     db_file = conn.execute('PRAGMA database_list').fetchone()[2]
     problems, _ = integrity.check(Path(db_file), tmp_path / 'pdf')
     assert not [p for p in problems if '资金建议' in p]
+
+
+def test_compact_capital_scores_caps_rows_at_20_and_keeps_full_totals(bound_snapshot):
+    from datetime import date, timedelta
+    from pydantic import TypeAdapter
+    from a_share_research.tools import registry as tools_registry
+
+    conn, creator, snapshot, _token, _ = bound_snapshot
+    base_day = date(2026, 11, 1)
+    ids = []
+    for i in range(22):
+        day = (base_day + timedelta(days=i)).isoformat()
+        shares = 100 * (i + 1)
+        holdings = snapshot.holdings | {'600981': ledger.PricedHolding(shares, shares, Decimal('17'), 'A', Decimal('20'))}
+        frozen = replace(snapshot, holdings=holdings, as_of=datetime.fromisoformat(f'{day}T15:00:00+08:00'))
+        proposal = dict(decision='change', keep_reason=None,
+                        holdings={'600981': dict(reason='减仓'), '000980': dict(reason='观察')},
+                        changes=[dict(legs=[dict(side='sell', code='600981', shares=100)], funding_source='持仓',
+                                      destination='现金', reason_vs_keep='示例', invalidating_evidence='无',
+                                      valid_until='2026-12-31')])
+        saved = save_for_close(conn, creator, frozen, day, proposal)
+        ids.append(saved['id'])
+        mark = dict(date=day, adopt_assets=str(14000 + i + 1), hold_assets='14000', difference=str(i + 1))
+        leg = dict(index=0, code='600981', shares=100, side='sell', valid_until='2026-12-31',
+                   status='filled', reason=None, date=day, price='20.00', cash_delta='1993.98')
+        sim = dict(finished=True, first_fill=day, mark=mark, checkpoints={}, legs=[leg], trades=[])
+        conn.execute('INSERT INTO capital_simulations(recommendation_id,state) VALUES(?,?)',
+                     (saved['id'], gate.canonical(dict(result=sim))))
+    full = overview.capital_scores(conn, snapshot.account_scope, compact=False)
+    compact = overview.capital_scores(conn, snapshot.account_scope, compact=True)
+    assert len(full['rows']) == 22
+    assert len(compact['rows']) == 20
+    assert [row['id'] for row in compact['rows']] == list(reversed(ids[-20:]))
+    assert compact['omitted_rows'] == 2
+    assert compact['totals'] == full['totals']
+    # Rows 0..1 (omitted from compact rows) stay within risk budget ('ai': 1 + 2 = 3);
+    # rows 2..21 cross the risk budget and are attributed to 'host' (sum 3..22 = 250).
+    assert compact['totals']['ai']['latest'] == Decimal('3')
+    assert compact['totals']['host']['latest'] == Decimal('250')
+    assert compact['execution_counts'] == full['execution_counts']
+    assert 'selection' not in compact and 'omitted_rows' not in full
+    oldest = overview.capital_scores(conn, snapshot.account_scope, compact=True, recommendation_id=ids[0])
+    assert [row['id'] for row in oldest['rows']] == [ids[0]] and oldest['omitted_rows'] == 0
+    adapter = TypeAdapter(tools_registry.TOOLS['capital_scores'].result)
+    for payload in (full, compact, oldest):
+        adapter.validate_python({'ok': True, 'data': payload})

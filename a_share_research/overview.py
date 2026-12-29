@@ -92,6 +92,9 @@ def _compact_recommendation(rec: dict) -> dict:
     }
 
 
+COMPACT_SCORE_ROWS = 20
+
+
 def _compact_score_row(row: dict) -> dict:
     sim = row['simulation']
     compact_sim = None
@@ -462,14 +465,18 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         if not rows:
             raise research_queries.RequestError('没有找到这份资金建议', 404)
     selection_rows = [item for row in rows for item in row['selection']]
+    omitted_rows = 0
     if compact:
-        rows = [_compact_score_row(row) for row in rows]
+        omitted_rows = max(0, len(rows) - COMPACT_SCORE_ROWS)
+        rows = [_compact_score_row(row) for row in rows[:COMPACT_SCORE_ROWS]]
     result = dict(rows=rows, totals={k: dict(v) for k, v in totals.items() if v},
                   weighted_mean_pct=weighted_mean_pct,
                   horizons=sorted({h for v in totals.values() for h in v} - {'latest'}),
                   owner_activity=owner_activity, execution_counts=dict(execution_counts),
                   execution_totals={key: dict(amounts) for key, amounts in execution_totals.items()})
-    if not compact:
+    if compact:
+        result['omitted_rows'] = omitted_rows
+    else:
         result['selection'] = selection_rows
     return result
 

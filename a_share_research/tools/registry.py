@@ -499,6 +499,7 @@ class CapitalScoresData(TypedDict):
     weighted_mean_pct: dict[str, dict[str, float]]
     horizons: list[int | str]
     selection: NotRequired[list[dict]]
+    omitted_rows: NotRequired[int]
     owner_activity: dict | None
     execution_counts: NotRequired[dict[str, int]]
     execution_totals: NotRequired[dict[str, dict]]
