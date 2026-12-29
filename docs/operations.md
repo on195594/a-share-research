@@ -57,6 +57,12 @@ docker compose exec -T worker-fast python -m a_share_research.worker --pause por
 
 ## 巡检与备份
 
+MCP 每次工具调用在输出 `mcp_call` 日志外，同步追加到 `DATA_DIR/mcp-calls/YYYY-MM.jsonl`（上海时区月份，含 ISO `at` 字段；目录 `0700`、文件 `0600`，不自动清理，不记录参数、账户数据或凭据）。按工具和凭据统计调用量、出错数与平均字节：
+
+```bash
+jq -s 'group_by([.tool, .key_id]) | map({tool: .[0].tool, key_id: .[0].key_id, calls: length, errors: map(select(.code != "ok")) | length, avg_bytes: ((map(.bytes) | add) / length | round)})' "$DATA_DIR"/mcp-calls/*.jsonl
+```
+
 备份目录须全新。同一文件系统内原件以硬链接共用，任何脚本不得原地改写；外存时复制整个目录。`sessions/` 不进备份。
 
 **机外备份**：用户定时器 `ashare-backup.timer` 每日把生产快照、`records/` 和 durable 的数据库加密存到另外两台机器，失败发 Telegram。脚本在 `~/.config/ashare-backup/backup.sh`；取回用 `restic restore latest`，得到的 `research/` 目录再按下文校验和恢复。

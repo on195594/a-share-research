@@ -886,7 +886,8 @@ def create_app(database: Path | None = None, *, gate: Gate | None = None,
     app.include_router(pages)
     current = settings_override or settings
     app.router.routes.extend(oauth.routes(oauth.Provider(connection, current.base_url, current.session_secret)))
-    app.include_router(mcp_router(current.base_url + "/mcp", connection, context, gate))
+    app.include_router(mcp_router(current.base_url + "/mcp", connection, context, gate,
+                                  log_dir=database.parent / "mcp-calls"))
     return app
 
 

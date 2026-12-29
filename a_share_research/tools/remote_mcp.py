@@ -1,7 +1,9 @@
 """Stateless, authenticated MCP transport for the tools registry."""
 import json
 import logging
+import os
 import sqlite3
+import threading
 import time
 import tomllib
 from functools import cache
@@ -26,7 +28,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from a_share_research import api_keys, gate, oauth_store
+from a_share_research import api_keys, db, gate, oauth_store
 from a_share_research.tools import validation_message
 from a_share_research.tools.control import ControlError, Gate
 
@@ -67,7 +69,27 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 # One line per tool call: host routing and recurring argument errors are otherwise unmeasurable.
 call_log = logging.getLogger(__name__ + '.calls')
+_LOG_LOCK = threading.Lock()
 _BUSY = '写入或采集名额已满，请稍后用原请求重试'
+
+
+def _append_call_log(log_dir: Path, record: dict) -> None:
+    """Append one JSONL audit line under a Shanghai YYYY-MM filename without affecting tool results."""
+    stamp = db.now()
+    line = (json.dumps({'at': stamp, **record}, ensure_ascii=False) + '\n').encode('utf-8')
+    path = log_dir / f'{stamp[:7]}.jsonl'
+    try:
+        with _LOG_LOCK:
+            log_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(log_dir, 0o700)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+    except Exception:
+        logger.warning('Failed to append MCP call log to %s', log_dir, exc_info=True)
 
 
 PAGE_URL = {'type': 'string', 'format': 'uri', 'description': '可直接打开的网页链接（站点地址 + path）'}
@@ -211,7 +233,8 @@ class _Transport:
         await self.manager.handle_request(scope, replay, send)
 
 
-def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
+def mcp_router(resource: str, connection, context, gate: Gate, *, log_dir: Path | None = None) -> APIRouter:
+    target_log_dir = Path(log_dir) if log_dir is not None else db.DATA / 'mcp-calls'
     url = urlsplit(resource)
     if (url.scheme not in ('https', 'http') or not url.hostname or url.username is not None
             or url.path != '/mcp' or '?' in resource or '#' in resource):
@@ -250,10 +273,12 @@ def mcp_router(resource: str, connection, context, gate: Gate) -> APIRouter:
         principal = _principal(request)
 
         def audit(code: str, text_bytes: int, detail: str = '') -> None:
-            call_log.info('mcp_call %s', json.dumps(dict(
+            record = dict(
                 key_id=principal.key_id, tool=name, code=code,
                 ms=round((time.monotonic() - started) * 1000),
-                bytes=text_bytes, detail=detail[:200]), ensure_ascii=False))
+                bytes=text_bytes, detail=detail[:200])
+            call_log.info('mcp_call %s', json.dumps(record, ensure_ascii=False))
+            _append_call_log(target_log_dir, record)
 
         try:
             with context(principal, name, arguments) as ctx:

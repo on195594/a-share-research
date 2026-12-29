@@ -2,9 +2,12 @@
 import hashlib
 import json
 import logging
+import os
 import sqlite3
+import stat
 import threading
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
@@ -350,3 +353,53 @@ def test_full_gate_admits_reads_and_discovery_but_rejects_writes_and_collectors(
             release.set()
         assert all(not write.result()['result'].get('isError') for write in writes)
         assert 'active' in tool_data(client, token, collecting.name)['data']
+
+
+def test_mcp_call_log_persists_monthly_jsonl_with_private_permissions(database, mcp_app, caplog, monkeypatch):
+    path, tokens = database
+    token = tokens['assistant']
+    log_dir = path.parent / 'mcp-calls'
+    caplog.set_level(logging.INFO, logger='a_share_research.tools.remote_mcp.calls')
+    stamps = iter(['2026-12-31T23:59:59+08:00', '2027-01-01T00:00:01+08:00', '2027-01-01T00:00:02+08:00'])
+    monkeypatch.setattr(db, 'now', lambda: next(stamps))
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
+        ok = call(client, token, 'research_reports', {'code': '600519'})
+        invalid = call(client, token, 'research_report', {'report_id': 'wrong-type'})
+        rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
+    assert stat.S_IMODE(os.stat(log_dir).st_mode) == 0o700
+    dec_file, jan_file = log_dir / '2026-12.jsonl', log_dir / '2027-01.jsonl'
+    assert stat.S_IMODE(os.stat(dec_file).st_mode) == 0o600
+    assert stat.S_IMODE(os.stat(jan_file).st_mode) == 0o600
+    dec_rows = [json.loads(line) for line in dec_file.read_text(encoding='utf-8').splitlines()]
+    jan_rows = [json.loads(line) for line in jan_file.read_text(encoding='utf-8').splitlines()]
+    assert len(dec_rows) == 1 and len(jan_rows) == 2
+    assert dec_rows[0]['at'] == '2026-12-31T23:59:59+08:00'
+    assert datetime.fromisoformat(dec_rows[0]['at']).utcoffset().total_seconds() == 8 * 3600
+    expected_keys = {'at', 'key_id', 'tool', 'code', 'ms', 'bytes', 'detail'}
+    for row in dec_rows + jan_rows:
+        assert set(row) == expected_keys
+        assert token not in json.dumps(row, ensure_ascii=False)
+    assert '600519' not in json.dumps(dec_rows[0], ensure_ascii=False)
+    assert dec_rows[0]['tool'] == 'research_reports' and dec_rows[0]['code'] == 'ok'
+    assert dec_rows[0]['bytes'] == len(ok['content'][0]['text'].encode('utf-8'))
+    assert [(r['tool'], r['code']) for r in jan_rows] == [
+        ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
+    assert jan_rows[0]['bytes'] == len(invalid['content'][0]['text'].encode('utf-8'))
+    assert jan_rows[1]['bytes'] == 0
+    logged = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
+              if r.name == 'a_share_research.tools.remote_mcp.calls']
+    assert len(logged) == 3
+
+
+def test_mcp_call_log_write_failure_does_not_fail_tool_call(database, mcp_app, caplog):
+    path, tokens = database
+    token = tokens['assistant']
+    # Place a regular file where mcp-calls directory should be created to force OSError.
+    blocker = path.parent / 'mcp-calls'
+    blocker.write_text('not a directory', encoding='utf-8')
+    caplog.set_level(logging.WARNING, logger=remote_mcp.__name__)
+    with TestClient(mcp_app(path), base_url=ORIGIN) as client:
+        result = call(client, token, 'research_queue')
+    assert not result.get('isError')
+    assert 'active' in result['structuredContent']['data']
+    assert any(r.name == remote_mcp.__name__ and r.levelno >= logging.WARNING for r in caplog.records)
