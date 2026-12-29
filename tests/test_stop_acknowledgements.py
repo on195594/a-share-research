@@ -105,17 +105,18 @@ def test_is_active_single_rule_covers_every_expiry_condition():
                 stop_price='10.20', reason='等待验证', review_on='2027-01-05', recheck_price='9.80',
                 created_at='2026-12-29T15:10:00+08:00')
     kw = dict(cycle_id='c1', stop_price=Decimal('10.20'), current_price=Decimal('10.00'), today=today, has_stop_2=False)
-    assert acks.is_active(base, **kw) is True
-    assert acks.is_active(base | {'status': 'withdrawn'}, **kw) is False
-    assert acks.is_active(base, **(kw | {'cycle_id': 'c2'})) is False
-    assert acks.is_active(base, **(kw | {'stop_price': Decimal('10.50')})) is False
-    assert acks.is_active(base, **(kw | {'today': date(2027, 1, 5)})) is False
-    assert acks.is_active(base, **(kw | {'current_price': Decimal('9.80')})) is False
-    assert acks.is_active(base, **(kw | {'current_price': Decimal('9.79')})) is False
-    assert acks.is_active(base, **(kw | {'current_price': None})) is False
-    assert acks.is_active(base, **(kw | {'has_stop_2': True})) is False
+    assert acks.evaluate_record(base, **kw) == (True, None)
+    assert acks.evaluate_record(base | {'status': 'withdrawn'}, **kw)[0] is False
+    assert acks.evaluate_record(base, **(kw | {'cycle_id': 'c2'}))[0] is False
+    assert acks.evaluate_record(base, **(kw | {'stop_price': Decimal('10.50')}))[0] is False
+    assert acks.evaluate_record(base, **(kw | {'today': date(2027, 1, 5)}))[0] is False
+    assert acks.evaluate_record(base, **(kw | {'current_price': Decimal('9.80')}))[0] is False
+    assert acks.evaluate_record(base, **(kw | {'current_price': Decimal('9.79')}))[0] is False
+    missing_active, missing_reason = acks.evaluate_record(base, **(kw | {'current_price': None}))
+    assert missing_active is False and missing_reason == '缺少现价，无法核验重检价，恢复报警'
+    assert acks.evaluate_record(base, **(kw | {'has_stop_2': True}))[0] is False
     # Without recheck_price, a missing quote price does not expire it.
-    assert acks.is_active(base | {'recheck_price': None}, **(kw | {'current_price': None})) is True
+    assert acks.evaluate_record(base | {'recheck_price': None}, **(kw | {'current_price': None})) == (True, None)
 
 
 def test_acknowledge_withdraw_idempotency_and_all_rejections(tmp_path, monkeypatch):
@@ -249,14 +250,6 @@ def test_cross_entry_home_weekly_closing_and_intraday_alert_share_one_rule(tmp_p
                         lambda _c, _rid, code, **kw: queued.append(code) or 1)
     closing_tool._review_holdings(conn, '2026-12-29', ['2026-12-29'])
     assert queued == ['600990']
-
-    # clear_stale_stop_state clears cached stop1 when a newer ack/withdraw exists.
-    cleared = acks.clear_stale_stop_state(
-        conn, 'book',
-        {'date': '2026-12-29', 'levels': {'600990': 'stop1'}, 'last': {'600990': 'stop1'}},
-        '2026-12-29T10:00:00+08:00',
-    )
-    assert cleared['levels'] == {} and cleared['last'] == {}
     assert ack['id'] > 0
 
 
@@ -304,3 +297,119 @@ def test_company_page_form_only_on_stop_1_and_supports_ack_and_withdraw(tmp_path
         _set_price_and_reeval(ctx, active, monkeypatch, '11.50', 'mon-safe-web', now_dt + timedelta(minutes=5))
         safe_soup = BeautifulSoup(client.get('/stock/600990').text, 'html.parser')
         assert safe_soup.find('input', attrs={'name': 'action', 'value': 'acknowledge'}) is None
+
+
+def test_intraday_sequence(tmp_path, monkeypatch):
+    ctx, _o, active, _s, now = _setup_holding(tmp_path, monkeypatch, quote_price='10.00')
+    conn = ctx.connection
+    def slot(hhmm, price, day='2026-12-30'):
+        at = datetime.fromisoformat(f'{day}T{hhmm}:05+08:00')
+        monkeypatch.setattr(db, 'now', lambda: at.isoformat())
+        q = PriceQuote(price=Decimal(price), quote_date=day, quote_time=f'{hhmm}:00', source='sina', suspended=False)
+        ind = MarketDataResult({'600990': '电气设备'}, 'ok', 'tushare.stock_basic', at.isoformat())
+        def quotes(codes, industry_cache=None, quote_day=None, **o): return {c: q for c in codes}, ind
+        monkeypatch.setattr(market, 'fetch_monitor_price_quotes', quotes)
+        for name in ('fetch_current_price_quotes',):
+            if hasattr(market, name): monkeypatch.setattr(market, name, lambda codes, *a, **o: {c: q for c in codes})
+        r = invoke(ctx, 'schedule_run', dict(job='stop_alert', slot=f'{day}T{hhmm}'))['data']
+        assert r['status'] == 'ready', (r['error'], r['error_code'])
+        invoke(ctx, 'schedule_ack', dict(run_id=r['run_id']))
+        n, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
+        print(hhmm, price, repr(r['text'][:60]), json.dumps(r['state']), 'evals', n)
+        return r['text']
+    out = [slot('09:30', '10.00'), slot('09:45', '10.00')]
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-30T09:50:00+08:00')
+    # The monitor of the day before still applies to this ledger.
+    invoke(ctx, 'account_stop_acknowledge', {'code': '600990', 'reason': '等中报', 'review_on': '2027-01-05', 'recheck_price': '9.80'})
+    out += [slot('10:00', '10.00'), slot('10:15', '10.00'), slot('10:30', '10.00')]
+    hit = slot('10:45', '9.75')
+    again = slot('11:00', '9.75')
+    second = slot('11:15', '9.50')
+    print(bool(out[0]), out[1:] , bool(hit), bool(again), bool(second))
+    assert out[0] and not any(out[1:])
+    assert hit, 'recheck price hit but silent'
+    assert not again and second
+
+
+def test_acknowledged_all_day_saves_no_evaluations_and_conflict_stays(tmp_path, monkeypatch):
+    ctx, _o, active, _s, now = _setup_holding(tmp_path, monkeypatch, quote_price='10.00')
+    conn = ctx.connection
+    invoke(ctx, 'account_stop_acknowledge', {'code': '600990', 'reason': '等中报', 'review_on': '2027-01-05'})
+    before, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
+    for hhmm in ('09:30', '09:45', '10:00', '10:15'):
+        at = datetime.fromisoformat(f'2026-12-30T{hhmm}:05+08:00')
+        monkeypatch.setattr(db, 'now', lambda at=at: at.isoformat())
+        q = PriceQuote(price=Decimal('10.00'), quote_date='2026-12-30', quote_time=f'{hhmm}:00', source='sina', suspended=False)
+        monkeypatch.setattr(market, 'fetch_current_price_quotes', lambda codes, *a, q=q, **o: {c: q for c in codes})
+        r = invoke(ctx, 'schedule_run', dict(job='stop_alert', slot=f'2026-12-30T{hhmm}'))['data']
+        assert r['status'] == 'ready' and r['text'] == ''
+        invoke(ctx, 'schedule_ack', dict(run_id=r['run_id']))
+    after, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
+    assert after == before, (before, after)
+
+
+def test_withdraw_realerts_once_and_partial_suppression_saves_evaluation(tmp_path, monkeypatch):
+    ctx, _o, active, _s, _now = _setup_holding(tmp_path, monkeypatch, quote_price='10.00')
+    conn = ctx.connection
+
+    def slot(hhmm, prices, day='2026-12-30'):
+        at = datetime.fromisoformat(f'{day}T{hhmm}:05+08:00')
+        monkeypatch.setattr(db, 'now', lambda at=at: at.isoformat())
+        quotes = {
+            c: PriceQuote(price=Decimal(p), quote_date=day, quote_time=f'{hhmm}:00', source='sina', suspended=False)
+            for c, p in prices.items()
+        }
+        monkeypatch.setattr(market, 'fetch_current_price_quotes', lambda codes, *a, quotes=quotes, **o: {c: quotes[c] for c in codes})
+        r = invoke(ctx, 'schedule_run', dict(job='stop_alert', slot=f'{day}T{hhmm}'))['data']
+        assert r['status'] == 'ready', (r['error'], r['error_code'])
+        invoke(ctx, 'schedule_ack', dict(run_id=r['run_id']))
+        return r['text']
+
+    assert slot('09:30', {'600990': '10.00'})
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-30T09:40:00+08:00')
+    invoke(ctx, 'account_stop_acknowledge', {'code': '600990', 'reason': '等公告', 'review_on': '2027-01-05'})
+    assert slot('09:45', {'600990': '10.00'}) == ''
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-30T09:50:00+08:00')
+    invoke(ctx, 'account_stop_acknowledge', {'action': 'withdraw', 'code': '600990', 'reason': '撤销'})
+    assert slot('10:00', {'600990': '10.00'})
+    assert slot('10:15', {'600990': '10.00'}) == ''
+    assert slot('10:30', {'600990': '9.50'})
+
+    # Withdraw only targets an open cycle; closing the cycle makes withdraw return 404.
+    proj = json.loads(conn.execute("SELECT cost_projection FROM account_books WHERE account_id='book'").fetchone()[0])
+    for cycle in proj['cycles']:
+        if cycle['code'] == '600990':
+            cycle['exit_date'] = '2026-12-30'
+    conn.execute("UPDATE account_books SET cost_projection=? WHERE account_id='book'", (json.dumps(proj),))
+    with pytest.raises(ToolError) as exc:
+        invoke(ctx, 'account_stop_acknowledge', {'action': 'withdraw', 'code': '600990'})
+    assert exc.value.status == 404
+
+
+def test_unsuppressed_other_holding_still_saves_stop_alert_evaluation(tmp_path, monkeypatch):
+    ctx, _o, active, _s, now_dt = _setup_holding(tmp_path, monkeypatch, quote_price='10.00')
+    conn = ctx.connection
+    ev_dir = tmp_path / 'account-evidence'
+    sha = conn.execute('SELECT opening_evidence FROM account_books WHERE account_id="book"').fetchone()[0]
+    ledger.submit(conn, ctx.principal, 'book', dict(
+        expected_version=1,
+        evidence_hashes=[sha],
+        events=[dict(kind='buy', code='600991', shares=100, price='12.00', fees='5',
+                     occurred_at='2026-11-21T10:00:00+08:00')],
+        snapshot=dict(positions={'600990': 100, '600991': 100},
+                      cash=Decimal('20000') - Decimal('2410'),
+                      market_values={'600990': Decimal('1200'), '600991': Decimal('1200')},
+                      total_assets=Decimal('19990')),
+    ), ev_dir)
+    initialize_open_baselines(conn, ctx.principal, 'book', sha)
+    _set_price_and_reeval(ctx, active, monkeypatch, '10.00', 'mon-two-holdings', now_dt + timedelta(minutes=1))
+    invoke(ctx, 'account_stop_acknowledge', {'code': '600990', 'reason': '等中报', 'review_on': '2027-01-05'})
+    before, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
+    at = datetime.fromisoformat('2026-12-30T10:00:05+08:00')
+    monkeypatch.setattr(db, 'now', lambda: at.isoformat())
+    q = PriceQuote(price=Decimal('10.00'), quote_date='2026-12-30', quote_time='10:00:00', source='sina', suspended=False)
+    monkeypatch.setattr(market, 'fetch_current_price_quotes', lambda codes, *a, **o: {c: q for c in codes})
+    r = invoke(ctx, 'schedule_run', dict(job='stop_alert', slot='2026-12-30T10:00'))['data']
+    assert r['status'] == 'ready' and '600991' in r['text'] and '600990' not in r['text']
+    after, = conn.execute('SELECT count(*) FROM policy_evaluations').fetchone()
+    assert after == before + 1

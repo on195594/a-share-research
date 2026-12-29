@@ -138,13 +138,21 @@ def _evaluate(ctx, row, *, again=False):
     return _evaluate_current(ctx, row, again)
 
 
+def _bound_account_id(conn):
+    try:
+        return account_view.bound_account_id(conn)
+    except registry.PolicyError:
+        return None
+
+
 def _evaluate_current(ctx, row, again):
     conn = ctx.connection
     job = row['job']
     request, activation_id, previous = service.prepare_scheduled_evaluation(conn, ctx.principal, row, again=again)
     args = (conn, ctx.principal, ctx.database, request, activation_id)
     if job == 'stop_alert':
-        return policy_service.evaluate_stop_alert(*args, previous)
+        return policy_service.evaluate_stop_alert(
+            *args, previous, stop_acknowledgements.has_deliverable_stop_alert)
     return policy_service.evaluate_monitor(*args)
 
 
@@ -174,13 +182,8 @@ def _weekly(ctx, row, result):
         service.save_schedule_result(conn, row['id'], result)
     receipt = _evaluate(ctx, row)
     seen = set(service.previous_schedule_state(conn, row).get('seen', []))
-    account_id = None
-    try:
-        account_id = account_view.bound_account_id(conn)
-    except registry.PolicyError:
-        pass
     active_acks = stop_acknowledgements.active_for_snapshot(
-        conn, account_id, models.MonitorSnapshot.model_validate(receipt['result']))
+        conn, _bound_account_id(conn), models.MonitorSnapshot.model_validate(receipt['result']))
     result['monitor_text'] = advisor_text.weekly_monitor_text(receipt['result'], active_acks=active_acks)
     current = [(_switch_key(p), p) for p in receipt['result']['review_prompts'] if p['kind'] == 'opportunity_cost']
     result['opportunity_costs'] = [p for key, p in current if key not in seen]
@@ -227,11 +230,7 @@ def _complete(ctx, row, start):
             if evaluated['status'] == 'unavailable':
                 error_code, error = 'unavailable', evaluated['text'].strip()
             else:
-                account_id = None
-                try:
-                    account_id = account_view.bound_account_id(conn)
-                except registry.PolicyError:
-                    pass
+                account_id = _bound_account_id(conn)
                 if receipt.get('input'):
                     text, state = stop_acknowledgements.filter_stop_alert(conn, account_id, receipt['input'], evaluated)
                 else:

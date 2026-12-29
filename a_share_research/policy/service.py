@@ -348,7 +348,7 @@ def _request(action, expected_activation_id, **fields):
     return dict(action=f'policy.{action}', expected_activation_id=expected_activation_id, **fields)
 
 
-def _evaluate(conn, principal, database, request_id, expected_id, action, **fields):
+def _evaluate(conn, principal, database, request_id, expected_id, action, should_save=None, **fields):
     request = _request(action, expected_id, **fields)
     request_id = registry._text(request_id, 'request_id')
     deadline = monotonic() + CAPTURE_TIMEOUT
@@ -372,9 +372,13 @@ def _evaluate(conn, principal, database, request_id, expected_id, action, **fiel
             _active(conn, expected_id)
             if watermarks(conn) != source:
                 continue
-            if action == 'stop_alert' and result.status != 'alerts':
-                # Quiet five-minute checks carry nothing worth freezing; the scheduled run keeps their state.
-                return dict(id=None, result=result.model_dump(mode='json'))
+            if action == 'stop_alert' and (
+                result.status != 'alerts'
+                or (should_save is not None
+                    and not should_save(conn, source['account_id'], bundle, result.model_dump(mode='json')))
+            ):
+                # Quiet or fully acknowledged five-minute checks carry nothing worth freezing.
+                return dict(id=None, input=bundle, result=result.model_dump(mode='json'))
             if action == 'monitor':
                 for cycle_id, checked_day in result.dividends.checked_through.items():
                     cycle_store.advance_dividend_watermark(conn, source['account_id'], cycle_id, checked_day,
@@ -392,9 +396,10 @@ def evaluate_holdings_check(conn, principal, database, request_id, expected_acti
     return _evaluate(conn, principal, database, request_id, expected_activation_id, 'holdings_check')
 
 
-def evaluate_stop_alert(conn, principal, database, request_id, expected_activation_id, previous_state):
+def evaluate_stop_alert(conn, principal, database, request_id, expected_activation_id, previous_state, should_save=None):
     state = models.StopState.model_validate(previous_state).model_dump(mode='json')
-    return _evaluate(conn, principal, database, request_id, expected_activation_id, 'stop_alert', previous_state=state)
+    return _evaluate(conn, principal, database, request_id, expected_activation_id, 'stop_alert',
+                     should_save=should_save, previous_state=state)
 
 
 class PositionProposal(Value):

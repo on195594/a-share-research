@@ -74,29 +74,12 @@ def evaluate_record(
     if today >= review_on:
         return False, f"已到复核日 {record['review_on']}，恢复报警"
     if record['recheck_price'] is not None:
+        if current_price is None:
+            return False, '缺少现价，无法核验重检价，恢复报警'
         recheck = money(record['recheck_price'])
-        if current_price is None or current_price <= recheck:
+        if current_price <= recheck:
             return False, f"现价已触及重检价 {record['recheck_price']}，恢复报警"
     return True, None
-
-
-def is_active(
-    record: Mapping[str, Any] | None,
-    *,
-    cycle_id: str,
-    stop_price: Decimal | None,
-    current_price: Decimal | None,
-    today: date,
-    has_stop_2: bool,
-) -> bool:
-    return evaluate_record(
-        record,
-        cycle_id=cycle_id,
-        stop_price=stop_price,
-        current_price=current_price,
-        today=today,
-        has_stop_2=has_stop_2,
-    )[0]
 
 
 def latest_by_cycle(conn: sqlite3.Connection, account_id: str, cycle_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -113,43 +96,17 @@ def latest_by_cycle(conn: sqlite3.Connection, account_id: str, cycle_ids: Iterab
     return {row['cycle_id']: _row_dict(row) for row in rows}
 
 
-def latest_for_code(conn: sqlite3.Connection, account_id: str, code: str) -> dict[str, Any] | None:
-    row = conn.execute(
-        'SELECT id, account_id, cycle_id, code, status, stop_price, reason, review_on, recheck_price, created_at '
-        'FROM stop_acknowledgements WHERE account_id=? AND code=? ORDER BY id DESC LIMIT 1',
-        (account_id, code),
-    ).fetchone()
-    return _row_dict(row) if row is not None else None
-
-
-def _active_from_snapshot(
-    conn: sqlite3.Connection,
-    account_id: str,
-    snapshot: models.MonitorSnapshot,
-    *,
-    today: date | None = None,
-) -> dict[str, dict[str, Any]]:
-    day = today or _today()
-    stop_1 = {e.code for e in snapshot.escalations if e.reason_code == 'price_stop_1'}
-    stop_2 = {e.code for e in snapshot.escalations if e.reason_code == 'price_stop_2'}
-    if not stop_1:
+def latest_action_times(conn: sqlite3.Connection, account_id: str | None) -> dict[str, str]:
+    """Latest acknowledge/withdraw timestamp per code so earlier delivered stop1 alerts stop suppressing re-alerts."""
+    if not account_id:
         return {}
-    holdings = [h for h in snapshot.holdings if h.code in stop_1]
-    latest = latest_by_cycle(conn, account_id, (h.cycle_id for h in holdings))
-    active: dict[str, dict[str, Any]] = {}
-    for holding in holdings:
-        record = latest.get(holding.cycle_id)
-        if is_active(
-            record,
-            cycle_id=holding.cycle_id,
-            stop_price=holding.stop_loss_15,
-            current_price=holding.quote.price,
-            today=day,
-            has_stop_2=holding.code in stop_2,
-        ):
-            assert record is not None
-            active[holding.code] = record
-    return active
+    return {
+        row[0]: row[1]
+        for row in conn.execute(
+            'SELECT code, max(created_at) FROM stop_acknowledgements WHERE account_id=? GROUP BY code',
+            (account_id,),
+        )
+    }
 
 
 def active_for_snapshot(
@@ -161,7 +118,27 @@ def active_for_snapshot(
 ) -> dict[str, dict[str, Any]]:
     if not account_id or snapshot is None:
         return {}
-    return _active_from_snapshot(conn, account_id, snapshot, today=today)
+    day = today or _today()
+    stop_1 = {e.code for e in snapshot.escalations if e.reason_code == 'price_stop_1'}
+    stop_2 = {e.code for e in snapshot.escalations if e.reason_code == 'price_stop_2'}
+    if not stop_1:
+        return {}
+    holdings = [h for h in snapshot.holdings if h.code in stop_1]
+    latest = latest_by_cycle(conn, account_id, (h.cycle_id for h in holdings))
+    active: dict[str, dict[str, Any]] = {}
+    for holding in holdings:
+        record = latest.get(holding.cycle_id)
+        if evaluate_record(
+            record,
+            cycle_id=holding.cycle_id,
+            stop_price=holding.stop_loss_15,
+            current_price=holding.quote.price,
+            today=day,
+            has_stop_2=holding.code in stop_2,
+        )[0]:
+            assert record is not None
+            active[holding.code] = record
+    return active
 
 
 def format_watch_line(ack: Mapping[str, Any]) -> str:
@@ -191,29 +168,14 @@ def apply_to_attention_groups(
     return groups | {'urgent': urgent, 'watch': watch}
 
 
-def clear_stale_stop_state(
+def has_deliverable_stop_alert(
     conn: sqlite3.Connection,
     account_id: str | None,
-    previous_state: dict[str, Any],
-    previous_finished_at: str | None,
-) -> dict[str, Any]:
-    """Drop cached stop1 level when a newer acknowledgement or withdrawal exists after the last alert run."""
-    if not account_id or not previous_state or not previous_finished_at:
-        return previous_state
-    changed = {
-        row[0] for row in conn.execute(
-            'SELECT DISTINCT code FROM stop_acknowledgements WHERE account_id=? AND created_at>=?',
-            (account_id, previous_finished_at),
-        )
-    }
-    if not changed:
-        return previous_state
-    updated = dict(previous_state)
-    for key in ('levels', 'last'):
-        bucket = updated.get(key)
-        if isinstance(bucket, dict):
-            updated[key] = {code: lvl for code, lvl in bucket.items() if not (code in changed and lvl == 'stop1')}
-    return updated
+    captured_input: Mapping[str, Any],
+    evaluated: Mapping[str, Any],
+) -> bool:
+    """True when at least one alert survives active first-tier stop acknowledgements."""
+    return bool(filter_stop_alert(conn, account_id, captured_input, evaluated)[0])
 
 
 def filter_stop_alert(
@@ -244,14 +206,14 @@ def filter_stop_alert(
         quote = capture.quotes.get(code)
         price = quote.price if quote is not None else None
         has_stop_2 = monitor_engine._stop_breached(price, basis.stop_loss_20)
-        if is_active(
+        if evaluate_record(
             record,
             cycle_id=facts.cycle.cycle_id,
             stop_price=basis.stop_loss_15,
             current_price=price,
             today=today,
             has_stop_2=has_stop_2,
-        ):
+        )[0]:
             suppressed.add(code)
     if not suppressed:
         return text, state
@@ -429,8 +391,6 @@ def withdraw(
             )
             if open_cycle is not None:
                 latest = latest_by_cycle(conn, bound, (open_cycle,)).get(open_cycle)
-        if latest is None:
-            latest = latest_for_code(conn, bound, key)
         if latest is None:
             raise research_queries.RequestError('该持仓没有第一档止损登记记录', 404)
         if latest['status'] == 'withdrawn':

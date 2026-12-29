@@ -667,21 +667,44 @@ def previous_schedule_state(conn, row):
                              (*args, row['slot'][:4] + '-*')).fetchone()
         return json.loads(found[0]) if found else {}
     if row['job'] == 'stop_alert':
-        from a_share_research.policy import models
+        from a_share_research import stop_acknowledgements
+        from a_share_research.policy import account_view, models, registry
+
+        try:
+            account_id = account_view.bound_account_id(conn)
+        except registry.PolicyError:
+            account_id = None
+        cutoffs = stop_acknowledgements.latest_action_times(conn, account_id)
+
+        def cleared(code, level, delivered_at):
+            cutoff = cutoffs.get(code)
+            return level == 'stop1' and cutoff is not None and (not delivered_at or delivered_at <= cutoff)
 
         levels = get_args(models.StopLevel)
         day = row['slot'][:10]
         delivered = {}
         # The newest delivered check carries what each holding last read, across days as well.
-        newest = conn.execute(query + ' AND slot<? ORDER BY slot DESC LIMIT 1', (*args, row['slot'])).fetchone()
+        newest = conn.execute(
+            query.replace('SELECT state', 'SELECT state, coalesce(finished_at, acked_at)')
+            + ' AND slot<? ORDER BY slot DESC LIMIT 1',
+            (*args, row['slot']),
+        ).fetchone()
         previous = models.StopState.model_validate_json(newest[0]) if newest else models.StopState()
-        for (raw,) in conn.execute(query + ' AND slot BETWEEN ? AND ?', (*args, day + 'T00:00', day + 'T23:55')):
+        newest_at = newest[1] if newest else None
+        for raw, delivered_at in conn.execute(
+            query.replace('SELECT state', 'SELECT state, coalesce(finished_at, acked_at)')
+            + ' AND slot BETWEEN ? AND ?',
+            (*args, day + 'T00:00', day + 'T23:55'),
+        ):
             state = models.StopState.model_validate_json(raw)
             if state.date and state.date.isoformat() == day:
                 for code, level in state.levels.items():
+                    if cleared(code, level, delivered_at):
+                        continue
                     if code not in delivered or levels.index(level) > levels.index(delivered[code]):
                         delivered[code] = level
-        last = previous.levels if previous.last is None else previous.last
+        raw_last = previous.levels if previous.last is None else previous.last
+        last = {code: level for code, level in raw_last.items() if not cleared(code, level, newest_at)}
         return models.StopState(date=day, levels=delivered, last=last).model_dump(mode='json') if delivered or last else {}
     if row['job'] == 'closing':
         # Opportunities already sent by the evening scan, which this job replaced, are not news either.
@@ -706,20 +729,6 @@ def prepare_scheduled_evaluation(conn, principal, row, *, again=False):
                 'SELECT 1 FROM policy_evaluations WHERE created_by=? AND request_id=?',
                 (principal.key_id, request)).fetchone()
             previous = json.loads(row['state']) if saved else previous_schedule_state(conn, row)
-            if not saved and previous:
-                from a_share_research import stop_acknowledgements
-                from a_share_research.policy import account_view
-
-                prev_finished = conn.execute(
-                    "SELECT max(finished_at) FROM scheduled_runs "
-                    "WHERE principal_key_id=? AND job='stop_alert' AND status='acked' AND slot<?",
-                    (principal.key_id, row['slot']),
-                ).fetchone()[0]
-                try:
-                    bound = account_view.bound_account_id(conn)
-                except registry.PolicyError:
-                    bound = None
-                previous = stop_acknowledgements.clear_stale_stop_state(conn, bound, previous, prev_finished)
         conn.execute('UPDATE scheduled_runs SET activation_id=?,state=? WHERE id=?',
                      (activation_id, gate.canonical(previous), row['id']))
     return request, activation_id, previous
