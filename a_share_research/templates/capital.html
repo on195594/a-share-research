@@ -71,6 +71,41 @@
     {{ review_items(view.remaining_review_items) }}
     {{ evidence_trail(view.trail, recommendation.correction) }}
   </section>
+  {% if recommendation.decision == 'change' %}
+  <section class="policy-section" id="response" aria-labelledby="response-title">
+    <h2 id="response-title">处理记录</h2>
+    {% if view.owner_response %}
+    <p>已登记：<strong>{{ view.owner_response.label }}</strong>{% if view.owner_response.note %} · {{ view.owner_response.note }}{% endif %} <span class="small muted date">{{ view.owner_response.created_at | shanghai_minute }}</span></p>
+    {% else %}
+    <p class="muted">尚未登记处理结果。</p>
+    {% endif %}
+    {% if response_error %}<p class="notice caution" role="alert">{{ response_error }}</p>{% endif %}
+    {% if view.can_respond and holdings_actions %}
+    <form class="search narrow" method="post" action="/capital/{{ recommendation.id }}/response">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <fieldset>
+        <legend>{{ '更新处理结果（保留历史）' if view.owner_response else '登记这次建议的处理结果' }}</legend>
+        {% for value, label in view.response_choices %}
+        <label class="check"><input type="radio" name="response" value="{{ value }}"{% if view.owner_response and view.owner_response.response == value %} checked{% endif %} required> <span>{{ label }}</span></label>
+        {% endfor %}
+      </fieldset>
+      <label for="response-note">一句话备注（可选）</label>
+      <input id="response-note" type="text" name="note" maxlength="{{ view.max_response_note }}" placeholder="例如：挂单价未到 / 想等财报">
+      <div class="actions"><button class="btn" type="submit">保存处理结果</button></div>
+      <p class="small muted">只做记录，不影响裁决、适用性、记分或模型输入。</p>
+    </form>
+    {% elif view.response_blocked_reason %}
+    <p class="small muted">{{ view.response_blocked_reason }}</p>
+    {% endif %}
+    {% if view.response_history | length > 1 %}
+    <details class="block"><summary>历史记录 {{ view.response_history | length }} 条</summary>
+      <ul class="list small">{% for item in view.response_history %}
+        <li>{{ item.label }}{% if item.note %} · {{ item.note }}{% endif %} <span class="muted date">{{ item.created_at | shanghai_minute }}</span></li>
+      {% endfor %}</ul>
+    </details>
+    {% endif %}
+  </section>
+  {% endif %}
   <section class="policy-section">
     <h2>报告与披露</h2>
     {% set traded = recommendation.changes | map(attribute='legs') | sum(start=[]) | map(attribute='code') | list %}

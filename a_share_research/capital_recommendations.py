@@ -470,6 +470,105 @@ def record_correction(conn: sqlite3.Connection, recommendation_id: int, corrects
                  'VALUES (?,?,?,?,?)', (recommendation_id, corrects_id, reason, created_by, db.now()))
 
 
+ResponseChoice = Literal['followed', 'waiting', 'disagreed', 'missed']
+RESPONSE_LABELS: dict[str, str] = {
+    'followed': '照做',
+    'waiting': '等价格',
+    'disagreed': '不同意',
+    'missed': '没来得及',
+}
+MAX_RESPONSE_NOTE = 300
+
+
+def _response_row(row: sqlite3.Row) -> dict[str, Any]:
+    return dict(
+        id=row['id'],
+        recommendation_id=row['recommendation_id'],
+        response=row['response'],
+        label=RESPONSE_LABELS[row['response']],
+        note=row['note'],
+        created_at=row['created_at'],
+    )
+
+
+def latest_response(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        'SELECT id, recommendation_id, response, note, created_at FROM capital_responses '
+        'WHERE recommendation_id=? ORDER BY id DESC LIMIT 1',
+        (recommendation_id,),
+    ).fetchone()
+    return _response_row(row) if row is not None else None
+
+
+def response_history(conn: sqlite3.Connection, recommendation_id: int) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        'SELECT id, recommendation_id, response, note, created_at FROM capital_responses '
+        'WHERE recommendation_id=? ORDER BY id DESC',
+        (recommendation_id,),
+    ).fetchall()
+    return [_response_row(row) for row in rows]
+
+
+def latest_responses(conn: sqlite3.Connection, recommendation_ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    if not recommendation_ids:
+        return {}
+    rows = conn.execute(
+        'SELECT r.id, r.recommendation_id, r.response, r.note, r.created_at FROM capital_responses r '
+        'WHERE r.id IN (SELECT max(id) FROM capital_responses WHERE recommendation_id IN '
+        '(SELECT value FROM json_each(?)) GROUP BY recommendation_id)',
+        (json.dumps(list(recommendation_ids)),),
+    ).fetchall()
+    return {row['recommendation_id']: _response_row(row) for row in rows}
+
+
+def _response_check(conn: sqlite3.Connection, scope: str | None, recommendation_id: int) -> tuple[int, str | None]:
+    row = conn.execute("""
+        SELECT r.account_scope, r.proposal ->> '$.decision' AS decision,
+               (SELECT max(id) FROM capital_recommendations newer
+                WHERE newer.account_scope=r.account_scope AND newer.close_day=r.close_day AND newer.id>r.id) AS newer_id,
+               by.recommendation_id AS corrected_by
+        FROM capital_recommendations r
+        LEFT JOIN capital_corrections by ON by.corrects_id=r.id
+        WHERE r.id=?
+    """, (recommendation_id,)).fetchone()
+    if row is None or scope is None or row['account_scope'] != scope:
+        return 404, '没有找到这份资金建议'
+    if row['decision'] != 'change':
+        return 409, '维持现状的建议无需登记调仓处理'
+    if row['corrected_by'] is not None:
+        return 409, f"这份建议已被 #{row['corrected_by']} 更正，请对更正后的建议登记"
+    if row['newer_id'] is not None:
+        return 409, f"这份建议已被同日更新的 #{row['newer_id']} 取代，请对最新建议登记"
+    return 200, None
+
+
+def response_eligibility(conn: sqlite3.Connection, scope: str | None, recommendation_id: int) -> tuple[bool, str | None]:
+    status, reason = _response_check(conn, scope, recommendation_id)
+    return status == 200, reason
+
+
+def record_response(conn: sqlite3.Connection, scope: str | None, recommendation_id: int,
+                    response: str, note: str | None = None, *, created_by: int) -> dict[str, Any]:
+    """Append an owner response inside the caller's authorized write transaction; exact repeats return the latest row."""
+    if response not in RESPONSE_LABELS:
+        raise research_queries.RequestError(f'处理结果无效：{response}', 422)
+    clean_note = (note or '').strip() or None
+    if clean_note is not None and len(clean_note) > MAX_RESPONSE_NOTE:
+        raise research_queries.RequestError(f'备注不能超过 {MAX_RESPONSE_NOTE} 字', 422)
+    status, reason = _response_check(conn, scope, recommendation_id)
+    if status != 200:
+        raise research_queries.RequestError(reason or '不能登记处理结果', status)
+    current = latest_response(conn, recommendation_id)
+    if current is not None and current['response'] == response and current['note'] == clean_note:
+        return current
+    row = conn.execute(
+        'INSERT INTO capital_responses(recommendation_id, response, note, created_by, created_at) '
+        'VALUES (?, ?, ?, ?, ?) RETURNING id, recommendation_id, response, note, created_at',
+        (recommendation_id, response, clean_note, created_by, db.now()),
+    ).fetchone()
+    return _response_row(row)
+
+
 class Proposal[T: RequestedLeg = ProposedLeg, A: RequestedLeg = ProposedLeg](Fields):
     decision: Literal['keep', 'change']
     holdings: dict[Code, HoldingDecision]

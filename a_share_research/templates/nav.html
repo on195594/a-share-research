@@ -10,7 +10,8 @@
 {% macro trade(leg) %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}{% endmacro %}
 {% macro plan(item) %}
 {%- if item.id %}<a href="/capital/{{ item.id }}">{{ {'keep': '维持', 'change': '调仓', 'rejected': '调仓，全部被拒'}[item.status] }}</a>
-  {%- for leg in item.legs %}{{ '：' if loop.first else '、' }}<span class="nowrap">{{ trade(leg) }}</span>{% endfor %}{% endif %}
+  {%- for leg in item.legs %}{{ '：' if loop.first else '、' }}<span class="nowrap">{{ trade(leg) }}</span>{% endfor %}
+  {%- if item.owner_response %} <span class="small muted">（已登记：{{ item.owner_response.label }}{% if item.owner_response.note %} · {{ item.owner_response.note }}{% endif %}）</span>{% endif %}{% endif %}
 {%- if item.task %}{{ '；' if item.id }}<span{% if item.task.status == 'failed' %} class="flag"{% endif %}>{{ '资金决定失败：' ~ (item.task.error or '未记录原因') if item.task.status == 'failed' else '资金决定生成中' }}</span>
 {%- elif not item.id %}<span class="muted">{{ '资金决定待生成' if item.status == 'pending' else '没有资金决定记录' }}</span>{% endif %}
 {%- endmacro %}

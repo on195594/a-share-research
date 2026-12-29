@@ -73,7 +73,7 @@ def test_baseline_inventory_and_idempotence(tmp_path):
     path = tmp_path / 'app.db'
     with closing(db.migrate_database(path)) as conn:
         assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert len(db.REQUIRED_TABLES) == 36
+        assert len(db.REQUIRED_TABLES) == 37
         load(conn)
         before = _content(conn)
     with closing(db.migrate_database(path)) as conn:
@@ -199,7 +199,8 @@ def test_upgrade_treats_only_the_reviews_a_delivered_message_covered_as_told(tmp
     with monkeypatch.context() as old:
         old.setattr(db, 'SCHEMA_VERSION', 49)
         old.setattr(db, 'POST_BASELINE_MIGRATIONS', db.POST_BASELINE_MIGRATIONS[:5])
-        old.setattr(db, 'REQUIRED_TABLES', db.REQUIRED_TABLES - {'review_deliveries', 'discovery_candidates', 'discovery_days'})
+        old.setattr(db, 'REQUIRED_TABLES', db.REQUIRED_TABLES - {
+            'review_deliveries', 'discovery_candidates', 'discovery_days', 'capital_responses'})
         with closing(db.migrate_database(path)) as conn:
             key = api_keys.authenticate(conn, api_keys.create(conn, 'upgrade')).key_id
             conn.execute("INSERT INTO scans(id,status,requested_at,started_at) VALUES (1,'done','x','2026-12-28T21:00:27+08:00')")

@@ -15,7 +15,10 @@ from typing import Annotated, Callable, Literal, NotRequired, TypedDict, is_type
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, create_model, model_validator, with_config
 from pydantic.json_schema import GenerateJsonSchema
 
-from a_share_research import api_keys, batches, capital_decide, cycle_review, db, overview, portfolio_analysis, reading, research_queries, scans, service
+from a_share_research import (
+    api_keys, batches, capital_decide, capital_recommendations, cycle_review, db, overview, portfolio_analysis, reading,
+    research_queries, scans, service,
+)
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
 from a_share_research.core import trading_costs
@@ -53,6 +56,12 @@ class CapitalCorrection(Arguments):
     recommendation_id: int = Field(gt=0)
     reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
     proposal: capital_decide.ProposalInput
+
+
+class CapitalDecisionRespond(Arguments):
+    recommendation_id: int = Field(gt=0)
+    response: capital_recommendations.ResponseChoice
+    note: str | None = Field(default=None, max_length=capital_recommendations.MAX_RESPONSE_NOTE)
 
 
 class ResearchSearch(Arguments):
@@ -480,6 +489,15 @@ class CapitalApplicability(TypedDict):
     reason: str | None
 
 
+class CapitalOwnerResponse(TypedDict):
+    id: int
+    recommendation_id: int
+    response: capital_recommendations.ResponseChoice
+    label: str
+    note: str | None
+    created_at: str
+
+
 @with_config(_OPEN)
 class CapitalRecommendationItem(TypedDict):
     id: int
@@ -506,6 +524,7 @@ class CapitalRecommendationItem(TypedDict):
     versus_previous: dict | None
     superseded_by: int | None
     correction: dict | None
+    owner_response: NotRequired[CapitalOwnerResponse | None]
 
 
 @with_config(_OPEN)
@@ -726,6 +745,7 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_request": (service.ResearchRequest, ("question", "independent")),
     "research_status": (ResearchStatus, ("run_id", "request_id")),
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
+    "capital_decision_respond": (CapitalDecisionRespond, ("response", "note")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
     "event": (ledger.Event, (None, "tax")),
 }, templates={
@@ -932,6 +952,15 @@ def _cycle_review_save(ctx: Context, args: CycleReviewSave) -> Payload:
                                               actor_key_id=ctx.principal.key_id))
 
 
+def _capital_respond(ctx: Context, args: CapitalDecisionRespond) -> Payload:
+    with db.transaction(ctx.connection):
+        policies.authorize(ctx.connection, ctx.principal)
+        scope = overview.bound_scope(ctx.connection)
+        return Payload(data=capital_recommendations.record_response(
+            ctx.connection, scope, args.recommendation_id, args.response, args.note,
+            created_by=ctx.principal.key_id))
+
+
 def _evidence_directory(ctx: Context) -> Path:
     return ctx.database.resolve().parent / 'account-evidence'
 
@@ -1053,6 +1082,8 @@ _TOOLS = (
           lambda c, a: Payload(data=capital_decide.correct(
               c.connection, c.principal, a.recommendation_id, a.reason, a.proposal.model_dump(exclude_unset=True))),
           access='write', collects=True),
+    _tool('capital_decision_respond', CapitalDecisionRespond, Payload, _capital_respond,
+          access='write', idempotent=True),
     _tool('capital_scores', Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
     _tool('capital_recommendation', CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
     _tool('research_request', service.ResearchRequest, RunReceiptData, _request_research, access='write', collects=True),

@@ -17,7 +17,7 @@ from a_share_research.core.market_data import SHANGHAI
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 50
+SCHEMA_VERSION = 51
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -27,7 +27,7 @@ REQUIRED_TABLES = frozenset({
     "account_batches", "account_journal", "account_voids", "account_observations",
     "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
-    "capital_corrections", "capital_simulations", "review_deliveries", "discovery_candidates", "discovery_days",
+    "capital_corrections", "capital_responses", "capital_simulations", "review_deliveries", "discovery_candidates", "discovery_days",
 })
 
 BASELINE_SCHEMA = """
@@ -576,9 +576,24 @@ def _add_review_deliveries_and_discovery(conn: sqlite3.Connection) -> None:
         checked_at TEXT NOT NULL)""")
 
 
+def _add_capital_responses(conn: sqlite3.Connection) -> None:
+    """v51: append-only owner responses to capital change recommendations, never read by models or scoring."""
+    conn.execute("""CREATE TABLE capital_responses (
+        id INTEGER PRIMARY KEY,
+        recommendation_id INTEGER NOT NULL REFERENCES capital_recommendations(id),
+        response TEXT NOT NULL CHECK(response IN ('followed', 'waiting', 'disagreed', 'missed')),
+        note TEXT CHECK(note IS NULL OR (length(trim(note)) > 0 AND length(note) <= 300)),
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX capital_responses_by_rec ON capital_responses(recommendation_id, id)")
+    for action in ('UPDATE', 'DELETE'):
+        conn.execute(f"""CREATE TRIGGER capital_responses_no_{action.lower()} BEFORE {action} ON capital_responses
+            BEGIN SELECT RAISE(ABORT,'capital responses are append-only'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews,
-    _add_capital_corrections, _add_review_deliveries_and_discovery)
+    _add_capital_corrections, _add_review_deliveries_and_discovery, _add_capital_responses)
 
 
 def now() -> str:
@@ -680,6 +695,8 @@ def check_ready(conn: sqlite3.Connection) -> int:
                   "SELECT kind,id,status FROM fast_task_activity",
                   "SELECT close_day,ledger_version FROM capital_recommendations"):
         conn.execute(query + " LIMIT 1").fetchone()
+    if "capital_responses" in REQUIRED_TABLES:
+        conn.execute("SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses LIMIT 1").fetchone()
     return version
 
 

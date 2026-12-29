@@ -56,11 +56,16 @@ def ledger_reminder(conn, day: str) -> str:
         return f"🧾 对账回执 #{unposted['id']} 还没入账。21:00 前补好，今晚的资金决定才会按最新持仓计算。\n"
     if day in _trade_days(conn, account):
         return ''
-    advice = conn.execute("""SELECT 1 FROM capital_recommendations r, json_each(r.proposal, '$.changes') c
-                             WHERE r.account_scope=? AND r.close_day<? AND c.value ->> '$.valid_until'>=? LIMIT 1""",
+    advice = conn.execute("""SELECT r.id FROM capital_recommendations r, json_each(r.proposal, '$.changes') c
+                             WHERE r.account_scope=? AND r.close_day<? AND c.value ->> '$.valid_until'>=?
+                             ORDER BY r.id DESC LIMIT 1""",
                           (overview.bound_scope(conn), day, day)).fetchone()
-    return ('🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的资金决定才会按最新持仓计算；没有就不用管。\n'
-            if advice else '')
+    if not advice:
+        return ''
+    text = '🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的资金决定才会按最新持仓计算；没有就不用管。'
+    if capital_recommendations.latest_response(conn, advice['id']) is None:
+        text += '若未按建议操作，可直接回复原因（照做/等价格/不同意/没来得及）以便登记。'
+    return text + '\n'
 
 
 def _held(conn) -> set[str]:

@@ -248,6 +248,14 @@ def _check_capital(conn: sqlite3.Connection, problems: list[str]) -> None:
             problems.append(f"资金决定任务 {row['id']}：calls 不是 JSON 数组")
         if row["recommendation_id"] is None and row["status"] == "done":
             problems.append(f"资金决定任务 {row['id']}：已完成但未关联资金建议")
+    for row in conn.execute("SELECT id, recommendation_id, response, note FROM capital_responses ORDER BY id"):
+        if row["response"] not in capital_recommendations.RESPONSE_LABELS:
+            problems.append(f"资金处理记录 {row['id']}：选项无效")
+        rec = conn.execute("SELECT proposal FROM capital_recommendations WHERE id=?",
+                           (row["recommendation_id"],)).fetchone()
+        proposal = _object(rec["proposal"]) if rec is not None else None
+        if proposal is None or proposal.get("decision") != "change":
+            problems.append(f"资金处理记录 {row['id']}：关联的资金建议不存在或不是调仓决定")
     for row in conn.execute("SELECT recommendation_id, state FROM capital_simulations ORDER BY recommendation_id"):
         if _object(row["state"]) is None:
             problems.append(f"资金建议 {row['recommendation_id']} 的模拟：state 不是 JSON 对象")

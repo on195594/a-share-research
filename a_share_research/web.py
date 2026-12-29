@@ -412,7 +412,34 @@ def receipt_detail(request: Request, receipt_id: int):
 
 @pages.get("/capital/{recommendation_id}")
 def capital_detail(request: Request, recommendation_id: int):
-    return _owner_read(request, "capital.html", overview.capital_detail, recommendation_id)
+    return _owner_read(request, "capital.html", overview.capital_detail, recommendation_id,
+                       extra=lambda conn, _view: {"holdings_actions": _holdings_actions(request)})
+
+
+@pages.post("/capital/{recommendation_id}/response")
+async def capital_respond(request: Request, recommendation_id: int, response: str = Form(""),
+                          note: str = Form(""), csrf: str = Form("")):
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, "请返回资金建议页面重新提交。"):
+        return error
+    try:
+        await web_account.invoke(request, "capital_decision_respond", {
+            "recommendation_id": recommendation_id,
+            "response": response,
+            "note": note or None,
+        })
+    except ToolError as exc:
+        if exc.status in (403, 404):
+            return message(request, session, "无法登记处理结果", str(exc), exc.status)
+        conn = _page_conn(request)
+        try:
+            with db.transaction(conn, immediate=False):
+                view = overview.capital_detail(conn, recommendation_id)
+        except service.RequestError as read_exc:
+            return message(request, session, "无法读取记录", str(read_exc), read_exc.status)
+        return render(request, "capital.html", session, exc.status, view=view,
+                      holdings_actions=_holdings_actions(request), response_error=str(exc))
+    return RedirectResponse(f"/capital/{recommendation_id}#response", status_code=303)
 
 
 def _nav_chart(days: list[dict]) -> dict | None:

@@ -61,13 +61,16 @@ def _forget_close(conn, scope: str, close_day: str) -> None:
     from a_share_research import db
 
     guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE name IN "
-                          "('capital_recommendations_no_delete', 'capital_corrections_no_delete')").fetchall()
+                          "('capital_recommendations_no_delete', 'capital_corrections_no_delete', "
+                          "'capital_responses_no_delete')").fetchall()
     with db.transaction(conn):
         for name, _ in guards:
             conn.execute(f"DROP TRIGGER {name}")
         chosen = "SELECT id FROM capital_recommendations WHERE account_scope=? AND close_day=?"
         # A correction always belongs to the close of the decision it replaced.
         conn.execute(f"DELETE FROM capital_corrections WHERE recommendation_id IN ({chosen})", (scope, close_day))
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='capital_responses'").fetchone():
+            conn.execute(f"DELETE FROM capital_responses WHERE recommendation_id IN ({chosen})", (scope, close_day))
         conn.execute(f"DELETE FROM capital_simulations WHERE recommendation_id IN ({chosen})", (scope, close_day))
         conn.execute("DELETE FROM capital_decision_tasks WHERE scope=? AND close_day=?", (scope, close_day))
         conn.execute("DELETE FROM capital_recommendations WHERE account_scope=? AND close_day=?", (scope, close_day))
