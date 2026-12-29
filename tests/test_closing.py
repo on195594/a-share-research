@@ -52,7 +52,7 @@ def decide(ctx, step, scan, monkeypatch, proposal):
 def applicability(ctx, web_module, owner_request):
     """One answer from the home page and the external MCP."""
     home = json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation']
-    assert invoke(ctx, 'capital_recommendation', {})['data']['recommendation'] == home
+    assert invoke(ctx, 'capital_recommendation', {'compact': False})['data']['recommendation'] == home
     return home['applicability']
 
 

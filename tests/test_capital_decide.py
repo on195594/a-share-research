@@ -786,7 +786,7 @@ def test_decision_evaluates_holdings_itself_and_requires_a_response_to_each_remi
     assert (item['id'], item['code'], item['reason_code']) == ('R1', '600990', 'price_stop_1')
     assert item['dedup_key'] == ['600990', 'price_stop_1'] and '跌破第一档止损' in item['text']
     assert saved['proposal']['review_responses'] == responses
-    read = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
+    read = invoke(ctx, 'capital_recommendation', {'compact': False})['data']['recommendation']
     assert read['review_items'] == [item, thesis] and read['review_responses'] == responses
     assert read['holdings'][0]['stop_loss_15'] == '10.200'
     assert json.loads(web_module.home(owner_request('/', accept='application/json')).body)['recommendation'] == read

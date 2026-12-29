@@ -64,9 +64,62 @@ def _comparable_terms(simulation: dict) -> dict:
     return {k: v for k, v in simulation['checkpoints'].items() if k not in simulation.get('checkpoint_conflicts', {})}
 
 
-def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
+def _compact_recommendation(rec: dict) -> dict:
+    """Drop read-only reference blobs while keeping every field that governs action."""
+    changes = []
+    for change in rec['changes']:
+        legs = []
+        for leg in change['legs']:
+            item = {k: leg[k] for k in ('side', 'code', 'name', 'requested_shares', 'executed_shares', 'status')
+                    if k in leg}
+            for opt in ('detail', 'filled_shares', 'latest_check'):
+                if opt in leg:
+                    item[opt] = leg[opt]
+            if 'order' in leg and isinstance(leg['order'], dict):
+                item['order'] = {k: leg['order'][k] for k in ('limit_price', 'worst_price', 'review_price')
+                                 if k in leg['order']}
+            legs.append(item)
+        changes.append({
+            **{k: change[k] for k in ('funding_source', 'destination', 'reason_vs_keep',
+                                      'invalidating_evidence', 'valid_until', 'expired') if k in change},
+            'legs': legs,
+        })
+    return {
+        **{k: rec[k] for k in ('id', 'close_day', 'created_at', 'decision', 'keep_reason', 'applicability',
+                               'cash_after', 'total_stop_risk_pct', 'worst_case', 'policy_notice',
+                               'trade_notice', 'superseded_by', 'correction', 'owner_response') if k in rec},
+        'changes': changes,
+    }
+
+
+def _compact_score_row(row: dict) -> dict:
+    sim = row['simulation']
+    compact_sim = None
+    if sim is not None:
+        compact_sim = {
+            k: sim[k] for k in ('finished', 'first_fill', 'mark') if k in sim
+        }
+        compact_sim['checkpoints'] = {
+            h: {k: v[k] for k in ('date', 'difference') if k in v}
+            for h, v in (sim.get('checkpoints') or {}).items()
+        }
+        if 'checkpoint_conflicts' in sim:
+            compact_sim['checkpoint_conflicts'] = sim['checkpoint_conflicts']
+    return {
+        **{k: row[k] for k in ('id', 'group', 'counted', 'close_day', 'origin', 'status', 'error',
+                               'repeat_of', 'same_book_as', 'corrected_by', 'correction',
+                               'execution', 'share', 'term_shares') if k in row},
+        'simulation': compact_sim,
+    }
+
+
+def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
+                           recommendation_id: int | None = None, *, compact: bool = False) -> dict:
     """Project a frozen recommendation and later ledger activity in the caller's read transaction."""
-    return _capital_recommendation(conn, account_scope, account_view.active_activation(conn), recommendation_id)
+    result = _capital_recommendation(conn, account_scope, account_view.active_activation(conn), recommendation_id)
+    if compact and result['recommendation'] is not None:
+        result['recommendation'] = _compact_recommendation(result['recommendation'])
+    return result
 
 
 def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, activation: dict | None,
@@ -303,7 +356,8 @@ def _simulation_status(simulation: dict | None, executable: bool) -> str:
         ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
 
 
-def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None) -> dict:
+def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None,
+                   compact: bool = False, recommendation_id: int | None = None) -> dict:
     """Sum each frozen book once: later changes on the same origin, shares and book cash are shown but not summed.
 
     Changes the owner left unexecuted are alternatives for one sum of money; adding each day's simulated
@@ -403,12 +457,21 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         if means:
             weighted_mean_pct[origin] = means
     rows.reverse()
-    return dict(rows=rows, totals={k: dict(v) for k, v in totals.items() if v},
-                weighted_mean_pct=weighted_mean_pct,
-                horizons=sorted({h for v in totals.values() for h in v} - {'latest'}),
-                selection=[item for row in rows for item in row['selection']],
-                owner_activity=owner_activity, execution_counts=dict(execution_counts),
-                execution_totals={key: dict(amounts) for key, amounts in execution_totals.items()})
+    if recommendation_id is not None:
+        rows = [row for row in rows if row['id'] == recommendation_id]
+        if not rows:
+            raise research_queries.RequestError('没有找到这份资金建议', 404)
+    selection_rows = [item for row in rows for item in row['selection']]
+    if compact:
+        rows = [_compact_score_row(row) for row in rows]
+    result = dict(rows=rows, totals={k: dict(v) for k, v in totals.items() if v},
+                  weighted_mean_pct=weighted_mean_pct,
+                  horizons=sorted({h for v in totals.values() for h in v} - {'latest'}),
+                  owner_activity=owner_activity, execution_counts=dict(execution_counts),
+                  execution_totals={key: dict(amounts) for key, amounts in execution_totals.items()})
+    if not compact:
+        result['selection'] = selection_rows
+    return result
 
 
 def _correction_gain(item: dict, original: dict | None) -> dict:

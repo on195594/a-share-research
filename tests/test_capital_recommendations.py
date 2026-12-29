@@ -258,8 +258,8 @@ def test_home_and_mcp_show_adjudicated_change_and_late_posting(bound_snapshot, w
     client, _ = mcp_http
     foreign = save_for_close(conn, creator, replace(snapshot, account_scope=snapshot.account_scope + ':secondary'),
                              '2026-11-27', proposal)
-    assert tool_data(client, token, 'capital_recommendation')['data'] == read
-    assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': saved['id']})['data'] == read
+    assert tool_data(client, token, 'capital_recommendation', {'compact': False})['data'] == read
+    assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': saved['id'], 'compact': False})['data'] == read
     missing = tool_data(client, token, 'capital_recommendation', {'recommendation_id': 999})['data']
     assert tool_data(client, token, 'capital_recommendation', {'recommendation_id': foreign['id']})['data'] == missing
     assert missing['recommendation'] is None
@@ -341,7 +341,7 @@ def test_published_change_requires_its_effective_activation(bound_snapshot, web,
     assert rec['applicability']['status'] == ('policy_unavailable' if scenario == 'unavailable' else 'policy_changed')
     assert '政策' in rec['applicability']['reason']
     assert json.loads(web.home(owner_request('/', accept='application/json')).body)['recommendation'] == rec
-    assert tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation'] == rec
+    assert tool_data(mcp_http[0], token, 'capital_recommendation', {'compact': False})['data']['recommendation'] == rec
     assert ledger.get(conn, saved['id']) == saved
 
 
@@ -372,7 +372,7 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
         saved = save_for_close(conn, creator, frozen, day, proposal)
         conn.execute('INSERT INTO capital_simulations(recommendation_id,state) VALUES(?,?)',
                      (saved['id'], gate.canonical(dict(result=result))))
-    data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
+    data = tool_data(mcp_http[0], token, 'capital_recommendation', {'compact': False})['data']['recommendation']
     assert data['simulation'] == result | {'error': None}
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
 
@@ -381,15 +381,47 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     conflicts = dict.fromkeys(checkpoints, '按当前账本未在原日到期')
     conn.execute("UPDATE capital_simulations SET state=json_set(state,'$.result.first_fill',NULL,"
                  "'$.result.checkpoint_conflicts',json(?)) WHERE recommendation_id=?", (json.dumps(conflicts), first))
-    scores = tool_data(mcp_http[0], token, 'capital_scores')['data']
+    scores = tool_data(mcp_http[0], token, 'capital_scores', {'compact': False})['data']
     host, repeat, source = scores['rows']
     assert not repeat['counted'] and source['counted'] and host['counted']
     assert '3m' not in scores['totals']['ai'] and '6m' in scores['totals']['host']
-    sim = tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first})['data']['recommendation']['simulation']
+    sim = tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first, 'compact': False})['data']['recommendation']['simulation']
     assert sim['checkpoints'] == checkpoints
     assert sim['checkpoint_conflicts'] == source['simulation']['checkpoint_conflicts'] == conflicts
     page = web.capital_detail(owner_request(f'/capital/{first}'), first).body.decode()
     assert sim['checkpoint_conflicts']['3m'] in page and '未计入统计' in page and '+5.20' in page
+
+    # Default compact=true trims heavy blobs while keeping totals, execution match, checkpoint differences and conflicts.
+    compact_scores = tool_data(mcp_http[0], token, 'capital_scores')['data']
+    assert 'selection' not in compact_scores
+    assert set(compact_scores) == set(scores) - {'selection'}
+    assert compact_scores['totals'] == scores['totals']
+    assert all('legs' not in row and 'fills' not in row and 'selection' not in row for row in compact_scores['rows'])
+    compact_source = next(row for row in compact_scores['rows'] if row['id'] == first)
+    assert compact_source['simulation']['checkpoint_conflicts'] == conflicts
+    assert 'legs' not in compact_source['simulation'] and 'trades' not in compact_source['simulation']
+    assert compact_source['simulation']['checkpoints']['6m'] == {'date': '2026-11-30', 'difference': '20.30'}
+    # Single-row filter returns just the requested recommendation and rejects missing IDs with 404.
+    single = tool_data(mcp_http[0], token, 'capital_scores', {'recommendation_id': first, 'compact': False})['data']
+    assert [row['id'] for row in single['rows']] == [first] and 'legs' in single['rows'][0]
+    from support.mcp import tool_error
+    assert tool_error(mcp_http[0], token, 'capital_scores', {'recommendation_id': 99999})['code'] == 'not_found'
+    # Compact capital_recommendation keeps action fields and omits heavy reference blobs.
+    compact_rec = tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first})['data']['recommendation']
+    assert {'id', 'applicability', 'changes', 'cash_after', 'total_stop_risk_pct', 'worst_case', 'policy_notice', 'trade_notice'} <= set(compact_rec)
+    assert {'alternatives', 'comparison', 'simulation', 'holdings', 'unknowns', 'versus_previous'}.isdisjoint(compact_rec)
+    # Output schemas match both compact and full payloads.
+    from pydantic import TypeAdapter
+    from a_share_research.tools import registry as tools_registry
+    scores_adapter = TypeAdapter(tools_registry.TOOLS['capital_scores'].result)
+    rec_adapter = TypeAdapter(tools_registry.TOOLS['capital_recommendation'].result)
+    for payload in (compact_scores, scores, single):
+        scores_adapter.validate_python({'ok': True, 'data': payload})
+    for payload in (
+        tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first})['data'],
+        tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first, 'compact': False})['data'],
+    ):
+        rec_adapter.validate_python({'ok': True, 'data': payload})
 
 
 def test_double_card_era_candidate_evidence_is_still_checked_when_read():

@@ -50,6 +50,12 @@ class Report(Arguments):
 
 class CapitalRecommendation(Arguments):
     recommendation_id: int | None = Field(default=None, gt=0)
+    compact: bool = True
+
+
+class CapitalScores(Arguments):
+    recommendation_id: int | None = Field(default=None, gt=0)
+    compact: bool = True
 
 
 class CapitalCorrection(Arguments):
@@ -492,8 +498,10 @@ class CapitalScoresData(TypedDict):
     totals: dict[str, dict]
     weighted_mean_pct: dict[str, dict[str, float]]
     horizons: list[int | str]
-    selection: list[dict]
+    selection: NotRequired[list[dict]]
     owner_activity: dict | None
+    execution_counts: NotRequired[dict[str, int]]
+    execution_totals: NotRequired[dict[str, dict]]
 
 
 @with_config(_OPEN)
@@ -525,8 +533,8 @@ class CapitalRecommendationItem(TypedDict):
     decision: str
     keep_reason: str | None
     changes: list[dict]
-    simulation: dict | None
-    holdings: list[dict]
+    simulation: NotRequired[dict | None]
+    holdings: NotRequired[list[dict]]
     review_items: NotRequired[list[dict]]
     citable_evidence: NotRequired[list[dict]]
     previous_decision: NotRequired[dict]
@@ -535,12 +543,12 @@ class CapitalRecommendationItem(TypedDict):
     total_stop_risk_pct: float | str
     policy_notice: str | None
     worst_case: dict | None
-    comparison: dict | None
-    alternatives: list[dict]
-    unknowns: list[str]
+    comparison: NotRequired[dict | None]
+    alternatives: NotRequired[list[dict]]
+    unknowns: NotRequired[list[str]]
     trade_notice: str | None
     applicability: CapitalApplicability
-    versus_previous: dict | None
+    versus_previous: NotRequired[dict | None]
     superseded_by: int | None
     correction: dict | None
     owner_response: NotRequired[CapitalOwnerResponse | None]
@@ -766,6 +774,8 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
     "account_stop_acknowledge": (AccountStopAcknowledge, ("action", "review_on", "recheck_price")),
     "capital_decision_respond": (CapitalDecisionRespond, ("response", "note")),
+    "capital_recommendation": (CapitalRecommendation, ("compact",)),
+    "capital_scores": (CapitalScores, ("compact", "recommendation_id")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
     "event": (ledger.Event, (None, "tax")),
 }, templates={
@@ -1118,7 +1128,7 @@ _TOOLS = (
           access='write', collects=True),
     _tool('capital_decision_respond', CapitalDecisionRespond, Payload, _capital_respond,
           access='write', idempotent=True),
-    _tool('capital_scores', Arguments, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
+    _tool('capital_scores', CapitalScores, CapitalScoresData, partial(_capital_view, overview.capital_scores)),
     _tool('capital_recommendation', CapitalRecommendation, CapitalRecommendationData, partial(_capital_view, overview.capital_recommendation)),
     _tool('research_request', service.ResearchRequest, RunReceiptData, _request_research, access='write', collects=True),
     _tool('research_status', ResearchStatus, ResearchStatusData, _research_status),

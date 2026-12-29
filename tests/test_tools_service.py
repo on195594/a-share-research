@@ -181,7 +181,7 @@ def test_capital_scores_and_company_lookup_tools(web, tmp_path, mcp_app, monkeyp
     token = api_keys.create(web.conn, 'scores')
     company = dict(web.conn.execute('SELECT company_key AS code, name AS zwjc FROM reports WHERE id=11').fetchone())
     with TestClient(mcp_app(tmp_path / 'app.db'), base_url=ORIGIN) as tools:
-        scores = tool_data(tools, token, 'capital_scores', {})['data']
+        scores = tool_data(tools, token, 'capital_scores', {'compact': False})['data']
         with db.transaction(web.conn, immediate=False):
             expected = overview.capital_scores(web.conn, overview.bound_scope(web.conn))
         assert set(scores) == set(expected) and len(scores['rows']) == len(expected['rows'])
