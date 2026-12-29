@@ -774,9 +774,32 @@ def stock_page(request: Request, code: str):
         independent_rerun = candidates.rerun_is_independent(conn, code)
     return render(request, "stock.html", session, reports=reports, code=code, request_id=uuid.uuid4().hex, card=card,
                   company_overview=company, independent_rerun=independent_rerun,
+                  holdings_actions=_holdings_actions(request),
                   due=company_data.due_report(datetime.now(db.SHANGHAI).date()),
                   vitals=latest[1], vitals_report=latest[0],
                   track=charts.verdict_track(blind))
+
+
+@pages.post("/stock/{code}/stop-acknowledgement")
+async def stock_stop_acknowledge(request: Request, code: str, action: str = Form("acknowledge"),
+                                 reason: str = Form(""), review_on: str = Form(""),
+                                 recheck_price: str = Form(""), csrf: str = Form("")):
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, "请返回公司页面重新提交。"):
+        return error
+    try:
+        key = stock_codes.normalize_key(code)
+    except ValueError:
+        return not_found(request, session, "公司代码不存在。")
+    payload: dict = {"action": action, "code": key, "reason": reason.strip() or None}
+    if action == "acknowledge":
+        payload["review_on"] = review_on.strip() or None
+        payload["recheck_price"] = recheck_price.strip() or None
+    try:
+        await web_account.invoke(request, "account_stop_acknowledge", payload)
+    except ToolError as exc:
+        return message(request, session, "无法更新第一档止损登记", str(exc), exc.status)
+    return RedirectResponse(f"/stock/{key}#stop-ack", status_code=303)
 
 
 @pages.get("/methods/{slug}")

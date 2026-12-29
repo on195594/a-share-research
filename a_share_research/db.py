@@ -17,7 +17,7 @@ from a_share_research.core.market_data import SHANGHAI
 DATA = Path(os.environ.get("DATA_DIR", "data"))  # production keeps data outside the code checkout
 
 BASELINE_VERSION = 44
-SCHEMA_VERSION = 51
+SCHEMA_VERSION = 52
 REQUIRED_TABLES = frozenset({
     "runs", "calls", "reports", "facts",
     "batches", "scans", "scan_requests",
@@ -28,6 +28,7 @@ REQUIRED_TABLES = frozenset({
     "account_analysis_history", "account_cycle_reviews", "policy_versions",
     "policy_activations", "policy_evaluations", "fast_admission", "portfolio_analysis_tasks", "capital_decision_tasks", "capital_recommendations",
     "capital_corrections", "capital_responses", "capital_simulations", "review_deliveries", "discovery_candidates", "discovery_days",
+    "stop_acknowledgements",
 })
 
 BASELINE_SCHEMA = """
@@ -591,9 +592,32 @@ def _add_capital_responses(conn: sqlite3.Connection) -> None:
             BEGIN SELECT RAISE(ABORT,'capital responses are append-only'); END""")
 
 
+def _add_stop_acknowledgements(conn: sqlite3.Connection) -> None:
+    """v52: append-only first-tier stop acknowledgements for display and alert delivery only."""
+    conn.execute("""CREATE TABLE stop_acknowledgements (
+        id INTEGER PRIMARY KEY,
+        account_id TEXT NOT NULL REFERENCES account_books(account_id),
+        cycle_id TEXT NOT NULL,
+        code TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('acknowledged', 'withdrawn')),
+        stop_price TEXT NOT NULL,
+        reason TEXT CHECK((status = 'acknowledged' AND reason IS NOT NULL AND length(trim(reason)) > 0 AND length(reason) <= 300)
+                          OR (status = 'withdrawn' AND (reason IS NULL OR (length(trim(reason)) > 0 AND length(reason) <= 300)))),
+        review_on TEXT CHECK((status = 'acknowledged' AND review_on IS NOT NULL) OR (status = 'withdrawn' AND review_on IS NULL)),
+        recheck_price TEXT CHECK(status = 'acknowledged' OR recheck_price IS NULL),
+        created_by INTEGER NOT NULL REFERENCES api_keys(id),
+        created_at TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX stop_acknowledgements_by_cycle ON stop_acknowledgements(account_id, cycle_id, id)")
+    conn.execute("CREATE INDEX stop_acknowledgements_by_code ON stop_acknowledgements(account_id, code, id)")
+    for action in ('UPDATE', 'DELETE'):
+        conn.execute(f"""CREATE TRIGGER stop_acknowledgements_no_{action.lower()} BEFORE {action} ON stop_acknowledgements
+            BEGIN SELECT RAISE(ABORT,'stop acknowledgements are append-only'); END""")
+
+
 POST_BASELINE_MIGRATIONS: tuple[Callable[[sqlite3.Connection], None], ...] = (
     _add_analysis_question, _index_scan_observations, _index_scan_label_calls, _add_cycle_reviews,
-    _add_capital_corrections, _add_review_deliveries_and_discovery, _add_capital_responses)
+    _add_capital_corrections, _add_review_deliveries_and_discovery, _add_capital_responses,
+    _add_stop_acknowledgements)
 
 
 def now() -> str:
@@ -697,6 +721,9 @@ def check_ready(conn: sqlite3.Connection) -> int:
         conn.execute(query + " LIMIT 1").fetchone()
     if "capital_responses" in REQUIRED_TABLES:
         conn.execute("SELECT recommendation_id,response,note,created_by,created_at FROM capital_responses LIMIT 1").fetchone()
+    if "stop_acknowledgements" in REQUIRED_TABLES:
+        conn.execute("SELECT account_id,cycle_id,code,status,stop_price,reason,review_on,recheck_price,created_by,created_at "
+                     "FROM stop_acknowledgements LIMIT 1").fetchone()
     return version
 
 

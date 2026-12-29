@@ -706,6 +706,20 @@ def prepare_scheduled_evaluation(conn, principal, row, *, again=False):
                 'SELECT 1 FROM policy_evaluations WHERE created_by=? AND request_id=?',
                 (principal.key_id, request)).fetchone()
             previous = json.loads(row['state']) if saved else previous_schedule_state(conn, row)
+            if not saved and previous:
+                from a_share_research import stop_acknowledgements
+                from a_share_research.policy import account_view
+
+                prev_finished = conn.execute(
+                    "SELECT max(finished_at) FROM scheduled_runs "
+                    "WHERE principal_key_id=? AND job='stop_alert' AND status='acked' AND slot<?",
+                    (principal.key_id, row['slot']),
+                ).fetchone()[0]
+                try:
+                    bound = account_view.bound_account_id(conn)
+                except registry.PolicyError:
+                    bound = None
+                previous = stop_acknowledgements.clear_stale_stop_state(conn, bound, previous, prev_finished)
         conn.execute('UPDATE scheduled_runs SET activation_id=?,state=? WHERE id=?',
                      (activation_id, gate.canonical(previous), row['id']))
     return request, activation_id, previous

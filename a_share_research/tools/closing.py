@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from a_share_research import (
     capital_recommendations, capital_snapshot, daily_review, db, market, overview, ready_set, research_queries, scans,
-    service,
+    service, stop_acknowledgements,
 )
 from a_share_research.account import LedgerError, position_store
 from a_share_research.core.market_data import MarketDataError
@@ -250,10 +250,23 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                     # A newer report has withdrawn the one this signal was read from.
                     opportunities = [p for p in saved.monitoring['review_prompts'] if p['kind'] == 'research_opportunity'
                                      and _still_current(conn, p)]
+            evaluation_view = review['evaluation'] | dict(stale_reason=stale)
+            watching = []
+            if saved is not None and stale is None and evaluation_view['status'] == 'ready':
+                active_acks = stop_acknowledgements.active_for_snapshot(conn, account, saved.snapshot)
+                if active_acks:
+                    evaluation_view = evaluation_view | {
+                        'reminders': [
+                            item for item in evaluation_view['reminders']
+                            if not (item.get('reason_code') == 'price_stop_1' and item['code'] in active_acks)
+                        ]
+                    }
+                    watching = [(names.get(code, code), stop_acknowledgements.format_watch_line(ack))
+                                for code, ack in active_acks.items()]
             sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside)
                          + '\n' + advisor_text.ledger_line(_trade_days(conn, account), day),
-                         advisor_text.reminder_text(review['evaluation'] | dict(stale_reason=stale), names,
-                                                    progress.get('evaluation_error'), behind)]
+                         advisor_text.reminder_text(evaluation_view, names,
+                                                    progress.get('evaluation_error'), behind, watching=watching)]
         disclosures = advisor_text.scan_text(found, held, outcomes)
         if unfinished:
             disclosures = '\n'.join(filter(None, (disclosures, '- 今晚的公告扫描未完成，结果并入下次消息')))

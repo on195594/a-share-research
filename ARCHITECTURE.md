@@ -13,7 +13,7 @@
 | 问题 | 判断归属 | 边界 |
 |---|---|---|
 | 成交、现金、持仓 | [账本](a_share_research/account/ledger.py)、[持仓周期](a_share_research/account/cycle_store.py) | 截图、建议和模拟不能替代账本记录 |
-| 监控是否有效 | [account_view](a_share_research/policy/account_view.py) | 最新回执失效时不沿用旧回执 |
+| 监控是否有效 | [account_view](a_share_research/policy/account_view.py) | 最新回执失效时不沿用旧回执；第一档止损处理登记（`stop_acknowledgements`）仅改变展示和提醒推送，不动政策计算、风险数字、评估适用性、账本水位、资金待复查项或收盘自动补研 |
 | 公司质量与价格立场 | [研究](#研究回路) | 不用持仓成本或事后收益倒推 |
 | 续研改了哪些假设 | [revisions](a_share_research/revisions.py) | 比较两次冻结的数字，不采信正文自述；作者看不到前次立场 |
 | 是否提示研究机会 | [research_cards](a_share_research/policy/research_cards.py) | 按评级含义判断，与展示顺序无关 |

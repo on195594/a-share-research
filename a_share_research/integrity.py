@@ -12,6 +12,7 @@ import json
 import os
 import sqlite3
 import stat
+from datetime import date
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -141,7 +142,31 @@ def _check_rows(conn: sqlite3.Connection) -> tuple[list[str], dict]:
     problems.extend(position_store.inspect(conn))
     problems.extend(registry.inspect(conn))
     _check_cycle_history(conn, problems)
+    _check_stop_acknowledgements(conn, problems)
     return problems, {"calls": calls, "reports": reports, **_check_relations(conn, problems)}
+
+
+def _check_stop_acknowledgements(conn: sqlite3.Connection, problems: list[str]) -> None:
+    for row in conn.execute(
+        "SELECT id, status, stop_price, review_on, recheck_price FROM stop_acknowledgements ORDER BY id"
+    ):
+        label = f"止损处理登记 {row['id']}"
+        try:
+            if money(row["stop_price"]) <= 0:
+                problems.append(f"{label}：止损价必须为正")
+        except ValueError:
+            problems.append(f"{label}：止损价无效")
+        if row["status"] == "acknowledged":
+            try:
+                date.fromisoformat(row["review_on"])
+            except (TypeError, ValueError):
+                problems.append(f"{label}：复核日无效")
+            if row["recheck_price"] is not None:
+                try:
+                    if money(row["recheck_price"]) <= 0:
+                        problems.append(f"{label}：重检价必须为正")
+                except ValueError:
+                    problems.append(f"{label}：重检价无效")
 
 
 def _check_cycle_history(conn: sqlite3.Connection, problems: list[str]) -> None:

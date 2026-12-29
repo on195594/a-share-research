@@ -17,7 +17,7 @@ from pydantic.json_schema import GenerateJsonSchema
 
 from a_share_research import (
     api_keys, batches, capital_decide, capital_recommendations, cycle_review, db, overview, portfolio_analysis, reading,
-    research_queries, scans, service,
+    research_queries, scans, service, stop_acknowledgements,
 )
 from a_share_research.account import cycle_models, cycle_store, evidence, ledger, nav, position_store, reconciliation
 from a_share_research.account.positions import Text
@@ -196,6 +196,25 @@ class AccountNav(Account):
     start: Annotated[date, Field(strict=False)] | None = None
     end: Annotated[date, Field(strict=False)] | None = None
     day: Annotated[date, Field(strict=False)] | None = None
+
+
+class AccountStopAcknowledge(Account):
+    action: Literal['acknowledge', 'withdraw'] = 'acknowledge'
+    code: str = Field(pattern=r'^[0-9]{6}$')
+    reason: str | None = Field(default=None, max_length=stop_acknowledgements.MAX_REASON)
+    review_on: Annotated[date, Field(strict=False)] | None = None
+    recheck_price: Annotated[Decimal, Field(strict=False, gt=0)] | None = None
+
+    @model_validator(mode='after')
+    def _validate_action(self):
+        if self.action == 'acknowledge':
+            if not (self.reason or '').strip():
+                raise ValueError('登记第一档止损观察须填写理由')
+            if self.review_on is None:
+                raise ValueError('登记第一档止损观察须填写复核日 review_on')
+        elif self.review_on is not None or self.recheck_price is not None:
+            raise ValueError('撤销登记时不得填写 review_on 或 recheck_price')
+        return self
 
 
 class CycleAnalysis(Account):
@@ -745,6 +764,7 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_request": (service.ResearchRequest, ("question", "independent")),
     "research_status": (ResearchStatus, ("run_id", "request_id")),
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
+    "account_stop_acknowledge": (AccountStopAcknowledge, ("action", "review_on", "recheck_price")),
     "capital_decision_respond": (CapitalDecisionRespond, ("response", "note")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
     "event": (ledger.Event, (None, "tax")),
@@ -952,6 +972,18 @@ def _cycle_review_save(ctx: Context, args: CycleReviewSave) -> Payload:
                                               actor_key_id=ctx.principal.key_id))
 
 
+def _stop_acknowledge(ctx: Context, args: AccountStopAcknowledge) -> Payload:
+    if args.action == 'withdraw':
+        data = stop_acknowledgements.withdraw(
+            ctx.connection, ctx.principal, code=args.code, reason=args.reason, account_id=args.bound_id)
+    else:
+        assert args.reason is not None and args.review_on is not None
+        data = stop_acknowledgements.acknowledge(
+            ctx.connection, ctx.principal, code=args.code, reason=args.reason,
+            review_on=args.review_on, recheck_price=args.recheck_price, account_id=args.bound_id)
+    return Payload(data=data)
+
+
 def _capital_respond(ctx: Context, args: CapitalDecisionRespond) -> Payload:
     with db.transaction(ctx.connection):
         policies.authorize(ctx.connection, ctx.principal)
@@ -1073,6 +1105,8 @@ _TOOLS = (
     _tool('account_observe', AccountObserve, Payload,
           lambda c, a: Payload(data=ledger.observe(c.connection, c.principal, a.bound_id, a.observation,
                                                   _evidence_directory(c), a.evidence_hash)), access='write'),
+    _tool('account_stop_acknowledge', AccountStopAcknowledge, Payload, _stop_acknowledge,
+          access='write', idempotent=True),
     _tool('research_search', ResearchSearch, ResearchSearchData,
           lambda c, a: Payload(data=service.research_search(c.connection, **a.model_dump()))),
     _tool('capital_decision_request', Arguments, Payload,

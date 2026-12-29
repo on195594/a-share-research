@@ -4,11 +4,11 @@ from functools import partial
 import json
 import logging
 
-from a_share_research import batches, db, event_discovery, fs_atomic, gate, scans, service
+from a_share_research import batches, db, event_discovery, fs_atomic, gate, scans, service, stop_acknowledgements
 from a_share_research.account.ledger import LedgerError
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.market import redact_error
-from a_share_research.policy import registry, service as policy_service
+from a_share_research.policy import account_view, models, registry, service as policy_service
 from a_share_research.tools import Context, ToolError, advisor_text, closing, domain_error
 
 log = logging.getLogger(__name__)
@@ -174,7 +174,14 @@ def _weekly(ctx, row, result):
         service.save_schedule_result(conn, row['id'], result)
     receipt = _evaluate(ctx, row)
     seen = set(service.previous_schedule_state(conn, row).get('seen', []))
-    result['monitor_text'] = advisor_text.weekly_monitor_text(receipt['result'])
+    account_id = None
+    try:
+        account_id = account_view.bound_account_id(conn)
+    except registry.PolicyError:
+        pass
+    active_acks = stop_acknowledgements.active_for_snapshot(
+        conn, account_id, models.MonitorSnapshot.model_validate(receipt['result']))
+    result['monitor_text'] = advisor_text.weekly_monitor_text(receipt['result'], active_acks=active_acks)
     current = [(_switch_key(p), p) for p in receipt['result']['review_prompts'] if p['kind'] == 'opportunity_cost']
     result['opportunity_costs'] = [p for key, p in current if key not in seen]
     return receipt['id'], {'seen': sorted(key for key, _ in current)}
@@ -220,7 +227,15 @@ def _complete(ctx, row, start):
             if evaluated['status'] == 'unavailable':
                 error_code, error = 'unavailable', evaluated['text'].strip()
             else:
-                text, state = evaluated['text'], evaluated['state']
+                account_id = None
+                try:
+                    account_id = account_view.bound_account_id(conn)
+                except registry.PolicyError:
+                    pass
+                if receipt.get('input'):
+                    text, state = stop_acknowledgements.filter_stop_alert(conn, account_id, receipt['input'], evaluated)
+                else:
+                    text, state = evaluated['text'], evaluated['state']
     except Exception as exc:
         error_code, error = _failure(exc)
         log.error('Scheduled run %s (%s) failed: %s (%s)', row['id'], job, error_code, type(exc).__name__)
