@@ -6,7 +6,7 @@
 
 - [外部 MCP](a_share_research/tools/remote_mcp.py)负责认证、传输和审计，[注册表](a_share_research/tools/registry.py)核对权限并分派。
 - [任务 MCP](a_share_research/runner_mcp.py)不继承外部授权。[宿主](a_share_research/runner_process.py)隔离进程环境，各任务限定工具和预算。只有核验通过的结果进入下游。
-- [能力目录](a_share_research/prompts/)存放业务指令、判据和工具说明，[runner 提示](agent-runner/prompts/)负责预算提醒和收尾。措辞改动单独[试跑](README.md#能力试跑)和提交。
+- [能力目录](a_share_research/prompts/)存放业务指令、判据和工具说明，[runner 提示](agent-runner/prompts/)负责预算提醒和收尾。方法卡讲业务分析，模型纠偏留在任务指令。措辞改动单独[试跑](README.md#能力试跑)和提交。
 
 ## 投资决策的判断归属
 
