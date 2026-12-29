@@ -7,7 +7,6 @@
   {%- set points = p.excess_percentage_points|float -%}
   num{{ ' pos' if points > 0 else (' flag' if points < 0 else '') }}
 {%- endmacro %}
-{% set done_labels = {'executed': '做了', 'partial': '做了部分', 'unexecuted': '没做', 'pending': '待执行', 'corrected': '已更正', 'no_trade': '无可执行', 'unknown': '未知'} %}
 {% macro trade(leg) %}{{ '买入' if leg.side == 'buy' else '卖出' }} {{ (names or {}).get(leg.code, leg.code) }} {% if leg.status %}{{ leg_shares(leg) }}{% else %}<span class="num">{{ leg.shares }} 股</span>{% endif %}{% endmacro %}
 {% macro plan(item) %}
 {%- if item.id %}<a href="/capital/{{ item.id }}">{{ {'keep': '维持', 'change': '调仓', 'rejected': '调仓，全部被拒'}[item.status] }}</a>
@@ -83,12 +82,11 @@
   {% if daily %}
   <li><strong class="todo-who">执行</strong>
     <div>
-    {% if daily.advice %}<p>{{ daily.advice.close_day }} 的建议：{{ plan(daily.advice) }}
-      {%- if daily.advice.execution %} · {{ done_labels[daily.advice.execution] }}{% endif %}</p>{% endif %}
+    {% if daily.advice %}<p>{{ daily.advice.close_day }} 的建议：{{ plan(daily.advice) }}</p>{% endif %}
     {% if daily.trades %}
       <p>当日成交：</p>
       <ul class="facts">{% for t in daily.trades %}<li><time class="num">{{ t.at[11:16] }}</time> {{ trade(t) }} · <span class="num">{{ t.price|decimal_format('.2f') }}</span> 元
-        {%- if t.advised is not none %} <span class="small muted">{{ '建议之外' if not t.advised else ('按建议' if t.advised == t.shares else t.advised ~ ' 股按建议') }}</span>{% endif %}</li>{% endfor %}</ul>
+        {%- if t.advised is not none %} <span class="small muted">{{ '未匹配到建议' if not t.advised else ('与建议匹配' if t.advised == t.shares else '其中 ' ~ t.advised ~ ' 股与建议匹配') }}</span>{% endif %}</li>{% endfor %}</ul>
     {% else %}<p class="muted">当日没有已入账的成交</p>{% endif %}
     </div></li>
   {% set seen = daily.evaluation %}

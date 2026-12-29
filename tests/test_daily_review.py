@@ -35,7 +35,7 @@ def test_yesterdays_advice_is_set_against_todays_trades(account, monkeypatch):  
         return daily_review.read(conn, 'real', 'a', day, [d for d in DAYS if d < day])
 
     day = read('2026-11-10')
-    assert (day['advice']['id'], day['advice']['status'], day['advice']['execution']) == (advice, 'change', 'executed')
+    assert (day['advice']['id'], day['advice']['status']) == (advice, 'change')
     # 100 sold where 60 were advised, and a fund sale nobody advised.
     assert {(t['code'], t['shares'], t['advised']) for t in day['trades']} == {('600001', 100, 60), ('515800', 1000, 0)}
     assert day['advice']['legs'][0]['order'] is None  # Advice frozen before orders carried prices.
@@ -50,6 +50,22 @@ def test_yesterdays_advice_is_set_against_todays_trades(account, monkeypatch):  
     advise(conn, principal, '2026-11-10', dict(decision='keep', keep_reason='等待披露', holdings={}, changes=[]))
     kept = read('2026-11-10')['decision']
     assert (kept['status'], kept['reason']) == ('keep', '等待披露')
+
+
+def test_later_renewal_and_sale_do_not_change_the_day(account):  # noqa: F811
+    conn, principal, _, _ = account
+    leg = dict(side='sell', code='600002', shares=100)
+
+    def suggest(day, expiry):
+        change = dict(decision='change', holdings={}, changes=[dict(legs=[leg], reason_vs_keep='降仓', valid_until=expiry)])
+        advise(conn, principal, day, change, [dict(leg, index=0, requested_shares=100, executed_shares=100, status='executable')])
+
+    suggest('2026-11-09', '2026-11-10')
+    before = daily_review.read(conn, 'real', 'a', '2026-11-10', DAYS[:2])
+    # The existing ledger has the matching sale on Nov 20, outside the original window.
+    suggest('2026-11-19', '2026-11-20')
+    assert daily_review.read(conn, 'real', 'a', '2026-11-10', DAYS[:2]) == before
+    assert 'execution' not in before['advice']
 
 
 def test_trades_before_the_first_advice_are_not_called_unadvised(account):  # noqa: F811

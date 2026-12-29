@@ -107,8 +107,6 @@ def read(conn: sqlite3.Connection, scope: str | None, account_id: str, day: str,
     advice: dict[str, Any] | None = None
     if earlier:
         advice = {**_decision(conn, scope, earlier[-1]), 'close_day': earlier[-1]}
-        record = next((r for r in records if r['id'] == advice.get('id')), None)
-        advice['execution'] = matches.summary(record)['status'] if record else None
     evaluation, decision = _evaluation(conn, day, earlier), _decision(conn, scope, day)
     trades = _trades(conn, account_id, day, matched, first)
     named = [*(advice or {}).get('legs', ()), *decision.get('legs', ()), *trades, *evaluation.get('reminders', ())]
