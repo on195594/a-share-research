@@ -154,15 +154,16 @@ def refresh(ctx, row) -> tuple[str, dict] | None:
 
 def _unread(conn, recommendation_id: int) -> dict[str, int]:
     """Companies whose newest report was published after everything the decision could cite."""
-    refs = json.loads(conn.execute("SELECT snapshot -> '$.evidence_refs' FROM capital_recommendations WHERE id=?",
-                                   (recommendation_id,)).fetchone()[0])
+    as_of, raw = conn.execute("SELECT snapshot ->> '$.as_of', snapshot -> '$.evidence_refs' FROM capital_recommendations "
+                              "WHERE id=?", (recommendation_id,)).fetchone()
+    refs = json.loads(raw)
     # Report numbers follow publication, so they order a report against the freeze where clocks can tie or cross.
     last = max((*refs.get('report_ids', ()), *refs.get('candidate_report_ids', ())), default=None)
-    if last is None:
-        return {}
+    since = '9999' if last is not None else as_of[:10]  # It cited nothing, so no report of that day was in it.
     return dict(conn.execute(
         "SELECT r.company_key, max(r.id) FROM reports r JOIN runs u ON u.id=r.run_id "
-        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND r.id > ? GROUP BY r.company_key", (last,)))
+        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND (r.id > ? OR COALESCE(u.finished_at, r.created_at) >= ?) "
+        "GROUP BY r.company_key", (last, since)))
 
 
 def _still_current(conn, prompt: dict) -> bool:
@@ -209,9 +210,9 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                 running = ((held or set()) | {leg['code'] for leg in decision['legs'] if leg['side'] == 'buy'}
                            ) & research_queries.active_blind_codes(conn)
                 named = overview.code_names(conn, account, unread.keys() | running)
-                outside = [f"{named.get(code, code)}（" + '，'.join(
-                    [f'报告 #{unread[code]}'] * (code in unread) + ['研究中'] * (code in running)) + '）'
-                           for code in sorted(unread.keys() | running)]
+                for code in sorted(unread.keys() | running):
+                    marks = ([f'报告 #{unread[code]}'] if code in unread else []) + (['研究中'] if code in running else [])
+                    outside.append(f"{named.get(code, code)}（{'，'.join(marks)}）")
             if (saved := account_view.closing_evaluation(conn, day)) is not None:
                 stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
                                                           activation=account_view.active_activation(conn))

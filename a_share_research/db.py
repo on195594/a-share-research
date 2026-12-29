@@ -547,7 +547,8 @@ def _add_review_deliveries_and_discovery(conn: sqlite3.Connection) -> None:
         run_id INTEGER PRIMARY KEY REFERENCES runs(id),
         scheduled_run_id INTEGER REFERENCES scheduled_runs(id),
         delivered_at TEXT NOT NULL)""")
-    # Told means a delivered message listed it. Everything else stays owed: a repeated line costs less than a lost one.
+    # Told means a delivered scan listed it. Everything else stays owed: a repeated line costs less than a lost one.
+    # Scans before the first receipt were sent by the job this one replaced; their reviews all have newer reports.
     conn.execute("""INSERT OR IGNORE INTO review_deliveries(run_id, delivered_at)
         SELECT json_extract(n.value, '$.run_id'), told.at
         FROM (SELECT max(scan_id) AS scan, max(acked_at) AS at FROM scheduled_runs

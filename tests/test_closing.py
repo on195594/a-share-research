@@ -320,6 +320,10 @@ def test_a_review_message_names_the_stance_change_and_stays_quiet_about_unheld_c
         '- 豪威集团（603501，未持仓）研究更新：研究结论未变：仍为“需要谨慎”。研究立场：等价格 → 等证据。依据：付款安排还没定。')
     assert advisor_text.scan_text([], set(), [kept]) == ''
     assert advisor_text.scan_text([], {'603501'}, [kept]) == '- 豪威集团（603501，持仓）自动复核完成，结论未变：需要谨慎，等证据'
+    # Unmoved itself, yet a later report did move: that is not silence.
+    newer = judgment | dict(stance='回避', report_id=9)
+    assert advisor_text.scan_text([], set(), [kept | dict(newer=newer)]).endswith('等证据；此后的报告 #9 为：需要谨慎，回避')
+    assert advisor_text.scan_text([], set(), [kept | dict(newer=judgment | dict(report_id=9))]) == ''
     assert '自动复核未完成' in advisor_text.scan_text([], set(), [kept | dict(status='failed', error='材料不足')])
 
 
@@ -367,6 +371,32 @@ def test_reports_are_ordered_against_the_decision_by_number_not_by_clock(in_ques
     # Published while the decision's read was already open: finished before its recorded time, yet never read.
     conn.execute("UPDATE runs SET finished_at='2026-11-27T21:00:00+08:00' WHERE id=?", (run,))
     assert closing._unread(conn, 1) == {'600990': report}
+
+
+def test_a_decision_that_cited_nothing_still_names_the_day_s_reports(in_question, monkeypatch):
+    ctx, _, run = late_review(in_question, monkeypatch)
+    conn = ctx.connection
+    report, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()
+    for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='capital_recommendations'").fetchall():
+        conn.execute(f'DROP TRIGGER {name}')
+    conn.execute("UPDATE capital_recommendations SET snapshot=json_set(snapshot,'$.evidence_refs',json('{}'))")
+    assert closing._unread(conn, 1) == {'600990': report}
+
+
+def test_a_holding_still_being_researched_is_named_beside_the_decision(in_question, monkeypatch):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    step(minutes=60)
+    scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
+    assert worker.run_once(conn, 'fast')
+    sent = step(minutes=1)
+    assert sent['status'] == 'ready' and '（研究中）的研究，本次决定未纳入' in sent['text']
+    finish(conn, holding_run(conn)[0]['id'], '等证据')
+    db.create_run(conn, code, 'manual')
+    assert '，研究中）的研究，本次决定未纳入' in step(minutes=1)['text']
 
 
 def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, monkeypatch):

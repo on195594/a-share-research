@@ -55,20 +55,26 @@ def notice_line(item: dict, held_codes: set[str] | None) -> str:
 def review_text(outcomes: Sequence[dict], held_codes: set[str] | None) -> list[str]:
     """Tonight's automatic reviews: every holding's result, other companies only when the judgment moved."""
     lines, unfinished = [], []
+
+    def words(judgment):
+        return '，'.join(filter(None, (judgment['verdict'], judgment['stance'])))
+
     for item in sorted(outcomes, key=lambda o: o['code'] not in (held_codes or ())):
         if item['status'] in ('queued', 'running'):
             unfinished.append(item['name'] or item['code'])
         elif item['status'] == 'failed':
             lines.append(notice_line(item | dict(reason='review_failed', detail=item['error'] or '未记录原因'), held_codes))
-        elif item['changed']:
-            reason = (item['summary'] or '').split('。')[0].strip()
-            lines.append(notice_line(item | dict(reason='judgment_changed'), held_codes) + (f'依据：{reason}。' if reason else ''))
-        elif 'judgment' in item and (held_codes is None or item['code'] in held_codes):
-            now = '，'.join(filter(None, (item['judgment']['verdict'], item['judgment']['stance'])))
-            lines.append(f"- {_who(item, held_codes)}自动复核完成{'，结论未变' if 'change' in item else ''}：{now}")
-        if lines and (newer := item.get('newer')) and item['code'] in lines[-1]:
-            now = '，'.join(filter(None, (newer['verdict'], newer['stance'])))
-            lines[-1] += f"；此后的报告 #{newer['report_id']} 为：{now}"
+        elif 'judgment' in item:
+            newer = item.get('newer')
+            moved_since = newer is not None and any(newer[k] != item['judgment'][k] for k in item['judgment'])
+            line = None
+            if item['changed']:
+                reason = (item['summary'] or '').split('。')[0].strip()
+                line = notice_line(item | dict(reason='judgment_changed'), held_codes) + (f'依据：{reason}。' if reason else '')
+            elif held_codes is None or item['code'] in held_codes or moved_since:
+                line = f"- {_who(item, held_codes)}自动复核完成{'，结论未变' if 'change' in item else ''}：{words(item['judgment'])}"
+            if line is not None:
+                lines.append(line + (f"；此后的报告 #{newer['report_id']} 为：{words(newer)}" if newer else ''))
         if titles := item.get('unresolved'):
             lines.append(f"- {_who(item, held_codes)}复核后仍无法判断公告影响，继续待核实：{'；'.join(titles)}")
     if unfinished:
@@ -123,7 +129,7 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
         shares = f"{leg['executed_shares']} 股" if leg['executed_shares'] else f"{leg['requested_shares']} 股（已拒绝）"
         lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}{price}")
     if outside:
-        lines.append(f"- 注意：{'、'.join(outside)} 的研究，本次决定未纳入")
+        lines.append(f"- 注意：{'、'.join(outside)}的研究，本次决定未纳入")
     if error:
         lines.append(f'- {error}')
     return '\n'.join(lines)
