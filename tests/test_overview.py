@@ -576,6 +576,7 @@ def test_an_answered_alert_returns_once_its_figures_or_the_ruling_change(monkeyp
 def test_home_does_not_mix_two_policy_windows(scores_harness, monkeypatch):
     h = scores_harness
     monkeypatch.setattr(overview.db, 'now', lambda: '2026-11-15T10:00:00+08:00')
+    monkeypatch.setattr(policy_service, '_collect', lambda capture, action, database: capture)
     h.save('2026-11-12', [dict(side='buy', code='600002', shares=100, framework='A')])
     save_monitor(((h.database, h.conn, h.principal, h.directory, h.sha), h.manifest, h.active, []))
     # The effective window opens between reads. Neither view can mix policies within a request.
