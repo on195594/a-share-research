@@ -717,9 +717,11 @@ def pending_change(ready_account, monkeypatch):
 
     class Quotes:
         close = 29.5
+        later_open = 29
 
         def query(self, api, **params):
-            frames = dict(daily=[dict(ts_code='601899.SH', open=29, high=29.6, low=28.9, close=self.close),
+            opened = self.later_open if params['trade_date'] > '20261130' else 29
+            frames = dict(daily=[dict(ts_code='601899.SH', open=opened, high=29.6, low=28.9, close=self.close),
                                  dict(ts_code='600993.SH', open=20, high=21, low=20, close=21)],
                           fund_daily=[dict(ts_code='515800.SH', open=1, high=1, low=1, close=1)],
                           stk_limit=[dict(ts_code='601899.SH', up_limit=32.18, down_limit=26.33),
@@ -1420,6 +1422,18 @@ def test_owner_correction_replaces_the_advice_and_keeps_both_results(ready_accou
     page = web_module.capital_detail(owner_request('/capital/2'), 2).body.decode()
     assert '你更正了' in page and '不是 AI 生成' in page
 
+    # A conflict on one side invalidates only that joint comparison.
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {
+        d for d in (date(2027, 3, 1), date(2027, 5, 31)) if start <= d <= end})
+    capital_scoring.tick(conn, close_day='2027-05-31')
+    before = overview.capital_scores(conn, 'real')['rows'][0]['correction']['terms']
+    assert set(before) == {'3m', '6m'}
+    conn.execute("""UPDATE capital_simulations SET state=json_set(state, '$.result.checkpoint_conflicts.3m', '冲突')
+                    WHERE recommendation_id=1""")
+    scores = overview.capital_scores(conn, 'real')
+    assert '3m' in scores['totals']['owner'] and '3m' not in scores['totals']['ai']
+    assert scores['rows'][0]['correction']['terms'] == {'6m': before['6m']}
+
 
 @pytest.mark.parametrize('case,problem', [
     ('stale', '只能更正最新的资金决定 #2'), ('missing', '没有找到'), ('running', '正在生成'), ('posted', '重新发起资金决定'),
@@ -1469,3 +1483,55 @@ def test_correction_waits_for_the_close_of_a_trading_day(ready_account, monkeypa
     with pytest.raises(ToolError):
         invoke(ctx, 'capital_decision_correct', owner_correction())
     assert ctx.connection.execute('SELECT count(*) FROM capital_corrections').fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(('repay', 'cash', 'conflict'), [
+    (None, 13000, True),                 # No fill after the withdrawal.
+    ('2026-12-01', 13000, True),        # Same maturity date, different assets.
+    ('2026-12-02', 13000, True),        # Later maturity.
+    ('2026-11-30', 5, False),           # Same opening cash.
+])
+def test_published_checkpoint_after_ledger_replay(pending_change, monkeypatch, repay, cash, conflict):
+    ctx, quotes = pending_change
+    conn = ctx.connection
+    days = {date.fromisoformat(day) for day in ('2026-11-30', '2026-12-01', '2026-12-02', '2026-12-07',
+                                                '2027-03-01', '2027-03-02', '2027-06-02', '2027-12-02')}
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda _, start, end: {d for d in days if start <= d <= end})
+    monkeypatch.setattr(db, 'now', lambda: '2027-03-02T18:00:00+08:00')
+    quotes.later_open = 29.2
+
+    def score(day='2027-03-02'):
+        capital_scoring.tick(conn, close_day=day)
+        scores = overview.capital_scores(conn, 'real')
+        assert scores['rows'][0]['error'] is None
+        return scores
+
+    original = score()
+    frozen = original['rows'][0]['simulation']['checkpoints']
+    assert frozen['3m']['date'] == '2027-03-01'
+    events = [dict(kind='withdrawal', cash=cash, occurred_at='2026-11-30T09:00:00+08:00')]
+    if repay:
+        events.append(dict(kind='deposit', cash=cash, occurred_at=repay + 'T09:01:00+08:00'))
+    post_transfer(ctx, 0, events, [], 15000 if repay else 15000 - cash)
+    scores = score()
+    row = scores['rows'][0]
+    assert row['simulation']['checkpoints'] == frozen
+    assert row['simulation']['first_fill'] == ('2026-11-30' if not conflict else repay)
+    assert ('3m' not in scores['horizons']) == conflict
+    assert ('3m' not in row['term_shares']) == conflict
+    assert ('3m' not in scores['weighted_mean_pct']['ai']) == conflict
+    assert ('3m' not in scores['execution_totals'][row['execution']['status']]) == conflict
+    capital_scoring._cooldowns.clear()
+    assert score() == scores
+
+    if repay and conflict:
+        later = score('2027-12-02')
+        assert later['rows'][0]['simulation']['checkpoints']['3m'] == frozen['3m']
+        assert set(later['horizons']) == {'6m', '12m'}
+        return
+
+    # Voiding the backdated entries recovers the published point without a new recommendation.
+    ids = [r[0] for r in conn.execute('SELECT id FROM account_journal')]
+    post_transfer(ctx, 1, [], ids, 15000)
+    capital_scoring._cooldowns.clear()
+    assert score('2027-06-02')['totals']['ai']['3m'] == original['totals']['ai']['3m']

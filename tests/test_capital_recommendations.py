@@ -376,6 +376,20 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
     assert data['simulation'] == result | {'error': None}
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
 
+    # A legacy replay lost its fill but kept its published terms. Never promote the repeat.
+    first = conn.execute("SELECT id FROM capital_recommendations WHERE close_day='2026-05-27'").fetchone()[0]
+    conn.execute("UPDATE capital_simulations SET state=json_set(state,'$.result.first_fill',NULL) "
+                 "WHERE recommendation_id=?", (first,))
+    scores = tool_data(mcp_http[0], token, 'capital_scores')['data']
+    host, repeat, source = scores['rows']
+    assert not repeat['counted'] and source['counted'] and host['counted']
+    assert '3m' not in scores['totals']['ai'] and '6m' in scores['totals']['host']
+    sim = tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first})['data']['recommendation']['simulation']
+    assert sim['checkpoints'] == checkpoints
+    assert sim['checkpoint_conflicts'] == source['simulation']['checkpoint_conflicts']
+    page = web.capital_detail(owner_request(f'/capital/{first}'), first).body.decode()
+    assert sim['checkpoint_conflicts']['3m'] in page and '未计入统计' in page and '+5.20' in page
+
 
 def test_double_card_era_candidate_evidence_is_still_checked_when_read():
     ready_item = ledger.CandidateEvidence(

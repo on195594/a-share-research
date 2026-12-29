@@ -17,7 +17,8 @@ log = logging.getLogger(__name__)
 COOLDOWN_SECONDS = 900
 _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
     LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
-    WHERE r.proposal ->> '$.decision'='change' AND s.finished IS NOT 1
+    WHERE r.proposal ->> '$.decision'='change'
+      AND (s.finished IS NOT 1 OR s.result -> '$.checkpoint_conflicts' IS NOT NULL)
       AND r.close_day<=?
       AND {capital_recommendations.SCORED_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
@@ -116,19 +117,25 @@ def _advance(conn, row, through, trading_days, session):
     else:
         state = json.loads(row['state'])
     last = date.fromisoformat(state['result']['mark']['date'])
-    publish_from = last
     previous = max(datetime.combine(last, time(15), db.SHANGHAI), frozen_at)
     transfers = _transfers(conn, account_id, frozen_at)
-    checkpoints = state['result']['checkpoints'].copy()
+    frozen = {}
+    publish_from = last
     # Backdated or voided transfers change buying power on their original session.
     # Rebuild the open measurement while retaining already published checkpoints.
     if state['transfer_ids'] != [i for i, at, _ in transfers if at <= previous]:
+        frozen = state['result']['checkpoints']
+        # An unfilled replay can finish earlier than the frozen points a later void restores.
+        for point in frozen.values():
+            publish_from = max(publish_from, date.fromisoformat(point['date']))
         old_legs = state['result']['legs']
         state = capital_simulation.start(record, origin.isoformat())
         for leg, old in zip(state['result']['legs'], old_legs, strict=True):
             if 'peers' in old:
                 leg['peers'] = old['peers']
         last, previous = origin, frozen_at
+    elif state['result']['finished']:
+        return
     if through <= last:
         return
     slippage = Decimal(str(registry.read_version(conn, snap['identity'])['parameters']['slippage_bps']))
@@ -156,7 +163,20 @@ def _advance(conn, row, through, trading_days, session):
         state['transfer_ids'] = [i for i, at, _ in transfers if at <= closing]
         # A replay is published atomically when it catches up with the previous valuation.
         if day >= publish_from or state['result']['finished']:
-            state['result']['checkpoints'].update(checkpoints)
+            if frozen:
+                # Compare before restoring the original publication, once per replay.
+                result = state['result']
+                for term, point in frozen.items():
+                    replay = result['checkpoints'].get(term)
+                    if not replay or replay['date'] != point['date']:
+                        reason = '按当前账本未在原日到期'
+                    elif any(Decimal(replay[k]) != Decimal(point[k]) for k in ('adopt_assets', 'hold_assets')):
+                        reason = '按当前账本重放的资产金额与原记录不同'
+                    else:
+                        continue
+                    result.setdefault('checkpoint_conflicts', {})[term] = reason
+                result['checkpoints'].update(frozen)
+                frozen = {}
             _save(conn, key, account_id, state)
         if state['result']['finished']:
             break

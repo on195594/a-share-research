@@ -140,10 +140,14 @@ def _selection(leg: dict[str, Any], day: str, quotes: dict[str, Quote]) -> None:
     _checkpoint(selection, day, selection['date'])
 
 
+def checkpoint_due(day: str, origin: str, months: int) -> bool:
+    return day.replace('-', '') >= months_after(origin.replace('-', ''), months)
+
+
 def _checkpoint(result, day, origin):
     for months in (3, 6, 12):
         key = f'{months}m'
-        if key not in result['checkpoints'] and day.replace('-', '') >= months_after(origin.replace('-', ''), months):
+        if key not in result['checkpoints'] and checkpoint_due(day, origin, months):
             result['checkpoints'][key] = result['mark']
 
 

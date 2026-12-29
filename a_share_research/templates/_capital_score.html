@@ -11,13 +11,16 @@
 
 {% macro terms(sim) -%}
   {% if not sim or not sim.mark %}暂无模拟结果
-  {% elif not sim.first_fill %}{{ '模拟未成交，无期限差额' if sim.finished else '模拟尚未成交' }}
+  {% elif not sim.first_fill and not sim.checkpoints %}{{ '模拟未成交，无期限差额' if sim.finished else '模拟尚未成交' }}
   {% elif not sim.checkpoints %}3、6、12 个月均未到期
   {% else %}
     {% for key, label in horizons %}
       {% set point = sim.checkpoints.get(key) %}
       {% if not loop.first %}<br>{% endif %}<span class="small muted">{{ label }}</span>
-      {% if point %}{{ point.difference|decimal_format('+,.2f') }} <span class="small muted date">{{ point.date }}</span>
+      {% if point %}
+        {% if key in sim.get('checkpoint_conflicts', {}) %}<span class="flag">{{ sim.checkpoint_conflicts[key] }}，未计入统计</span> · 原冻结值{% endif %}
+        {{ point.difference|decimal_format('+,.2f') }} <span class="small muted date">{{ point.date }}</span>
+      {% elif sim.finished and not sim.first_fill %}模拟未成交
       {% else %}未到期{% endif %}
     {% endfor %}
   {% endif %}

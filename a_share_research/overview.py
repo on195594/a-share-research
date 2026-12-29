@@ -9,7 +9,7 @@ import sqlite3
 from typing import get_args
 
 from a_share_research import (
-    capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
+    capital_execution, capital_recommendations, capital_simulation, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store, ledger
@@ -57,6 +57,24 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
         limit = money(parameters['drawdown_halt_amount'])
         return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当时政策禁止新增买入，现有持仓不强迫卖出。'
     return None
+
+
+def _read_simulation(raw: str) -> dict:
+    result = json.loads(raw)
+    # Old replays kept no comparison. Only infer contradictions proven by the saved dates.
+    if 'first_fill' not in result:
+        return result
+    first = result['first_fill']
+    for term, point in result.get('checkpoints', {}).items():
+        if term in result.get('checkpoint_conflicts', {}):
+            continue
+        if first is None or not capital_simulation.checkpoint_due(point['date'], first, int(term.removesuffix('m'))):
+            result.setdefault('checkpoint_conflicts', {})[term] = '原期限与当前模拟成交记录不符'
+    return result
+
+
+def _comparable_terms(simulation: dict) -> dict:
+    return {k: v for k, v in simulation['checkpoints'].items() if k not in simulation.get('checkpoint_conflicts', {})}
 
 
 def capital_recommendation(conn: sqlite3.Connection, account_scope: str | None, recommendation_id: int | None = None) -> dict:
@@ -138,7 +156,7 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
                 if all(item in plan['unknowns'] for plan in plans[1:])]
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
-        simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
+        simulation = (_read_simulation(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
     previous = capital_recommendations.previous_change(
         conn, account_scope, snapshot,
         before_id=row['id'], before_close_day=row['close_day'], account_id=row['account_id'],
@@ -309,7 +327,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         origin: capital_recommendations.Credit = (
             'owner' if row['corrects_id'] else capital_recommendations.recommendation_origin(ruling_for_origin))
         executable, selection_key = rec['executable_legs'], rec['selection_key']
-        simulation = json.loads(row['result']) if row['result'] is not None else None
+        simulation = _read_simulation(row['result']) if row['result'] is not None else None
         selection_repeat = selection_key in seen_selection
         repeat_of = same_book_as = None
         group = row['id']
@@ -357,15 +375,16 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         outcome = execution['status']
         execution_counts[outcome] += 1
         simulation = item['simulation']
+        terms = _comparable_terms(simulation) if simulation else {}
         base_assets = Decimal(rec['total_assets'] or 0)
         valued = simulation if simulation and base_assets > 0 else None
         item['share'] = Decimal(valued['mark']['difference']) / base_assets * 100 if valued else None
         item['term_shares'] = {horizon: Decimal(mark['difference']) / base_assets * 100
-                               for horizon, mark in valued['checkpoints'].items()} if valued else {}
+                               for horizon, mark in terms.items()} if valued else {}
         if not item['counted']:
             continue
         origin = item['origin']
-        for horizon, mark in (simulation['checkpoints'] | {'latest': simulation['mark']}).items():
+        for horizon, mark in (terms | {'latest': simulation['mark']}).items():
             diff = Decimal(mark['difference'])
             totals[origin][horizon] += diff
             execution_totals[outcome][horizon] += diff
@@ -403,7 +422,8 @@ def _correction_gain(item: dict, original: dict | None) -> dict:
     def gain(before, after):
         return Decimal(after['adopt_assets']) - Decimal(before['adopt_assets']) if before['date'] == after['date'] else None
 
-    terms = {key: gain(old['checkpoints'][key], mark) for key, mark in new['checkpoints'].items() if key in old['checkpoints']}
+    before, after = _comparable_terms(old), _comparable_terms(new)
+    terms = {key: gain(before[key], mark) for key, mark in after.items() if key in before}
     return dict(latest=gain(old['mark'], new['mark']), terms={k: v for k, v in terms.items() if v is not None})
 
 

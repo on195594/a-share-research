@@ -607,9 +607,9 @@ def test_capital_scores_weighted_mean_and_owner_activity(scores_harness):
     # 2. First AI change (+100 on 10000 base at latest, +50 at 3m).
     h.save('2026-11-13', [dict(side='buy', code='600002', shares=100, framework='A')],
            valid_until='2026-11-16',
-           sim_result=sim('2026-11-20', '10100.00', '10000.00', '100.00',
-                          checkpoints={'3m': dict(date='2026-11-18', adopt_assets='10050.00',
-                                                  hold_assets='10000.00', difference='50.00')}))
+           sim_result=sim('2027-02-17', '10100.00', '10000.00', '100.00',
+                          checkpoints={'3m': dict(date='2027-02-16', adopt_assets='10050.00',
+                                                  hold_assets='10000.00', difference='50.00')}) | dict(first_fill='2026-11-16'))
     # 3. Repeat of #2 on unchanged 600001 shares: excluded from weighted_mean_pct and not double-counted.
     h.save('2026-11-16', [dict(side='buy', code='600002', shares=100, framework='A')],
            valid_until='2026-11-20', sim_result=sim('2026-11-20', '10999.00', '10000.00', '999.00'))
