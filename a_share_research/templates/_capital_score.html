@@ -14,6 +14,7 @@
   {% elif not sim.first_fill and not sim.checkpoints %}{{ '模拟未成交，无期限差额' if sim.finished else '模拟尚未成交' }}
   {% elif not sim.checkpoints %}3、6、12 个月均未到期
   {% else %}
+    {% if sim.get('checkpoint_note') %}<span class="small muted">{{ sim.checkpoint_note }}</span><br>{% endif %}
     {% for key, label in horizons %}
       {% set point = sim.checkpoints.get(key) %}
       {% if not loop.first %}<br>{% endif %}<span class="small muted">{{ label }}</span>

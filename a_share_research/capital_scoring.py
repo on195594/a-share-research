@@ -18,7 +18,7 @@ COOLDOWN_SECONDS = 900
 _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
     LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
     WHERE r.proposal ->> '$.decision'='change'
-      AND (s.finished IS NOT 1 OR s.result -> '$.checkpoint_conflicts' IS NOT NULL)
+      AND (s.finished IS NOT 1 OR EXISTS (SELECT 1 FROM json_each(s.result, '$.checkpoint_conflicts')))
       AND r.close_day<=?
       AND {capital_recommendations.SCORED_PER_CLOSE_DAY}
       AND EXISTS (SELECT 1 FROM json_each(r.ruling,'$.legs') WHERE value ->> '$.executed_shares'>0)"""
@@ -138,6 +138,9 @@ def _advance(conn, row, through, trading_days, session):
         return
     if through <= last:
         return
+    # An empty map distinguishes new freezes from legacy points with no replay evidence.
+    if not state['result']['checkpoints']:
+        state['result']['checkpoint_conflicts'] = {}
     slippage = Decimal(str(registry.read_version(conn, snap['identity'])['parameters']['slippage_bps']))
     days = trading_days(last + timedelta(days=1), through)
     if last == origin:
@@ -174,7 +177,7 @@ def _advance(conn, row, through, trading_days, session):
                         reason = '按当前账本重放的资产金额与原记录不同'
                     else:
                         continue
-                    result.setdefault('checkpoint_conflicts', {})[term] = reason
+                    result['checkpoint_conflicts'][term] = reason
                 result['checkpoints'].update(frozen)
                 frozen = {}
             _save(conn, key, account_id, state)

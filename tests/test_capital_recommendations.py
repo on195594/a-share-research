@@ -373,7 +373,9 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
         conn.execute('INSERT INTO capital_simulations(recommendation_id,state) VALUES(?,?)',
                      (saved['id'], gate.canonical(dict(result=result))))
     data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
-    assert data['simulation'] == result | {'error': None}
+    note = data['simulation']['checkpoint_note']
+    assert '未核实' in note and data['simulation'] == result | {'error': None, 'checkpoint_note': note}
+    assert note in web.capital_detail(owner_request(f"/capital/{data['id']}"), data['id']).body.decode()
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
 
     # A legacy replay lost its fill but kept its published terms. Never promote the repeat.

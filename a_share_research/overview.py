@@ -62,13 +62,13 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
 def _read_simulation(raw: str) -> dict:
     result = json.loads(raw)
     # Old replays kept no comparison. Only infer contradictions proven by the saved dates.
-    if 'first_fill' not in result:
+    if 'checkpoint_conflicts' in result:
         return result
-    first = result['first_fill']
+    first = result.get('first_fill')
     for term, point in result.get('checkpoints', {}).items():
-        if term in result.get('checkpoint_conflicts', {}):
-            continue
-        if first is None or not capital_simulation.checkpoint_due(point['date'], first, int(term.removesuffix('m'))):
+        if 'first_fill' not in result or (first and capital_simulation.checkpoint_due(point['date'], first, int(term.removesuffix('m')))):
+            result['checkpoint_note'] = '旧记录缺少重放对照，冻结金额未核实'
+        else:
             result.setdefault('checkpoint_conflicts', {})[term] = '原期限与当前模拟成交记录不符'
     return result
 
