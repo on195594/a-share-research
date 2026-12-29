@@ -89,6 +89,7 @@ def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute('DELETE FROM capital_responses WHERE id=?', (saved['id'],))
         # Simulate upgrading a v50 database by dropping v51+ artifacts and setting user_version=50.
+        conn.execute('DROP TABLE stop_acknowledgements')
         conn.execute('DROP TABLE capital_responses')
         conn.execute('PRAGMA user_version = 50')
     with closing(db.migrate_database(path)) as conn:
