@@ -360,16 +360,13 @@ def test_a_report_the_decision_did_not_read_is_named_beside_it(in_question, monk
     assert '本次决定未纳入' in head and '以上提醒未纳入' in head and '等证据' in text
 
 
-def test_a_report_finished_within_the_second_of_the_freeze_is_told_by_its_citation(in_question, monkeypatch):
+def test_reports_are_ordered_against_the_decision_by_number_not_by_clock(in_question, monkeypatch):
     ctx, _, run = late_review(in_question, monkeypatch)
     conn = ctx.connection
-    as_of, = conn.execute("SELECT snapshot ->> '$.as_of' FROM capital_recommendations").fetchone()
-    conn.execute('UPDATE runs SET finished_at=? WHERE id=?', (as_of, run))
     report, = conn.execute('SELECT id FROM reports WHERE run_id=?', (run,)).fetchone()
+    # Published while the decision's read was already open: finished before its recorded time, yet never read.
+    conn.execute("UPDATE runs SET finished_at='2026-11-27T21:00:00+08:00' WHERE id=?", (run,))
     assert closing._unread(conn, 1) == {'600990': report}
-    conn.execute('DROP TRIGGER IF EXISTS capital_recommendations_no_update')
-    conn.execute("UPDATE capital_recommendations SET snapshot=json_set(snapshot,'$.evidence_refs.report_ids[#]',?)", (report,))
-    assert closing._unread(conn, 1) == {}
 
 
 def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, monkeypatch):
@@ -393,7 +390,7 @@ def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, m
     assert '以上提醒未纳入' in text and '本次决定未纳入' not in text
 
 
-def test_a_message_read_again_neither_takes_nor_settles_a_later_result(in_question):
+def test_a_message_read_again_shows_a_later_result_without_settling_it(in_question):
     ctx, step, scan, _ = in_question
     conn = ctx.connection
     step()
@@ -405,21 +402,25 @@ def test_a_message_read_again_neither_takes_nor_settles_a_later_result(in_questi
     assert '自动复核尚未完成' in first['text'] and first['state']['reviews'] == []
     finish(conn, run['id'], '等证据')
     again = step(minutes=1)
-    assert '自动复核尚未完成' in again['text'] and again['state']['reviews'] == []
+    # It shows the result beside the decision, and still owes it in case the first wording is what went out.
+    assert '等证据' in again['text'] and '尚未完成' not in again['text'] and again['state']['reviews'] == []
     invoke(ctx, 'schedule_ack', dict(run_id=first['run_id']))
     assert [r['id'] for r in scans.untold_reviews(conn)] == [run['id']]
 
 
-def test_a_result_already_replaced_is_told_as_the_newest_report_has_it(in_question):
+def test_a_review_and_the_report_that_followed_it_each_keep_their_own_words(in_question):
     ctx, step, scan, code = in_question
     conn = ctx.connection
     step()
     scan()
     step(minutes=1)
-    finish(conn, holding_run(conn)[0]['id'], '等证据')
-    finish(conn, db.create_run(conn, code, 'manual'), '回避')
+    finish(conn, holding_run(conn)[0]['id'], '回避')
+    before = advisor_text.scan_text([], {code}, scans.untold_reviews(conn))
+    finish(conn, db.create_run(conn, code, 'manual'), '现在分批')
     text = advisor_text.scan_text([], {code}, scans.untold_reviews(conn))
-    assert '→ 回避' in text and '等证据' not in text and '按之后更新的报告' in text
+    newest = research_queries.company_card(conn, code)['report_id']
+    assert '→ 回避' in before and text.startswith(before) and text[len(before):].startswith(f'；此后的报告 #{newest} 为：')
+    assert text.endswith('，现在分批')
 
 
 def test_old_scans_and_several_risks_of_one_company_are_worded_once_each():

@@ -207,7 +207,8 @@ def test_upgrade_treats_only_the_reviews_a_delivered_message_covered_as_told(tmp
             conn.execute("INSERT INTO scheduled_runs(principal_key_id,job,slot,status,created_at,acked_at,scan_id,state) "
                          "VALUES (?,'closing','2026-12-28','acked','x','2026-12-28T21:06:58+08:00',1,?)",
                          (key, f'{{"reviews":[{runs[1]}]}}'))
-            # Before the scan; named by the message; finished while it went out; after it.
+            conn.execute("UPDATE scans SET summary=json_object('notify',json_array(json_object('run_id',?)))", (runs[0],))
+            # Listed by the scan; named by the message; finished but silenced; after it.
             for run, at in zip(runs, ('20:59:00', '21:05:00', '21:06:30', '21:07:30')):
                 db.update_run(conn, run, finished_at=f'2026-12-28T{at}+08:00')
     with closing(db.migrate_database(path)) as conn:

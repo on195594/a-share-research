@@ -309,25 +309,26 @@ def review_outcome(conn, run_id: int) -> dict:
         'SELECT id,body FROM reports WHERE run_id=? AND passed=1', (run_id,)).fetchone()
     if not own:
         return item
-    # Later research may already have replaced this report; what the owner acts on is the newest one.
-    newest = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
-    current = own if newest is None or newest[0] <= own['id'] else conn.execute(
-        'SELECT id,body FROM reports WHERE id=?', (newest[0],)).fetchone()
 
     def judgment(body):
         calc = body['valuation_calc']
         return {'zone': calc.get('zone') if calc else None, 'verdict': body.get('verdict'),
                 'stance': (body['stance_calc'] or {}).get('action')}
 
-    body = report_body.load_report_body(current['body'], conn)
+    body = report_body.load_report_body(own['body'], conn)
     still_open = research_queries.open_events(conn, code)
-    item |= {'judgment': judgment(body), 'summary': body.get('summary'), 'superseded': current['id'] != own['id'],
+    item |= {'judgment': judgment(body), 'summary': body.get('summary'),
              'unresolved': [e['title'] for e in still_open if e['run_id'] == run_id],
              'other_open': any(e['run_id'] != run_id for e in still_open)}
     previous = conn.execute(
         "SELECT r.body FROM reports r JOIN runs u ON u.id=r.run_id WHERE r.company_key=? "
         f"AND r.id<? AND {research_queries.BLIND_FORMAL_REPORT} ORDER BY r.id DESC LIMIT 1",
         (code, own['id'])).fetchone()
+    newest = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
+    if newest is not None and newest[0] > own['id']:
+        # Research since then stands instead; each keeps its own words.
+        later = conn.execute('SELECT body FROM reports WHERE id=?', (newest[0],)).fetchone()
+        item['newer'] = judgment(report_body.load_report_body(later['body'], conn)) | {'report_id': newest[0]}
     if previous:
         item['change'] = {'before': judgment(report_body.load_report_body(previous['body'], conn)), 'after': item['judgment']}
         item['changed'] = item['change']['before'] != item['change']['after']
@@ -344,6 +345,13 @@ def untold_reviews(conn) -> list[dict]:
         SELECT id FROM review WHERE NOT EXISTS (SELECT 1 FROM review_deliveries d WHERE d.run_id=review.id)
           AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.request_id='web-retry:' || review.id) ORDER BY id""").fetchall()
     return [review_outcome(conn, row['id']) for row in rows]
+
+
+def retried_as(conn, run_id: int) -> int:
+    """The run that now stands for this one after any retries."""
+    while row := conn.execute("SELECT id FROM runs WHERE request_id='web-retry:' || ?", (run_id,)).fetchone():
+        run_id = row['id']
+    return run_id
 
 
 def check_detail(check: dict, item: dict, body: report_body.Report) -> str:

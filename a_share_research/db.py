@@ -547,14 +547,13 @@ def _add_review_deliveries_and_discovery(conn: sqlite3.Connection) -> None:
         run_id INTEGER PRIMARY KEY REFERENCES runs(id),
         scheduled_run_id INTEGER REFERENCES scheduled_runs(id),
         delivered_at TEXT NOT NULL)""")
-    # Until now a scan listed the reviews finished before it started, and its message carried them. Anything later is
-    # owed unless a delivered message named it, even if it finished before that message was acknowledged.
-    conn.execute("""INSERT INTO review_deliveries(run_id, delivered_at)
-        SELECT u.id, told.at FROM runs u, (
-            SELECT s.started_at AS covered, d.acked_at AS at FROM scheduled_runs d JOIN scans s ON s.id=d.scan_id
-            WHERE d.job IN ('closing','advisor_scan') AND d.status='acked' ORDER BY d.scan_id DESC LIMIT 1) told
-        WHERE u.status IN ('done','failed') AND u.finished_at <= told.covered
-          AND (u.request_id GLOB 'holding-*' OR EXISTS (SELECT 1 FROM scan_events e WHERE e.run_id=u.id))""")
+    # Told means a delivered message listed it. Everything else stays owed: a repeated line costs less than a lost one.
+    conn.execute("""INSERT OR IGNORE INTO review_deliveries(run_id, delivered_at)
+        SELECT json_extract(n.value, '$.run_id'), told.at
+        FROM (SELECT max(scan_id) AS scan, max(acked_at) AS at FROM scheduled_runs
+              WHERE job IN ('closing','advisor_scan') AND status='acked') told
+        JOIN scans s ON s.id <= told.scan, json_each(s.summary, '$.notify') n
+        WHERE json_extract(n.value, '$.run_id') IN (SELECT id FROM runs)""")
     conn.execute("""INSERT OR IGNORE INTO review_deliveries(run_id, scheduled_run_id, delivered_at)
         SELECT CAST(j.value AS INTEGER), d.id, d.acked_at FROM scheduled_runs d, json_each(d.state, '$.reviews') j
         WHERE d.job='closing' AND d.status='acked'""")

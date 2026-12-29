@@ -109,7 +109,7 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
         if 'evaluation_id' in progress and 'refreshed' not in progress:
             # Otherwise the evaluation, the decision and the message would rest on different reports.
             refreshed = False
-            if any(_behind(conn, account_view.saved_evaluation(conn, progress['evaluation_id'])).values()):
+            if any(_behind(conn, account_view.closing_evaluation(conn, day)).values()):
                 try:
                     note(evaluation_id=evaluate(row, again=True)['id'])
                     refreshed = True
@@ -153,16 +153,16 @@ def refresh(ctx, row) -> tuple[str, dict] | None:
 
 
 def _unread(conn, recommendation_id: int) -> dict[str, int]:
-    """Reports finished since the decision was frozen that it did not cite, by company."""
-    as_of, refs = conn.execute("SELECT snapshot ->> '$.as_of', snapshot -> '$.evidence_refs' FROM capital_recommendations "
-                               "WHERE id=?", (recommendation_id,)).fetchone()
-    refs = json.loads(refs)
-    cited = {*refs.get('report_ids', ()), *refs.get('candidate_report_ids', ())}
-    # Within the second of the freeze only the citation can tell which came first.
-    codes = [row[0] for row in conn.execute(
-        "SELECT DISTINCT r.company_key FROM reports r JOIN runs u ON u.id=r.run_id "
-        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND COALESCE(u.finished_at, r.created_at) >= ?", (as_of,))]
-    return {code: report for code in codes if (report := _newest_report(conn, code)) is not None and report not in cited}
+    """Companies whose newest report was published after everything the decision could cite."""
+    refs = json.loads(conn.execute("SELECT snapshot -> '$.evidence_refs' FROM capital_recommendations WHERE id=?",
+                                   (recommendation_id,)).fetchone()[0])
+    # Report numbers follow publication, so they order a report against the freeze where clocks can tie or cross.
+    last = max((*refs.get('report_ids', ()), *refs.get('candidate_report_ids', ())), default=None)
+    if last is None:
+        return {}
+    return dict(conn.execute(
+        "SELECT r.company_key, max(r.id) FROM reports r JOIN runs u ON u.id=r.run_id "
+        f"WHERE {research_queries.BLIND_FORMAL_REPORT} AND r.id > ? GROUP BY r.company_key", (last,)))
 
 
 def _still_current(conn, prompt: dict) -> bool:
@@ -191,8 +191,9 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
     with db.transaction(conn, immediate=False):
         state = service.previous_schedule_state(conn, row)
         owed = progress.get('owed', {})
-        outcomes = [scans.review_outcome(conn, int(run)) | ({} if finished else dict(status='running'))
-                    for run, finished in owed.items()]
+        # Worded as they stand now, but only what had finished when this message was first ready counts as told: if an
+        # earlier wording is the one that went out, a result is repeated the next evening rather than lost.
+        outcomes = [scans.review_outcome(conn, scans.retried_as(conn, int(run))) for run in owed]
         sections, opportunities = [], None
         if trading:
             scope, account = overview.bound_scope(conn), account_view.bound_account_id(conn)
@@ -208,7 +209,8 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                 running = ((held or set()) | {leg['code'] for leg in decision['legs'] if leg['side'] == 'buy'}
                            ) & research_queries.active_blind_codes(conn)
                 named = overview.code_names(conn, account, unread.keys() | running)
-                outside = [f"{named.get(code, code)}（{f'报告 #{unread[code]}' if code in unread else '研究中'}）"
+                outside = [f"{named.get(code, code)}（" + '，'.join(
+                    [f'报告 #{unread[code]}'] * (code in unread) + ['研究中'] * (code in running)) + '）'
                            for code in sorted(unread.keys() | running)]
             if (saved := account_view.closing_evaluation(conn, day)) is not None:
                 stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
