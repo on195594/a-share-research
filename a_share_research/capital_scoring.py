@@ -15,6 +15,8 @@ from a_share_research.policy import registry
 log = logging.getLogger(__name__)
 
 COOLDOWN_SECONDS = 900
+# Both paths park cash in whole fund lots, so a flow that changes no advice still moves their difference slightly.
+REPLAY_TOLERANCE = Decimal('0.001')  # Share of the book held still.
 _PENDING = f"""FROM capital_recommendations r LEFT JOIN capital_simulations s ON s.recommendation_id=r.id
     LEFT JOIN account_books a ON a.is_bound=1 AND a.account_scope=r.account_scope
     WHERE r.proposal ->> '$.decision'='change'
@@ -135,12 +137,10 @@ def _advance(conn, row, through, trading_days, session):
                 leg['peers'] = old['peers']
         last, previous = origin, frozen_at
     elif state['result']['finished']:
+        _save(conn, key, account_id, state)  # Clears the error of a replay the ledger no longer asks for.
         return
     if through <= last:
         return
-    # An empty map distinguishes new freezes from legacy points with no replay evidence.
-    if not state['result']['checkpoints']:
-        state['result']['checkpoint_conflicts'] = {}
     slippage = Decimal(str(registry.read_version(conn, snap['identity'])['parameters']['slippage_bps']))
     days = trading_days(last + timedelta(days=1), through)
     if last == origin:
@@ -173,8 +173,9 @@ def _advance(conn, row, through, trading_days, session):
                     replay = result['checkpoints'].get(term)
                     if not replay or replay['date'] != point['date']:
                         reason = '按当前账本未在原日到期'
-                    elif any(Decimal(replay[k]) != Decimal(point[k]) for k in ('adopt_assets', 'hold_assets')):
-                        reason = '按当前账本重放的资产金额与原记录不同'
+                    elif (abs(Decimal(replay['difference']) - Decimal(point['difference']))
+                          > Decimal(point['hold_assets']) * REPLAY_TOLERANCE):
+                        reason = '按当前账本重放的差额与原记录不同'
                     else:
                         continue
                     result['checkpoint_conflicts'][term] = reason

@@ -373,22 +373,21 @@ def test_nav_scores_scoped_changes_and_mcp_shares_the_frozen_checkpoints(bound_s
         conn.execute('INSERT INTO capital_simulations(recommendation_id,state) VALUES(?,?)',
                      (saved['id'], gate.canonical(dict(result=result))))
     data = tool_data(mcp_http[0], token, 'capital_recommendation')['data']['recommendation']
-    note = data['simulation']['checkpoint_note']
-    assert '未核实' in note and data['simulation'] == result | {'error': None, 'checkpoint_note': note}
-    assert note in web.capital_detail(owner_request(f"/capital/{data['id']}"), data['id']).body.decode()
+    assert data['simulation'] == result | {'error': None}
     assert '建议增值' not in web.home(owner_request('/')).body.decode()
 
-    # A legacy replay lost its fill but kept its published terms. Never promote the repeat.
+    # A replay lost its fill but kept its published terms. Never promote the repeat.
     first = conn.execute("SELECT id FROM capital_recommendations WHERE close_day='2026-05-27'").fetchone()[0]
-    conn.execute("UPDATE capital_simulations SET state=json_set(state,'$.result.first_fill',NULL) "
-                 "WHERE recommendation_id=?", (first,))
+    conflicts = dict.fromkeys(checkpoints, '按当前账本未在原日到期')
+    conn.execute("UPDATE capital_simulations SET state=json_set(state,'$.result.first_fill',NULL,"
+                 "'$.result.checkpoint_conflicts',json(?)) WHERE recommendation_id=?", (json.dumps(conflicts), first))
     scores = tool_data(mcp_http[0], token, 'capital_scores')['data']
     host, repeat, source = scores['rows']
     assert not repeat['counted'] and source['counted'] and host['counted']
     assert '3m' not in scores['totals']['ai'] and '6m' in scores['totals']['host']
     sim = tool_data(mcp_http[0], token, 'capital_recommendation', {'recommendation_id': first})['data']['recommendation']['simulation']
     assert sim['checkpoints'] == checkpoints
-    assert sim['checkpoint_conflicts'] == source['simulation']['checkpoint_conflicts']
+    assert sim['checkpoint_conflicts'] == source['simulation']['checkpoint_conflicts'] == conflicts
     page = web.capital_detail(owner_request(f'/capital/{first}'), first).body.decode()
     assert sim['checkpoint_conflicts']['3m'] in page and '未计入统计' in page and '+5.20' in page
 

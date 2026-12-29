@@ -1535,3 +1535,47 @@ def test_published_checkpoint_after_ledger_replay(pending_change, monkeypatch, r
     post_transfer(ctx, 1, [], ids, 15000)
     capital_scoring._cooldowns.clear()
     assert score('2027-06-02')['totals']['ai']['3m'] == original['totals']['ai']['3m']
+
+
+def test_a_late_booked_flow_that_leaves_the_advice_alone_keeps_its_published_term(pending_change, monkeypatch):
+    ctx, _ = pending_change
+    days = {date(2026, 11, 30), date(2027, 3, 1), date(2027, 3, 2)}
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda _, start, end: {d for d in days if start <= d <= end})
+    monkeypatch.setattr(db, 'now', lambda: '2027-03-02T18:00:00+08:00')
+    capital_scoring.tick(ctx.connection, close_day='2027-03-02')
+    before = overview.capital_scores(ctx.connection, 'real')
+    assert before['totals']['ai']['3m']
+    post_transfer(ctx, 0, [dict(kind='deposit', cash=1000, occurred_at='2027-03-01T10:00:00+08:00')], [], 16000)
+    capital_scoring.tick(ctx.connection, close_day='2027-03-02')
+    after = overview.capital_scores(ctx.connection, 'real')
+    sim = after['rows'][0]['simulation']
+    assert Decimal(sim['mark']['hold_assets']) - Decimal(before['rows'][0]['simulation']['mark']['hold_assets']) > 900
+    assert sim['checkpoint_conflicts'] == {} and after['totals']['ai']['3m'] == before['totals']['ai']['3m']
+
+
+def test_a_failed_replay_stops_reporting_once_the_ledger_is_back(pending_change, monkeypatch):
+    ctx, _ = pending_change
+    conn = ctx.connection
+    days = {date(2026, 11, 30), date(2026, 12, 1), date(2026, 12, 2), date(2026, 12, 7), date(2027, 3, 1)}
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda _, start, end: {d for d in days if start <= d <= end})
+    monkeypatch.setattr(db, 'now', lambda: '2027-03-02T18:00:00+08:00')
+
+    def score():
+        capital_scoring.tick(conn, close_day='2027-03-01', force=True)
+        return overview.capital_scores(conn, 'real')['rows'][0]
+
+    def booked():
+        return [r[0] for r in conn.execute('SELECT id FROM account_journal ORDER BY id')]
+
+    score()
+    post_transfer(ctx, 0, [dict(kind='withdrawal', cash=13000, occurred_at='2026-11-30T09:00:00+08:00')], [], 2000)
+    unfilled = score()
+    assert unfilled['simulation']['finished'] and unfilled['simulation']['checkpoint_conflicts']
+    post_transfer(ctx, 1, [dict(kind='deposit', cash=5, occurred_at='2026-11-30T09:01:00+08:00')], [], 2005)
+    with monkeypatch.context() as broken:
+        def fail(*_):
+            raise RuntimeError('行情暂不可用')
+        broken.setattr(market.CloseHistory, 'trading_days', fail)
+        assert score()['error']
+    post_transfer(ctx, 2, [], booked()[-1:], 2000)
+    assert score() == unfilled

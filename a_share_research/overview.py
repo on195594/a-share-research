@@ -9,7 +9,7 @@ import sqlite3
 from typing import get_args
 
 from a_share_research import (
-    capital_execution, capital_recommendations, capital_simulation, db, holdings_context, reading, ready_set, report, research_queries, stance,
+    capital_execution, capital_recommendations, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store, ledger
@@ -57,20 +57,6 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
         limit = money(parameters['drawdown_halt_amount'])
         return f'已触发回撤停买线（资金池回落 {drawdown:.2f} 元 ≥ {limit:g} 元）：当时政策禁止新增买入，现有持仓不强迫卖出。'
     return None
-
-
-def _read_simulation(raw: str) -> dict:
-    result = json.loads(raw)
-    # Old replays kept no comparison. Only infer contradictions proven by the saved dates.
-    if 'checkpoint_conflicts' in result:
-        return result
-    first = result.get('first_fill')
-    for term, point in result.get('checkpoints', {}).items():
-        if 'first_fill' not in result or (first and capital_simulation.checkpoint_due(point['date'], first, int(term.removesuffix('m')))):
-            result['checkpoint_note'] = '旧记录缺少重放对照，冻结金额未核实'
-        else:
-            result.setdefault('checkpoint_conflicts', {})[term] = '原期限与当前模拟成交记录不符'
-    return result
 
 
 def _comparable_terms(simulation: dict) -> dict:
@@ -156,7 +142,7 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
                 if all(item in plan['unknowns'] for plan in plans[1:])]
     simulation = None
     if row['simulation'] is not None or row['simulation_error'] is not None:
-        simulation = (_read_simulation(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
+        simulation = (json.loads(row['simulation']) if row['simulation'] is not None else {}) | dict(error=row['simulation_error'])
     previous = capital_recommendations.previous_change(
         conn, account_scope, snapshot,
         before_id=row['id'], before_close_day=row['close_day'], account_id=row['account_id'],
@@ -327,7 +313,7 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         origin: capital_recommendations.Credit = (
             'owner' if row['corrects_id'] else capital_recommendations.recommendation_origin(ruling_for_origin))
         executable, selection_key = rec['executable_legs'], rec['selection_key']
-        simulation = _read_simulation(row['result']) if row['result'] is not None else None
+        simulation = json.loads(row['result']) if row['result'] is not None else None
         selection_repeat = selection_key in seen_selection
         repeat_of = same_book_as = None
         group = row['id']
@@ -414,13 +400,13 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
 
 
 def _correction_gain(item: dict, original: dict | None) -> dict:
-    """What the correction added to the decision it replaced. Both start from one book, so equal dates compare directly."""
+    """What the correction added to the decision it replaced. Both start from one book, so holding still cancels out."""
     old, new = (row and row['simulation'] for row in (original, item))
     if not old or not new:
         return dict(latest=None, terms={})
 
     def gain(before, after):
-        return Decimal(after['adopt_assets']) - Decimal(before['adopt_assets']) if before['date'] == after['date'] else None
+        return Decimal(after['difference']) - Decimal(before['difference']) if before['date'] == after['date'] else None
 
     before, after = _comparable_terms(old), _comparable_terms(new)
     terms = {key: gain(before[key], mark) for key, mark in after.items() if key in before}

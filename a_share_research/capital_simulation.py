@@ -88,7 +88,7 @@ def start(record: dict, close_day: str) -> dict:
     assets = Decimal(snapshot['total_assets']).quantize(CENT)
     return dict(paths={name: _PATH.dump_python(path, mode='json') for name in ('adopt', 'hold')},
                 result=dict(legs=legs, trades=[], first_fill=None, finished=False,
-                            mark=_mark(close_day, assets, assets), checkpoints={}))
+                            mark=_mark(close_day, assets, assets), checkpoints={}, checkpoint_conflicts={}))
 
 
 def _compared(leg: dict, day: str) -> bool:
@@ -140,14 +140,10 @@ def _selection(leg: dict[str, Any], day: str, quotes: dict[str, Quote]) -> None:
     _checkpoint(selection, day, selection['date'])
 
 
-def checkpoint_due(day: str, origin: str, months: int) -> bool:
-    return day.replace('-', '') >= months_after(origin.replace('-', ''), months)
-
-
 def _checkpoint(result, day, origin):
     for months in (3, 6, 12):
         key = f'{months}m'
-        if key not in result['checkpoints'] and checkpoint_due(day, origin, months):
+        if key not in result['checkpoints'] and day.replace('-', '') >= months_after(origin.replace('-', ''), months):
             result['checkpoints'][key] = result['mark']
 
 
