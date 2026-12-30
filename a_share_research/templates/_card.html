@@ -1,6 +1,6 @@
 {% from "_charts.html" import verdict_pips, verdict_scale %}
 {% from "_consensus.html" import coverage_note %}
-{% from "_macros.html" import flip_sensitivity, no_rerating %}
+{% from "_macros.html" import flip_sensitivity %}
 {% macro value(m) -%}
 {%- if m.value is none -%}<span class="muted">{{ '待核对' if m.unavailable else '—' }}</span>
 {%- else -%}{{ '+' if m.signed and not m.value.startswith(('-', '−', '+')) }}{{ m.value }}<small>{{ m.unit }}</small>{%- endif -%}
@@ -65,7 +65,8 @@
   <div><dt>报告收盘价 <span class="date">{{ c.stance_market_date or '日期未记录' }}</span></dt><dd class="num">{{ '%.2f'|format(c.stance.close) }}<small>元</small></dd></div>
   {% endif %}
   {% if moved %}<div><dt>最新收盘 <span class="date">{{ current.last_close_date }}</span></dt><dd class="num">{% if current.last_close is not none %}{{ '%.2f'|format(current.last_close) }}<small>元</small>{% else %}—{% endif %}</dd></div>{% endif %}
-  {% if priced and c.stance.annual_return is number %}<div><dt>期望年化 <span class="date">{{ c.stance_market_date or '日期未记录' }}</span></dt><dd><span class="num">{{ c.stance.annual_return }}%</span><small>{{ no_rerating(c.stance) }}</small></dd></div>{% endif %}
+  {% if priced and c.stance.annual_return is number %}<div><dt>期望年化 <span class="date">{{ c.stance_market_date or '日期未记录' }}</span></dt><dd class="num">{{ c.stance.annual_return }}%</dd></div>
+  <div><dt>市盈率不涨时的年化</dt><dd class="num">{{ "%s%%"|format(c.stance.no_rerating_return) if c.stance.no_rerating_return is number else "未知" }}</dd></div>{% endif %}
   {% if current.current_zone %}<div><dt>当前估值位置</dt><dd>{{ current.current_zone }}</dd></div>{% endif %}
 </dl>
 {% endif %}
