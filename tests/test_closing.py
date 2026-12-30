@@ -595,14 +595,17 @@ def test_ledger_reminder_asks_only_when_advice_was_open_and_no_trade_is_posted(e
         return invoke(ctx, 'schedule_run', dict(job='ledger_check', slot=day))['data']['text']
 
     monkeypatch.setattr(closing, '_closes', lambda conn: [DAY, '2026-11-30'])
-    advice = dict(decision='change', changes=[dict(valid_until='2026-11-30')])
+    leg = dict(side='buy', code='601899', shares=100)
+    advice = dict(decision='change', changes=[dict(valid_until='2026-11-30', legs=[leg])])
+    ruling = dict(legs=[dict(index=0, side='buy', code='601899', executed_shares=100)])
     assert closing.ledger_reminder(conn, '2026-11-30') == ''  # Nothing was advised.
     scope, = conn.execute('SELECT account_scope FROM account_books').fetchone()
     active = registry.read_activation(conn)
-    snapshot = dict(account_scope=scope, identity=active['identity'], activation_id=active['id'])
+    snapshot = dict(account_scope=scope, identity=active['identity'], activation_id=active['id'],
+                    as_of=f'{DAY}T15:00:00+08:00', holdings={})
     conn.execute("INSERT INTO capital_recommendations(request_id,created_at,created_by,snapshot,proposal,ruling,close_day) "
-                 "VALUES ('r',?,?,?,?,'{}',?)",
-                 (db.now(), ctx.principal.key_id, json.dumps(snapshot), json.dumps(advice), DAY))
+                 "VALUES ('r',?,?,?,?,?,?)",
+                 (db.now(), ctx.principal.key_id, json.dumps(snapshot), json.dumps(advice), json.dumps(ruling), DAY))
     monkeypatch.setattr(db, 'now', lambda: '2026-11-30T19:40:00+08:00')
     assert '没有今天的成交' in remind('2026-11-30')
     assert closing.ledger_reminder(conn, '2026-12-01') == ''  # Not a close.

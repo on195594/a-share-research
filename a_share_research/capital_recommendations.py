@@ -487,11 +487,12 @@ def record_correction(conn: sqlite3.Connection, recommendation_id: int, corrects
 
 
 # Trades that followed the advice are read from the ledger, never declared.
-ResponseChoice = Literal['waiting', 'disagreed', 'missed']
+ResponseChoice = Literal['waiting', 'disagreed', 'missed', 'other']
 RESPONSE_LABELS: dict[str, str] = {
     'waiting': '等价格',
     'disagreed': '不同意',
     'missed': '没来得及',
+    'other': '其他',
 }
 MAX_RESPONSE_NOTE = 300
 
@@ -500,6 +501,7 @@ def _response_row(row: sqlite3.Row) -> dict[str, Any]:
     return dict(
         id=row['id'],
         recommendation_id=row['recommendation_id'],
+        code=row['code'],
         response=row['response'],
         label=RESPONSE_LABELS[row['response']],
         note=row['note'],
@@ -507,27 +509,27 @@ def _response_row(row: sqlite3.Row) -> dict[str, Any]:
     )
 
 
-def latest_response(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, Any] | None:
-    row = conn.execute(
-        'SELECT id, recommendation_id, response, note, created_at FROM capital_responses '
-        'WHERE recommendation_id=? ORDER BY id DESC LIMIT 1',
-        (recommendation_id,),
-    ).fetchone()
-    return _response_row(row) if row is not None else None
+def response_history(conn: sqlite3.Connection, recommendation_id: int) -> dict[str | None, list[dict]]:
+    """Newest first within each security. NULL belongs only to the old plan-wide history."""
+    groups: dict[str | None, list[dict]] = {}
+    for row in conn.execute(
+        'SELECT id, recommendation_id, code, response, note, created_at FROM capital_responses '
+        'WHERE recommendation_id=? ORDER BY code, id DESC', (recommendation_id,),
+    ):
+        groups.setdefault(row['code'], []).append(_response_row(row))
+    return groups
 
 
-def response_history(conn: sqlite3.Connection, recommendation_id: int) -> list[dict[str, Any]]:
-    rows = conn.execute(
-        'SELECT id, recommendation_id, response, note, created_at FROM capital_responses '
-        'WHERE recommendation_id=? ORDER BY id DESC',
-        (recommendation_id,),
-    ).fetchall()
-    return [_response_row(row) for row in rows]
+def latest_responses(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, Any]:
+    groups = response_history(conn, recommendation_id)
+    legacy = groups.pop(None, [])
+    return dict(owner_response=legacy[0] if legacy else None,
+                owner_responses={code: items[0] for code, items in groups.items()})
 
 
-def _response_check(conn: sqlite3.Connection, scope: str | None, recommendation_id: int) -> tuple[int, str | None]:
+def _response_code(conn: sqlite3.Connection, scope: str | None, recommendation_id: int, code: str | None) -> str:
     row = conn.execute("""
-        SELECT r.account_scope, r.proposal ->> '$.decision' AS decision,
+        SELECT r.account_scope, r.proposal ->> '$.decision' AS decision, r.ruling -> '$.legs' AS legs,
                (SELECT max(id) FROM capital_recommendations newer
                 WHERE newer.account_scope=r.account_scope AND newer.close_day=r.close_day AND newer.id>r.id) AS newer_id,
                by.recommendation_id AS corrected_by
@@ -536,39 +538,41 @@ def _response_check(conn: sqlite3.Connection, scope: str | None, recommendation_
         WHERE r.id=?
     """, (recommendation_id,)).fetchone()
     if row is None or scope is None or row['account_scope'] != scope:
-        return 404, '没有找到这份资金建议'
+        raise research_queries.RequestError('没有找到这份资金建议', 404)
     if row['decision'] != 'change':
-        return 409, '维持现状的建议无需登记调仓处理'
+        raise research_queries.RequestError('维持现状的建议无需登记调仓处理', 409)
     if row['corrected_by'] is not None:
-        return 409, f"这份建议已被 #{row['corrected_by']} 更正，请对更正后的建议登记"
+        raise research_queries.RequestError(f"这份建议已被 #{row['corrected_by']} 更正，请对更正后的建议登记", 409)
     if row['newer_id'] is not None:
-        return 409, f"这份建议已被同日更新的 #{row['newer_id']} 取代，请对最新建议登记"
-    return 200, None
-
-
-def response_eligibility(conn: sqlite3.Connection, scope: str | None, recommendation_id: int) -> tuple[bool, str | None]:
-    status, reason = _response_check(conn, scope, recommendation_id)
-    return status == 200, reason
+        raise research_queries.RequestError(f"这份建议已被同日更新的 #{row['newer_id']} 取代，请对最新建议登记", 409)
+    legs = json.loads(row['legs'])
+    if code is None:
+        if len(legs) != 1:
+            raise research_queries.RequestError('请指定这份建议中要登记的证券代码', 422)
+        code = legs[0]['code']
+    if not any(leg['code'] == code and leg['executed_shares'] for leg in legs):
+        raise research_queries.RequestError('该证券不在这份建议的获准调仓清单中', 422)
+    return code
 
 
 def record_response(conn: sqlite3.Connection, scope: str | None, recommendation_id: int,
-                    response: str, note: str | None = None, *, created_by: int) -> dict[str, Any]:
+                    response: str, note: str | None = None, *, code: str | None = None, created_by: int) -> dict[str, Any]:
     """Append an owner response inside the caller's authorized write transaction; exact repeats return the latest row."""
     if response not in RESPONSE_LABELS:
         raise research_queries.RequestError(f'处理结果无效：{response}', 422)
     clean_note = (note or '').strip() or None
     if clean_note is not None and len(clean_note) > MAX_RESPONSE_NOTE:
         raise research_queries.RequestError(f'备注不能超过 {MAX_RESPONSE_NOTE} 字', 422)
-    status, reason = _response_check(conn, scope, recommendation_id)
-    if status != 200:
-        raise research_queries.RequestError(reason or '不能登记处理结果', status)
-    current = latest_response(conn, recommendation_id)
+    if response == 'other' and not clean_note:
+        raise research_queries.RequestError('选择「其他」时请写明具体原因', 422)
+    code = _response_code(conn, scope, recommendation_id, code)
+    current = latest_responses(conn, recommendation_id)['owner_responses'].get(code)
     if current is not None and current['response'] == response and current['note'] == clean_note:
         return current
     row = conn.execute(
-        'INSERT INTO capital_responses(recommendation_id, response, note, created_by, created_at) '
-        'VALUES (?, ?, ?, ?, ?) RETURNING id, recommendation_id, response, note, created_at',
-        (recommendation_id, response, clean_note, created_by, db.now()),
+        'INSERT INTO capital_responses(recommendation_id, code, response, note, created_by, created_at) '
+        'VALUES (?, ?, ?, ?, ?, ?) RETURNING id, recommendation_id, code, response, note, created_at',
+        (recommendation_id, code, response, clean_note, created_by, db.now()),
     ).fetchone()
     return _response_row(row)
 

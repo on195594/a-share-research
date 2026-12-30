@@ -18,6 +18,22 @@ if (copyMcp && navigator.clipboard?.writeText) {
   });
 }
 
+for (const editor of document.querySelectorAll(".response-edit")) {
+  const form = editor.querySelector("form");
+  const { response, note } = form.elements;
+  const noteRule = () => {
+    note.required = response.value === "other";
+    note.setCustomValidity(note.required && !note.value.trim() ? "请写明其他原因" : "");
+  };
+  noteRule();
+  editor.addEventListener("toggle", noteRule);
+  form.addEventListener("input", noteRule);
+  form.addEventListener("reset", () => {
+    editor.open = false;
+    editor.querySelector("summary").focus();
+  });
+}
+
 function release(button) {
   button.disabled = false;
   button.removeAttribute("aria-busy");

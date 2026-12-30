@@ -8,6 +8,13 @@
 {% macro moved(before, after, spec, unit) %}{% if before is not none and before is defined %}<span class="before">{{ before | decimal_format(spec) }}{{ unit if unit == '%' }}<span class="visually-hidden"> 变为 </span><span aria-hidden="true"> → </span></span>{% endif %}<span class="num">{{ after | decimal_format(spec) }}{{ unit if unit == '%' }}</span>{% if unit != '%' %} {{ unit }}{% endif %}{% endmacro %}
 {# Only what changes today's orders belongs on this card; everything it was weighed against is on /capital/{id}. #}
 {% macro lead(text) %}{% set first, stop, _ = text.partition('。') %}<p>{{ first }}{{ stop }}</p>{% endmacro %}
+{% macro response_link(leg) %}
+  {% set entry = recommendation.owner_responses.get(leg.code) %}
+  {% set full = leg.filled_shares and leg.filled_shares >= leg.executed_shares %}
+  {% if entry or (leg.executed_shares and not full) %}
+  <a class="response-link small" href="/capital/{{ recommendation.id }}#response-{{ leg.code }}"><span class="visually-hidden">{{ leg.name or leg.code }}：</span>{% if full %}当时的记录：{% endif %}{{ entry.label if entry else '记原因' }}</a>
+  {% endif %}
+{% endmacro %}
 <section class="decision{% if live %} live{% endif %}" aria-labelledby="decision-title">
 <div class="decision-head">
   <div class="decision-meta">
@@ -15,10 +22,7 @@
     {% if recommendation %}
     <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time></p>
     <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
-    {% if recommendation.decision == 'change' %}
-    {% if recommendation.owner_response %}<p class="small muted">处理记录：{{ recommendation.owner_response.label }}{% if recommendation.owner_response.note %} · {{ recommendation.owner_response.note }}{% endif %}</p>
-    {% elif not recommendation.superseded_by %}<p class="small"><a href="/capital/{{ recommendation.id }}#response">没照做？记下原因</a></p>{% endif %}
-    {% endif %}
+    {% if recommendation.owner_response %}<a href="/capital/{{ recommendation.id }}#response">旧版整案记录：{{ recommendation.owner_response.label }}</a>{% endif %}
     {% endif %}
   </div>
   {% if task %}
@@ -32,7 +36,7 @@
   <ul class="decision-calls">
     {% for change in changes %}
     <li>
-      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }}</p>
+      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }} {{ response_link(leg) }}</p>
         {%- if leg.filled_shares %}<p class="small"><strong>已成交 {{ leg.filled_shares }} 股{{ '，还剩 ' ~ (leg.executed_shares - leg.filled_shares) ~ ' 股' if leg.filled_shares < leg.executed_shares }}</strong></p>{% endif %}
         {%- if not leg.filled_shares or leg.filled_shares < leg.executed_shares %}{{ leg_order(leg, basis=false) }}{% endif %}{% endfor %}
         <p class="small">资金去向：{{ change.funding_source }} → {{ change.destination }}</p></div>
@@ -49,6 +53,7 @@
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>
   <p class="decision-note">{{ applicability.reason }}</p>
+  {% if recommendation.decision == 'change' and not recommendation.owner_response %}<a class="response-link small" href="/capital/{{ recommendation.id }}#response">查看逐股处理记录</a>{% endif %}
   {% elif not task %}
   <p class="decision-note">收盘建议尚未生成。</p>
   {% endif %}

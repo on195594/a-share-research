@@ -439,6 +439,41 @@ form.inline { display: inline; margin: 0; }
 .decision-sheet { padding: 22px 26px 14px; }
 .decision-sheet h2 { margin: 0; }
 .decision-sheet .card-meta { margin: 6px 0 0; }
+.response-link { display: inline-flex; align-items: center; min-height: 44px; max-width: 100%; font-weight: 500; }
+.decision-head .response-link { margin-inline: 4px; }
+.responses .section-head { margin: 0 0 6px; align-items: center; }
+.responses .link { display: inline-flex; align-items: center; font-size: var(--text-sm); }
+.response-item { position: relative; border-top: 1px solid var(--line); padding-block: 16px; }
+.response-item:target { box-shadow: inset 3px 0 var(--accent); }
+.response-grid {
+  display: grid;
+  grid-template-columns: 1.1fr 1.2fr 1.2fr minmax(0, 2.6fr);
+  gap: 14px;
+  padding-inline: 12px 104px;
+  min-height: 48px;
+}
+.response-labels { background: var(--band); align-items: center; min-height: 40px; }
+.response-grid :is(h3, p) { margin: 0; }
+.response-grid > :is(h3, p) small { display: block; font-weight: 400; }
+.response-note { white-space: pre-wrap; }
+.response-edit { margin: 0; }
+.response-edit > summary { position: absolute; top: 16px; right: 4px; padding-inline: 10px; font-size: var(--text-sm); }
+.response-edit form { margin-top: 12px; padding: 16px; background: var(--bg); border-radius: var(--radius); }
+.response-edit .btn { white-space: normal; }
+.response-choices { display: flex; flex-wrap: wrap; gap: 0 24px; }
+.response-choices .check { margin: 0; cursor: pointer; color: var(--ink); }
+@media (max-width: 760px) {
+  .response-grid .visually-hidden { position: static; width: auto; height: auto; clip-path: none; }
+  .response-labels { display: none; }
+  .response-item .response-grid { grid-template-columns: minmax(0, 1fr) 88px; gap: 2px 6px; padding-inline: 8px 0; }
+  .response-grid > :is(h3, p) { grid-column: 1; }
+  .response-grid > p { font-size: var(--text-sm); }
+  .response-grid > :is(h3, p) small { display: inline; }
+  .response-record { grid-column: 1 / -1; }
+  .response-edit form { padding: 12px; }
+  .response-choices { gap: 0; }
+  .response-choices .check { width: 50%; }
+}
 .capital-change, .keep-title { padding-top: 14px; margin-top: 16px; border-top: 1px solid var(--line); }
 .capital-change h3 { margin: 0; font-size: var(--text-heading); line-height: 1.6; }
 .capital-change .code { display: inline-flex; min-height: 44px; align-items: center; margin-left: 6px; font-weight: 400; }

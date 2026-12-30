@@ -1,0 +1,78 @@
+{% macro record(entry) %}
+<strong>{{ entry.label }}</strong>{% if entry.note %}<p class="response-note">{{ entry.note }}</p>{% endif %}
+<time class="small muted" datetime="{{ entry.created_at }}">{{ entry.created_at | shanghai_minute }}</time>
+{% endmacro %}
+{% macro history(entries, title) %}
+{% if entries %}
+<details class="block small"><summary>{{ title }} {{ entries | length }} 条</summary>
+  <ul class="list">{% for entry in entries %}<li>{{ record(entry) }}</li>{% endfor %}</ul>
+</details>
+{% endif %}
+{% endmacro %}
+{% set writable = view.can_respond and holdings_actions %}
+{% set pending = view.response_items | selectattr('pending') | list if writable else [] %}
+{% set error_code = response_form.code if response_error and response_form else none %}
+<section class="decision-sheet responses" id="response" aria-labelledby="response-title">
+  <header class="section-head">
+    <h2 id="response-title">逐股处理记录</h2>
+    {% if pending %}<a class="link small" href="#response-{{ pending[0].code }}">{{ pending | length }} 只未说明 ↓</a>{% endif %}
+  </header>
+  {% if not writable %}
+  <p class="small muted">只读 · {{ view.response_blocked_reason or '当前不能登记处理记录。' }}{% if recommendation.superseded_by %} <a href="/capital/{{ recommendation.superseded_by }}">看新建议 #{{ recommendation.superseded_by }}</a>{% endif %}</p>
+  {% endif %}
+  {% if response_error and error_code not in view.response_items | map(attribute='code') %}<p class="notice caution" role="alert" tabindex="-1" autofocus>{{ response_error }}</p>{% endif %}
+  <p class="small muted">成交以账本为准。记录原因不会下单、入账或改变整案的适用性，也不参与记分和模型判断。</p>
+  <div class="response-grid response-labels small muted" aria-hidden="true"><span>证券</span><span>原建议（获准）</span><span>账本匹配</span><span>处理记录</span></div>
+  {% for item in view.response_items %}
+  {% set name = item.name or item.code %}
+  {% set latest = item.history | first %}
+  {% set full = item.shares and item.filled is not none and item.filled >= item.shares %}
+  {% set failed = item.code == error_code %}
+  <article class="response-item" id="response-{{ item.code }}">
+    <div class="response-grid">
+      <h3>{{ name }}{% if item.name %} <small class="code">{{ item.code }}</small>{% endif %}</h3>
+      <p><span class="visually-hidden">建议</span>{{ '买入' if item.side == 'buy' else '卖出' }} {% if item.shares %}{{ item.shares }} 股{% else %}<span class="flag">已拒绝</span>{% endif %}</p>
+      {% if not item.shares %}<p class="small muted">不适用</p>
+      {% elif item.filled is none %}<p class="flag">匹配未知 <small>{{ view.execution.reason or '无法核实账本成交' }}</small></p>
+      {% else %}<p><span class="visually-hidden">账本匹配 </span>{{ item.filled }} 股 <small class="{{ 'pos' if full else 'muted' }}">{{ '全部匹配' if full else ('部分匹配' if item.filled else '未匹配') }}</small></p>{% endif %}
+      <div class="response-record">
+        {% if not item.shares %}<p class="small muted">{{ item.detail or '未获准交易' }}，无需说明</p>{% endif %}
+        {% if latest %}
+          {% if full %}<p class="small muted">当时的记录</p>{% endif %}
+          {{ record(latest) }}
+          {{ history(item.history[1:], '此前记录') }}
+        {% elif full %}<p class="small muted">无需说明</p>
+        {% elif item.pending and writable %}<p class="small muted">未说明</p>{% endif %}
+      </div>
+    </div>
+    {% if failed %}<p class="notice caution" role="alert" tabindex="-1" autofocus>{{ response_error }}</p>{% endif %}
+    {% if writable and item.shares and not full %}
+    {% set draft = response_form if failed else latest %}
+    <details class="response-edit" name="capital-response"{% if failed %} open{% endif %}>
+      <summary class="btn secondary"><span class="visually-hidden">{{ name }}：</span>{{ '修改' if latest else '记原因' }}</summary>
+      <form class="search" method="post" action="/capital/{{ recommendation.id }}/response">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="code" value="{{ item.code }}">
+        <fieldset>
+          <legend>{{ name }} · {% if item.filled is none %}记录当时的情况{% elif item.filled %}剩下 {{ item.shares - item.filled }} 股为什么没照做？{% else %}为什么没照做？{% endif %}</legend>
+          <div class="response-choices">
+            {% for value, label in view.response_choices %}
+            <label class="check"><input type="radio" name="response" value="{{ value }}"{% if draft and draft.response == value %} checked{% endif %} required> {{ label }}</label>
+            {% endfor %}
+          </div>
+        </fieldset>
+        <label for="response-note-{{ item.code }}">备注（仅选「其他」时必填，最多 {{ view.max_response_note }} 字）</label>
+        <textarea id="response-note-{{ item.code }}" name="note" rows="2" maxlength="{{ view.max_response_note }}" placeholder="例如：卖单没成交，买入资金不足。">{{ draft.note or '' if draft }}</textarea>
+        <div class="actions">
+          <button class="btn" type="submit">保存{{ name }}的记录</button>
+          {% if failed %}<a class="link" href="/capital/{{ recommendation.id }}#response-{{ item.code }}">取消</a>
+          {% else %}<button class="link" type="reset">取消</button>{% endif %}
+          <small class="muted">只保存这一只，保留此前记录。</small>
+        </div>
+      </form>
+    </details>
+    {% endif %}
+  </article>
+  {% endfor %}
+  {{ history(view.response_history, '旧版整案记录') }}
+</section>

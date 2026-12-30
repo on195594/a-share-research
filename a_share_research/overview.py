@@ -86,7 +86,7 @@ def _compact_recommendation(rec: dict) -> dict:
     return {
         **{k: rec[k] for k in ('id', 'close_day', 'created_at', 'decision', 'keep_reason', 'applicability',
                                'cash_after', 'total_stop_risk_pct', 'worst_case', 'policy_notice',
-                               'trade_notice', 'superseded_by', 'correction', 'owner_response') if k in rec},
+                               'trade_notice', 'superseded_by', 'correction', 'owner_response', 'owner_responses') if k in rec},
         'changes': changes,
     }
 
@@ -261,7 +261,7 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         trade_notice=trade_notice, applicability=applicability, versus_previous=previous,
         superseded_by=row['corrected_by'] or row['newer_id'],
         correction=None if row['corrects_id'] is None else dict(corrects_id=row['corrects_id'], reason=row['correction_reason']),
-        owner_response=capital_recommendations.latest_response(conn, row['id']))
+        **capital_recommendations.latest_responses(conn, row['id']))
     for key in ('review_items', 'citable_evidence', 'previous_decision', 'evidence_refs'):
         if key in snapshot:
             result['recommendation'][key] = snapshot[key]
@@ -558,16 +558,27 @@ def capital_detail(conn: sqlite3.Connection, recommendation_id: int) -> dict:
         executable = any(leg['executed_shares'] for change in recommendation['changes'] for leg in change['legs'])
         execution = (dict(status='unknown', reason='已被同一收盘日的后续建议替代，未参与成交匹配')
                      if executable else dict(status='no_trade'))
-    can_respond, response_blocked_reason = capital_recommendations.response_eligibility(conn, scope, recommendation_id)
+    # Review matches can span renewed windows. Never use the live permission to place remaining orders here.
+    fills = {(f['side'], f['code']): f['filled'] for f in row['fills']} if row and execution['status'] not in (
+        'unknown', 'corrected') else {}
+    history = capital_recommendations.response_history(conn, recommendation_id)
+    can_respond = recommendation['decision'] == 'change' and not recommendation['superseded_by']
+    items = []
+    for change in recommendation['changes']:
+        for leg in change['legs']:
+            code, shares = leg['code'], leg['executed_shares']
+            filled = fills.get((leg['side'], code))
+            items.append(dict(code=code, name=leg['name'], side=leg['side'], shares=shares,
+                              filled=filled, detail=leg.get('detail'), history=history.get(code, []),
+                              pending=can_respond and filled is not None and filled < shares and code not in history))
     return dict(recommendation=recommendation, remaining_review_items=list(_reviewed_items(recommendation).values()),
                 execution=execution,
                 latest_trade_date=scores['owner_activity']['latest_trade_date'],
                 companies=_capital_research(conn, recommendation, decision_at),
                 trail=_capital_trail(conn, recommendation),
-                owner_response=recommendation['owner_response'],
-                response_history=capital_recommendations.response_history(conn, recommendation_id),
+                response_items=items, response_history=history.get(None, []),
                 can_respond=can_respond,
-                response_blocked_reason=response_blocked_reason,
+                response_blocked_reason=recommendation['applicability']['reason'] if not can_respond else None,
                 response_choices=list(capital_recommendations.RESPONSE_LABELS.items()),
                 max_response_note=capital_recommendations.MAX_RESPONSE_NOTE)
 

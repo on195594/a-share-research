@@ -416,12 +416,13 @@ def capital_detail(request: Request, recommendation_id: int):
 
 @pages.post("/capital/{recommendation_id}/response")
 async def capital_respond(request: Request, recommendation_id: int, response: str = Form(""),
-                          note: str = Form(""), csrf: str = Form("")):
+                          code: str | None = Form(None), note: str = Form(""), csrf: str = Form("")):
     session = current_session(request)
     if error := owner_form_error(request, session, csrf, "请返回资金建议页面重新提交。"):
         return error
     try:
-        await web_account.invoke(request, "capital_decision_respond", {
+        saved = await web_account.invoke(request, "capital_decision_respond", {
+            "code": code,
             "recommendation_id": recommendation_id,
             "response": response,
             "note": note or None,
@@ -436,8 +437,9 @@ async def capital_respond(request: Request, recommendation_id: int, response: st
         except service.RequestError as read_exc:
             return message(request, session, "无法读取记录", str(read_exc), read_exc.status)
         return render(request, "capital.html", session, exc.status, view=view,
-                      holdings_actions=_holdings_actions(request), response_error=str(exc))
-    return RedirectResponse(f"/capital/{recommendation_id}#response", status_code=303)
+                      holdings_actions=_holdings_actions(request), response_error=str(exc),
+                      response_form=dict(code=code, response=response, note=note))
+    return RedirectResponse(f"/capital/{recommendation_id}#response-{saved['code']}", status_code=303)
 
 
 def _nav_chart(days: list[dict]) -> dict | None:

@@ -83,7 +83,7 @@ def _decision(conn: sqlite3.Connection, scope: str | None, day: str) -> dict:
     status = 'keep' if row['decision'] == 'keep' else (
         'change' if any(leg['executed_shares'] for leg in legs) else 'rejected')
     return dict(status=status, id=row['id'], legs=legs, reason=row['keep_reason'], task=unfinished,
-                owner_response=capital_recommendations.latest_response(conn, row['id']))
+                **capital_recommendations.latest_responses(conn, row['id']))
 
 
 def _trades(conn: sqlite3.Connection, account_id: str, day: str, matched: dict[int, int], advised_since: str | None) -> list[dict]:

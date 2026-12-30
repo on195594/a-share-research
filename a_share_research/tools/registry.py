@@ -66,6 +66,7 @@ class CapitalCorrection(Arguments):
 
 class CapitalDecisionRespond(Arguments):
     recommendation_id: int = Field(gt=0)
+    code: reconciliation.Code | None = None
     response: capital_recommendations.ResponseChoice
     note: str | None = Field(default=None, max_length=capital_recommendations.MAX_RESPONSE_NOTE)
 
@@ -500,6 +501,7 @@ class CapitalApplicability(TypedDict):
 
 class CapitalOwnerResponse(TypedDict):
     id: int
+    code: str | None
     recommendation_id: int
     response: capital_recommendations.ResponseChoice
     label: str
@@ -534,6 +536,7 @@ class CapitalRecommendationItem(TypedDict):
     superseded_by: int | None
     correction: dict | None
     owner_response: NotRequired[CapitalOwnerResponse | None]
+    owner_responses: NotRequired[dict[str, CapitalOwnerResponse]]
 
 
 @with_config(_OPEN)
@@ -754,7 +757,7 @@ _ARGUMENT_WORDING = tool_wording("external/tools/arguments.fields.json", {
     "research_request": (service.ResearchRequest, ("question", "independent")),
     "research_status": (ResearchStatus, ("run_id", "request_id")),
     "account_portfolio_analysis": (PortfolioAnalysis, ("request_id", "task_id", "latest", "question")),
-    "capital_decision_respond": (CapitalDecisionRespond, ("response", "note")),
+    "capital_decision_respond": (CapitalDecisionRespond, ("code", "response", "note")),
     "capital_recommendation": (CapitalRecommendation, ("compact",)),
     "capital_scores": (CapitalScores, ("compact", "recommendation_id")),
     "cycle_baseline": (cycle_models.CycleBaselineInitRequest, (None,)),
@@ -969,7 +972,7 @@ def _capital_respond(ctx: Context, args: CapitalDecisionRespond) -> Payload:
         scope = overview.bound_scope(ctx.connection)
         return Payload(data=capital_recommendations.record_response(
             ctx.connection, scope, args.recommendation_id, args.response, args.note,
-            created_by=ctx.principal.key_id))
+            code=args.code, created_by=ctx.principal.key_id))
 
 
 def _evidence_directory(ctx: Context) -> Path:

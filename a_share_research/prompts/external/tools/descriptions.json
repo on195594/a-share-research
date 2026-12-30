@@ -29,7 +29,7 @@
   "research_search": "按公司或内容检索已有报告，返回匹配段落摘要和链接",
   "capital_decision_request": "为绑定资金范围的最近收盘日发起资金决定；重复发起返回同一任务和状态，快照后账本有新入账时追加按最新账本重算的新任务",
   "capital_decision_correct": "用户认定最新一份资金决定有错时，追加一份更正来取代它。原决定不改，两份都继续模拟，成绩分开计。只能更正最近收盘日的最新决定，账本有新入账时改用 capital_decision_request，下一交易日收盘前不受理。原案用 capital_recommendation 的 compact=false 读取。proposal 写完整的新决定，holdings 和 review_responses 覆盖全部持仓与待复查项。先把完整方案和更正原因给用户确认后才调用",
-  "capital_decision_respond": "记录用户没照做调仓建议的原因（waiting 等价格、disagreed 不同意、missed 没来得及）；照做与否看账本成交。只在用户明确表态后调用，不得推断。只供复盘，不影响裁决、记分或模型输入",
+  "capital_decision_respond": "逐只记录用户没照做调仓建议的原因；照做与否看账本成交。只在用户明确表态后调用，多只证券未指明对象时先询问，不得推断或复制给其他证券。只供复盘，不影响裁决、记分或模型输入",
   "capital_scores": "读取各资金决定的模拟记分，与按期限累计的规则减仓（host）、AI 和用户更正（owner）合计；更正另列比原建议多赚或少赚多少。默认只列最近 20 份的摘要，合计仍含全部；逐笔明细用 compact=false，单份用 recommendation_id",
   "capital_recommendation": "查询绑定账户的收盘建议与当时裁决，省略编号取最新一条；先看 applicability，被取代或更正、政策失配、无法核实、账本变化或到期时不得沿用原裁决。按原案成交的部分见交易腿的 filled_shares，只执行余下股数。交易腿的 order 是挂单价、最差可接受价（卖出缺省表示跌了也卖）和买入复核价，旧建议没有。默认只返回执行所需内容；备选方案、对照测算、待复查项和证据用 compact=false",
   "research_request": "提交单股研究，立即返回任务编号、状态和进度页；holdings_context=true 时受理即冻结目标公司持仓快照；independent=true 仅用于为缺独立二检或首卡未覆盖重大披露的候选发起无自定义问题的开仓盲研二检；先把进度页交给用户，通常几分钟完成，后续要用结果时隔一两分钟用 research_status 查一次",
