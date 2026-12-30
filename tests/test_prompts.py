@@ -51,6 +51,43 @@ def test_decision_meanings_do_not_depend_on_choice_order(monkeypatch):
         author_prompt(case)
 
 
+@pytest.mark.parametrize("renewal,events", [(False, False), (True, False), (False, True), (True, True)])
+def test_decision_examples_match_the_submission_fields(renewal, events):
+    """The compact examples include alternatives in prose, not a second machine-readable schema."""
+    import re
+
+    from support import memos
+    from support.valuation import assumptions
+
+    mat = material()
+    if renewal:
+        mat.extra["prior"] = {"risks": BODY[39]["risks"]}
+    if events:
+        mat.extra["events"] = [{"id": "D1"}]
+    unpriced = memos.decision(mat)
+    if events:
+        unpriced["sources"] = [{"id": "D1", "disposition": "unable"}]
+    priced = {k: v for k, v in assumptions().items() if k != "rationale"}
+    pending = unpriced | {"valuation": priced, "stance": {"action": "等证据"}, "gaps": ["待核回款"]}
+
+    for example in (unpriced, pending):
+        parsed = research_mcp.Decision.model_validate_json(json.dumps(example))
+        assert parsed.model_dump(exclude_unset=True) == example
+
+    schema = research_mcp.Decision.model_json_schema()
+    fields = set(schema["properties"])
+    for name, model in schema["$defs"].items():
+        if (name == "PriorStatus" and not renewal) or (name == "Disposition" and not events):
+            continue
+        fields.update(model["properties"])
+    if not renewal:
+        fields.remove("prior_status")
+    if not events:
+        fields.remove("sources")
+    # Check quoted field names only, not descriptions, placeholder values, order or whitespace.
+    assert set(re.findall(r'"(\w+)"\s*:', author_prompt(mat)["prompt"])) == fields
+
+
 def test_research_system_prompts_are_invariant_to_run_inputs():
     mat = material()
     draft = BODY[39]
