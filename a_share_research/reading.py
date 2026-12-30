@@ -22,7 +22,7 @@ def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.
         return None
     action = stance["action"]
     out = dict(action=action, text=stance["text"], cites=stance["cites"],
-               has_prices=False, close=None, hurdle=None, valid_until=None, annual_return=None, no_rerating_return=None)
+               has_prices=False, close=None, hurdle=None, valid_until=None, annual_return=None)
     for key, applicable in (("add_trigger", "现在分批"), ("trigger", "等证据")):
         out[key] = stance.get(key) if action == applicable else None
 
@@ -37,9 +37,6 @@ def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.
         out["valid_until"] = stance_calc.get("valid_until")
     if v2:
         out["annual_return"] = round(float(v2["annual_return"]) * 100, 1)
-        frozen = valuation.at(valuation_calc, valuation_calc["close"], valuation_calc["as_of"])
-        if (capped := frozen.get("no_rerating_return")) is not None:
-            out["no_rerating_return"] = round(capped * 100, 1)
     out["zone"] = (v2 and v2["zone"]) or (valuation_calc.get("zone") if valuation_calc else None)
     out["boundary"] = stances.on_boundary(valuation_calc) is True
     out["flip_distance"] = stances.flip_distance(valuation_calc)
@@ -529,9 +526,13 @@ def report_judgment(report, body: report_body.Report) -> dict:
     """Use the same frozen judgment in the report and its company card."""
     passed = bool(report['passed'])
     verdict = report['verdict'] if passed and report['verdict'] in report_body.VERDICTS else None
-    return dict(passed=passed, verdict=verdict,
-                summary=(body.get('summary') or '') if passed else '',
-                stance=stance_decision(body['stance'], body['stance_calc'], body['valuation_calc']) if passed else None)
+    calc = body['valuation_calc']
+    decision = stance_decision(body['stance'], body['stance_calc'], calc) if passed else None
+    if decision:
+        capped = (valuation.at(calc, calc['close'], calc['as_of']).get('no_rerating_return')
+                  if decision['annual_return'] is not None else None)
+        decision['no_rerating_return'] = None if capped is None else round(capped * 100, 1)
+    return dict(passed=passed, verdict=verdict, summary=(body.get('summary') or '') if passed else '', stance=decision)
 
 
 def card(report, body: report_body.Report, last_passed=None, *, checks: list[dict] | None = None) -> dict:

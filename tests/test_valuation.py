@@ -322,7 +322,7 @@ def _answer_problems(rep, mat):
 
 def test_tool_prices_only_the_machine_inputs_accepted_in_decision():
     mat = _tool_material()
-    tool = ResearchTools(mat, None)
+    tool = ResearchTools(mat)
     decision = memos.decision(mat)
     price = _tool_price()
     parsed = research_mcp.Decision.model_validate(decision | {'valuation': price})
@@ -343,7 +343,7 @@ def test_tool_prices_only_the_machine_inputs_accepted_in_decision():
 
 def test_cached_price_still_checks_the_fiscal_years():
     mat = _tool_material()
-    tool = ResearchTools(mat, None)
+    tool = ResearchTools(mat)
     price = _tool_price()
     rows = tool.run('valuation', {'valuation': price})
     before = deepcopy(rows)
@@ -364,7 +364,7 @@ def test_cached_price_still_checks_the_fiscal_years():
 ])
 def test_changed_scenarios_cannot_keep_old_price(change):
     mat = _tool_material()
-    rows = ResearchTools(mat, None).run('valuation', {'valuation': _tool_price()})
+    rows = ResearchTools(mat).run('valuation', {'valuation': _tool_price()})
     rep = _tool_draft(rows, '参考买入上限约为30.50元。')
     rep['valuation'] = change(rep['valuation'])
     problems = _answer_problems(rep, mat)
@@ -374,7 +374,7 @@ def test_changed_scenarios_cannot_keep_old_price(change):
 
 def test_stale_price_through_a_derived_calculation_is_caught():
     mat = _tool_material()
-    tools = ResearchTools(mat, None)
+    tools = ResearchTools(mat)
     hurdle = tools.run('valuation', {'valuation': _tool_price()})[0]
     gap = tools.run('calculate', {'label': '现价高于门槛价', 'operation': 'difference',
                                   'left': {'ref': 'M.close', 'period': BODY['market_date']}, 'right': {'ref': hurdle['id']}})

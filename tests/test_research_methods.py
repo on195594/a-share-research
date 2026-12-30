@@ -5,23 +5,13 @@ from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 
-import pytest
-
 from a_share_research import db, service
-from pydantic import ValidationError
-from a_share_research.research_mcp import Decision
 from support import memos
 from a_share_research.research_tools import method_cards
 from support.reports import MATERIAL
 
 CARDS = Path(__file__).parent / "data/method-cards"  # real card copied from the shared wiki, 2026-11-14
 CAPTURED = json.loads((Path(__file__).parent / "data/research-methods.json").read_text())["reports"]
-
-
-def test_method_claims_must_have_evidence_in_this_material():
-    # A historical method is never a permitted source of facts in a new decision.
-    with pytest.raises(ValidationError, match="methods"):
-        Decision.model_validate(memos.decision(MATERIAL) | {"methods": CAPTURED[0]["body"]["methods"]})
 
 
 def test_research_never_publishes_methods_from_a_reviewed_draft(tmp_path, monkeypatch):

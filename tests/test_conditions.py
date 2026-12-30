@@ -35,7 +35,7 @@ def test_exact_series_values_and_provenance(api):
 
 def test_changes_register_and_check_without_granting_unseen_numbers():
     mat = deepcopy(MATERIAL)
-    tools = ResearchTools(mat, None)
+    tools = ResearchTools(mat)
     row = rows()[0]
     tools._condition_rows([row])
     results = price_changes(mat.table, row)

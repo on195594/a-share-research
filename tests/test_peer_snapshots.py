@@ -54,7 +54,7 @@ def test_peer_snapshot_reads_structured_name_with_historical_label_fallback(monk
     monkeypatch.setattr(research_tools.sources, 'valuation', lambda code: {})
     monkeypatch.setattr(research_tools.sources, 'dividends', lambda code: None)
     monkeypatch.setattr(research_tools.sources, 'company', lambda code: {'zwjc': older['name']})
-    saved = research_tools.ResearchTools(copy.deepcopy(MATERIAL), None).financials(older['code'])
+    saved = research_tools.ResearchTools(copy.deepcopy(MATERIAL)).financials(older['code'])
     assert all(r['source']['name'] == older['name'] for r in saved)
     for r in saved:  # A changed display prefix must not override the frozen company identity.
         r['label'] = r['label'].replace(older['name'], '旧显示名')

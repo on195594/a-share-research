@@ -194,7 +194,7 @@ WRITE_OFF_THRESHOLD = operand(81, 24, "3", "亿元")
 @pytest.mark.parametrize("unit", ["亿元", "亿"])
 def test_explicit_billion_amount_overrides_the_document_default(unit):
     held = material("byd_half", 81, 167)
-    tools = ResearchTools(held, None)
+    tools = ResearchTools(held)
     args = {"label": "阈值与资本化研发支出相加验证换算", "operation": "sum",
             "left": WRITE_OFF_THRESHOLD | {"unit": unit}, "right": RD_CAPITALIZED}
     row = tools.run("calculate", args)
@@ -228,7 +228,7 @@ def test_read_disclosure_returns_only_the_default_declaration_the_calculation_en
     held.doc.pages = [pages.get(str(n), "") for n in range(1, 168)]
     held.doc.raw_pages = [""] * len(held.doc.pages)
     held.extra["catalog"] = {"D0": held.doc.info()}
-    tools = ResearchTools(held, None)
+    tools = ResearchTools(held)
 
     result = tools.read_disclosure("D0", page=167, count=1)
     assert result["pages"] == {167: pages["167"]}

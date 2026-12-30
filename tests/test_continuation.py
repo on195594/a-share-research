@@ -201,10 +201,6 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
         " 'https://static.cninfo.com.cn/finalpage/2026-12-01/open.pdf', 'major_risk', 2, '2026-12-01T18:05:00+08:00', 'queued_review')"
     )
     conn.commit()
-    # The continuation fixture omits the methods in the original correction.
-    records = json.loads((ROOT / "tests/data/research-methods.json").read_text())["reports"]
-    methods = next(r["body"]["methods"] for r in records if r["id"] == 12)
-    conn.execute("UPDATE reports SET body=json_set(body, '$.methods', json(?)) WHERE id=12", (json.dumps(methods),))
     run_id = service.submit(conn, "600519", "ready:600519:2026-09-30", independent=True)
     material = deepcopy(MATERIAL)
     material.extra["catalog"] = {"D0": material.doc.info()}

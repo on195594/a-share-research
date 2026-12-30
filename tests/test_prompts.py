@@ -124,7 +124,7 @@ def test_research_tool_defaults_match_what_the_author_is_told(monkeypatch):
     monkeypatch.setattr(sources, "announcements", announcements)
     case = material()
     case.extra["catalog"] = {}
-    tools = ResearchTools(case, None)
+    tools = ResearchTools(case)
     tools.run("macro", {"series": "pmi"})
     tools.run("announcements", {"code": case.code[:6]})
     assert str(seen["count"]) in research_mcp._DESCRIPTIONS["macro"]

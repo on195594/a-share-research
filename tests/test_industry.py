@@ -43,7 +43,7 @@ def test_live_aggregates_have_exact_reproducible_inputs():
 def test_industry_citations_calculator_and_period_scope():
     material = deepcopy(MATERIAL)
     rows = industry.industry_rows(DATA)
-    ResearchTools(material, None)._condition_rows(rows)
+    ResearchTools(material)._condition_rows(rows)
     row = next(r for r in rows if r['id'].endswith('.median_20'))
     benchmark = next(r for r in rows if r['id'].endswith('.benchmark_20'))
     period = next(iter(row['values']))

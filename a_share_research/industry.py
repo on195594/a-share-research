@@ -1,8 +1,7 @@
 """Reproducible SW constituent aggregates, using cached whole-market snapshots."""
 
 import hashlib
-import time
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from statistics import median
@@ -184,19 +183,12 @@ def validate_rows(rows, table):
                 raise ValueError('行业数值、成员或期间与原始输入复算不符')
 
 
-def industry_trend(code, level='l2', *, end: date | None = None):
-    if level not in sources.SW_LEVELS:
-        raise ValueError('level 可用 l1/l2/l3，默认 l2')
+def industry_trend(code, *, end: date):
+    level = 'l2'
     code = stock_codes.to_tushare_stock_code(code)
-    started = time.monotonic()
-    stats = {'upstream_calls': 0, 'cache_hits': 0, 'queries': []}
 
     def fetch(api, *, members=None, **params):
-        t = time.monotonic()
         frame = conditions.query(api, **params)
-        hit = frame.attrs.get('cache_hit', False)
-        stats['cache_hits' if hit else 'upstream_calls'] += 1
-        stats['queries'].append({'api': api, 'params': params, 'cache_hit': hit, 'seconds': round(time.monotonic()-t, 3)})
         if frame.empty:
             raise sources.SourceError(f'{api} 无数据：{params}')
         if len(frame) >= 6000:
@@ -213,7 +205,6 @@ def industry_trend(code, level='l2', *, end: date | None = None):
     data['membership'] = fetch('index_member_all', **{f'{level}_code': subject[f'{level}_code']}, is_new='Y')
     sources.peer_members(pd.DataFrame(data['subject']['rows']), pd.DataFrame(data['membership']['rows']), level)
     members = {r['ts_code'] for r in data['membership']['rows']}
-    end = end or (datetime.now(db.SHANGHAI).date() - timedelta(days=1))
     data['calendar'] = fetch('trade_cal', exchange='SSE', start_date=(end-timedelta(days=1900)).strftime('%Y%m%d'), end_date=end.strftime('%Y%m%d'), is_open='1')
     days = days_from_calendar(data['calendar'])
     current, ends, _, dates = _observation_dates(days)
@@ -221,6 +212,4 @@ def industry_trend(code, level='l2', *, end: date | None = None):
         sample_dates = sorted({*dates, *ends}) if api == 'daily_basic' else dates
         data[api] = {day: fetch(api, members=members, trade_date=day, fields=fields) for day in sample_dates}
     data['benchmark'] = fetch('index_daily', ts_code='000906.SH', start_date=dates[0], end_date=current, fields='ts_code,trade_date,close')
-    rows = industry_rows(data)
-    stats['seconds'] = round(time.monotonic()-started, 3)
-    return {'rows': rows, 'basis': BASIS, 'metrics': stats}
+    return {'rows': industry_rows(data), 'basis': BASIS}

@@ -312,7 +312,6 @@ def query(pro, api: str, *, accept_cached: Callable[[pd.DataFrame], bool] | None
     key = _tushare_cache_key(api, params, checked_window=accept_cached is not None)
     cached = _read_cached(api, params, key)
     if cached is not None and (accept_cached is None or accept_cached(cached)):
-        cached.attrs["cache_hit"] = True
         if normalize is None:
             return cached
         result = normalize(cached)

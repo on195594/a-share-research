@@ -52,7 +52,7 @@ def test_announcement_page_cap_reaches_the_query_and_the_gap_text(monkeypatch, t
     monkeypatch.setattr(sources, "ANNOUNCEMENT_MAX_PAGES", 2)
     material = deepcopy(MATERIAL)
     material.extra = {"catalog": {}, "gaps": []}
-    result = ResearchTools(material, None).announcements(item["code"])
+    result = ResearchTools(material).announcements(item["code"])
     assert pages == [2]
     assert result["documents"] and result["coverage"]["truncated"] is truncated
     assert material.extra["gaps"] == (

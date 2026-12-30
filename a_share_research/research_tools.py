@@ -565,9 +565,8 @@ class ToolInputError(ValueError):
 
 
 class ResearchTools:
-    def __init__(self, material, conn):
+    def __init__(self, material):
         self.material = material
-        self.conn = conn
         self.documents = {"D0": material.doc}
         self.cache = {}
         self.disclosure_cache = {stock_codes.normalize_key(material.code): dict(material.extra.get("catalog", {}))}
@@ -780,7 +779,7 @@ class EvidenceSession:
         material.extra.setdefault("sources", {})
         material.extra.setdefault("gaps", [])
         self.traces = material.extra.setdefault("tools", [])
-        self.toolkit = ResearchTools(material, conn)
+        self.toolkit = ResearchTools(material)
         self.failures = {}
         self._dirty = False
         self.manifest: dict | None = None
