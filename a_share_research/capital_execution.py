@@ -208,14 +208,7 @@ def followed(conn: sqlite3.Connection, account_id: str | None, snapshot: dict, l
     return filled
 
 
-def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
-    """Only a same-close rerun needs the recommendation it supersedes."""
-    row = conn.execute("""
-        SELECT id, close_day, proposal, ruling -> '$.legs' AS legs FROM capital_recommendations
-        WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1
-    """, (scope, close_day)).fetchone()
-    if row is None:
-        return None
+def _advice(row: sqlite3.Row) -> dict:
     proposal = json.loads(row['proposal'])
     decision = dict(recommendation_id=row['id'], close_day=row['close_day'], decision=proposal['decision'])
     if proposal['decision'] == 'keep':
@@ -224,3 +217,30 @@ def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | No
         net_shares=capital_recommendations.net_trades(json.loads(row['legs'])),
         reasons=[{key: change[key] for key in ('reason_vs_keep', 'invalidating_evidence', 'valid_until')}
                  for change in proposal['changes']])
+
+
+def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
+    """Only a same-close rerun needs the recommendation it supersedes."""
+    row = conn.execute("""
+        SELECT id, close_day, proposal, ruling -> '$.legs' AS legs FROM capital_recommendations
+        WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1
+    """, (scope, close_day)).fetchone()
+    return None if row is None else _advice(row)
+
+
+def previous(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
+    """The newest advice from an earlier close, with why the owner changed it. Older advice and trades stay out."""
+    row = conn.execute("""
+        SELECT id, close_day, proposal, ruling -> '$.legs' AS legs FROM capital_recommendations
+        WHERE account_scope=? AND close_day<? ORDER BY close_day DESC, id DESC LIMIT 1
+    """, (scope, close_day)).fetchone()
+    if row is None:
+        return None
+    corrections = conn.execute("""
+        SELECT c.reason FROM capital_corrections c JOIN capital_recommendations r ON r.id=c.recommendation_id
+        WHERE r.account_scope=? AND r.close_day=? ORDER BY r.id
+    """, (scope, row['close_day'])).fetchall()
+    holdings = json.loads(row['proposal'])['holdings']
+    return _advice(row) | dict(
+        holdings={code: {key: held[key] for key in ('action', 'reason') if key in held} for code, held in holdings.items()},
+        owner_corrections=[reason for reason, in corrections])

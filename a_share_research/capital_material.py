@@ -543,6 +543,7 @@ def prepare_session(
             monitor=_monitor(snapshot.monitor),
             csi800_total_return_pct=snapshot.csi800_total_return_pct, market_breadth=snapshot.market_breadth,
             replaces=capital_execution.replacing(conn, snapshot.account_scope, close_day),
+            previous=capital_execution.previous(conn, snapshot.account_scope, close_day),
             past_reviews=cycle_review.for_decision(conn, ledger.bound_account(conn)['account_id'],
                                                    set(held) | {row['code'] for row in companies}))
     if order_prices:

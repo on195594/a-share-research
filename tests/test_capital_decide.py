@@ -223,7 +223,7 @@ def test_keep_freezes_once_across_repeated_requests(account, monkeypatch):
     assert {c['code'] for c in material['companies']} == {'600991', '600993'}
     public = next(c for c in material['companies'] if c['code'] == '600991')
     assert public['gaps'] == CARD_GAPS[:1] and '知仓私有缺口' not in calls_json
-    assert 'history' not in material and material['replaces'] is None
+    assert 'history' not in material and material['replaces'] is None and material['previous'] is None
     record = capital_recommendations.get(ctx.connection, replay['recommendation_id'])
     assert record is not None and record['proposal'] == KEEP and record['ruling']['legs'] == []
     assert record['request_id'] == 'capital:real:2026-11-27'
@@ -1215,6 +1215,9 @@ def test_same_day_rerun_after_ledger_posting_appends_and_scores_latest(ready_acc
     assert (replaced['close_day'], replaced['decision']) == ('2026-11-27', 'change')
     assert 'execution' not in replaced and 'owner_trades' not in replaced
     assert capital_execution.replacing(conn, 'real', '2026-11-30') is None
+    told = capital_execution.previous(conn, 'real', '2026-11-30')
+    assert told is not None and told['recommendation_id'] == 2 and told['owner_corrections'] == []
+    assert told['holdings']['600991'].keys() == {'action', 'reason'} and 'execution' not in told
     assert replaced['reasons'][0]['reason_vs_keep'] == json.loads(
         conn.execute('SELECT proposal FROM capital_recommendations WHERE id=1').fetchone()[0])['changes'][0]['reason_vs_keep']
     assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 2
@@ -1374,6 +1377,13 @@ def test_owner_correction_replaces_the_advice_and_keeps_both_results(ready_accou
             conn.execute(statement)
     # Asking for this close again answers with the correction instead of running the model.
     assert invoke(ctx, 'capital_decision_request', {})['data']['recommendation_id'] == 2
+
+    # The next close hears why the owner stepped in; this close and other accounts do not.
+    told = capital_execution.previous(conn, 'real', '2026-11-30')
+    assert told is not None and (told['recommendation_id'], told['close_day']) == (2, '2026-11-27')
+    assert told['net_shares'] == {'515800': 200} and told['owner_corrections'] == ['不该追这只个股']
+    assert capital_execution.previous(conn, 'real', '2026-11-27') is None
+    assert capital_execution.previous(conn, 'other', '2026-11-30') is None
 
     newest = overview.capital_recommendation(conn, 'real')['recommendation']
     assert newest['id'] == 2 and newest['applicability']['status'] == 'current'
