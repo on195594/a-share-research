@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>逐股处理记录 · 资金决定交互原型</title>
+<style>
+  /* 独立演示文件，沿用 app.css 的配色、字号和内容宽度。 */
+  :root { color-scheme:light dark; --bg:#f4f7fa; --surface:white; --band:#eaf0f6; --ink:#132339; --muted:#4c5f74;
+    --accent:#104f85; --on:#fff; --line:#d8e1ea; --control:#7e8e9f; --positive:#0f6a63 }
+  @media(prefers-color-scheme:dark){
+    :root { --bg:#0e141b; --surface:#151f2b; --band:#1c2938; --ink:#e6eef6; --muted:#9aa9ba;
+      --accent:#68a4d8; --on:#0b1520; --line:#273647; --control:#607791; --positive:#45b8ae }
+  }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.6 system-ui,'PingFang SC','Noto Sans CJK SC',sans-serif;
+    font-variant-numeric:tabular-nums; accent-color:var(--accent); overflow-wrap:anywhere }
+  main { max-width:1000px; padding:30px 20px 60px; margin:auto }
+  h1,h2,h3,p { margin:0 }
+  h1 { font-size:clamp(24px,3vw,30px); letter-spacing:-.025em }
+  h2 { font-size:19px }
+  h3 { font-size:16px }
+  small,header p,.sub,.labels,.meta,details,footer { font-size:14px; color:var(--muted) }
+  header,.heading,.actions,.meta { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 16px }
+  section { margin-top:20px; border:1px solid var(--line); border-radius:12px; background:var(--surface) }
+  .heading { padding:16px 24px; min-height:88px }
+  .sub { margin-top:4px }
+  a,button,summary { color:var(--accent); cursor:pointer; text-underline-offset:4px; font-weight:600 }
+  a,summary { display:inline-flex; align-items:center; min-height:44px; font-size:14px }
+  button { border:none; padding:0 10px; background:none; font:inherit; font-weight:600; min-height:48px; border-radius:8px }
+  button:hover,summary:hover { text-decoration:underline }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+  .grid { display:grid; grid-template-columns: 1.1fr 1fr 1.15fr minmax(0,2.8fr) 88px; gap:16px; align-items:start; padding:18px 24px }
+  .labels { background:var(--band); padding-block:9px; font-weight:600 }
+  article { border-top:1px solid var(--line); scroll-margin:12px }
+  .grid small { display:block; font-weight:400 }
+  .full { color:var(--positive) }
+  .edit { justify-self:end; border:1px solid var(--line); min-width:76px; font-size:14px }
+  .edit:hover,.edit[aria-expanded=true] { border-color:var(--accent); background:var(--band); text-decoration:none }
+  .meta { justify-content:start; gap:0 12px }
+  summary { list-style:none }
+  summary::-webkit-details-marker { display:none }
+  summary::after { content:'›'; font-size:18px; margin-left:7px; transform:rotate(90deg) }
+  details[open] summary::after { transform:rotate(-90deg) }
+  .history { border-left:2px solid var(--line); padding-left:12px; color:var(--ink) }
+  .history p+p { margin-top:10px }
+  form { padding:18px 24px 22px; background:var(--bg); border-top:1px solid var(--line); box-shadow:inset 3px 0 var(--accent) }
+  fieldset { padding:0; margin:0 0 10px; border:0; min-width:0 }
+  legend { font-weight:700; padding:0 }
+  .choices { display:flex; gap:0 28px; flex-wrap:wrap; margin-top:4px }
+  @media(max-width:480px){ .choices label { width:50% } }
+  .choices label { display:flex; gap:7px; min-height:44px; align-items:center; cursor:pointer }
+  input { width:19px; height:19px; margin:0 }
+  textarea { display:block; font:inherit; padding:10px 12px; resize:vertical; width:100%; min-height:48px; margin:5px 0 14px;
+    color:inherit; border:1px solid var(--control); background:var(--surface); border-radius:8px }
+  .save { background:var(--accent); color:var(--on); padding:0 20px }
+  .actions { justify-content:start }
+  .actions small { margin-left:auto }
+  .legacy { padding:6px 24px; border-top:1px solid var(--line) }
+  .legacy p { margin-bottom:10px }
+  footer { margin-top:16px }
+  .mobile { display:none }
+  #feedback { color:var(--positive) }
+  #feedback:empty, [hidden] { display:none }
+  @media(max-width:760px){
+    main { padding:16px 12px 36px }
+    section { margin-top:12px }
+    .labels { display:none }
+    .grid { grid-template-columns:minmax(0,1fr) auto; padding:16px; gap:2px 6px }
+    .grid h3 small,.mobile { display:inline }
+    .grid h3 small { margin-left:8px }
+    .grid .order,.grid .fill { font-size:14px; color:var(--muted); grid-column:1 }
+    .grid .fill small { display:inline; margin-left:6px }
+    .grid>.sub { grid-column:2; grid-row:1/4; align-self:center; margin:0 }
+    .edit { grid-column:2; grid-row:1/4; align-self:center }
+    .reason { grid-column:1/-1; margin-top:6px }
+    .reason:empty { display:none }
+    .heading { padding:12px 16px; gap:0 8px }
+    .heading>div { display:contents }
+    .sub { order:3; width:100%; margin:0 }
+    form { padding:16px }
+    .choices { gap:0; justify-content:space-between; font-size:14px }
+    .actions small { width:100%; margin-top:4px }
+    .legacy { padding-inline:16px }
+  }
+</style>
+<main>
+  <header><h1>2026-06-12 资金建议</h1><p>交互原型 · 示例数据，刷新后重置</p></header>
+  <section aria-labelledby="title" id="response">
+    <div class="heading">
+      <div><h2 id="title">逐股处理记录</h2><p class="sub">成交以账本为准。只需记录没照做的原因。</p></div>
+      <a id="next" hidden></a><small id="feedback" role="status"></small>
+    </div>
+    <div class="grid labels" aria-hidden="true"><span>股票</span><span>原建议</span><span>账本匹配</span><span>处理记录</span></div>
+    <article id="response-600036">
+      <div class="grid">
+        <h3>招商银行<small>600036</small></h3>
+        <p class="order"><span class="mobile">建议</span>卖出 600 股</p>
+        <p class="fill"><span class="mobile">账本匹配 </span>600 股<small class="full">全部匹配</small></p>
+        <p class="sub">无需说明</p>
+      </div>
+    </article>
+    <article id="response-300750" data-question="剩下 100 股为什么没照做？">
+      <div class="grid">
+        <h3>宁德时代<small>300750</small></h3>
+        <p class="order"><span class="mobile">建议</span>买入 200 股</p>
+        <p class="fill"><span class="mobile">账本匹配 </span>100 股<small>部分匹配</small></p>
+        <div class="reason">
+          <strong>等价格</strong><p>剩下 100 股，等回落到挂单价再买。</p>
+          <div class="meta"><time>06-15 15:42</time>
+            <details><summary>此前记录 1 条</summary><div class="history"><p><b>没来得及</b>　上午开会，没挂单。<small>06-15 11:38</small></p></div></details>
+          </div>
+        </div>
+        <button class="edit" hidden>修改</button>
+      </div>
+    </article>
+    <article id="response-000333">
+      <div class="grid">
+        <h3>美的集团<small>000333</small></h3>
+        <p class="order"><span class="mobile">建议</span>买入 300 股</p>
+        <p class="fill"><span class="mobile">账本匹配 </span>0 股<small>未匹配</small></p>
+        <div class="reason"><strong>不同意</strong><p>家电仓位已经够高，不想再加。</p><div class="meta"><time>06-15 15:47</time></div></div>
+        <button class="edit" hidden>修改</button>
+      </div>
+    </article>
+    <article id="response-600900">
+      <div class="grid">
+        <h3>长江电力<small>600900</small></h3>
+        <p class="order"><span class="mobile">建议</span>买入 500 股</p>
+        <p class="fill"><span class="mobile">账本匹配 </span>0 股<small>未匹配</small></p>
+        <div class="reason"><small>未说明</small></div>
+        <button class="edit" hidden>记原因</button>
+      </div>
+    </article>
+    <details class="legacy"><summary>旧版整案记录 1 条</summary>
+      <p>06-15 10:15　等价格 · 今天先看看。</p><p>当时没有指定股票，不计入任何一只的处理记录。</p>
+    </details>
+  </section>
+  <footer>这里只记录你的想法，不会下单、入账或改变整份建议的适用性，也不参与记分和模型判断。</footer>
+</main>
+<template id="editor">
+  <form hidden>
+    <fieldset>
+      <legend></legend>
+      <div class="choices">
+        <label><input type="radio" name="reason" value="等价格" required>等价格</label>
+        <label><input type="radio" name="reason" value="不同意">不同意</label>
+        <label><input type="radio" name="reason" value="没来得及">没来得及</label>
+        <label><input type="radio" name="reason" value="其他">其他</label>
+      </div>
+    </fieldset>
+    <label>备注 <small>选填，最多 300 字</small><textarea name="note" maxlength="300" rows="2" placeholder="例如：午后才看到消息，已经收盘。"></textarea></label>
+    <div class="actions"><button class="save"></button><button type="button" class="cancel">取消</button><small>只保存这一只，保留此前记录。</small></div>
+  </form>
+</template>
+<script>
+  const next = document.querySelector('#next');
+  const feedback = document.querySelector('#feedback');
+  function summary(message = '') {
+    const pending = [...document.querySelectorAll('.reason')].filter(reason => !reason.querySelector('strong'));
+    next.hidden = !pending.length;
+    next.textContent = pending.length ? `${pending.length} 只未说明 ↓` : '';
+    if (pending.length) next.href = '#' + pending[0].closest('article').id;
+    feedback.textContent = message;
+  }
+  const clock = new Intl.DateTimeFormat('zh-CN', { timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hourCycle:'h23' });
+  for (const edit of document.querySelectorAll('.edit')) {
+    const row = edit.closest('article');
+    const name = row.querySelector('h3').firstChild.textContent;
+    const reason = row.querySelector('.reason');
+    const form = document.querySelector('#editor').content.firstElementChild.cloneNode(true);
+    form.id = 'form-' + row.id;
+    row.append(form);
+    form.querySelector('legend').textContent = `${name} · ${row.dataset.question || '为什么没照做？'}`;
+    form.querySelector('.save').textContent = `保存${name}的记录`;
+    edit.hidden = false;
+    edit.setAttribute('aria-controls', form.id);
+    const { reason: choice, note } = form.elements;
+    function show(open) {
+      form.hidden = !open;
+      edit.setAttribute('aria-expanded', String(open));
+      edit.textContent = open ? '收起' : reason.querySelector('strong') ? '修改' : '记原因';
+      edit.setAttribute('aria-label', `${name}，${edit.textContent}`);
+    }
+    function noteRule() {
+      note.required = choice.value === '其他';
+      note.setCustomValidity(note.required && !note.value.trim() ? '请写明其他原因' : '');
+      note.closest('label').querySelector('small').textContent = (note.required ? '必填' : '选填') + '，最多 300 字';
+      note.placeholder = note.required ? '例如：卖单没成交，资金没腾出来。' : '例如：午后才看到消息，已经收盘。';
+    }
+    form.oninput = noteRule;
+    function restore() {
+      form.reset();
+      choice.value = reason.querySelector('strong')?.textContent || '';
+      note.value = reason.querySelector('p')?.textContent || '';
+      noteRule();
+    }
+    restore();
+    show(location.hash ? location.hash === '#' + row.id : !choice.value);
+    edit.onclick = () => show(form.hidden);
+    form.querySelector('.cancel').onclick = () => { restore(); show(false); edit.focus(); };
+    form.onsubmit = event => {
+      event.preventDefault();
+      const previous = reason.querySelector('strong');
+      const oldNote = reason.querySelector('p')?.textContent || '';
+      const changed = choice.value !== previous?.textContent || note.value.trim() !== oldNote;
+      if (changed) {
+        const history = reason.querySelector('details') || document.createElement('details');
+        if (previous) {
+          if (!history.firstChild) history.innerHTML = '<summary></summary><div class="history"></div>';
+          const list = history.querySelector('.history');
+          const item = document.createElement('p');
+          const date = document.createElement('small');
+          date.textContent = reason.querySelector('time').textContent;
+          item.append(previous, '　' + oldNote, date);
+          list.prepend(item);
+          history.querySelector('summary').textContent = `此前记录 ${list.childElementCount} 条`;
+          history.open = false;
+        }
+        reason.innerHTML = '<strong></strong><p></p><div class="meta"><time></time></div>';
+        reason.querySelector('strong').textContent = choice.value;
+        reason.querySelector('p').textContent = note.value.trim();
+        reason.querySelector('time').textContent = clock.format(new Date()).replace('/', '-');
+        if (previous) reason.querySelector('.meta').append(history);
+      }
+      restore(); show(false); edit.focus();
+      summary(name + (changed ? '的记录已保存（演示）' : '的记录没有变化'));
+    };
+  }
+  summary();
+</script>
+</html>
