@@ -224,7 +224,8 @@ def test_new_distribution_withdraws_the_same_order_everywhere(ready_account, mon
     monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', announced)
     assert applicability(ctx, web_module, owner_request)['status'] == 'current'
     assert not worker.run_once(conn, 'fast') and not requests
-    assert '挂 29.25 元' not in step(hours=10)['text']  # The worker was offline.
+    assert '挂 29.25 元' in step(hours=11)['text']  # 08:03, before the day's check.
+    assert '挂 29.25 元' not in step(minutes=90)['text']  # The worker was offline.
     assert not requests
     assert not worker.run_once(conn, 'fast')
     status = applicability(ctx, web_module, owner_request)

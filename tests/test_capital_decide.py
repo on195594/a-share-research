@@ -1722,39 +1722,70 @@ def test_voiding_a_fill_restores_the_orders_known_ex_date(ready_account, monkeyp
     assert refresh()['status'] == 'current'  # Only the ETF is outstanding.
     event, = conn.execute('SELECT id FROM account_journal').fetchone()
     trade(ctx, 1, 50, 29, cash=13550, void=[event])
-    clock[0] += timedelta(hours=1)
+    assert refresh() == blocked
+    clock[0] += timedelta(days=1)  # The next day's check returns no notice at all.
     assert refresh() == blocked
 
 
-def test_calendar_checks_only_release_remaining_orders_on_fresh_evidence(advised, monkeypatch):
-    ctx, read = advised
+def test_one_calendar_check_a_day_with_retries_before_the_auction(ready_account, monkeypatch, web_module, owner_request):
+    ctx, _ = ready_account
     conn = ctx.connection
-    trade(ctx, 0, 50, 29.5, cash=15000 - 1475)
-    clock = [MONDAY.replace(hour=12)]
+    proposal = priced_buy(100)
+    proposal['changes'] += owner_correction()['proposal']['changes']
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [proposal])
+    assert worker.run_once(conn, 'fast')
+    clock, calls, down = [MONDAY], [], {'601899'}
     monkeypatch.setattr(db, 'now', lambda: clock[0].isoformat())
-    calls = []
 
     def dates(self, code):
         calls.append(code)
-        if len(calls) == 1:
-            return MarketDataResult(None, 'failed', 'tushare.dividend', db.now(), error_code='TIMEOUT')
+        if code in down:
+            return MarketDataResult(None, 'failed', 'tushare.dividend', None, error_code='TIMEOUT')
         return MarketDataResult(pd.DataFrame(columns=['imp_ann_date', 'ex_date']), 'ok', 'tushare.dividend', db.now())
 
     monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', dates)
-    assert read()[0]['applicability']['status'] == 'current'
-    assert not worker.run_once(conn, 'fast')
-    blocked, page = read()
-    assert '未核实' in blocked['applicability']['reason'] and '最高追到' not in page
-    assert '其余按原价格' not in blocked['trade_notice']
-    assert not worker.run_once(conn, 'fast') and len(calls) == 1
-    clock[0] += timedelta(hours=1)
-    assert not worker.run_once(conn, 'fast')
-    assert read()[0]['applicability']['status'] == 'current'
-    clock[0] += timedelta(hours=2)
-    assert '已过期' in read()[0]['applicability']['reason']
-    trade(ctx, 1, 50, 29.68, held=100, cash=15000 - 1475 - 1484, at='2026-11-30T10:30:00+08:00')
-    assert not worker.run_once(conn, 'fast')
-    assert calls == ['601899', '601899']
+
+    def at(moment, *, checks=True):
+        """The reason the plan is on hold, and the securities queried just now."""
+        clock[0] = datetime.fromisoformat(f'2026-{moment}+08:00')
+        calls.clear()
+        if checks:
+            assert not worker.run_once(conn, 'fast')
+        rec = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
+        page = web_module.home(owner_request('/')).body.decode()
+        assert ('最高追到' in page) == (rec['applicability']['status'] == 'current')
+        return rec['applicability']['reason'], sorted(calls)
+
+    # Friday's freeze stands through the night. One failed request neither holds the plan nor repeats the other.
+    assert at('11-28T08:29:00') == (None, [])
+    assert at('11-28T08:30:00') == (None, ['515800', '601899'])
+    assert at('11-28T08:34:00') == (None, [])
+    assert at('11-28T08:35:00') == (None, ['601899'])
+    assert at('11-28T09:14:59') == (None, ['601899'])
+    # Without the day's evidence the auction holds the plan, until a retry succeeds.
+    assert '601899 除权除息核验已过期' in at('11-28T09:15:00')[0]
+    down.clear()
+    assert at('11-28T09:20:00') == (None, ['601899'])
+    assert at('11-28T14:59:00') == (None, [])
+    # A check stands until the next day's auction. A stopped worker cannot extend it.
+    assert at('11-29T09:14:59', checks=False) == (None, [])
+    assert '已过期' in at('11-29T09:15:00', checks=False)[0]
+    assert at('11-29T09:15:00') == (None, ['515800', '601899'])
+
+
+def test_only_the_unfilled_rest_of_a_plan_needs_a_calendar_check(advised, monkeypatch):
+    ctx, read = advised
+    trade(ctx, 0, 50, 29.5, cash=15000 - 1475)
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-01T10:00:00+08:00')
+    held = read()[0]
+    assert '已过期' in held['applicability']['reason'] and '其余按原价格' not in held['trade_notice']
+    assert not worker.run_once(ctx.connection, 'fast')
+    assert '其余按原价格' in read()[0]['trade_notice']
+    trade(ctx, 1, 50, 29.68, held=100, cash=15000 - 1475 - 1484, at='2026-12-01T09:40:00+08:00')
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', lambda *_: pytest.fail('nothing is outstanding'))
+    monkeypatch.setattr(db, 'now', lambda: '2026-12-02T10:00:00+08:00')
+    assert not worker.run_once(ctx.connection, 'fast')
     assert '已全部按原案成交' in read()[0]['trade_notice']
 
 
