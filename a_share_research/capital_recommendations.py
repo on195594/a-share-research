@@ -92,6 +92,13 @@ class OrderCalendar:
     ex_date: date | None
     announced: date | None
 
+    def crosses(self, expiry: date) -> bool:
+        return self.ex_date is not None and expiry >= self.ex_date
+
+
+OrderCalendars = dict[str, OrderCalendar | None]
+ORDER_CALENDARS = TypeAdapter(OrderCalendars)
+
 
 @dataclass(frozen=True, kw_only=True)
 class Snapshot:
@@ -108,7 +115,7 @@ class Snapshot:
     evidence_refs: dict[str, list[int]]
     posted_batch_id: int | None = None
     review_items: tuple[ReviewItem, ...] | None = None
-    order_calendars: Annotated[dict[str, OrderCalendar | None], Field(exclude_if=lambda v: not v)] = field(default_factory=dict)
+    order_calendars: Annotated[OrderCalendars, Field(exclude_if=lambda v: not v)] = field(default_factory=dict)
 
     @property
     def review_ids(self) -> tuple[str, ...]:
@@ -659,7 +666,7 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
                 calendar = snapshot.order_calendars.get(leg.code)
                 if calendar is None:
                     raise ProposalError(f'{leg.code} 未能核实除权除息日，不能确定挂单有效期')
-                if calendar.ex_date is not None and expiry >= calendar.ex_date:
+                if calendar.crosses(expiry):
                     raise ProposalError(f'proposal.changes[{i}].valid_until 须早于 {leg.code} 除权除息日 {calendar.ex_date}')
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,

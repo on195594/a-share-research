@@ -1681,6 +1681,7 @@ def advised(ready_account, monkeypatch, web_module, owner_request):
     scripted(monkeypatch, [priced_buy(100)])
     assert worker.run_once(ctx.connection, 'fast')
     monkeypatch.setattr(db, 'now', lambda: '2026-11-30T11:00:00+08:00')
+    assert not worker.run_once(ctx.connection, 'fast')  # Monday's calendar check after Friday's freeze.
 
     def read():
         rec = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
@@ -1689,6 +1690,72 @@ def advised(ready_account, monkeypatch, web_module, owner_request):
         assert ('这份建议已不适用' in page) == (rec['applicability']['status'] != 'current')
         return rec, page
     return ctx, read
+
+
+def test_voiding_a_fill_restores_the_orders_known_ex_date(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    proposal = priced_buy(100)
+    proposal['changes'] += owner_correction()['proposal']['changes']
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [proposal])
+    assert worker.run_once(conn, 'fast')
+
+    clock = [MONDAY.replace(hour=11)]
+    monkeypatch.setattr(db, 'now', lambda: clock[0].isoformat())
+
+    def dates(self, code):
+        # Only the first response mentions the reset; a subsequent omission cannot release that price.
+        rows = [('2026-11-30', '2026-12-02')] if code == '601899' and clock[0].hour == 11 else []
+        return MarketDataResult(pd.DataFrame(rows, columns=['imp_ann_date', 'ex_date']), 'ok', 'fixture', db.now())
+
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', dates)
+
+    def refresh():
+        assert not worker.run_once(conn, 'fast')
+        return overview.capital_recommendation(conn, 'real')['recommendation']['applicability']
+
+    blocked = refresh()
+    assert '2026-12-02' in blocked['reason']
+    trade(ctx, 0, 100, 29, cash=12100)
+    clock[0] += timedelta(hours=1)
+    assert refresh()['status'] == 'current'  # Only the ETF is outstanding.
+    event, = conn.execute('SELECT id FROM account_journal').fetchone()
+    trade(ctx, 1, 50, 29, cash=13550, void=[event])
+    clock[0] += timedelta(hours=1)
+    assert refresh() == blocked
+
+
+def test_calendar_checks_only_release_remaining_orders_on_fresh_evidence(advised, monkeypatch):
+    ctx, read = advised
+    conn = ctx.connection
+    trade(ctx, 0, 50, 29.5, cash=15000 - 1475)
+    clock = [MONDAY.replace(hour=12)]
+    monkeypatch.setattr(db, 'now', lambda: clock[0].isoformat())
+    calls = []
+
+    def dates(self, code):
+        calls.append(code)
+        if len(calls) == 1:
+            return MarketDataResult(None, 'failed', 'tushare.dividend', db.now(), error_code='TIMEOUT')
+        return MarketDataResult(pd.DataFrame(columns=['imp_ann_date', 'ex_date']), 'ok', 'tushare.dividend', db.now())
+
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', dates)
+    assert read()[0]['applicability']['status'] == 'current'
+    assert not worker.run_once(conn, 'fast')
+    blocked, page = read()
+    assert '未核实' in blocked['applicability']['reason'] and '最高追到' not in page
+    assert '其余按原价格' not in blocked['trade_notice']
+    assert not worker.run_once(conn, 'fast') and len(calls) == 1
+    clock[0] += timedelta(hours=1)
+    assert not worker.run_once(conn, 'fast')
+    assert read()[0]['applicability']['status'] == 'current'
+    clock[0] += timedelta(hours=2)
+    assert '已过期' in read()[0]['applicability']['reason']
+    trade(ctx, 1, 50, 29.68, held=100, cash=15000 - 1475 - 1484, at='2026-11-30T10:30:00+08:00')
+    assert not worker.run_once(conn, 'fast')
+    assert calls == ['601899', '601899']
+    assert '已全部按原案成交' in read()[0]['trade_notice']
 
 
 def test_the_rest_of_a_plan_stands_after_part_of_it_is_carried_out(advised):

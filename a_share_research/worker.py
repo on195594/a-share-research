@@ -7,7 +7,7 @@ import logging
 import signal
 import time
 
-from a_share_research import (api_keys, capital_decide, consensus_backfill, db, event_discovery, fs_atomic,
+from a_share_research import (api_keys, capital_decide, capital_order_checks, consensus_backfill, db, event_discovery, fs_atomic,
                               portfolio_analysis, runner_process, screening, scans)
 from a_share_research.db import claim_run
 from a_share_research.research import execute as execute_research
@@ -60,6 +60,11 @@ def run_once(conn, lane: str) -> bool:
                 return False
             if handler.run_one(conn):
                 return True
+        if not _stopping():
+            try:
+                capital_order_checks.tick(conn)
+            except Exception:
+                log.exception("Order calendar refresh failed")
         if not _stopping():
             capital_decide.score(conn, force=False)
         return False

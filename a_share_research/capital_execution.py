@@ -160,6 +160,14 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
     return Matches(None if trades else '首份改变建议后缺少已入账成交记录', trades, dict(by_root))
 
 
+def progress(conn: sqlite3.Connection, account_id: str | None, snapshot: dict, legs: list[dict],
+             changes: list[dict]) -> tuple[bool, int, dict[int, int] | None]:
+    """Only postings that exactly followed this plan leave its remaining orders eligible."""
+    changed, count = capital_recommendations.postings_since(conn, account_id, snapshot)
+    fills = followed(conn, account_id, snapshot, legs, changes) if changed else None
+    return changed and fills is None, count, fills
+
+
 def followed(conn: sqlite3.Connection, account_id: str | None, snapshot: dict, legs: list[dict],
              changes: list[dict]) -> dict[int, int] | None:
     """Shares filled per ruled leg while every posting since the freeze carried out this plan, else None.

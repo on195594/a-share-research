@@ -2,14 +2,14 @@
 from collections import Counter, defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 import json
 import sqlite3
 from typing import get_args
 
 from a_share_research import (
-    capital_execution, capital_recommendations, companies, db, holdings_context, reading, ready_set, report, research_queries, stance,
+    capital_execution, capital_order_checks, capital_recommendations, companies, db, holdings_context, reading, ready_set, report, research_queries, stance,
 )
 from a_share_research.core import stock_codes
 from a_share_research.account import cycle_store, ledger
@@ -164,7 +164,8 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
             latest = research_cards.add_trigger_check_summary(research_queries.card_checks(conn, ref['report_id']))
             if latest['status'] != 'pending' and latest != ref['check']:
                 leg['latest_check'] = latest | {'label': research_cards.CHECK_STATUS_LABELS[latest['status']]}
-    today = db.now()[:10]
+    now = datetime.fromisoformat(db.now())
+    today = now.date().isoformat()
     evidence = {item['id']: item for item in snapshot.get('citable_evidence', ())}
     changes = []
     index = 0
@@ -209,17 +210,14 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
                                     current=current.get(code, 0))
                                for code in sorted(previous['net_shares'].keys() | current.keys())
                                if previous['net_shares'].get(code, 0) != current.get(code, 0)]
-    ledger_updated, count = capital_recommendations.postings_since(conn, row['account_id'], snapshot)
-    filled = (capital_execution.followed(conn, row['account_id'], snapshot, ruling['legs'], proposal['changes'])
-              if ledger_updated else None)
+    ledger_updated, count, filled = capital_execution.progress(
+        conn, row['account_id'], snapshot, ruling['legs'], proposal['changes'])
     if filled is not None:
-        # The postings only carried out this plan, so what is left of it still stands.
-        ledger_updated = False
         for index, shares in filled.items():
             legs[index]['filled_shares'] = shares
         done = sum(shares >= legs[index]['executed_shares'] for index, shares in filled.items())
         trade_notice = ('建议已全部按原案成交，无需再下单' if done == len(filled) else
-                        f'已按建议成交 {done}/{len(filled)} 笔，其余按原价格和有效期执行')
+                        f'已按建议成交 {done}/{len(filled)} 笔')
     elif count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，下次资金决定按最新账本计算'
     elif ledger_updated:
@@ -247,8 +245,12 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         applicability = dict(status='ledger_changed', reason=(
             f"{'、'.join(names.get(code) or code for code in paused)} 有持仓论点条件在观察期或已触发，暂停加仓；"
             '整案按一次裁决，不能照做。'))
+    elif reason := capital_order_checks.expiry_reason(conn, row['id'], snapshot, ruling['legs'], proposal['changes'], filled, now):
+        applicability = dict(status='expired', reason=reason)
     else:
         applicability = dict(status='current', reason=None)
+        if filled and done < len(filled):
+            trade_notice += '，其余按原价格和有效期执行'
     result['recommendation'] = dict(
         id=row['id'], close_day=row['close_day'], created_at=row['created_at'], decision=proposal['decision'],
         keep_reason=proposal.get('keep_reason'), changes=changes, simulation=simulation,

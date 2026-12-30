@@ -78,9 +78,14 @@ def _seed_change(conn, principal, *, close_day='2026-11-27', valid_until='2026-1
     ).fetchone()[0]
 
 
-def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path):
+def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path, monkeypatch):
     path = tmp_path / 'app.db'
+    with monkeypatch.context() as old:
+        old.setattr(db, 'POST_BASELINE_MIGRATIONS', db.POST_BASELINE_MIGRATIONS[:50 - db.BASELINE_VERSION])
+        old.setattr(db, 'check_ready', lambda conn: 50)
+        db.migrate_database(path).close()
     with closing(db.migrate_database(path)) as conn:
+        assert db.check_ready(conn) == db.SCHEMA_VERSION
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
         rec_id = _seed_change(conn, owner)
         saved = recs.record_response(conn, 'fixture-pool', rec_id, 'waiting', '等挂单价', created_by=owner.key_id)
@@ -88,13 +93,6 @@ def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path):
             conn.execute("UPDATE capital_responses SET response='missed' WHERE id=?", (saved['id'],))
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute('DELETE FROM capital_responses WHERE id=?', (saved['id'],))
-        # Simulate upgrading a v50 database by dropping v51+ artifacts and setting user_version=50.
-        conn.execute('DROP TABLE capital_responses')
-        conn.execute('PRAGMA user_version = 50')
-    with closing(db.migrate_database(path)) as conn:
-        assert conn.execute('PRAGMA user_version').fetchone()[0] == db.SCHEMA_VERSION
-        assert db.check_ready(conn) == db.SCHEMA_VERSION
-        assert 'capital_responses' in {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
 
 def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monkeypatch):  # noqa: F811

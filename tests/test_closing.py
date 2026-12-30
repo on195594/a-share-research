@@ -195,6 +195,49 @@ def test_an_undelivered_message_stops_repeating_what_no_longer_applies(ready_acc
     assert step(minutes=1) == acked
 
 
+def test_new_distribution_withdraws_the_same_order_everywhere(ready_account, monkeypatch, web_module, owner_request):  # noqa: F811
+    import pandas as pd
+
+    from a_share_research.core.market_data import MarketDataResult
+    from a_share_research.core.providers.tushare_financials import TushareDividendProvider
+
+    ctx, step, scan = nightly(ready_account[0], monkeypatch)
+    conn = ctx.connection
+    decide(ctx, step, scan, monkeypatch, priced_buy(100))
+    assert '挂 29.25 元' in step(minutes=1)['text']
+
+    def originals():
+        return [tuple(row) for row in conn.execute(
+            'SELECT snapshot, proposal, ruling, state FROM capital_recommendations r '
+            'LEFT JOIN capital_simulations s ON s.recommendation_id=r.id')]
+
+    frozen = originals()
+    requests = []
+
+    def announced(self, code):
+        assert not conn.in_transaction
+        requests.append(code)
+        # Published after the close-day snapshot, effective on the very last day of the order.
+        frame = pd.DataFrame([dict(imp_ann_date='2026-11-28', ex_date='2026-12-07')])
+        return MarketDataResult(frame, 'ok', 'tushare.dividend', db.now())
+
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', announced)
+    assert applicability(ctx, web_module, owner_request)['status'] == 'current'
+    assert not worker.run_once(conn, 'fast') and not requests
+    assert '挂 29.25 元' not in step(hours=10)['text']  # The worker was offline.
+    assert not requests
+    assert not worker.run_once(conn, 'fast')
+    status = applicability(ctx, web_module, owner_request)
+    assert status['status'] != 'current' and '2026-12-07' in status['reason'] and '除权除息' in status['reason']
+    assert status['reason'] in web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()
+    pending = step(minutes=1)['text']
+    assert status['reason'] in pending and '挂 29.25 元' not in pending
+    step(hours=2)
+    assert not worker.run_once(conn, 'fast')
+    assert applicability(ctx, web_module, owner_request) == status
+    assert requests == ['601899'] and originals() == frozen
+
+
 def test_an_undelivered_message_follows_the_owner_correction(ready_account, monkeypatch):  # noqa: F811
     ctx, step, scan = nightly(ready_account[0], monkeypatch)
     decide(ctx, step, scan, monkeypatch, priced_buy(100))
