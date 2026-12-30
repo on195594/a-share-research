@@ -39,6 +39,7 @@
     {% endif %}
     <p class="muted small">{% if calc.v2 %}概率加权按三情景概率测算，其支持区上界即期望回报门槛价。{% endif %}保守／中性边界的上界按保守情景、年化门槛 {{ percent(calc.r) }}，下界按中性情景、年化门槛 {{ percent(calc.r_low) }}。两者之间为中性区。</p>
 
+    {% if calc.profit_base %}<p class="muted small">“市盈率不涨时”的年化按同样的概率和分红算，各情景的退出市盈率不超过报告日，利润下滑的情景退出市值不超过报告日市值。</p>{% endif %}
     <h3>三种情景</h3>
     <p class="muted small">年份列为{{ '扣非归母净利润' if calc.basis == 'core_profit' else '归母净利润' }}，单位亿元；退出 PE 对应 {{ calc.years[-1] }} 年利润。</p>
     <div class="table-wrap" tabindex="0" role="region" aria-label="三种情景的利润、退出倍数与年化回报">

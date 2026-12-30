@@ -429,6 +429,7 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[s
     rolled = {} if paused else card['current'].get('valuation') or {}
     horizon = rolled.get('horizon')
     stress = rolled.get('neutral_to_conservative_5pp_return')
+    unrerated = rolled.get('no_rerating_return')
     flip = rolled.get('flip_distance')
     returns = {f'{name}_return': None if paused or (rate := row.get(f'{name}_return')) is None else round(rate, 4)
                for name in _RETURNS}
@@ -438,6 +439,7 @@ def _summary(conn: sqlite3.Connection, row: dict[str, Any], day: date) -> dict[s
         'horizon_years': None if horizon is None else round(horizon, 2),
         'boundary': rolled.get('boundary'), 'flip_distance': round(flip, 4) if flip is not None else None,
         'neutral_to_conservative_5pp_return': round(stress, 4) if stress is not None else None,
+        'no_rerating_return': round(unrerated, 4) if unrerated is not None else None,
         'profit_bands': ((card['valuation_calc'] or {}).get('profit_base') or {}).get('bands'),
         'report_id': card['report_id'], 'contract': (body.get('judgment') or {}).get('contract'),
         'market_date': body.get('market_date'), 'summary': card['summary'],

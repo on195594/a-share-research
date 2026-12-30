@@ -269,6 +269,22 @@ def test_stress_uses_the_rolled_price_and_only_moves_five_points_of_neutral_weig
     assert valuation.at(STORED[2]['valuation_calc'], 30, '2026-11-03')['neutral_to_conservative_5pp_return'] is None
 
 
+def test_no_rerating_return_keeps_todays_multiple_and_never_moves_the_forecast():
+    calc = valuation.compute(assumptions(), BODY['table'], BODY['market_date'])
+    assert valuation.at(calc, 33, '2027-10-26')['no_rerating_return'] is None  # no trailing profit was recorded
+    calc['profit_base'] = {'changes': {'保守': -20, '中性': 5, '乐观': 100}}
+    frozen = deepcopy(calc)
+    rolled = valuation.at(calc, 20, '2027-10-26')
+    cap = 297.18 * 20 / 36.03
+    # Falling profit keeps today's value, growing profit today's multiple; the last forecast is below its ceiling.
+    exits = {'保守': cap, '中性': cap * 1.05, '乐观': cap * 2}
+    total = sum(weight * (min(calc['scenarios'][name]['exit_cap'], exits[name]) + calc['scenarios'][name]['dividends'])
+                for name, weight in calc['v2']['probabilities'].items())
+    assert calc['scenarios']['中性']['exit_cap'] > exits['中性'] and calc['scenarios']['乐观']['exit_cap'] < exits['乐观']
+    assert rolled['no_rerating_return'] == pytest.approx((total / cap) ** (1 / rolled['horizon']) - 1)
+    assert rolled['no_rerating_return'] < rolled['v2']['annual_return'] and calc == frozen
+
+
 def test_v2_probability_contract():
     assert not valuation.problems(with_probabilities(assumptions(), (5, 90, 5)), BODY['table'])
     wrong_sum = with_probabilities(assumptions(), (25, 50, 30))

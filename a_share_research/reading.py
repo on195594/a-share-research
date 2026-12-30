@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
 
 from a_share_research import report as report_body
-from a_share_research import charts, db, research_queries, revisions, stance as stances
+from a_share_research import charts, db, research_queries, revisions, stance as stances, valuation
 from a_share_research import disclosure_checks
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import QUARTER_ENDS
@@ -22,7 +22,7 @@ def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.
         return None
     action = stance["action"]
     out = dict(action=action, text=stance["text"], cites=stance["cites"],
-               has_prices=False, close=None, hurdle=None, valid_until=None, annual_return=None)
+               has_prices=False, close=None, hurdle=None, valid_until=None, annual_return=None, no_rerating_return=None)
     for key, applicable in (("add_trigger", "现在分批"), ("trigger", "等证据")):
         out[key] = stance.get(key) if action == applicable else None
 
@@ -37,6 +37,9 @@ def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.
         out["valid_until"] = stance_calc.get("valid_until")
     if v2:
         out["annual_return"] = round(float(v2["annual_return"]) * 100, 1)
+        frozen = valuation.at(valuation_calc, valuation_calc["close"], valuation_calc["as_of"])
+        if (capped := frozen.get("no_rerating_return")) is not None:
+            out["no_rerating_return"] = round(capped * 100, 1)
     out["zone"] = (v2 and v2["zone"]) or (valuation_calc.get("zone") if valuation_calc else None)
     out["boundary"] = stances.on_boundary(valuation_calc) is True
     out["flip_distance"] = stances.flip_distance(valuation_calc)

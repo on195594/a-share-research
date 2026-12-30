@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import holdings_summary, item, items, cites, research_form, financial_period, followup_link, flip_sensitivity, library_back %}
+{% from "_macros.html" import holdings_summary, item, items, cites, research_form, financial_period, followup_link, flip_sensitivity, no_rerating, library_back %}
 {% from "_charts.html" import figure, verdict_scale, vitals as vitals_panel %}
 {% from "_card.html" import decision_change %}
 {% block title %}{{ report.name }} · {{ '历史记录' if run.intent == 'diagnostic' else '研究报告' }}{% endblock %}
@@ -94,7 +94,7 @@
         <dl class="snapshot stance-snapshot" aria-label="立场价格与门槛对照">
           <div><dt>报告收盘价</dt><dd class="num">{{ '%.2f' | format(sd.close) }}<small>元</small></dd></div>
           <div><dt>期望回报门槛价</dt><dd class="num">{{ '%.2f' | format(sd.hurdle) }}<small>元</small></dd></div>
-          <div><dt>测算位置</dt><dd>{{ sd.zone or '区间倒置' }}{% if sd.annual_return is number %}<small class="num">年化 {{ sd.annual_return }}%</small>{% endif %}</dd></div>
+          <div><dt>测算位置</dt><dd>{{ sd.zone or '区间倒置' }}{% if sd.annual_return is number %}<small class="num">年化 {{ sd.annual_return }}%</small><small>{{ no_rerating(sd) }}</small>{% endif %}</dd></div>
         </dl>
         {% if sd.boundary %}<p class="small stance-boundary"><strong>边界立场</strong> · 报告收盘价与期望回报门槛价相差不足 5%，同样材料重跑可能得出相反立场，记分单列，不作判断力证据。</p>{% endif %}
         {% endif %}
