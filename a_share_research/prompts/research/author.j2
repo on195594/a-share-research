@@ -1,4 +1,3 @@
-{% set next_period = next_period or "下一期" -%}
 {% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
 {% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
 {% endif %}{% if question %}用户原问见 company.md，答在 ## {{ headings.answer }}。题设不是事实出处；比较时给出有据的实际值，说明是否达到题设条件。
@@ -31,16 +30,11 @@ valuation
 - 只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才不定价，改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
-- {{ actions.现在分批 }} 表示现价值得开始建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": "{{ operators | join(' 或 ') }}", "value": 数字} 指定后续加仓条件。
-- {{ actions.等价格 }} 表示已定价，且现价高于程序按期望年化 {{ hurdle_pct }}% 算出的门槛价。
-- {{ actions.等证据 }} 表示即使价格合适也要先核实关键事实。保留有依据的估值，在 gaps 列出缺口，说明看到什么会改变行动。
-- {{ actions.回避 }} 表示没有持有的理由。
-
+{% for name, meaning in actions_explained.items() %}- {{ name }} 表示{{ meaning }}
+{% endfor %}
 verdict 评公司本身，现价贵不贵由 stance 表达。
-- {{ verdicts.值得继续研究 }} 表示靠什么赚钱、未来三年利润由什么决定都看得清，{{ scenarios.中性 }}情景有已披露的经营结果支撑，价格合适就愿意持有。
-- {{ verdicts.需要谨慎 }} 表示出现以下任一情况：一件已经发生的事足以推翻{{ scenarios.中性 }}情景，而现有资料判断不了它会不会；{{ scenarios.中性 }}利润明显高于最近四个季度，靠的却是还没有产出的项目或还没有出现的修复。在 ## {{ headings.summary }} 写明是哪件事、看到什么就能解除。行业周期、客户集中、竞争这类常态风险已经算进情景，不归这一档。
-- {{ verdicts.暂不值得 }} 表示生意在持续变差，或者赚的钱到不了股东手里，便宜也不想持有，stance 选{{ actions.回避 }}。
-
+{% for name, meaning in verdicts_explained.items() %}- {{ name }} 表示{{ meaning }}
+{% endfor %}
 forecasts
 - 至少给 {{ min_forecasts }} 条检查点配预测，检查点不足 {{ min_forecasts }} 条就全部配；checkpoint 是检查点列表的序号，从 1 起。
 - metric 选下一期定期报告（{{ next_period }}，同单位、同累计口径）里最能检验核心判断的收入、利润率、利润或经营现金流。low、high 是闭区间，confidence 是实际值落在区间内的把握。
@@ -55,7 +49,7 @@ prior_status
 {%- if events %}
 
 sources
-- 待核查公告逐份填写。影响了决定用 {{ dispositions.included }}，正文引用该公告的行。读过原文且影响轻微用 {{ dispositions.immaterial }}，正文不写。缺资料判断不了用 {{ dispositions.unable }}，缺什么写进 gaps。
+- 待核查公告逐份填写。{{ dispositions_explained.values() | join }}
 {%- endif %}
 {%- if last_rejection %}
 

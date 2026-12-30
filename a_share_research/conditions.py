@@ -12,6 +12,7 @@ class CommodityError(ValueError):
     """A user-supplied symbol is invalid or missing from the current directory."""
 
 
+DEFAULT_MACRO_COUNT = 12
 MACRO = {
     "pmi": ("cn_pmi", {"pmi010000": ("制造业PMI", "指数"), "pmi010400": ("制造业生产指数", "指数"),
                        "pmi010500": ("制造业新订单指数", "指数")}),
@@ -90,7 +91,7 @@ def series_rows(frame, *, api, params, key, fields, prefix, retrieved_at):
             for field, (label, unit) in fields.items() if values[field]]
 
 
-def macro(series: str, count: int = 12):
+def macro(series: str, count: int = DEFAULT_MACRO_COUNT):
     api, fields = MACRO[series]
     end = datetime.now(db.SHANGHAI).date() - timedelta(days=1)
     if series in DAILY:

@@ -23,6 +23,8 @@ from a_share_research.companies import SourceError, company
 
 log = logging.getLogger(__name__)
 KINDS = {"年度报告": "12-31", "半年度报告": "06-30", "一季度报告": "03-31", "三季度报告": "09-30"}
+DEFAULT_ANNOUNCEMENT_DAYS = 180
+DEFAULT_REPORT_DAYS = 550
 ANNOUNCEMENT_PAGE_SIZE = 30
 # 150 rows hold the busiest 180-day catalog seen (300750: 107); 300 would cost ~71k prompt chars per search.
 ANNOUNCEMENT_MAX_PAGES = 5
@@ -111,7 +113,7 @@ def _query_announcements(code: str, days: int, query: str, category: str, max_pa
     return rows, {"since": since, "until": until, "query": query, "truncated": truncated, "scanned": len(rows)}
 
 
-def reports(code: str, days: int = 550, *, end: date | None = None) -> list[Document]:
+def reports(code: str, days: int = DEFAULT_REPORT_DAYS, *, end: date | None = None) -> list[Document]:
     """Periodic reports announced in the last `days`, newest period first, one version per period."""
     rows, _ = _query_announcements(code, days, "", PERIODIC_CATEGORY, 5, **({"end": end} if end is not None else {}))
     by_period: dict[str, list[Document]] = {}
@@ -154,7 +156,7 @@ def announcement_document(raw: dict, code: str) -> Document | None:
     )
 
 
-def announcements(code: str, query: str = "", days: int = 180, *, end: date | None = None) -> tuple[list[Document], dict]:
+def announcements(code: str, query: str = "", days: int = DEFAULT_ANNOUNCEMENT_DAYS, *, end: date | None = None) -> tuple[list[Document], dict]:
     """Search recent official announcements, including forecasts, flash reports and events."""
     rows, coverage = _query_announcements(code, days, query, "", ANNOUNCEMENT_MAX_PAGES,
                                           **({"end": end} if end is not None else {}))

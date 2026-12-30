@@ -16,14 +16,25 @@ def render_prompt(template: str, **facts: object) -> str:
     return _ENV.get_template(template).render(**facts)
 
 
-def load_texts(resource: str, *keys: str, source_order: bool = False) -> dict[str, str]:
+def load_texts(resource: str, *keys: str, source_order: bool = False,
+               templates: dict[str, dict[str, object]] | None = None) -> dict[str, str]:
     """Verify the contract's keys. Prose can order them independently of the tool schema."""
     values = gate.loads_strict((_ROOT / resource).read_text(encoding="utf-8"))
     if not isinstance(values, dict) or values.keys() != set(keys):
         raise ValueError(f"{resource}: expected keys {keys}")
     if any(not isinstance(v, str) or not v.strip() for v in values.values()):
         raise ValueError(f"{resource}: expected non-empty text")
+    for key, facts in (templates or {}).items():
+        values[key] = _ENV.from_string(values[key]).render(**facts)
+        if not values[key].strip():
+            raise ValueError(f"{resource}: empty rendered text for {key}")
     return values if source_order else {key: values[key] for key in keys}
+
+
+def meanings(resource: str, choices: tuple[str, ...], **facts: object) -> dict[str, str]:
+    """One explanation for every allowed answer, in the author's presentation order."""
+    return load_texts(resource, *choices, source_order=True,
+                      templates={label: dict(label=label, **facts) for label in choices})
 
 
 def wording_version(capability: str, *, tools: bool = True) -> str:
@@ -46,9 +57,7 @@ def tool_wording(resource: str, bindings: dict[str, tuple[type[BaseModel], tuple
     """Keep each role independent, even when two tools have the same argument type."""
     slots = {role: {name: f"{role}.{name}" if name else role for name in names}
              for role, (_, names) in bindings.items()}
-    texts = load_texts(resource, *(key for fields in slots.values() for key in fields.values()))
-    for key, facts in (templates or {}).items():
-        texts[key] = _ENV.from_string(texts[key]).render(**facts)
+    texts = load_texts(resource, *(key for fields in slots.values() for key in fields.values()), templates=templates)
     return {role: (model, {name: texts[key] for name, key in slots[role].items()})
             for role, (model, _) in bindings.items()}
 

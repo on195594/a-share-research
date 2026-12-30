@@ -29,8 +29,6 @@ def review_prompt(mat, draft):
 def test_decision_meanings_do_not_depend_on_choice_order(monkeypatch):
     from typing import Literal, get_args
 
-    from jinja2 import UndefinedError
-
     from a_share_research import report as reports, stance
 
     case = material()
@@ -47,8 +45,24 @@ def test_decision_meanings_do_not_depend_on_choice_order(monkeypatch):
     assert author_prompt(case)["prompt"] == expected != original
 
     monkeypatch.setattr(stance, "ACTIONS", tuple(a for a in stance.ACTIONS if a != "等证据"))
-    with pytest.raises(UndefinedError):
+    with pytest.raises(ValueError, match="actions.json"):
         author_prompt(case)
+
+
+@pytest.mark.parametrize("key", ["actions", "verdicts", "dispositions"])
+def test_new_choice_requires_an_explanation(monkeypatch, key):
+    from typing import Literal, get_args
+    from a_share_research import report as reports, stance
+
+    extra = "新增未解释选项"
+    if key == "actions":
+        monkeypatch.setattr(stance, "ACTIONS", (*stance.ACTIONS, extra))
+    elif key == "verdicts":
+        monkeypatch.setattr(reports, "VERDICTS", (*reports.VERDICTS, extra))
+    else:
+        monkeypatch.setattr(reports, "Disposition", Literal[*get_args(reports.Disposition), extra])
+    with pytest.raises(ValueError, match=key + ".json"):
+        author_prompt(material())
 
 
 @pytest.mark.parametrize("renewal,events", [(False, False), (True, False), (False, True), (True, True)])
@@ -74,18 +88,60 @@ def test_decision_examples_match_the_submission_fields(renewal, events):
         parsed = research_mcp.Decision.model_validate_json(json.dumps(example))
         assert parsed.model_dump(exclude_unset=True) == example
 
-    schema = research_mcp.Decision.model_json_schema()
-    fields = set(schema["properties"])
-    for name, model in schema["$defs"].items():
-        if (name == "PriorStatus" and not renewal) or (name == "Disposition" and not events):
-            continue
-        fields.update(model["properties"])
-    if not renewal:
-        fields.remove("prior_status")
-    if not events:
-        fields.remove("sources")
-    # Check quoted field names only, not descriptions, placeholder values, order or whitespace.
-    assert set(re.findall(r'"(\w+)"\s*:', author_prompt(mat)["prompt"])) == fields
+    # Decode only the three example objects, substituting bare placeholder values, never field names.
+    def example(text):
+        text = re.sub(r'(?<=[\[:])\s*(?:[\u4e00-\u9fff]+|\d+(?:\s*\|\s*\d+)+)(?=\s*[,}\]])', '0', text)
+        return json.JSONDecoder().raw_decode(text.lstrip().replace("{…}", "{}"))[0]
+
+    def shape(value):
+        if isinstance(value, dict):
+            return {name: shape(item) for name, item in value.items()}
+        if isinstance(value, list):
+            return [shape(value[0])]
+        return None
+
+    text = author_prompt(mat)["prompt"]
+    main = example(text.split("# decision.json", 1)[1])
+    scenarios = main["valuation"]["scenarios"]
+    # The two abbreviated scenarios have the same shape as the fully spelled-out one.
+    for name in scenarios:
+        if scenarios[name] == {}:
+            scenarios[name] = scenarios["保守"]
+    assert shape(main) == shape(pending)
+
+    unpriced_example = example('{"not_priced"' + text.split('"not_priced"', 1)[1])
+    trigger = example(text.split('"add_trigger":', 1)[1])
+    assert shape(unpriced_example) == shape(unpriced["valuation"])
+    assert shape(trigger) == shape(unpriced["stance"]["add_trigger"])
+    assert all(name in text.split("\n}\n", 1)[1] for name in valuation.SCENARIOS)
+
+
+def test_research_tool_defaults_match_what_the_author_is_told(monkeypatch):
+    from a_share_research import conditions, sources
+    from a_share_research.research_tools import ResearchTools
+
+    seen = {}
+
+    def macro(series, count):
+        seen["count"] = count
+        return []
+
+    def announcements(code, query, days):
+        seen["days"] = days
+        return [], {"truncated": False}
+
+    monkeypatch.setattr(conditions, "macro", macro)
+    monkeypatch.setattr(sources, "announcements", announcements)
+    case = material()
+    case.extra["catalog"] = {}
+    tools = ResearchTools(case, None)
+    tools.run("macro", {"series": "pmi"})
+    tools.run("announcements", {"code": case.code[:6]})
+    assert str(seen["count"]) in research_mcp._DESCRIPTIONS["macro"]
+    assert str(seen["days"]) in research_mcp._DESCRIPTIONS["announcements"]
+    tools.run("macro", {"series": "pmi", "count": 7})
+    tools.run("announcements", {"code": case.code[:6], "days": 21})
+    assert seen == {"count": 7, "days": 21}
 
 
 def test_research_system_prompts_are_invariant_to_run_inputs():

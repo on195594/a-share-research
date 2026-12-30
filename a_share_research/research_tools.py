@@ -731,7 +731,7 @@ class ResearchTools:
                                           if k not in ('dataset', 'eligible', 'sessions', 'members')}} for r in rows]
         return result | {'changes': changes}
 
-    def macro(self, series: str, count: int = 12):
+    def macro(self, series: str, count: int = conditions.DEFAULT_MACRO_COUNT):
         return self._condition_rows(conditions.macro(series, count))
 
     def commodities(self, exchange: str = "SHFE"):
@@ -755,7 +755,7 @@ class ResearchTools:
             self.disclosure_cache[code] = self._register_documents(sources.reports(code))
         return self.disclosure_cache[code]
 
-    def announcements(self, code: str, query: str = "", days: int = 180):
+    def announcements(self, code: str, query: str = "", days: int = sources.DEFAULT_ANNOUNCEMENT_DAYS):
         docs, coverage = sources.announcements(code, query, days)
         found = self._register_documents(docs)
         self.material.extra.setdefault("announcement_searches", []).append({"code": code, **coverage})

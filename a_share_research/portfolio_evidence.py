@@ -33,7 +33,9 @@ class DisclosurePageArgs(BaseModel):
     query: str | None = Field(default=None, max_length=120)
 
 
-_DESCRIPTIONS = load_texts("portfolio/tools/descriptions.json", "public_data", "disclosure_page")
+_DESCRIPTIONS = load_texts("portfolio/tools/descriptions.json", "public_data", "disclosure_page", templates={
+    "public_data": {"report_days": sources.DEFAULT_REPORT_DAYS, "recent_days": sources.DEFAULT_ANNOUNCEMENT_DAYS},
+})
 PUBLIC = types.Tool(
     name='public_data', description=_DESCRIPTIONS['public_data'],
     input_schema=strict_tool_schema(PublicDataArgs, omit_optional_nulls=True),
@@ -142,15 +144,15 @@ class Evidence:
             return {'gap': '该标的不支持个股资料，仅有适用的行情或基准'}
         if topic == 'announcements':
             if query:
-                docs, coverage = sources.announcements(code, query=query, days=550, end=self.captured_day)
+                docs, coverage = sources.announcements(code, query=query, days=sources.DEFAULT_REPORT_DAYS, end=self.captured_day)
             else:
-                periodic = sources.reports(code, days=550, end=self.captured_day)
-                recent, coverage = sources.announcements(code, days=180, end=self.captured_day)
+                periodic = sources.reports(code, end=self.captured_day)
+                recent, coverage = sources.announcements(code, end=self.captured_day)
                 merged: dict[str, sources.Document] = {}
                 for doc in (*periodic, *recent):
                     merged.setdefault(doc.url, doc)
                 docs = sorted(merged.values(), key=lambda d: (d.announced, d.period), reverse=True)
-                coverage = dict(coverage) | {'periodic_since': str(self.captured_day - timedelta(days=550)),
+                coverage = dict(coverage) | {'periodic_since': str(self.captured_day - timedelta(days=sources.DEFAULT_REPORT_DAYS)),
                                              'periodic_count': len(periodic)}
             rows = []
             for doc in docs:
