@@ -69,7 +69,7 @@ def _expected_call(meta=META, *, active=None, code_commit=None, created_at=None)
     from a_share_research import model_profile, prompts
 
     active = model_profile.load_active() if active is None else active
-    system = prompts.render_prompt(labels.INSTRUCTION_TEMPLATE)
+    system = labels.system_prompt()
     return meta | {
         'created_at': created_at,
         'identity': meta['identity'] | {
@@ -101,6 +101,24 @@ def runner(*submissions, record=True):
         for submission in submissions:
             session._submit(submission(session.titles) if callable(submission) else submission)
     return run, seen
+
+
+def test_label_instructions_match_the_submit_contract(tmp_path, monkeypatch):
+    from a_share_research import prompts
+
+    resource = 'announcement/labels.json'
+    keys = labels.submit_schema(1)['properties']['labels']['items']['properties']['label']['enum']
+    meanings = json.loads((prompts._ROOT / resource).read_text())
+    system = labels.system_prompt()
+    assert all(f'{key}：{meanings[key]}' in system for key in keys)
+
+    monkeypatch.setattr(prompts, '_ROOT', tmp_path)
+    path = tmp_path / resource
+    path.parent.mkdir()
+    for changed in ({k: v for k, v in meanings.items() if k != keys[0]}, meanings | {'unregistered': '新类别'}):
+        path.write_text(json.dumps(changed))
+        with pytest.raises(ValueError, match='labels.json'):
+            labels.system_prompt()
 
 
 def test_labels_return_in_title_order_and_keep_the_audit(monkeypatch):

@@ -29,6 +29,11 @@ class LabelError(ValueError):
     """The model did not return exactly one known label for every title of the batch."""
 
 
+def system_prompt() -> str:
+    labels = load_texts('announcement/labels.json', *SEVERITY, source_order=True)
+    return render_prompt(INSTRUCTION_TEMPLATE, labels=labels)
+
+
 def submit_schema(count: int) -> dict:
     item = object_schema({'id': {'enum': list(range(1, count + 1))}, 'label': {'enum': list(SEVERITY)}})
     return object_schema({'labels': {'type': 'array', 'items': item}})
@@ -61,7 +66,7 @@ class LabelSession:
                  record_call: Callable[[dict], None]):
         self.task_id, self.titles, self.active_profile = scan_id, titles, active_profile
         self.record_call = record_call
-        self.system_prompt = render_prompt(INSTRUCTION_TEMPLATE)
+        self.system_prompt = system_prompt()
         self.audit = active_profile.instruction_audit(INSTRUCTION_TEMPLATE, self.system_prompt)
         # Runner startup gets a grace period; the runner caps the request itself at model_call_seconds.
         self.deadline = time.monotonic() + active_profile.profile.limits.model_call_seconds + 60

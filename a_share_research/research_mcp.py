@@ -224,6 +224,11 @@ def _holdings_status(material: Material) -> str | None:
     return snapshot["status"] if snapshot else None
 
 
+def _choices(values: tuple[str, ...]) -> dict[str, str]:
+    """Allow ordered lists and strict lookup by the actual contract key, never its position."""
+    return {name: name for name in values}
+
+
 def _author_fields(material: Material) -> dict:
     """Only the author sees this request's agenda and the program's valuation constraints."""
     prior = material.extra.get("prior")
@@ -233,7 +238,7 @@ def _author_fields(material: Material) -> dict:
                 discovery=request.trigger if isinstance(request, report.DiscoveryScreenRun) else None,
                 years=valuation.years(material.table), next_period=forecasts.next_period(base) if base else None,
                 hurdle_pct=f"{float(valuation.HURDLE_RATE) * 100:g}",
-                verdicts=report.VERDICTS)
+                verdicts=_choices(report.VERDICTS))
 
 
 def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None,
@@ -246,10 +251,10 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
     return {"system_prompt": render_prompt("research/author_system.j2", headings=memo.HEADINGS),
             "prompt": render_prompt("research/author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
                                     headings=memo.HEADINGS, bases={key: labels[key] for key in valuation.PROFIT_BASES},
-                                    scenarios=valuation.SCENARIOS, no_evidence=sorted(agenda.NO_EVIDENCE),
-                                    dispositions=get_args(report.Disposition), operators=stance.OPERATORS,
+                                    scenarios=_choices(valuation.SCENARIOS), no_evidence=sorted(agenda.NO_EVIDENCE),
+                                    dispositions=_choices(get_args(report.Disposition)), operators=stance.OPERATORS,
                                     budget=_budget_view(model_calls, run_seconds),
-                                    actions=stance.ACTIONS, confidence=forecasts.CONFIDENCE,
+                                    actions=_choices(stance.ACTIONS), confidence=forecasts.CONFIDENCE,
                                     min_forecasts=forecasts.MIN_FORECASTS, risk_statuses=agenda.RISK_STATUSES,
                                     checkpoint_statuses=agenda.CHECKPOINT_STATUSES,
                                     last_rejection=last_rejection, **_author_fields(material))}

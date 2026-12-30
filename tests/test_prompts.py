@@ -26,6 +26,31 @@ def review_prompt(mat, draft):
     return research_mcp.review_prompt(mat, submission, draft=draft, doubts=[])
 
 
+def test_decision_meanings_do_not_depend_on_choice_order(monkeypatch):
+    from typing import Literal, get_args
+
+    from jinja2 import UndefinedError
+
+    from a_share_research import report as reports, stance
+
+    case = material()
+    case.extra["events"] = [{"id": "D1"}]
+    original = author_prompt(case)["prompt"]
+    expected = original
+    for module, key in ((reports, "VERDICTS"), (stance, "ACTIONS"), (reports, "Disposition")):
+        choices = get_args(reports.Disposition) if key == "Disposition" else getattr(module, key)
+        reordered = choices[::-1]
+        expected = expected.replace(" | ".join(choices), " | ".join(reordered))
+        monkeypatch.setattr(module, key, Literal[*reordered] if key == "Disposition" else reordered)
+    monkeypatch.setattr(valuation, "SCENARIOS", valuation.SCENARIOS[::-1])
+    # Only the lists may follow the new order, never the meanings or the example's scenario keys.
+    assert author_prompt(case)["prompt"] == expected != original
+
+    monkeypatch.setattr(stance, "ACTIONS", tuple(a for a in stance.ACTIONS if a != "等证据"))
+    with pytest.raises(UndefinedError):
+        author_prompt(case)
+
+
 def test_research_system_prompts_are_invariant_to_run_inputs():
     mat = material()
     draft = BODY[39]

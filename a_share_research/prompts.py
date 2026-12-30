@@ -16,14 +16,14 @@ def render_prompt(template: str, **facts: object) -> str:
     return _ENV.get_template(template).render(**facts)
 
 
-def load_texts(resource: str, *keys: str) -> dict[str, str]:
-    """Load shipped text in contract order. An asset cannot define tools or answer choices."""
+def load_texts(resource: str, *keys: str, source_order: bool = False) -> dict[str, str]:
+    """Verify the contract's keys. Prose can order them independently of the tool schema."""
     values = gate.loads_strict((_ROOT / resource).read_text(encoding="utf-8"))
     if not isinstance(values, dict) or values.keys() != set(keys):
         raise ValueError(f"{resource}: expected keys {keys}")
     if any(not isinstance(v, str) or not v.strip() for v in values.values()):
         raise ValueError(f"{resource}: expected non-empty text")
-    return {key: values[key] for key in keys}
+    return values if source_order else {key: values[key] for key in keys}
 
 
 def wording_version(capability: str, *, tools: bool = True) -> str:
