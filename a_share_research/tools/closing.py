@@ -65,7 +65,7 @@ def ledger_reminder(conn, day: str) -> str:
     text = '🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的资金决定才会按最新持仓计算；没有就不用管。'
     matches = capital_execution.match(conn, scope, records)
     done = {f['code'] for f in matches.fills(advice) if f['filled'] >= f['shares']}
-    answered = capital_recommendations.latest_responses(conn, advice['id'])['owner_responses']
+    answered = capital_recommendations.latest_responses(conn, advice['id'])
     codes = [leg['code'] for leg in advice['executable_legs']
              if leg['valid_until'] >= day and leg['code'] not in done and leg['code'] not in answered]
     if codes:

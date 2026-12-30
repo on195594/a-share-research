@@ -2,9 +2,9 @@
 <strong>{{ entry.label }}</strong>{% if entry.note %}<p class="response-note">{{ entry.note }}</p>{% endif %}
 <time class="small muted" datetime="{{ entry.created_at }}">{{ entry.created_at | shanghai_minute }}</time>
 {% endmacro %}
-{% macro history(entries, title) %}
+{% macro history(entries) %}
 {% if entries %}
-<details class="block small"><summary>{{ title }} {{ entries | length }} 条</summary>
+<details class="block small"><summary>此前记录 {{ entries | length }} 条</summary>
   <ul class="list">{% for entry in entries %}<li>{{ record(entry) }}</li>{% endfor %}</ul>
 </details>
 {% endif %}
@@ -40,7 +40,7 @@
         {% if latest %}
           {% if full %}<p class="small muted">当时的记录</p>{% endif %}
           {{ record(latest) }}
-          {{ history(item.history[1:], '此前记录') }}
+          {{ history(item.history[1:]) }}
         {% elif full %}<p class="small muted">无需说明</p>
         {% elif item.pending and writable %}<p class="small muted">未说明</p>{% endif %}
       </div>
@@ -74,5 +74,4 @@
     {% endif %}
   </article>
   {% endfor %}
-  {{ history(view.response_history, '旧版整案记录') }}
 </section>

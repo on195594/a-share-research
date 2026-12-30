@@ -3,7 +3,7 @@
   "account_portfolio_analysis.task_id": "已受理任务的编号，只读查回状态和原报告",
   "account_portfolio_analysis.latest": "true 时只读当前绑定账户最近一次持仓分析，不新建任务",
   "account_portfolio_analysis.question": "仅随 request_id 选填：持有人这次想弄清的具体问题，用其原意，不夹带已有研报或政策结论；省略则通盘分析",
-  "capital_decision_respond.code": "主案中要登记的六位证券代码。只有主案仅一只证券时可省略",
+  "capital_decision_respond.code": "主案中要登记的六位证券代码，每次只填一只",
   "capital_decision_respond.response": "waiting 等价格、disagreed 不同意、missed 没来得及、other 其他",
   "capital_decision_respond.note": "一句话备注（≤300 字）；other 必须写明具体原因，其他选项可省略",
   "capital_recommendation.compact": "默认 true 精简参考字段（保留适用性、交易腿、filled_shares、挂单价、理由、推翻证据、现金与风险、警示与处理记录）；false 返回完整内容",

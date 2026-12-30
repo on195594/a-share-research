@@ -66,7 +66,7 @@ class CapitalCorrection(Arguments):
 
 class CapitalDecisionRespond(Arguments):
     recommendation_id: int = Field(gt=0)
-    code: reconciliation.Code | None = None
+    code: reconciliation.Code
     response: capital_recommendations.ResponseChoice
     note: str | None = Field(default=None, max_length=capital_recommendations.MAX_RESPONSE_NOTE)
 
@@ -501,7 +501,7 @@ class CapitalApplicability(TypedDict):
 
 class CapitalOwnerResponse(TypedDict):
     id: int
-    code: str | None
+    code: str
     recommendation_id: int
     response: capital_recommendations.ResponseChoice
     label: str
@@ -535,8 +535,7 @@ class CapitalRecommendationItem(TypedDict):
     versus_previous: NotRequired[dict | None]
     superseded_by: int | None
     correction: dict | None
-    owner_response: NotRequired[CapitalOwnerResponse | None]
-    owner_responses: NotRequired[dict[str, CapitalOwnerResponse]]
+    owner_responses: dict[str, CapitalOwnerResponse]
 
 
 @with_config(_OPEN)

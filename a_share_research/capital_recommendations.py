@@ -509,25 +509,22 @@ def _response_row(row: sqlite3.Row) -> dict[str, Any]:
     )
 
 
-def response_history(conn: sqlite3.Connection, recommendation_id: int) -> dict[str | None, list[dict]]:
-    """Newest first within each security. NULL belongs only to the old plan-wide history."""
-    groups: dict[str | None, list[dict]] = {}
+def response_history(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, list[dict]]:
+    """Newest first within each security."""
+    groups: dict[str, list[dict]] = {}
     for row in conn.execute(
         'SELECT id, recommendation_id, code, response, note, created_at FROM capital_responses '
-        'WHERE recommendation_id=? ORDER BY code, id DESC', (recommendation_id,),
+        'WHERE recommendation_id=? AND code IS NOT NULL ORDER BY code, id DESC', (recommendation_id,),
     ):
         groups.setdefault(row['code'], []).append(_response_row(row))
     return groups
 
 
-def latest_responses(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, Any]:
-    groups = response_history(conn, recommendation_id)
-    legacy = groups.pop(None, [])
-    return dict(owner_response=legacy[0] if legacy else None,
-                owner_responses={code: items[0] for code, items in groups.items()})
+def latest_responses(conn: sqlite3.Connection, recommendation_id: int) -> dict[str, dict]:
+    return {code: items[0] for code, items in response_history(conn, recommendation_id).items()}
 
 
-def _response_code(conn: sqlite3.Connection, scope: str | None, recommendation_id: int, code: str | None) -> str:
+def _check_response_target(conn: sqlite3.Connection, scope: str | None, recommendation_id: int, code: str) -> None:
     row = conn.execute("""
         SELECT r.account_scope, r.proposal ->> '$.decision' AS decision, r.ruling -> '$.legs' AS legs,
                (SELECT max(id) FROM capital_recommendations newer
@@ -545,18 +542,12 @@ def _response_code(conn: sqlite3.Connection, scope: str | None, recommendation_i
         raise research_queries.RequestError(f"这份建议已被 #{row['corrected_by']} 更正，请对更正后的建议登记", 409)
     if row['newer_id'] is not None:
         raise research_queries.RequestError(f"这份建议已被同日更新的 #{row['newer_id']} 取代，请对最新建议登记", 409)
-    legs = json.loads(row['legs'])
-    if code is None:
-        if len(legs) != 1:
-            raise research_queries.RequestError('请指定这份建议中要登记的证券代码', 422)
-        code = legs[0]['code']
-    if not any(leg['code'] == code and leg['executed_shares'] for leg in legs):
+    if not any(leg['code'] == code and leg['executed_shares'] for leg in json.loads(row['legs'])):
         raise research_queries.RequestError('该证券不在这份建议的获准调仓清单中', 422)
-    return code
 
 
 def record_response(conn: sqlite3.Connection, scope: str | None, recommendation_id: int,
-                    response: str, note: str | None = None, *, code: str | None = None, created_by: int) -> dict[str, Any]:
+                    response: str, note: str | None = None, *, code: str, created_by: int) -> dict[str, Any]:
     """Append an owner response inside the caller's authorized write transaction; exact repeats return the latest row."""
     if response not in RESPONSE_LABELS:
         raise research_queries.RequestError(f'处理结果无效：{response}', 422)
@@ -565,8 +556,8 @@ def record_response(conn: sqlite3.Connection, scope: str | None, recommendation_
         raise research_queries.RequestError(f'备注不能超过 {MAX_RESPONSE_NOTE} 字', 422)
     if response == 'other' and not clean_note:
         raise research_queries.RequestError('选择「其他」时请写明具体原因', 422)
-    code = _response_code(conn, scope, recommendation_id, code)
-    current = latest_responses(conn, recommendation_id)['owner_responses'].get(code)
+    _check_response_target(conn, scope, recommendation_id, code)
+    current = latest_responses(conn, recommendation_id).get(code)
     if current is not None and current['response'] == response and current['note'] == clean_note:
         return current
     row = conn.execute(

@@ -12,7 +12,7 @@
 {%- if item.id %}<a href="/capital/{{ item.id }}">{{ {'keep': '维持', 'change': '调仓', 'rejected': '调仓，全部被拒'}[item.status] }}</a>
   {%- for leg in item.legs %}{{ '：' if loop.first else '、' }}<span class="nowrap">{{ trade(leg) }}</span>{% endfor %}
   {%- if item.owner_responses %}<br><span class="small">处理记录：{% for leg in item.legs if leg.code in item.owner_responses %}{{ '；' if not loop.first }}<a class="response-link" href="/capital/{{ item.id }}#response-{{ leg.code }}">{{ names.get(leg.code) or leg.code }}：{{ item.owner_responses[leg.code].label }}</a>{% endfor %}</span>{% endif %}
-  {%- if item.owner_response %} <a class="small" href="/capital/{{ item.id }}#response">旧版整案记录：{{ item.owner_response.label }}</a>{% endif %}{% endif %}
+{%- endif %}
 {%- if item.task %}{{ '；' if item.id }}<span{% if item.task.status == 'failed' %} class="flag"{% endif %}>{{ '资金决定失败：' ~ (item.task.error or '未记录原因') if item.task.status == 'failed' else '资金决定生成中' }}</span>
 {%- elif not item.id %}<span class="muted">{{ '资金决定待生成' if item.status == 'pending' else '没有资金决定记录' }}</span>{% endif %}
 {%- endmacro %}

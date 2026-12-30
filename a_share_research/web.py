@@ -416,7 +416,7 @@ def capital_detail(request: Request, recommendation_id: int):
 
 @pages.post("/capital/{recommendation_id}/response")
 async def capital_respond(request: Request, recommendation_id: int, response: str = Form(""),
-                          code: str | None = Form(None), note: str = Form(""), csrf: str = Form("")):
+                          code: str = Form(...), note: str = Form(""), csrf: str = Form("")):
     session = current_session(request)
     if error := owner_form_error(request, session, csrf, "请返回资金建议页面重新提交。"):
         return error

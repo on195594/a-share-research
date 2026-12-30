@@ -22,7 +22,6 @@
     {% if recommendation %}
     <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time></p>
     <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
-    {% if recommendation.owner_response %}<a href="/capital/{{ recommendation.id }}#response">旧版整案记录：{{ recommendation.owner_response.label }}</a>{% endif %}
     {% endif %}
   </div>
   {% if task %}
@@ -53,7 +52,7 @@
   {% elif recommendation %}
   <p class="decision-call">这份建议已不适用</p>
   <p class="decision-note">{{ applicability.reason }}</p>
-  {% if recommendation.decision == 'change' and not recommendation.owner_response %}<a class="response-link small" href="/capital/{{ recommendation.id }}#response">查看逐股处理记录</a>{% endif %}
+  {% if recommendation.decision == 'change' %}<a class="response-link small" href="/capital/{{ recommendation.id }}#response">查看逐股处理记录</a>{% endif %}
   {% elif not task %}
   <p class="decision-note">收盘建议尚未生成。</p>
   {% endif %}

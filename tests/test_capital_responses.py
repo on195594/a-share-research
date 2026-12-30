@@ -93,7 +93,7 @@ def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path, monk
         assert db.check_ready(conn) == db.SCHEMA_VERSION
         owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
         rec_id = _seed_change(conn, owner)
-        saved = recs.record_response(conn, 'fixture-pool', rec_id, 'waiting', '等挂单价', created_by=owner.key_id)
+        saved = recs.record_response(conn, 'fixture-pool', rec_id, 'waiting', '等挂单价', code='600981', created_by=owner.key_id)
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
             conn.execute("UPDATE capital_responses SET response='missed' WHERE id=?", (saved['id'],))
         with pytest.raises(sqlite3.IntegrityError, match='append-only'):
@@ -111,13 +111,11 @@ def test_v54_keeps_original_history_separate_from_each_stock(tmp_path, monkeypat
             conn.execute("INSERT INTO capital_responses VALUES (27, ?, 'waiting', '原始整案', ?, ?)",
                          (rid, owner.key_id, db.now()))
     with closing(db.migrate_database(path)) as conn:
-        assert recs.latest_responses(conn, rid)['owner_responses'] == {}
+        assert recs.response_history(conn, rid) == {}
+        assert conn.execute('SELECT note FROM capital_responses WHERE id=27').fetchone()[0] == '原始整案'
         saved = recs.record_response(conn, 'fixture-pool', rid, 'waiting', '原始整案',
                                      code='601899', created_by=owner.key_id)
-        latest = recs.latest_responses(conn, rid)
-        assert latest['owner_response']['id'] == 27
-        assert latest['owner_response']['note'] == '原始整案'
-        assert saved['id'] > 27 and latest['owner_responses'] == {'601899': saved}
+        assert saved['id'] > 27 and recs.latest_responses(conn, rid) == {'601899': saved}
 
 
 def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monkeypatch):  # noqa: F811
@@ -129,19 +127,22 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     # Expired change recommendation IS allowed for backfill.
     expired_rec = _seed_change(conn, ctx.principal, close_day='2026-12-01', valid_until='2026-12-02',
                                scope=scope, code=code)
+    with pytest.raises(ToolError) as exc:
+        invoke(ctx, 'capital_decision_respond', dict(recommendation_id=expired_rec, response='waiting'))
+    assert exc.value.status == 422 and recs.response_history(conn, expired_rec) == {}
     first = invoke(ctx, 'capital_decision_respond', {
-        'recommendation_id': expired_rec, 'response': 'waiting', 'note': '  等更好价格  ',
+        'recommendation_id': expired_rec, 'code': code, 'response': 'waiting', 'note': '  等更好价格  ',
     })['data']
     assert first['response'] == 'waiting' and first['label'] == '等价格' and first['note'] == '等更好价格'
     # Exact duplicate returns the same record without appending a row.
     repeat = invoke(ctx, 'capital_decision_respond', {
-        'recommendation_id': expired_rec, 'response': 'waiting', 'note': '等更好价格',
+        'recommendation_id': expired_rec, 'code': code, 'response': 'waiting', 'note': '等更好价格',
     })['data']
     assert repeat == first
     assert conn.execute('SELECT count(*) FROM capital_responses WHERE recommendation_id=?', (expired_rec,)).fetchone()[0] == 1
     # Updating appends a new row; latest wins and history is preserved.
     second = invoke(ctx, 'capital_decision_respond', {
-        'recommendation_id': expired_rec, 'response': 'disagreed', 'note': None,
+        'recommendation_id': expired_rec, 'code': code, 'response': 'disagreed', 'note': None,
     })['data']
     assert second['id'] > first['id'] and second['response'] == 'disagreed' and second['note'] is None
     assert [r['id'] for r in recs.response_history(conn, expired_rec)[code]] == [second['id'], first['id']]
@@ -150,38 +151,38 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     # Reject keep decision.
     keep_rec = _seed_change(conn, ctx.principal, close_day='2026-12-03', scope=scope, decision='keep', code=code)
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': keep_rec, 'response': 'missed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': keep_rec, 'code': code, 'response': 'missed'})
     assert exc.value.status == 409
 
     # Reject foreign scope and nonexistent id.
     foreign = _seed_change(conn, ctx.principal, close_day='2026-12-04', scope=scope + ':other', code=code)
     for bad_id in (foreign, 99999):
         with pytest.raises(ToolError) as exc:
-            invoke(ctx, 'capital_decision_respond', {'recommendation_id': bad_id, 'response': 'missed'})
+            invoke(ctx, 'capital_decision_respond', {'recommendation_id': bad_id, 'code': code, 'response': 'missed'})
         assert exc.value.status == 404
 
     # Reject superseded same-day recommendation.
     old_same_day = _seed_change(conn, ctx.principal, close_day='2026-12-05', scope=scope, code=code)
     new_same_day = _seed_change(conn, ctx.principal, close_day='2026-12-05', scope=scope, code=code)
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': old_same_day, 'response': 'missed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': old_same_day, 'code': code, 'response': 'missed'})
     assert exc.value.status == 409
-    assert invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'missed'})['data']['response'] == 'missed'
+    assert invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'code': code, 'response': 'missed'})['data']['response'] == 'missed'
 
     # Reject corrected recommendation.
     orig = _seed_change(conn, ctx.principal, close_day='2026-12-06', scope=scope, code=code)
     corr = _seed_change(conn, ctx.principal, close_day='2026-12-06', scope=scope, code=code)
     recs.record_correction(conn, corr, orig, '修正理由', created_by=ctx.principal.key_id)
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': orig, 'response': 'missed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': orig, 'code': code, 'response': 'missed'})
     assert exc.value.status == 409
 
     # Reject invalid choice and overly long note.
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'followed'})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'code': code, 'response': 'followed'})
     assert exc.value.status == 422
     with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'response': 'waiting', 'note': 'x' * 301})
+        invoke(ctx, 'capital_decision_respond', {'recommendation_id': new_same_day, 'code': code, 'response': 'waiting', 'note': 'x' * 301})
     assert exc.value.status == 422
 
     # Reject revoked / unauthorized principal.
@@ -189,7 +190,7 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     api_keys.revoke(conn, revoked.key_id)
     with pytest.raises(ToolError) as exc:
         invoke(Context(conn, ctx.database, revoked), 'capital_decision_respond',
-               {'recommendation_id': new_same_day, 'response': 'missed'})
+               {'recommendation_id': new_same_day, 'code': code, 'response': 'missed'})
     assert exc.value.status == 403
 
 
@@ -222,7 +223,7 @@ def test_two_stocks_independent_history_and_partial_fills(account, monkeypatch):
     assert second['note'] == '只买一半'
     for compact in (True, False):
         rec = invoke(ctx, 'capital_recommendation', dict(recommendation_id=rid, compact=compact))['data']['recommendation']
-        assert rec['owner_response'] is None
+        assert 'owner_response' not in rec
         assert rec['owner_responses'] == {'600981': sell, '601899': second}
     trade(ctx, 1, 100, 29, at='2026-11-30T11:00:00+08:00', held=200, cash=9200)
     b = overview.capital_detail(conn, rid)['response_items'][1]
@@ -262,7 +263,7 @@ def test_response_never_enters_model_inputs_or_changes_scores(account, monkeypat
     rec_before = overview.capital_recommendation(conn, scope, rec_id)['recommendation']
 
     invoke(ctx, 'capital_decision_respond', {
-        'recommendation_id': rec_id, 'response': 'disagreed', 'note': SENTINEL,
+        'recommendation_id': rec_id, 'code': code, 'response': 'disagreed', 'note': SENTINEL,
     })
 
     scores_after = overview.capital_scores(conn, scope)
@@ -339,8 +340,12 @@ def test_web_capital_response_form_csrf_home_link_and_daily_review(account, web_
         assert error.select_one(f'#response-{code} input[value=other][checked]')
         assert not error.select_one('#response-601899 [role=alert]')
 
+        missing = client.post(f'/capital/{rec_id}/response', data={'response': 'waiting', 'csrf': csrf},
+                              headers={'Origin': web.settings.base_url})
+        assert missing.status_code == 422 and recs.response_history(conn, rec_id) == {}
+
         # Bad CSRF rejected.
-        bad_csrf = client.post(f'/capital/{rec_id}/response', data={'response': 'waiting', 'csrf': 'bad'},
+        bad_csrf = client.post(f'/capital/{rec_id}/response', data={'code': code, 'response': 'waiting', 'csrf': 'bad'},
                                headers={'Origin': web.settings.base_url})
         assert bad_csrf.status_code == 403
 
