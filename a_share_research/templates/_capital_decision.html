@@ -15,66 +15,77 @@
   <a class="response-link small" href="/capital/{{ recommendation.id }}#response-{{ leg.code }}"><span class="visually-hidden">{{ leg.name or leg.code }}：</span>{% if full %}当时的记录：{% endif %}{{ entry.label if entry else '记原因' }}</a>
   {% endif %}
 {% endmacro %}
+{% set legs = changes|map(attribute='legs')|sum(start=[]) %}
 <section class="decision{% if live %} live{% endif %}" aria-labelledby="decision-title">
-<div class="decision-head">
-  <div class="decision-meta">
-    <h2 id="decision-title">资金决定</h2>
-    {% if recommendation %}
-    <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time></p>
-    <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
+  <header class="decision-head">
+    <div class="decision-meta">
+      <h2 id="decision-title">资金决定{% if live %} ·
+        {% if recommendation.decision == 'keep' %}维持现状
+        {% elif legs and not legs|rejectattr('status', 'equalto', 'rejected')|list %}调仓全部被拒
+        {% else %}调仓{% endif %}
+      {% endif %}</h2>
+      {% if recommendation %}
+      <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time>{{ ' · 你已更正' if recommendation.correction }}</p>
+      <a href="/capital/{{ recommendation.id }}">依据与执行 <span aria-hidden="true">→</span></a>
+      {% endif %}
+    </div>
+    {% if changes %}
+      <ul class="decision-effects" aria-label="裁决后的变化">
+        <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
+        <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
+        {% if plan and plan.market_exposure_pct is defined %}<li>股票和 ETF 合计仓位 {{ moved(recommendation.comparison.keep.market_exposure_pct, plan.market_exposure_pct, '.1f', '%') }}</li>{% endif %}
+      </ul>
+      {{ worst_case(recommendation, only_problems=true) }}
     {% endif %}
-  </div>
+  </header>
+  <div class="decision-body">
   {% if task %}
   <p class="{{ 'notice caution' if task.status == 'failed' else 'decision-note' }}"><span class="date">{{ task.close_day }} 收盘</span> 建议{{ {'queued': '排队中', 'running': '生成中', 'failed': '生成失败'}[task.status] }}{% if task.status == 'failed' %} · {{ task.error }}{% endif %}</p>
   {% endif %}
   {% if recommendation and recommendation.policy_notice %}<p class="notice caution">{{ recommendation.policy_notice }}</p>{% endif %}
-  {% if live and recommendation.decision == 'keep' %}
-  <p class="decision-call">维持现状</p>
-  {% elif live %}
-  {% if recommendation.trade_notice %}<p class="decision-note">{{ recommendation.trade_notice }}</p>{% endif %}
-  <ul class="decision-calls">
-    {% for change in changes %}
-    <li>
-      <div>{% for leg in change.legs %}<p class="decision-call">{{ leg_title(leg) }} {{ response_link(leg) }}</p>
-        {%- if leg.filled_shares %}<p class="small"><strong>已成交 {{ leg.filled_shares }} 股{{ '，还剩 ' ~ (leg.executed_shares - leg.filled_shares) ~ ' 股' if leg.filled_shares < leg.executed_shares }}</strong></p>{% endif %}
-        {%- if not leg.filled_shares or leg.filled_shares < leg.executed_shares %}{{ leg_order(leg, basis=false) }}{% endif %}{% endfor %}
-        <p class="small">资金去向：{{ change.funding_source }} → {{ change.destination }}</p></div>
-      {{ window(change) }}
-    </li>
-    {% endfor %}
-  </ul>
-  <ul class="decision-effects" aria-label="裁决后的变化">
-    <li>现金 {{ moved(recommendation.comparison.keep.cash_yuan if recommendation.comparison else none, recommendation.cash_after, ',.0f', '元') }}</li>
-    <li>组合止损风险 {{ moved(risk_before, recommendation.total_stop_risk_pct, '.1f', '%') }}</li>
-    {% if plan and plan.market_exposure_pct is defined %}<li>股票和 ETF 合计仓位 {{ moved(recommendation.comparison.keep.market_exposure_pct, plan.market_exposure_pct, '.1f', '%') }}</li>{% endif %}
-  </ul>
-  {{ worst_case(recommendation, only_problems=true) }}
-  {% elif recommendation %}
-  <p class="decision-call">这份建议已不适用</p>
-  <p class="decision-note">{{ applicability.reason }}</p>
-  {% if recommendation.decision == 'change' %}<a class="response-link small" href="/capital/{{ recommendation.id }}#response">查看逐股处理记录</a>{% endif %}
-  {% elif not task %}
-  <p class="decision-note">收盘建议尚未生成。</p>
-  {% endif %}
-</div>
-{% if live %}
-<div class="decision-body">
-  {% if recommendation.decision == 'keep' %}{{ lead(recommendation.keep_reason) }}{% endif %}
-  {% for change in changes %}
-  <div class="decision-change-why">
-    {% if changes | length > 1 %}<h3>{% for leg in change.legs %}{{ '、' if not loop.first }}{{ leg.name or leg.code }}{% endfor %}</h3>{% endif %}
-    {% for leg in change.legs if leg.status != 'executable' %}
-    <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
-    {% endfor %}
-    {{ lead(change.reason_vs_keep) }}
-    <dl class="change-reasons">
-      <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
-      {% for leg in change.legs if leg.latest_check is defined %}
-      <div><dt>后续披露</dt><dd>{{ leg.name or leg.code }} · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</dd></div>
+  {% if live %}
+    {% if recommendation.trade_notice %}<p class="decision-note">{{ recommendation.trade_notice }}</p>{% endif %}
+    {% if recommendation.decision == 'keep' %}{{ lead(recommendation.keep_reason) }}{% endif %}
+    {% if changes %}
+    <ul class="decision-calls">
+      {% for change in changes %}
+      <li>
+        <div class="route"><strong>{{ change.funding_source }} → {{ change.destination }}</strong><span>{{ window(change) }}</span></div>
+        {% for leg in change.legs %}
+        <div class="order-line">
+          <div>
+            <p class="decision-call">{{ leg_title(leg) }}</p>
+            {% if leg.filled_shares %}<p class="small"><strong>已成交 {{ leg.filled_shares }} 股{{ '，还剩 ' ~ (leg.executed_shares - leg.filled_shares) ~ ' 股' if leg.filled_shares < leg.executed_shares }}</strong></p>{% endif %}
+          </div>
+          {% if not leg.filled_shares or leg.filled_shares < leg.executed_shares %}{{ leg_order(leg, basis=false) }}{% endif %}
+          {{ response_link(leg) }}
+        </div>
+        {% endfor %}
+        <div class="decision-change-why">
+          {% for leg in change.legs if leg.status != 'executable' %}
+          <p class="flag">{{ (leg.name or leg.code) ~ ' · ' if change.legs | length > 1 }}{{ '已拒绝' if leg.status == 'rejected' else '已调整' }} · {{ leg.detail }}</p>
+          {% endfor %}
+          {{ lead(change.reason_vs_keep) }}
+          <dl class="change-reasons">
+            <div><dt class="flag">推翻证据</dt><dd>{{ change.invalidating_evidence }}</dd></div>
+            {% for leg in change.legs if leg.latest_check is defined %}
+            <div><dt>后续披露</dt><dd>{{ leg.name or leg.code }} · {{ leg.latest_check.announced }} · {{ leg.latest_check.label }}</dd></div>
+            {% endfor %}
+          </dl>
+        </div>
+      </li>
       {% endfor %}
-    </dl>
+    </ul>
+    {% endif %}
+    {% if not recommendation.correction %}
+    <a class="trail-link" href="/capital/{{ recommendation.id }}#evidence-trail">核对 AI 取证过程 <span aria-hidden="true">↗</span></a>
+    {% endif %}
+  {% elif recommendation %}
+    <p class="decision-note flag">这份建议已不适用</p>
+    <p>{{ applicability.reason }}</p>
+    {% if recommendation.decision == 'change' %}<a class="response-link small" href="/capital/{{ recommendation.id }}#response">查看逐股处理记录</a>{% endif %}
+  {% elif not task %}
+    <p>收盘建议尚未生成。</p>
+  {% endif %}
   </div>
-  {% endfor %}
-</div>
-{% endif %}
 </section>

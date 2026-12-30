@@ -112,6 +112,28 @@ for (const link of document.querySelectorAll('.report a[href^="?scope=1#"], .rep
   link.setAttribute("href", link.hash);
 }
 
+// Long portfolio answers use the same sticky chapter navigation as reports.
+// Treat model headings as text only; fragment names are generated locally.
+const index = document.querySelector(".answer-index");
+if (index) {
+  const sections = document.querySelectorAll("#analysis article > h2");
+  if (sections.length > 1) {
+    sections.forEach((heading, i) => {
+      heading.id = "answer-section-" + (i + 1);
+      heading.tabIndex = -1;
+      const entry = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = "#" + heading.id;
+      const label = document.createElement("span");
+      label.textContent = heading.textContent;
+      link.append(label);
+      entry.append(link);
+      index.firstElementChild.append(entry);
+    });
+    index.hidden = false;
+  }
+}
+
 // A link to a claim or data block inside a folded <details> opens every fold around it.
 function reveal() {
   let id;
@@ -359,20 +381,92 @@ if (main) {
   else window.addEventListener("load", start, { once: true });
 }
 
-// Draft only: retain the saved parent form, require an explicit submit, never overwrite a draft.
-document.addEventListener("click", (event) => {
-  const link = event.target.closest?.("[data-followup-location]");
-  const field = document.getElementById("followup");
+// Shortcuts only edit the local question. Never attach the ledger to a research form.
+for (const el of document.querySelectorAll(".suggestions, .row-ask")) el.hidden = false;
+for (const button of document.querySelectorAll("button[data-draft]")) {
+  button.addEventListener("click", () => {
+    const field = button.form?.elements.question || document.getElementById("analysis-ask");
+    const draft = button.dataset.draft;
+    if (!field.value.includes(draft)) {
+      const next = field.value.trim() ? field.value + "\n" + draft : draft;
+      if (next.length <= field.maxLength) {
+        field.setRangeText(next, 0, field.value.length, "end");
+      } else {
+        field.setCustomValidity("问题太长，无法追加。请先精简已有内容。");
+        field.reportValidity();
+        field.setCustomValidity("");
+      }
+    }
+    field.focus();
+    field.scrollIntoView({ block: "center" });
+  });
+}
+
+// The signed parent form moves to the claim and back. Escape preserves the draft and reading position.
+const dialog = document.getElementById("question-dialog");
+if (dialog?.showModal) {
+  const form = document.getElementById("followup-form");
+  const field = form.elements.question;
   const status = document.getElementById("followup-status");
-  if (!link || !field || !status) return;
-  event.preventDefault();
-  if (field.value.trim()) {
-    status.textContent = "已保留你正在编辑的问题；可修改后提交。";
-  } else {
-    const prefix = `请继续研究原报告 ${link.dataset.followupLocation}，哪些证据会改变判断，还需要核对什么？`;
-    const draft = `${prefix}\n原文：${link.dataset.followupText}`;
-    field.value = draft.length <= field.maxLength ? draft : prefix;
-    status.textContent = "已带入原报告条目。请检查、修改后点击继续追问。";
+  dialog.querySelector("button").addEventListener("click", () => dialog.close());
+  dialog.addEventListener("close", () => dialog.before(form));
+  for (const link of document.querySelectorAll("[data-followup-location]")) {
+    link.addEventListener("click", (event) => {
+      if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      if (field.value.trim()) {
+        status.textContent = "已保留草稿，未添加新段落。清空问题后可重新选取。";
+      } else {
+        const prefix = "请用最新披露核查这段判断。有哪些相反证据？什么情况下需要改判？";
+        const draft = `${prefix}\n\n报告原文：${link.dataset.followupText}`;
+        field.value = draft.length <= field.maxLength ? draft : prefix + "\n原报告位置：" + link.dataset.followupLocation;
+        status.textContent = draft.length <= field.maxLength ? "已带入原文，可修改后提交。" : "原文较长，仅带入段落位置。";
+      }
+      dialog.append(form);
+      dialog.showModal();
+      field.focus();
+    });
   }
-  field.focus();
-});
+}
+
+// Scope is a view of the server's groups, not a second implementation of eligibility.
+const scopes = document.querySelector(".group-links");
+if (scopes) {
+  const table = document.querySelector(".library-table");
+  const title = document.getElementById("results");
+  const all = title.firstChild.textContent;
+  const select = (button) => {
+    const scope = button.dataset.scope;
+    for (const option of scopes.children) option.setAttribute("aria-pressed", String(option === button));
+    let total = 0;
+    for (const group of table.tBodies) {
+      let shown = 0;
+      for (const row of group.querySelectorAll("tr[id]")) {
+        row.hidden = !!scope && !row.classList.contains(scope);
+        if (!row.hidden) shown++;
+      }
+      group.hidden = !shown;
+      const count = group.querySelector(".group .count");
+      if (count) count.textContent = shown;
+      total += shown;
+    }
+    title.firstChild.textContent = scope ? "筛选结果 " : all;
+    title.lastElementChild.textContent = total + " 家";
+    for (const link of document.querySelectorAll(".library-sort a")) link.hash = scope ? "show-" + scope : "";
+  };
+  scopes.hidden = false;
+  for (const button of scopes.children) {
+    if (location.hash === "#show-" + button.dataset.scope) select(button);
+    button.addEventListener("click", () => {
+      select(button);
+      const scope = button.dataset.scope;
+      history.replaceState(history.state, "", location.pathname + location.search + (scope ? "#show-" + scope : ""));
+    });
+  }
+  // A company shortcut can point outside the selected group, even at the current hash.
+  for (const link of document.querySelectorAll('a[href^="#company-"]')) {
+    link.addEventListener("click", () => {
+      if (document.getElementById(link.hash.slice(1))?.hidden) select(scopes.firstElementChild);
+    });
+  }
+}

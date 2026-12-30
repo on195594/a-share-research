@@ -322,6 +322,30 @@ def test_no_model_for_missing_quotes_and_stale_after_post(web, owner_request, bo
     assert '空仓' in analysis.latest(conn, actor)['body']
 
 
+def test_desk_only_offers_questions_on_an_enabled_book_and_links_pending_work(web, owner_request, bound_book):
+    from bs4 import BeautifulSoup
+    from a_share_research import api_keys, portfolio_analysis as analysis
+
+    _, conn, actor, _, _ = bound_book
+
+    def desk():
+        return BeautifulSoup(web.home(owner_request('/')).body, 'html.parser')
+
+    form = 'form[action="/portfolio/analysis"]'
+    assert not desk().select_one(form)
+    api_keys.enable_web_proxy(conn)
+    prompt = desk().select_one(form)
+    assert prompt['method'] == 'post' and prompt.select_one('[name=csrf]')['value']
+    assert prompt.select_one('[name=request_id]')['value']
+    assert prompt.select_one('textarea')['maxlength'] == str(analysis.MAX_QUESTION)
+    assert analysis.history(conn, actor) == []
+    task = analysis.request(conn, actor, request_id='pending', question='检查 <script> 风险')
+    page = desk()
+    assert not page.select_one(form)
+    assert '检查 <script> 风险' in page.select_one(f'main a[href="{task["path"]}"]').get_text()
+    assert len(analysis.history(conn, actor)) == 1
+
+
 def test_question_reaches_the_author_and_past_answers_stay_reachable(web, owner_request, bound_book, quotes, monkeypatch):
     import json
     from bs4 import BeautifulSoup

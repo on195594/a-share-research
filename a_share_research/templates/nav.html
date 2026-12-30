@@ -18,9 +18,13 @@
 {%- endmacro %}
 {% block main %}
 <div class="overview">
-<div class="page-head page-title">
-  <h1>复盘</h1>
-</div>
+<header class="desk-heading">
+  <h1 class="page-title">复盘</h1>
+  <nav aria-label="复盘章节">
+    {% if view %}<a href="#daily">每日记录</a>{% endif %}
+    {% if closed and closed.cycles %}<a href="#closed-title">清仓教训</a>{% endif %}
+  </nav>
+</header>
 {% if error %}<p class="notice caution" role="alert">{{ error }}</p>{% endif %}
 {% if view %}
 {% set head = view.periods[0] %}
@@ -61,6 +65,18 @@
 <section class="policy-section daily" id="daily" aria-labelledby="daily-title">
 <header class="section-head">
   <h2 id="daily-title" tabindex="-1">每日复盘 <span class="date">{{ day.date }}</span></h2>
+  {% set dates = view.days|map(attribute='date')|list + view.pending_days %}
+  {% if dates|length > 1 %}
+  <form class="day-picker" action="/account/nav#daily" method="get">
+    <select name="day" aria-label="选择复盘交易日" required>
+      <option value="">跳到交易日</option>
+      {% for date in dates|reverse if date != day.date %}
+      <option value="{{ date }}">{{ date }}{{ ' · 待净值' if date > view.as_of }}</option>
+      {% endfor %}
+    </select>
+    <button class="link" type="submit">查看</button>
+  </form>
+  {% endif %}
   <nav class="day-nav" aria-label="切换交易日">
     {% if day.previous %}<a class="link" href="?day={{ day.previous }}#daily" rel="prev">前一日</a>{% endif %}
     {% if day.following %}<a class="link" href="?day={{ day.following }}#daily" rel="next">后一日</a>{% endif %}
@@ -111,7 +127,7 @@
   {% endif %}
 </ul>
 <details class="block" id="daily-nav">
-  <summary>换一天 · 逐日净值</summary>
+  <summary>逐日净值与出入金</summary>
   <div class="table-wrap" tabindex="0" role="region" aria-label="逐日净值">
   <table class="series-table">
     <thead><tr><th scope="col">日期</th>

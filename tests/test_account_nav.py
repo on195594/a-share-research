@@ -371,6 +371,10 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             nav_market['index'].pop(max(INDEX))
             recent = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')
             assert '收盘值缺失' in recent.select_one('.nav-performance').get_text()
+            # A day with no published NAV is still available for reviewing its decisions.
+            pending = recent.select_one('#daily h2').get_text()
+            choices = recent.select('#daily select option[value]:not([value=""])')
+            assert '2026-11-23' in pending and any(item['value'] == '2026-11-20' for item in choices)
             assert not recent.select('.notice.caution')
             nav_market['index'].clear()
             failed = BeautifulSoup((await browser.get('/account/nav')).text, 'html.parser')

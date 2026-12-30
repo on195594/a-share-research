@@ -1,3 +1,38 @@
+{% set states = {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'} %}
+
+{% macro spark() -%}
+<svg class="ask-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M10 4c.8 6 2 7.2 8 8-6 .8-7.2 2-8 8-.8-6-2-7.2-8-8 6-.8 7.2-2 8-8Z"/><path d="M19 2v6m-3-3h6"/></svg>
+{%- endmacro %}
+
+{% macro suggestions(items) %}
+<div class="suggestions" hidden>
+  {% for label, question in items %}<button type="button" data-draft="{{ question }}">{{ label }}</button>{% endfor %}
+</div>
+{% endmacro %}
+
+{% macro analysis_composer(csrf, request_id, max_question, retry='') %}
+<form action="/portfolio/analysis" method="post" class="search composer">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="request_id" value="{{ request_id }}">
+  <label class="visually-hidden" for="analysis-ask">想了解当前持仓的什么问题？</label>
+  <textarea id="analysis-ask" name="question" rows="3" maxlength="{{ max_question }}" placeholder="今天哪些持仓最值得重新审视？" aria-describedby="analysis-hint">{{ retry }}</textarea>
+  {{ suggestions([
+    ('集中风险', '哪些持仓看似分散，却依赖同一个风险因素？请列出依据。'),
+    ('盈亏归因', '今天哪些持仓贡献和拖累了收益？区分仓位与涨跌幅的影响。'),
+    ('反方观点', '如果今天空仓，哪些持仓最不值得重新买入？什么证据会推翻这个观点？')
+  ]) }}
+  <div class="send"><small>留空则通盘分析</small><button class="btn" type="submit">提交分析 <span aria-hidden="true">↑</span></button></div>
+  <p class="hint" id="analysis-hint">每次独立分析账本、行情和公开资料，不改变资金决定。新成交请先入账。</p>
+</form>
+{% endmacro %}
+
+{% macro claim_actions(entry, rows, sources, opened, location, label) %}
+<div class="item-actions">
+  {{ cites(entry, rows, sources, opened) }}
+  <a class="link" href="#more" data-followup-location="{{ location }}" data-followup-text="{{ entry.text }}" aria-label="围绕这项{{ label }}继续追问">{{ spark() }} 追问</a>
+</div>
+{% endmacro %}
+
 {% macro library_back(code) %}
 <a class="library-back" href="/research-library#company-{{ code[:6] }}" aria-label="返回研究库">
   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg>
@@ -59,7 +94,7 @@
 {% endmacro %}
 
 {% macro item(entry, index, rows, sources, section, focus, followup=false) %}
-  <li{% if section %} id="claim-{{ section }}-{{ index }}" tabindex="-1"{% endif %}><p>{{ entry.text }}</p>{% if entry.forecast is mapping %}{% set f = entry.forecast %}{% set r = rows.get(f.metric) or {} %}<p class="forecast">预测 · {{ r.label or f.metric }} <span class="date">{{ f.period }}</span>：<span class="num">{{ f.low }}–{{ f.high }}</span>{{ r.unit }}，把握 {{ f.confidence }}%</p>{% endif %}{% if followup %}<div class="item-actions">{{ cites(entry, rows, sources, focus == section ~ ':' ~ index) }}<a class="link" href="#more" data-followup-location="{{ section }}[{{ index }}]" data-followup-text="{{ entry.text }}" aria-label="围绕这项{{ '风险' if section == 'risks' else '检查点' }}继续追问">追问</a></div>{% else %}{{ cites(entry, rows, sources, focus == section ~ ':' ~ index) }}{% endif %}</li>
+  <li{% if section %} id="claim-{{ section }}-{{ index }}" tabindex="-1"{% endif %}><p>{{ entry.text }}</p>{% if entry.forecast is mapping %}{% set f = entry.forecast %}{% set r = rows.get(f.metric) or {} %}<p class="forecast">预测 · {{ r.label or f.metric }} <span class="date">{{ f.period }}</span>：<span class="num">{{ f.low }}–{{ f.high }}</span>{{ r.unit }}，把握 {{ f.confidence }}%</p>{% endif %}{% if followup %}{{ claim_actions(entry, rows, sources, focus == section ~ ':' ~ index, section ~ '[' ~ index ~ ']', '风险' if section == 'risks' else '检查点') }}{% else %}{{ cites(entry, rows, sources, focus == section ~ ':' ~ index) }}{% endif %}</li>
 {% endmacro %}
 
 {# `limit` keeps the first entries in view and folds the rest; a focused claim opens the fold. #}

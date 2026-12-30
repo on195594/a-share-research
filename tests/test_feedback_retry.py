@@ -63,6 +63,11 @@ def test_library_redisplays_research_without_dispatch_until_confirmed(server, mo
     monkeypatch.setattr(companies, 'stock_list', offline)
     failed = submit(query, 503)
     assert '暂时无法连接' in failed.text and failed.select_one('[name="question"]').text == query['question']
+    followup = submit(query | dict(q='688001', parent_report_id=39), 503)
+    assert followup.select_one('form[action="/research"] [name=parent_report_id]')['value'] == '39'
+    second = submit(args | dict(q='688001', independent='1', again='1'), 503)
+    assert second.select_one('form[action="/research"] [name=independent]')['value'] == '1'
+    assert not second.select_one('form[action="/research"] [name=question]')
     assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == 0
 
     monkeypatch.setattr(companies, 'stock_list', lambda: directory)

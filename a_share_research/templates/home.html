@@ -1,6 +1,7 @@
 {% extends "base.html" %}
-{% block title %}首页 · 个股研究{% endblock %}
-{% block body_attrs %} class="page-medium home"{% endblock %}
+{% from "_macros.html" import analysis_composer, spark, states %}
+{% block title %}收盘工作台 · 个股研究{% endblock %}
+{% block body_attrs %} class="page-wide home"{% endblock %}
 {% set recommendation = view.recommendation %}
 {% set applicability = recommendation.applicability if recommendation else none %}
 {% set live = applicability and applicability.status == 'current' %}
@@ -33,33 +34,69 @@
 {% set pending = view|pending %}
 {% set todo_count = (1 if unposted else 0) + failed_runs|default([])|length + pending.groups|sum(attribute='count') %}
 {% set weighed = f and f.total_assets is not none %}
-<h1 class="page-title">我的组合</h1>
-{% if weighed %}
-{% set over = f.stop_risk_pct is not none and f.stop_risk_limit_pct is not none and f.stop_risk_pct|float > f.stop_risk_limit_pct|float %}
-<section class="assets" id="portfolio-assets" aria-label="当前组合资产">
-  <dl class="assets-total">
-    <div><dt>总资产</dt><dd>{{ yuan(f.total_assets) }}</dd></div>
-    {% if evaluated %}<div><dt>组合止损风险</dt><dd{% if over %} class="flag"{% endif %}>{{ fmt(f.stop_risk_pct, '.1f', '%') if f.stop_risk_pct is not none else '未测算' }}
-      {% if f.stop_risk_limit_pct is not none %}<small>{{ '已超' if over }}上限 {{ f.stop_risk_limit_pct }}%</small>{% endif %}</dd></div>{% endif %}
-  </dl>
-  {% set parts = [('股票', f.stock_value, f.stock_pct, 's0'), ('指数基金', f.fund_value, f.fund_pct, 's1'), ('现金', f.cash, f.cash_pct, 'cash')] %}
-  {% set at = namespace(x=0) %}
-  <svg class="assets-bar" aria-hidden="true" focusable="false">
-    {% for label, value, pct, tone in parts if pct %}<rect class="{{ tone }}" x="{{ '%.2f'|format(at.x) }}%" width="{{ '%.2f'|format(pct|float) }}%" height="8"/>{% set at.x = at.x + pct|float %}{% endfor %}
-  </svg>
-  <dl class="assets-parts">
-    {% for label, value, pct, tone in parts if value or label != '指数基金' %}
-    <div><dt><i class="key {{ tone }}" aria-hidden="true"></i>{{ label }}</dt><dd>{% if pct is defined and pct is not none %}<strong>{{ fmt(pct, '.1f', '%') }}</strong> {% endif %}<span>{{ yuan(value) }}</span></dd></div>
-    {% endfor %}
-  </dl>
-</section>
-{% elif f %}
-{% set unpriced = view.holdings|selectattr('valuation.price', 'none')|list %}
-<p class="notice caution">{{ unpriced|map(attribute='name')|select|join('、') or '有持仓' }}缺少可用报价，暂不合计总资产。{% if f.cash is not none %}现金 {{ yuan(f.cash) }}。{% endif %}</p>
-{% endif %}
-
+{% set running = latest_analysis and latest_analysis.status in ('queued', 'running') %}
+{% set can_ask = analysis_request and not running %}
+<header class="desk-heading">
+  <h1 class="page-title">收盘工作台</h1>
+  <nav aria-label="组合速览">
+    <a href="#portfolio-todo">待处理{% if todo_count %} <strong>{{ todo_count }}</strong>{% endif %}</a>
+    <a href="#portfolio-holdings">持仓{% if view.holdings is not none %} {{ view.holdings|length }}{% endif %}</a>
+    {% if weighed %}<a href="#portfolio-assets">资产</a>{% endif %}
+  </nav>
+</header>
+<div class="desk">
+<div class="desk-main">
 {% include "_capital_decision.html" %}
-
+{# One line per holding, largest first; prices, shares, cost and value live on the company page, thresholds in the library. #}
+<section class="holding-sheet" aria-labelledby="portfolio-holdings">
+<header class="section-head">
+  <h2 id="portfolio-holdings" tabindex="-1">持仓{% if view.holdings %} <span class="count">{{ view.holdings|length }}</span>{% endif %}</h2>
+  <p class="small muted">{% if f and f.priced_at %}行情 <time datetime="{{ f.priced_at }}">{{ f.priced_at|shanghai_minute }}</time>{% endif %}</p>
+</header>
+{% if view.holdings %}
+{% set largest = view.holdings|map(attribute='valuation')|select|map(attribute='weight_pct')|select|max|default(0) %}
+{# Outside an applicable evaluation prices are saved ones; a price from another day says so in its row. #}
+{% set price_day = view.holdings|map(attribute='valuation')|select|map(attribute='as_of')|select|map('truncate', 10, true, '')|max|default('') if not evaluated else '' %}
+<div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="holdings-table" id="holdings">
+  <thead><tr><th scope="col">证券{% if weighed %}<small>仓位</small>{% endif %}</th>
+    <th scope="col" class="num">当日</th><th scope="col" class="num">浮盈亏</th>{% if evaluated %}<th scope="col" class="num">距止损</th>{% endif %}{% if can_ask %}<th scope="col" class="row-ask" hidden>提问</th>{% endif %}</tr></thead>
+  <tbody>
+  {% for company in view.holdings %}
+    {% set v = company.valuation %}
+    {% set p = company.policy if company.policy and company.policy.current else none %}
+    {# Caution colour is kept for what may need action; an ordinary loss reads from its sign. #}
+    {% set gained = v and v.gain is not none and v.gain > 0 %}
+    {% set sign = '+' if gained else '' %}
+    {% set dropped = p and p.escalations|selectattr('reason_code', 'equalto', 'daily_drop')|list %}
+    {% set broken = p and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
+    <tr><th scope="row"><div><a href="/stock/{{ company.code }}">{{ company.name or company.code }}</a>
+        {% if weighed %}<small>{% if largest and v and v.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(v.weight_pct / largest * 100) }}%" height="4" rx="2"/></svg>{% endif %}{{ fmt(v.weight_pct, '.1f', '%') }}</small>{% endif %}</div></th>
+      <td class="num{% if dropped %} flag{% endif %}">{{ fmt(v.daily_change_pct, '+.1f', '%') }}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %}<small class="nowrap">{{ v.as_of[5:10] }}</small>{% endif %}</td>
+      <td class="num{% if gained %} pos{% endif %}">{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}</td>
+      {% if evaluated %}<td class="num{% if broken %} flag{% endif %}">{% if broken %}<span class="broken">已破</span> {% endif %}{{ fmt(p.stop_distance_pct, '+.1f', '%') }}</td>{% endif %}
+      {% if can_ask %}<td class="row-ask" hidden><button type="button" class="link" aria-label="分析持仓 {{ company.name or company.code }}" data-draft="请结合当前仓位，分析 {{ company.name or '' }}（{{ company.code }}）对组合的影响。什么证据会改变持有理由？">{{ spark() }}</button></td>{% endif %}</tr>
+  {% endfor %}
+  </tbody>
+</table></div>
+{% elif view.holdings is not none %}<p class="muted">当前空仓。</p>
+{% endif %}
+</section>
+</div>
+<aside class="desk-rail" aria-label="组合跟踪">
+{% if analysis_request %}
+<section id="ask-portfolio" tabindex="-1" class="ask-panel">
+  <header class="section-head"><h2>{{ spark() }} AI 持仓分析</h2>
+    {% if latest_analysis %}<a href="/portfolio/analysis">查看分析 <span aria-hidden="true">→</span></a>{% endif %}
+  </header>
+  {% if can_ask %}{{ analysis_composer(csrf, analysis_request, max_question) }}{% endif %}
+  {% if latest_analysis %}
+  <a class="last-analysis" href="{{ latest_analysis.path }}">
+    <span>{{ latest_analysis.created_at|shanghai_minute }} · {{ states[latest_analysis.status] }}{{ ' · 账本已变动' if latest_analysis.stale }}</span>
+    <strong>{{ latest_analysis.question or '通盘分析' }}</strong>
+  </a>
+  {% endif %}
+</section>
+{% endif %}
 <section class="todo" aria-labelledby="portfolio-todo">
 <header class="section-head">
   <h2 id="portfolio-todo" tabindex="-1">待处理{% if todo_count %} <span class="count">{{ todo_count }}</span>{% endif %}</h2>
@@ -98,37 +135,38 @@
 {% endif %}
 </section>
 
-{# One line per holding, largest first; prices, shares, cost and value live on the company page, thresholds in the library. #}
-<section class="holding-sheet" aria-labelledby="portfolio-holdings">
-<header class="section-head">
-  <h2 id="portfolio-holdings" tabindex="-1">持仓{% if view.holdings %} <span class="count">{{ view.holdings|length }}</span>{% endif %}</h2>
-  <p class="small muted">{% if f and f.priced_at %}行情 <time datetime="{{ f.priced_at }}">{{ f.priced_at|shanghai_minute }}</time> · {% endif %}<a href="/portfolio/analysis">AI 持仓分析</a></p>
-</header>
-{% if view.holdings %}
-{% set largest = view.holdings|map(attribute='valuation')|select|map(attribute='weight_pct')|select|max|default(0) %}
-{# Outside an applicable evaluation prices are saved ones; a price from another day says so in its row. #}
-{% set price_day = view.holdings|map(attribute='valuation')|select|map(attribute='as_of')|select|map('truncate', 10, true, '')|max|default('') if not evaluated else '' %}
-<div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="holdings-table" id="holdings">
-  <thead><tr><th scope="col">证券{% if weighed %}<small>仓位</small>{% endif %}</th>
-    <th scope="col" class="num">当日</th><th scope="col" class="num">浮盈亏</th>{% if evaluated %}<th scope="col" class="num">距止损</th>{% endif %}</tr></thead>
-  <tbody>
-  {% for company in view.holdings %}
-    {% set v = company.valuation %}
-    {% set p = company.policy if company.policy and company.policy.current else none %}
-    {# Caution colour is kept for what may need action; an ordinary loss reads from its sign. #}
-    {% set gained = v and v.gain is not none and v.gain > 0 %}
-    {% set sign = '+' if gained else '' %}
-    {% set dropped = p and p.escalations|selectattr('reason_code', 'equalto', 'daily_drop')|list %}
-    {% set broken = p and p.stop_distance_pct is not none and p.stop_distance_pct <= 0 %}
-    <tr><th scope="row"><div><a href="/stock/{{ company.code }}">{{ company.name or company.code }}</a>
-        {% if weighed %}<small>{% if largest and v and v.weight_pct %}<svg aria-hidden="true" focusable="false"><rect width="{{ '%.1f'|format(v.weight_pct / largest * 100) }}%" height="4" rx="2"/></svg>{% endif %}{{ fmt(v.weight_pct, '.1f', '%') }}</small>{% endif %}</div></th>
-      <td class="num{% if dropped %} flag{% endif %}">{{ fmt(v.daily_change_pct, '+.1f', '%') }}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %}<small class="nowrap">{{ v.as_of[5:10] }}</small>{% endif %}</td>
-      <td class="num{% if gained %} pos{% endif %}">{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}</td>
-      {% if evaluated %}<td class="num{% if broken %} flag{% endif %}">{% if broken %}<span class="broken">已破</span> {% endif %}{{ fmt(p.stop_distance_pct, '+.1f', '%') }}</td>{% endif %}</tr>
-  {% endfor %}
-  </tbody>
-</table></div>
-{% elif view.holdings is not none %}<p class="muted">当前空仓。</p>
-{% endif %}
+{% if weighed %}
+{% set over = f.stop_risk_pct is not none and f.stop_risk_limit_pct is not none and f.stop_risk_pct|float > f.stop_risk_limit_pct|float %}
+<section class="assets" id="portfolio-assets" aria-label="当前组合资产">
+  <header class="section-head"><h2>组合资产</h2>{% if f.priced_at %}<small class="muted">行情 {{ f.priced_at|shanghai_minute }}</small>{% endif %}</header>
+  <dl class="assets-total">
+    <div><dt>总资产</dt><dd>{{ yuan(f.total_assets) }}</dd></div>
+    {% if evaluated %}<div><dt>组合止损风险</dt><dd{% if over %} class="flag"{% endif %}>{{ fmt(f.stop_risk_pct, '.1f', '%') if f.stop_risk_pct is not none else '未测算' }}
+      {% if f.stop_risk_limit_pct is not none %}<small>{{ '已超' if over }}上限 {{ f.stop_risk_limit_pct }}%</small>{% endif %}</dd></div>{% endif %}
+  </dl>
+  {% set parts = [('股票', f.stock_value, f.stock_pct, 's0'), ('指数基金', f.fund_value, f.fund_pct, 's1'), ('现金', f.cash, f.cash_pct, 'cash')] %}
+  <div class="allocation">
+    {% if f.cash_pct is not none and f.stock_pct is not none and (not f.fund_value or f.fund_pct is not none) %}
+    {% set at = namespace(x=0) %}
+    <svg viewBox="0 0 80 80" width="84" height="84" aria-hidden="true" focusable="false">
+      {% for label, value, pct, tone in parts if pct %}
+      <circle class="{{ tone }}" cx="40" cy="40" r="32" fill="none" stroke-width="13" pathLength="100" stroke-dasharray="{{ pct }} 100" stroke-dashoffset="{{ -at.x }}" transform="rotate(-90 40 40)"/>
+      {% set at.x = at.x + pct|float %}
+      {% endfor %}
+    </svg>
+    {% endif %}
+  <dl class="assets-parts">
+    {% for label, value, pct, tone in parts if value or label != '指数基金' %}
+    <div><dt><i class="key {{ tone }}" aria-hidden="true"></i>{{ label }}</dt><dd>{% if pct is defined and pct is not none %}<strong>{{ fmt(pct, '.1f', '%') }}</strong> {% endif %}<span>{{ yuan(value) }}</span></dd></div>
+    {% endfor %}
+  </dl>
+  </div>
 </section>
+{% elif f %}
+{% set unpriced = view.holdings|selectattr('valuation.price', 'none')|list %}
+<p class="notice caution">{{ unpriced|map(attribute='name')|select|join('、') or '有持仓' }}缺少可用报价，暂不合计总资产。{% if f.cash is not none %}现金 {{ yuan(f.cash) }}。{% endif %}</p>
+{% endif %}
+
+</aside>
+</div>
 {% endblock %}

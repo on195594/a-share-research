@@ -112,13 +112,13 @@ def latest(conn, principal):
         return _view(row, account, version) if row else None
 
 
-def history(conn, principal) -> list[dict]:
-    """Every analysis of the bound account, newest first, without report bodies."""
+def history(conn, principal, *, latest_only=False) -> list[dict]:
+    """Analysis links for the bound account, newest first, without report bodies."""
     with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
         account, version = _bound(conn, principal.key_id)
         return [dict(row) | dict(path=_path(row['id']), stale=row['ledger_version'] != version) for row in conn.execute(
             """SELECT id,status,question,created_at,ledger_version FROM portfolio_analysis_tasks
-               WHERE account_id=? ORDER BY id DESC""", (account,))]
+               WHERE account_id=? ORDER BY id DESC LIMIT ?""", (account, 1 if latest_only else -1))]
 
 
 def latest_required(conn, principal):

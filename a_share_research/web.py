@@ -321,8 +321,20 @@ def home(request: Request, analysis: Annotated[int | None, Query(gt=0, le=2**63 
     # Analyses were opened here before they had their own page; saved links still work.
     if analysis is not None:
         return RedirectResponse(f"/portfolio/analysis/{analysis}", status_code=301)
-    return _owner_read(request, "home.html", overview.home_overview, extra=lambda conn, _view: {
-        "failed_runs": [run for run in reading.active_runs(conn) if run["status"] == "failed"]})
+    return _owner_read(request, "home.html", overview.home_overview, extra=_desk)
+
+
+def _desk(conn, _view):
+    fields = {"failed_runs": [run for run in reading.active_runs(conn) if run["status"] == "failed"]}
+    if actor := web_account.principal(conn):
+        # The desk needs a link and state only, never a previous answer or its valuations.
+        history = portfolio_analysis.history(conn, actor, latest_only=True)
+        fields.update(_analysis_form(), latest_analysis=history[0] if history else None)
+    return fields
+
+
+def _analysis_form():
+    return dict(analysis_request=uuid.uuid4().hex, max_question=portfolio_analysis.MAX_QUESTION)
 
 
 def _analysis_view(conn, task_id=None):
@@ -344,8 +356,8 @@ def _analysis_page(request, task_id=None):
     def form(_conn, view):
         task = view["analysis"]
         pending = task and task["status"] in ("queued", "running")
-        return dict(analysis_request=uuid.uuid4().hex, max_question=portfolio_analysis.MAX_QUESTION,
-                    refresh=5 if pending else None, refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
+        return dict(_analysis_form(), refresh=5 if pending else None,
+                    refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     return _owner_read(request, "analysis.html", _analysis_view, task_id, extra=form)
 
@@ -601,7 +613,8 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
     if "run_id" in result:
         return RedirectResponse(result["path"], status_code=303)
     return _research_page(request, session, request_id, q=result["q"], status=status,
-                          submission=result | {"question": question})
+                          submission=result | dict(question=question, parent_report_id=parent_report_id,
+                                                   independent=bool(independent), again=bool(again)))
 
 
 def _holdings_actions(request: Request | None = None) -> bool:
@@ -637,6 +650,7 @@ def run_page(request: Request, run_id: int):
             ("scan", "披露扫描"), ("batch", "候选初筛")
         ) if blocker.get(key))
     return render(request, "run.html", session, run=run, ahead=ahead, elapsed=_elapsed(run),
+                  question=(json.loads(run["request"] or "{}") or {}).get("question"),
                   blocker_text=blocker_text, blocker_key=blocker_key,
                   diagnostics=service.run_view(conn, run_id=run_id)["diagnostics"]
                   if run["status"] == "failed" else None,

@@ -1,6 +1,7 @@
 {% extends "base.html" %}
+{% from "_macros.html" import analysis_composer, spark, states %}
 {% block title %}AI 持仓分析 · 个股研究{% endblock %}
-{% block body_attrs %} class="page-medium"{% endblock %}
+{% block body_attrs %} class="page-wide analysis-page"{% endblock %}
 {% macro number(value, spec=',.2f') -%}{{ value|decimal_format(spec) if value is not none else '—' }}{%- endmacro %}
 {% macro change(value) -%}
   {%- if value is none %}—{% elif value|float == 0 %}0.00{% else -%}
@@ -9,44 +10,37 @@
 {%- endmacro %}
 {% block main %}
 {% set analysis = view.analysis %}
-{% set states = {'queued':'排队中','running':'分析中','done':'已完成','failed':'分析失败'} %}
 {% set f = analysis.facts if analysis else none %}
 {% set error = analysis and analysis.error %}
-<h1 class="page-title">AI 持仓分析</h1>
-<section class="card" id="analysis" aria-label="持仓分析">
-  {% if not refresh %}
-  <form action="/portfolio/analysis" method="post" class="search">
-    <input type="hidden" name="csrf" value="{{ csrf }}">
-    <input type="hidden" name="request_id" value="{{ analysis_request }}">
-    <label for="analysis-ask">这次想弄清什么？（选填，留空则通盘分析）</label>
-    <textarea id="analysis-ask" name="question" rows="2" maxlength="{{ max_question }}">{{ analysis.question or '' if analysis and analysis.status == 'failed' }}</textarea>
-    <button class="btn secondary" type="submit">{{ '重新分析' if analysis else '分析当前持仓' }}</button>
-  </form>
-  {% endif %}
-  {% if analysis %}
+<header class="desk-heading">
+  <h1 class="page-title">AI 持仓分析</h1>
+  <nav aria-label="查看分析">
+    {% if not refresh %}<a href="#ask-portfolio">新问题</a>{% endif %}
+    {% if view.history|length > (1 if analysis else 0) %}<a href="#analysis-history">历史分析</a>{% endif %}
+  </nav>
+</header>
+<div id="analysis" class="desk{{ ' empty' if not analysis }}">
+{% if analysis %}
+<section class="answer" aria-label="持仓分析">
   <p class="card-meta" role="status">
     <span>#{{ analysis.task_id }} · {{ states[analysis.status] }}</span>
     <span>{% if not analysis.completed_at %}提交于 {% endif %}{{ (analysis.completed_at or analysis.created_at)|shanghai_minute }}</span>
     {% if analysis.model %}<span>本次模型 <bdi>{{ analysis.model }}</bdi></span>{% endif %}
   </p>
-  {% endif %}
-  {% if analysis and analysis.question %}<p class="analysis-question"><strong>本次问题</strong> {{ analysis.question }}</p>{% endif %}
+  {% if analysis.question %}<p class="analysis-question"><strong>本次问题</strong> {{ analysis.question }}</p>{% endif %}
   {% if refresh %}
   <p class="card-note">每 {{ refresh }} 秒自动刷新。离开页面不会中断分析，稍后可再打开本页查看结果。</p>
-  {% else %}
-  <p class="card-note">依据已核实的账本和行情独立分析，不沿用研报或政策判断。有新成交请先入账。</p>
   {% endif %}
-  {% if error or (analysis and analysis.stale) or (f and (f.unposted or f.gaps)) %}
+  {% if error or analysis.stale or (f and (f.unposted or f.gaps)) %}
   <div class="notice caution" role="alert">
     {% if error %}<p>{{ error }}</p>{% endif %}
-    {% if analysis and analysis.stale %}<p>账本已有变动，此次分析已过期。请核对入账后重新分析。</p>{% endif %}
+    {% if analysis.stale %}<p>账本已有变动，此次分析已过期。请核对入账后重新分析。</p>{% endif %}
     {% if f and f.unposted %}<p>本次分析时有未入账回执，未计入持仓与盈亏。</p>{% endif %}
     {% if f and f.gaps %}<ul class="facts">{% for gap in f.gaps %}<li>{{ gap }}</li>{% endfor %}</ul>{% endif %}
   </div>
   {% endif %}
   {% if f %}
   <p class="card-note">{{ f.session }}{% if f.held %} · 有效报价 {{ f.quoted }}/{{ f.held }}{% endif %}</p>
-  <article aria-label="持仓分析正文">{{ analysis.body|analysis_markdown }}</article>
   <details class="card-fold" id="analysis-facts">
     <summary>估值与逐股贡献 <span class="muted">当日盈亏 {% if f.gain is none %}未计算{% else %}{{ change(f.gain) }} 元{% endif %}</span></summary>
     <dl class="card-keys">
@@ -74,10 +68,21 @@
     </div>
     {% endif %}
   </details>
+  <nav class="answer-index" aria-label="分析章节" hidden><ul class="toc"></ul></nav>
+  <article aria-label="持仓分析正文">{{ analysis.body|analysis_markdown }}</article>
+  {% endif %}
+</section>
+{% endif %}
+<aside class="desk-rail" aria-label="分析工作区">
+  {% if not refresh %}
+  <section id="ask-portfolio" tabindex="-1" class="ask-panel">
+    <header class="section-head"><h2>{{ spark() }} {{ '重新分析' if error else '问当前持仓' }}</h2></header>
+    {{ analysis_composer(csrf, analysis_request, max_question, (analysis.question or '') if error else '') }}
+  </section>
   {% endif %}
   {% set others = view.history | rejectattr('id', 'equalto', analysis.task_id if analysis else 0) | list %}
   {% if others %}
-  <details class="card-fold" id="analysis-history">
+  <details class="card-fold" id="analysis-history" open>
     <summary>{{ '其他分析' if analysis else '过往分析' }} <span class="muted">{{ others | length }} 份</span></summary>
     <ul class="list">{% for item in others %}
       <li><a href="{{ item.path }}">#{{ item.id }} · {{ item.question | truncate(60) if item.question else '通盘分析' }}</a>
@@ -85,5 +90,6 @@
     {% endfor %}</ul>
   </details>
   {% endif %}
-</section>
+</aside>
+</div>
 {% endblock %}
