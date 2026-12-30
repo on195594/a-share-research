@@ -295,7 +295,7 @@ def _prefers_json(request: Request) -> bool:
     return weights.get("application/json", 0) > weights.get("text/html", 0)
 
 
-def _owner_read(request, template, read, *args, extra=None, json_extra=None):
+def _owner_read(request, template, read, *args, extra=None):
     conn = _page_conn(request)
     if not (session := current_session(request)):
         return login_required()
@@ -303,14 +303,12 @@ def _owner_read(request, template, read, *args, extra=None, json_extra=None):
     try:
         with nullcontext() if conn.in_transaction else db.transaction(conn, immediate=False):
             view = read(conn, *args)
-            extras = ((json_extra(conn, view) if json_extra else {}) if as_json
-                      else (extra(conn, view) if extra else {}))
+            extras = extra(conn, view) if not as_json and extra else {}
     except service.RequestError as exc:
         response = (JSONResponse({"detail": str(exc)}, status_code=exc.status) if as_json else
                     message(request, session, "无法读取记录", str(exc), exc.status))
     else:
-        payload = view | extras if (as_json and extras) else view
-        response = (JSONResponse(jsonable_encoder(payload, custom_encoder={Decimal: str})) if as_json
+        response = (JSONResponse(jsonable_encoder(view, custom_encoder={Decimal: str})) if as_json
                     else render(request, template, session, view=view, **extras))
     if template is not None:
         response.headers["Vary"] = "Accept"

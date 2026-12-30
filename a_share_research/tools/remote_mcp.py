@@ -249,11 +249,11 @@ def mcp_router(resource: str, connection, context, gate: Gate, *, log_dir: Path)
     origin = f'{url.scheme}://{host}'
 
     def listed(request: Request) -> types.ListToolsResult:
-        from a_share_research.tools.registry import ToolError, visible_tools
+        from a_share_research.tools.registry import TOOLS, ToolError
 
         try:
             with context(_principal(request)):
-                return types.ListToolsResult(tools=[_describe(tool) for tool in visible_tools()])
+                return types.ListToolsResult(tools=[_describe(tool) for tool in TOOLS.values()])
         except ToolError as exc:
             raise MCPError(types.INTERNAL_ERROR, str(exc)) from None
 

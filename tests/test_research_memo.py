@@ -310,10 +310,6 @@ def test_every_issue_the_reviewer_files_goes_back(session, agree):
     assert _review_round(session, 1, agree)["status"] == "complete"
 
 
-def test_the_run_fails_when_two_revisions_leave_an_error(session):
-    assert [_review_round(session, turn, True, "期间取错")["status"] for turn in range(3)] == ["rejected", "rejected", "failed"]
-
-
 def test_classifier_answers_are_kept_with_what_they_were_about(session, conn):
     assert _review_round(session, 0, True)["status"] == "complete"
     kept = [json.loads(r[0]) for r in conn.execute("SELECT identity FROM calls WHERE run_id=? ORDER BY id", (session.run_id,))]

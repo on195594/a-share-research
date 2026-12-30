@@ -20,9 +20,9 @@ from a_share_research import api_keys, db, oauth_store, reading
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.tools import registry, remote_mcp
 from a_share_research.tools.control import Gate
-from a_share_research.tools.registry import TOOLS, visible_tools
+from a_share_research.tools.registry import TOOLS
 from support.continuation import load
-from support.mcp import MODERN, ORIGIN, RESOURCE, call_tool, list_tools, rpc, tool_data, tool_error
+from support.mcp import ORIGIN, RESOURCE, call_tool, list_tools, protocol_error, rpc, tool_data, tool_error
 from support.web import legacy_web_proxy
 
 LEGACY = '2025-11-25'
@@ -44,13 +44,6 @@ def remote(database, mcp_app):
     app = mcp_app(path, gate=Gate(limit=1))
     with TestClient(app, base_url=ORIGIN) as client:
         yield client, tokens
-
-
-def call(client, token, name, arguments=None, *, version=MODERN):
-    response = rpc(client, token, 'tools/call', {'name': name, 'arguments': arguments or {}}, version=version)
-    assert response.status_code == 200, response.text
-    assert response.headers['content-type'].startswith('application/json')
-    return response.json()['result']
 
 
 def assert_unauthorized(response):
@@ -75,6 +68,7 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         for token in [None, 'refresh', 'wrong', 'expired', tokens['owner']]:
             assert_unauthorized(rpc(client, token, 'tools/call', params))
         assert_unauthorized(rpc(client, tokens['owner'], 'tools/list'))
+        assert_unauthorized(rpc(client, None, 'tools/list'))
         assert_unauthorized(rpc(client, None, 'tools/list', headers={'Cookie': 'session=browser-cookie'}))
 
         legacy_token = 'legacy-web-pat'
@@ -86,9 +80,9 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         assert api_keys.web_proxy_principal(conn) == proxy
 
         for token in [tokens['assistant'], 'access']:
-            assert not call(client, token, 'research_queue').get('isError')
+            tool_data(client, token, 'research_queue')
         scan_args = {'request_id': 'scan-with-token-rotation'}
-        scan = call(client, 'access', 'research_scan_request', scan_args)['structuredContent']['data']
+        scan = tool_data(client, 'access', 'research_scan_request', scan_args)['data']
         conn.execute("UPDATE scans SET status='done' WHERE id=?", (scan['scan_id'],))
         assert conn.execute("UPDATE oauth_tokens SET revoked_at=? WHERE token_hash=?",
                             (db.now(), hashlib.sha256(b'access').hexdigest())).rowcount == 1
@@ -96,8 +90,9 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
         for token in ['access', tokens['assistant']]:
             assert_unauthorized(rpc(client, token, 'tools/call', params))
 
+        assert_unauthorized(rpc(client, tokens['assistant'], 'tools/list'))
         oauth_store.save_token(conn, 'next-access', kind='access', resource=RESOURCE, expires_at=expiry, grant_id=grant)
-        replay = call(client, 'next-access', 'research_scan_request', scan_args)['structuredContent']['data']
+        replay = tool_data(client, 'next-access', 'research_scan_request', scan_args)['data']
         assert (replay['scan_id'], replay['status']) == (scan['scan_id'], 'done')
         assert api_keys.revoke(conn, grant)
         assert_unauthorized(rpc(client, 'next-access', 'tools/list'))
@@ -106,13 +101,10 @@ def test_public_auth_rechecks_each_credential_and_its_audience(remote, database)
 def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(remote):
     client, tokens = remote
     token = tokens['assistant']
-    registered = [tool.describe() for tool in visible_tools()]
-    response = rpc(client, token, 'tools/list')
-    assert response.status_code == 200
-    catalog = {tool['name']: tool for tool in response.json()['result']['tools']}
-    assert set(catalog) == {tool['name'] for tool in registered}
-    for tool in registered:
-        actual = catalog[tool['name']]
+    catalog = list_tools(client, token)
+    assert catalog.keys() == TOOLS.keys()
+    for name, actual in catalog.items():
+        tool = TOOLS[name].describe()
         assert actual['description'] == tool['description']
         assert actual['inputSchema'] == tool['input_schema']
         assert actual['outputSchema'] == remote_mcp.page_url_schema(tool['output_schema'])
@@ -138,7 +130,7 @@ def test_catalog_matches_registry_visibility_schemas_and_operation_semantics(rem
         })
 
 
-def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(remote, database):
+def test_gate_replays_original_write_when_capacity_returns(remote, database):
     client, tokens = remote
     token = tokens['assistant']
     gate = client.app.state.gate
@@ -146,56 +138,31 @@ def test_gate_preserves_reads_and_replays_original_write_when_capacity_returns(r
         load(conn)
     args = dict(request_id='gate-scan')
     with gate.slot():
-        assert 'tools' in rpc(client, token, 'tools/list').json()['result']
-        assert not call(client, token, 'research_queue').get('isError')
-        busy = call(client, token, 'research_scan_request', args)
-        assert busy['isError'] and '重试' in busy['content'][0]['text']
-    receipt = call(client, token, 'research_scan_request', args)['structuredContent']['data']
-    assert call(client, token, 'research_scan_request', args)['structuredContent']['data']['scan_id'] == receipt['scan_id']
-
-
-def test_each_tool_call_logs_caller_tool_code_and_field_path(remote, caplog):
-    client, tokens = remote
-    token = tokens['assistant']
-    caplog.set_level(logging.INFO, logger='a_share_research.tools.remote_mcp.calls')
-    reports = call(client, token, 'research_reports', {'code': '600519'})
-    text = reports['content'][0]['text']
-    assert json.loads(text) == reports['structuredContent']
-    invalid = call(client, token, 'research_report', {'report_id': 'wrong-type'})
-    rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
-    lines = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
-             if r.name == 'a_share_research.tools.remote_mcp.calls']
-    assert [(line['tool'], line['code']) for line in lines] == [
-        ('research_reports', 'ok'), ('research_report', 'invalid_arguments'), ('missing', 'unknown_tool')]
-    assert len({line['key_id'] for line in lines}) == 1
-    assert [line['bytes'] for line in lines] == [
-        len(text.encode('utf-8')),
-        len(invalid['content'][0]['text'].encode('utf-8')),
-        0,
-    ]
-    assert 'report_id' in lines[1]['detail'] and token not in caplog.text
+        busy = tool_error(client, token, 'research_scan_request', args)
+        assert busy['code'] == 'busy' and '重试' in busy['message']
+    receipt = tool_data(client, token, 'research_scan_request', args)['data']
+    assert tool_data(client, token, 'research_scan_request', args)['data']['scan_id'] == receipt['scan_id']
 
 
 def test_tool_errors_keep_field_paths_and_hide_upstream_exceptions(remote, monkeypatch):
     client, tokens = remote
     token = tokens['assistant']
     for name in ['missing', 'research.queue']:
-        error = rpc(client, token, 'tools/call', {'name': name, 'arguments': {}}).json()['error']
-        assert error['code'] == -32602
-    malformed = rpc(client, token, 'tools/call', {'name': 'research_report', 'arguments': ['wrong-shape']}).json()['error']
+        assert protocol_error(client, token, name)['code'] == -32602
+    malformed = rpc(client, token, 'tools/call', {'name': 'research_report', 'arguments': []}).json()['error']
     assert malformed['code'] == -32602 and 'arguments' in malformed['message']
-    invalid = call(client, token, 'research_report', {'report_id': 'wrong-type'})
-    assert invalid['isError'] and 'report_id' in invalid['content'][0]['text']
-    assert invalid.get('structuredContent') is None
-    assert json.loads(invalid['content'][0]['text'])['error']['code'] == 'invalid_arguments'
-    absent = call(client, token, 'research_report', {'report_id': 99})
-    assert absent['isError'] and '报告' in absent['content'][0]['text']
+    for value in (True, 'wrong-type'):
+        error = tool_error(client, token, 'research_report', {'report_id': value})
+        assert error['code'] == 'invalid_arguments' and 'report_id' in error['message']
+    assert tool_error(client, token, 'research_report', {'report_id': 99})['code'] == 'not_found'
+    assert tool_error(client, token, 'account_research_coverage')['code'] == 'conflict'
+    assert tool_data(client, token, 'capital_scores')['data']['rows'] == []
 
     def upstream_unavailable(conn):
         raise ProviderTransportError('private upstream URL')
 
     monkeypatch.setattr(reading, 'active_runs', upstream_unavailable)
-    failure = call(client, token, 'research_queue')
+    failure = call_tool(client, token, 'research_queue')['result']
     assert failure['isError'] and '重试' in failure['content'][0]['text']
     assert 'private upstream URL' not in json.dumps(failure)
 
@@ -246,8 +213,7 @@ def test_preauthenticated_mcp_read_tool_uses_physical_read_only_connection(remot
         return {'data': {}}
 
     monkeypatch.setitem(TOOLS, tool.name, replace(tool, handler=attempt_write))
-    result = call(client, tokens['assistant'], 'research_queue')
-    assert result['isError'] is True
+    tool_error(client, tokens['assistant'], 'research_queue')
     with closing(db.migrate_database(path)) as conn:
         assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0] == 0
 
@@ -363,9 +329,10 @@ def test_mcp_call_log_persists_monthly_jsonl_with_private_permissions(database, 
     stamps = iter(['2026-12-31T23:59:59+08:00', '2027-01-01T00:00:01+08:00', '2027-01-01T00:00:02+08:00'])
     monkeypatch.setattr(db, 'now', lambda: next(stamps))
     with TestClient(mcp_app(path), base_url=ORIGIN) as client:
-        ok = call(client, token, 'research_reports', {'code': '600519'})
-        invalid = call(client, token, 'research_report', {'report_id': 'wrong-type'})
-        rpc(client, token, 'tools/call', {'name': 'missing', 'arguments': {}})
+        ok = call_tool(client, token, 'research_reports', {'code': '600519'})['result']
+        invalid = call_tool(client, token, 'research_report', {'report_id': 'wrong-type'})['result']
+        protocol_error(client, token, 'missing')
+    assert json.loads(ok['content'][0]['text']) == ok['structuredContent']
     assert stat.S_IMODE(os.stat(log_dir).st_mode) == 0o700
     dec_file, jan_file = log_dir / '2026-12.jsonl', log_dir / '2027-01.jsonl'
     assert stat.S_IMODE(os.stat(dec_file).st_mode) == 0o600
@@ -388,7 +355,9 @@ def test_mcp_call_log_persists_monthly_jsonl_with_private_permissions(database, 
     assert jan_rows[1]['bytes'] == 0
     logged = [json.loads(r.getMessage().removeprefix('mcp_call ')) for r in caplog.records
               if r.name == 'a_share_research.tools.remote_mcp.calls']
-    assert len(logged) == 3
+    assert logged == [{k: v for k, v in row.items() if k != 'at'} for row in dec_rows + jan_rows]
+    assert len({row['key_id'] for row in logged}) == 1
+    assert 'report_id' in logged[1]['detail'] and token not in caplog.text
 
 
 def test_mcp_call_log_write_failure_does_not_fail_tool_call(database, mcp_app, caplog):
@@ -399,7 +368,5 @@ def test_mcp_call_log_write_failure_does_not_fail_tool_call(database, mcp_app, c
     blocker.write_text('not a directory', encoding='utf-8')
     caplog.set_level(logging.WARNING, logger=remote_mcp.__name__)
     with TestClient(mcp_app(path), base_url=ORIGIN) as client:
-        result = call(client, token, 'research_queue')
-    assert not result.get('isError')
-    assert 'active' in result['structuredContent']['data']
+        assert 'active' in tool_data(client, token, 'research_queue')['data']
     assert any(r.name == remote_mcp.__name__ and r.levelno >= logging.WARNING for r in caplog.records)

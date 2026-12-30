@@ -282,15 +282,7 @@ def _ruled_legs(ruled: list[dict], names: dict) -> dict[int, dict]:
     return legs
 
 
-_KNOWN_BASIS_DIFFERENCES = (
-    '闲置现金模拟自动停放 515800，实盘未买入部分',
-    '第二档价格自动模拟止损',
-    '复权分红不含红利税',
-    '带挂单价的建议按日线高低价和收盘价近似成交，旧建议按次日开盘价，与盘中实际成交有差',
-)
-
-
-def _owner_activity(matches: capital_execution.Matches, records: list[dict], nav_view: dict | None) -> dict:
+def _owner_activity(matches: capital_execution.Matches) -> dict:
     trades = matches.trades
     root_legs = [leg for group in matches.legs.values() for leg in group]
     unmatched = []
@@ -303,49 +295,13 @@ def _owner_activity(matches: capital_execution.Matches, records: list[dict], nav
     pending_legs_count = sum(leg['pending'] for leg in root_legs)
     unexecuted_legs_count = sum(leg['remaining_shares'] > 0 and not leg['pending'] for leg in root_legs)
 
-    execution_basis_gap = None
-    execution_basis_gap_reason = None
-    if nav_view and nav_view.get('days'):
-        nav_by_date = {day['date']: Decimal(str(day['total_assets'])) for day in nav_view['days']}
-        latest_sim = next(
-            (rec for rec in reversed(records)
-             if rec['simulation'] is not None and rec['repeat_of'] is None
-             and rec['simulation']['mark']['date'] > rec['close_day']),
-            None,
-        )
-        if latest_sim is not None:
-            start_date = latest_sim['close_day']
-            end_date = latest_sim['simulation']['mark']['date']
-            if start_date in nav_by_date and end_date in nav_by_date:
-                legs_followed = matches.summary(latest_sim)['status'] == 'executed'
-                window_unmatched = any(
-                    (trade['remaining_shares'] > 0 or trade['matched_rec_ids'] != {latest_sim['id']})
-                    and latest_sim['as_of'] < trade['occurred_at']
-                    and trade['date'] <= end_date
-                    for trade in trades
-                )
-                if legs_followed and not window_unmatched:
-                    actual_change = (nav_by_date[end_date] - nav_by_date[start_date]).quantize(Decimal('0.01'))
-                    adopt_change = (
-                        Decimal(latest_sim['simulation']['mark']['adopt_assets']) - Decimal(latest_sim['total_assets'])
-                    ).quantize(Decimal('0.01'))
-                    execution_basis_gap = dict(
-                        label='执行与模拟口径差', start_date=start_date, end_date=end_date, actual_change=actual_change,
-                        adopt_change=adopt_change, gap=(actual_change - adopt_change).quantize(Decimal('0.01')),
-                        known_differences=list(_KNOWN_BASIS_DIFFERENCES))
-                elif not legs_followed and window_unmatched:
-                    execution_basis_gap_reason = '最新模拟建议存在未全额成交腿，且窗口内存在未匹配建议成交，暂不归因为结构性口径差'
-                elif not legs_followed:
-                    execution_basis_gap_reason = '最新模拟建议存在未全额成交腿，暂不归因为结构性口径差'
-                else:
-                    execution_basis_gap_reason = '模拟窗口内存在未匹配建议成交，暂不归因为结构性口径差'
-
     unmatched_trades = dict(count=len(unmatched), total_amount=sum((t['amount'] for t in unmatched), Decimal('0.00')),
                             items=list(reversed(unmatched)))
     return dict(missing_reason=matches.missing_reason, latest_trade_date=trades[-1]['date'] if trades else None,
                 unmatched_trades=unmatched_trades, unexecuted_legs_count=unexecuted_legs_count,
-                pending_legs_count=pending_legs_count, execution_basis_gap=execution_basis_gap,
-                execution_basis_gap_reason=execution_basis_gap_reason)
+                pending_legs_count=pending_legs_count,
+                # Keep the MCP response shape. Scores do not attribute differences against the live NAV.
+                execution_basis_gap=None, execution_basis_gap_reason=None)
 
 
 def _simulation_status(simulation: dict | None, executable: bool) -> str:
@@ -358,7 +314,7 @@ def _simulation_status(simulation: dict | None, executable: bool) -> str:
         ('filled', '已成交'), ('pending', '待成交'), ('unfilled', '未成交')) if counts[key])
 
 
-def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_view: dict | None = None,
+def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *,
                    compact: bool = False, recommendation_id: int | None = None) -> dict:
     """Sum each frozen book once: later changes on the same origin, shares and book cash are shown but not summed.
 
@@ -415,10 +371,9 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
                          corrected_by=row['corrected_by'],
                          correction=None if row['corrects_id'] is None else dict(
                              corrects_id=row['corrects_id'], reason=row['correction_reason'])))
-        records.append(rec | dict(total_assets=row['total_assets'], simulation=simulation))
+        records.append(rec | dict(total_assets=row['total_assets']))
     live = [rec for rec in records if rec['corrected_by'] is None]
     matches = capital_execution.match(conn, account_scope, live)
-    owner_activity = _owner_activity(matches, live, nav_view)
     execution_counts = Counter()
     execution_totals = defaultdict(lambda: defaultdict(Decimal))
     for item, rec in zip(rows, records, strict=True):
@@ -463,7 +418,6 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
         rows = [row for row in rows if row['id'] == recommendation_id]
         if not rows:
             raise research_queries.RequestError('没有找到这份资金建议', 404)
-    selection_rows = [item for row in rows for item in row['selection']]
     omitted_rows = 0
     if compact:
         omitted_rows = max(0, len(rows) - COMPACT_SCORE_ROWS)
@@ -471,12 +425,12 @@ def capital_scores(conn: sqlite3.Connection, account_scope: str | None, *, nav_v
     result = dict(rows=rows, totals={k: dict(v) for k, v in totals.items() if v},
                   weighted_mean_pct=weighted_mean_pct,
                   horizons=sorted({h for v in totals.values() for h in v} - {'latest'}),
-                  owner_activity=owner_activity, execution_counts=dict(execution_counts),
+                  owner_activity=_owner_activity(matches), execution_counts=dict(execution_counts),
                   execution_totals={key: dict(amounts) for key, amounts in execution_totals.items()})
     if compact:
         result['omitted_rows'] = omitted_rows
     else:
-        result['selection'] = selection_rows
+        result['selection'] = [item for row in rows for item in row['selection']]
     return result
 
 

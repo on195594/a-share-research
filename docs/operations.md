@@ -1,6 +1,6 @@
 # 接入与运维
 
-先核[授权](../AGENTS.md#授权)、实例和 `DATA_DIR`。在仓库根目录设 `umask 077`。生产只用主工作区和干净 shell，不继承[开发环境](../README.md#本地运行)。
+先核[授权](../AGENTS.md#授权)、实例和 `DATA_DIR`，仓库根目录设 `umask 077`。生产只用主工作区和干净 shell，不继承[开发环境](../README.md#本地运行)。
 
 ## 服务与凭据
 
@@ -34,18 +34,16 @@ uv run python -m a_share_research.api_keys create CLIENT --output-file /absolute
 
 在线 OAuth 共用宿主 `PI_AGENT_DIR`（默认 `~/.pi/agent`）和 Pi 文件锁。**禁止复制 `auth.json` 后联网运行**，刷新一次性令牌会令宿主失效。独立静态 key 可用空 0700 目录。
 
-[默认模型档](../a_share_research/model_profile.json)随镜像发布，`announcement_label` 默认跟随 `author`。「设置 → 模型设置」和 CLI 共用 `DATA_DIR/models.json`。**CLI 替换整份覆写**，候选文件须包含保留项，放在 worker 可读的私有非生效路径。先预览，核对无误即可应用，应用时程序会再做预检。
+[默认模型档](../a_share_research/model_profile.json)随镜像发布，`announcement_label` 默认跟随 `author`。网页设置和 CLI 共用 `DATA_DIR/models.json`。**CLI 整份替换**：候选文件须含保留项，置于 worker 可读的私有非生效路径。先预览，核对后应用（会再预检）：
 
 ```bash
 docker compose exec -T worker python -m a_share_research.model_profile --file /data/candidate.json
 docker compose exec -T worker python -m a_share_research.runner_process --apply /data/candidate.json
 ```
 
-研究运行中或待恢复、扫描或快槽任务运行中均不能切换。撤销覆写恢复默认。替换或撤销已有覆写会生成 `models-backup-*.json`，回切用备份走同一入口。
+研究运行中或待恢复、扫描或快槽运行中均不能切换。撤销覆写恢复默认。替换、撤销前自动备份已有覆写，回切用 `models-backup-*.json` 走同一入口。
 
-**升级 Pi** 时，runner 与宿主共用凭据和模型目录缓存，宿主跨大版本升级后尽快同步。
-
-读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 把[全部 Pi 包](../agent-runner/package.json)锁到同一版本，运行 `make check test research`。没有运行中或待恢复的研究时[发布](#生产发布)，中断的研究不跨版本恢复。
+**升级 Pi**：runner 与宿主共用凭据和模型目录缓存，宿主跨大版本后尽快同步。读更新说明，在 `agent-runner/` 用 `npm install --ignore-scripts --save-exact` 将[全部 Pi 包](../agent-runner/package.json)锁到同一版本，按[研究协议](../README.md#本地检查)验证。无运行中或待恢复的研究时[发布](#生产发布)，中断研究不跨版本恢复。
 
 ## 快槽接单开关
 
@@ -57,15 +55,15 @@ docker compose exec -T worker-fast python -m a_share_research.worker --pause por
 
 ## 巡检与备份
 
-MCP 每次工具调用在输出 `mcp_call` 日志外，同步追加到 `DATA_DIR/mcp-calls/YYYY-MM.jsonl`（上海时区月份，含 ISO `at` 字段；目录 `0700`、文件 `0600`，不自动清理，不记录参数、账户数据或凭据）。按工具和凭据统计调用量、出错数与平均字节：
+外部 MCP 同时记录 `mcp_call` 和 `DATA_DIR/mcp-calls/YYYY-MM.jsonl`（上海时间，目录 0700、文件 0600，不自动清理），不记参数、账户数据或凭据。落盘失败只告警，不影响工具回执。按工具和凭据编号统计：
 
 ```bash
 jq -s 'group_by([.tool, .key_id]) | map({tool: .[0].tool, key_id: .[0].key_id, calls: length, errors: map(select(.code != "ok")) | length, avg_bytes: ((map(.bytes) | add) / length | round)})' "$DATA_DIR"/mcp-calls/*.jsonl
 ```
 
-备份目录须全新。同一文件系统内原件以硬链接共用，任何脚本不得原地改写；外存时复制整个目录。`sessions/` 不进备份。
+备份用全新目录，不含 `sessions/`。同文件系统内原件共用硬链接，**严禁原地改写**；外存复制整个目录。
 
-**机外备份**：用户定时器 `ashare-backup.timer` 每日把生产快照、`records/` 和 durable 的数据库加密存到另外两台机器，失败发 Telegram。脚本在 `~/.config/ashare-backup/backup.sh`；取回用 `restic restore latest`，得到的 `research/` 目录再按下文校验和恢复。
+**机外备份**：`ashare-backup.timer` 每日通过 `~/.config/ashare-backup/backup.sh` 把生产快照、`records/` 和 durable 数据库加密存到另两台机器，失败发 Telegram。用 `restic restore latest` 取回 `research/` 后按下文校验、恢复。
 
 ```bash
 docker exec a-share-research-worker python -m a_share_research.integrity
@@ -101,7 +99,7 @@ uv run python -m a_share_research.deploy "$code" \
   "$HOME/a-share-research-data/records/deploy-$code-$(date +%Y%m%d-%H%M%S)"
 ```
 
-以 `succeeded` 回执为准。仅留最近 3 份备份和两级回退镜像，要长期留存须提前外存。
+以 `succeeded` 回执为准。[发布器](../a_share_research/deploy.py)保留最近 3 份 `backup-pre-*.bundle` 和两级回退镜像，只清理更旧的镜像标签。长期留存须提前外存。
 
 **验收**：生产 shell 指定生产 `DATA_DIR` 和站点 `PUBLIC_BASE_URL`，执行 `uv run python scripts/readonly_web_check.py`，不用回环或开发登录。手工验收只签发 ≤15 分钟只读会话，不输出状态或 cookie，用完吊销；仅 GET/HEAD。
 
@@ -143,11 +141,11 @@ uv run python -m a_share_research.deploy "$code" \
 
 ## Hermes 定时任务
 
-服务端发版、CLI/PAT 验权后，确认 `ops/hermes/` 已提交且任务锁全空闲，执行 `python3 ops/hermes/install.py --apply`，再用 `--check` 核对。
+服务端发版、CLI/PAT 验权后，确认 `ops/hermes/` 已提交且任务锁全空闲。`python3 ops/hermes/install.py --apply` 安装并核对脚本和执行位，`--check` 只核对。宿主时刻表须另查。
 
-[宿主](../ops/hermes/ashare_schedule.py)仅对 `ready` 先输出再确认；`failed` 可输出已有正文，`expired` 可输出过期说明，均不确认。输出成功但确认失败时，同一时段可能重发，按原身份、原时段查回执；`acked` 后静默。宿主超时 600 秒，新增采集避开盘中 15 分钟整点，留足 25 秒。
+[宿主](../ops/hermes/ashare_schedule.py)只确认已输出的 `ready`；`failed` 可输出已有正文，`expired` 可输出过期说明，`acked` 静默。确认失败可能重发，按原身份、原时段查回执。宿主超时 600 秒，新增采集避开盘中 15 分钟整点，留足 25 秒。
 
 - 工作日 09–11、13–15 点每 15 分钟止损，同一档位未恢复不重发。
-- 工作日 19:40 核对账本（`ledger_check`）：当日有待执行建议而没有当天成交，或当天回执未入账，才提醒。
+- 工作日 19:40 对账（`ledger_check`）：仅交易日提醒。若最新回执为当天且未入账，或当天无已入账成交且往日调仓项仍在期限内，提示补记。**不判断整案能否执行。**
 - 工作日 21:00–22:50 每 10 分钟推进[收盘流程](../a_share_research/tools/closing.py)。交易日汇总扫描、持仓评估、自动复核和资金决定，超时可先报告缺项；非交易日只报公告更新，无更新则静默。到末次触发仍未完成才报调度失败。
 - 每日 20:00 年度窗口内建批、20:30 异常通知；周日 18:07 研究与换仓复核。

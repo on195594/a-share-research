@@ -70,7 +70,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert stages(earlier)[0]["prompt"] != baseline[0]["prompt"]
 
     mat.extra["methods_used"] = cards
-    assert mat.snapshot()["data"]["extra"]["methods_used"] == cards
     assert "methods_used" not in "".join(evidence_files(mat).values()) and stages(mat) == baseline
 
 

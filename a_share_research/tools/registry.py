@@ -1122,10 +1122,6 @@ for _name in TOOLS:
     assert re.fullmatch(r'[a-z][a-z0-9_]*', _name), f'Invalid tool name: {_name!r}'
 
 
-def visible_tools() -> list[Tool]:
-    return list(TOOLS.values())
-
-
 def authorize_tool(ctx: Context, tool: Tool | None) -> Tool:
     if tool is None:
         raise UnknownTool('not_found', '工具不存在', 404)

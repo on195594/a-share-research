@@ -1,12 +1,12 @@
 # a-share-research
 
-单一所有者的 A 股系统化投研与资本配置工具。独立筛选和研究公司，核验依据并估值。收盘后结合真实账本和生效政策提出正式资金方案，事后分别检验建议和实盘表现。**不自动交易。**
+单一所有者的 A 股投研与资本配置工具。独立选股估值，收盘后按真实账本和生效政策提案，分开检验建议与实盘。**不自动交易。**
 
 [开发原则与授权](AGENTS.md) · [系统架构](ARCHITECTURE.md) · [产品与界面](DESIGN.md) · [预设判据](docs/judgment-validation.md) · [投资政策](a_share_research/policy/RULES.md) · [接入与运维](docs/operations.md)
 
 ## 本地检查
 
-Python ≥3.13，根目录执行 `uv sync --frozen`。runner 需要 Node ≥24，在 `agent-runner/` 执行 `npm ci --ignore-scripts`。
+Python ≥3.13：根目录 `uv sync --frozen`。Node ≥24：`agent-runner/` 下 `npm ci --ignore-scripts`。
 
 | 改动 | 验证 |
 |---|---|
@@ -17,7 +17,7 @@ Python ≥3.13，根目录执行 `uv sync --frozen`。runner 需要 Node ≥24�
 | 迁移 | 只在 [POST_BASELINE_MIGRATIONS](a_share_research/db.py) 末尾追加，在隔离的生产副本预演 `migrate` 与 `integrity` |
 | 依赖 | 用 `uv add/remove`，审查镜像影响，提交锁文件 |
 
-[检查](Makefile)串行隔离执行，可合并为 `make check test research policy`。ty 排除项只减不增。
+[全套检查](Makefile)：`make check test research policy`，串行隔离。`make check` 只查 Ruff、ty 和分层。ty 排除项只减不增。
 
 ## 本地运行
 
@@ -34,18 +34,17 @@ uv run python -m a_share_research.db migrate
 uv run uvicorn a_share_research.web:app --host 127.0.0.1 --port 8610
 ```
 
-- 另开进程沿用同组变量，按[任务分工](ARCHITECTURE.md)运行 `uv run python -m a_share_research.worker --lane slow` 或改用 `--lane fast`。披露取证需 `pdftotext` 和 `poppler-data`。
-- 付费研究须明确指定一只或多只股票，例如 `uv run python -m a_share_research.research 600519`。
-- 先查[资源](AGENTS.md#验证与交付)和 [Pi 凭据](docs/operations.md#模型配置)。按需注入行情令牌。盘中也可试跑，并发上限照常。`TUSHARE_CACHE=0` 不关闭卖方预测预算或冷却。
-- 生产库运行中只用[在线备份](docs/operations.md#巡检与备份)。`~/.local/share/a-share-research-evaluations/` 只放可随时删除的试跑副本；要留的放生产数据目录的 `records/`，随机外备份保存。
+- 同组变量另启 [worker](ARCHITECTURE.md)：`uv run python -m a_share_research.worker --lane slow` 或 `--lane fast`。披露取证需 `pdftotext` 和 `poppler-data`。
+- 付费前核对[并发上限](AGENTS.md#验证与交付)、[Pi 凭据](docs/operations.md#模型配置)和行情令牌。盘中也可试跑。`TUSHARE_CACHE=0` 不关闭卖方预测预算或冷却。
+- 直接研究须指定股票：`nice -n 15 uv run python -m a_share_research.research 600519`。运行中的生产库只用[在线备份](docs/operations.md#巡检与备份)。
 
 ## 能力试跑
 
-改指令、工具说明或模型后用[试跑脚本](scripts/trial.py)实测。只读来源库，在副本运行。默认沿用生产库及其模型档，可用 `--database` 和 `--models` 指定。
+改指令、工具说明或模型后，用[试跑脚本](scripts/trial.py)在副本实测。来源默认线上库及同目录模型档（只读），可用 `--database`、`--models` 指定。`capital` 另需来源目录的行业映射，备份不含此文件。
 
 ```bash
 nice -n 15 uv run python scripts/trial.py research 600519
 nice -n 15 uv run python scripts/trial.py capital --models /absolute/private/models.json
 ```
 
-另支持 `portfolio` 和 `announcement`。除 `announcement` 外须注入 `TUSHARE_TOKEN`。评估效果见[能力对照](docs/judgment-validation.md#能力对照)。
+另支持 `portfolio` 和 `announcement`，仅后者无需 `TUSHARE_TOKEN`。按[能力对照](docs/judgment-validation.md#能力对照)验收。试跑目录 `~/.local/share/a-share-research-evaluations/` 可随时清理；长期记录放生产数据目录的 `records/`，纳入机外备份。

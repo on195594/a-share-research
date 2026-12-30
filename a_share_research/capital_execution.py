@@ -96,9 +96,8 @@ class Matches:
         return list(lines.values())
 
 
-def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dict], *,
-          as_of: datetime | None = None, posted_batch_id: int | None = None) -> Matches:
-    """Decision reads stop at their ledger watermark, including for later voids."""
+def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dict]) -> Matches:
+    """Match surviving trades for review, not permission to carry out the rest of a plan."""
     if not records:
         return Matches(None, [], {})
     account_row = conn.execute(
@@ -114,22 +113,20 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
         SELECT j.id, j.occurred_at, j.event
         FROM account_journal j
         JOIN account_batches b ON b.id = j.batch_id
-        WHERE j.account_id = :account
+        WHERE j.account_id = ?
           AND b.status = 'posted'
           AND j.event ->> '$.kind' IN ('buy', 'sell')
-          AND (:batch IS NULL OR b.id <= :batch)
-          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id = j.id
-                          AND (:batch IS NULL OR v.batch_id <= :batch))
+          AND NOT EXISTS (SELECT 1 FROM account_voids v WHERE v.event_id = j.id)
         ORDER BY j.occurred_at, j.id
-    """, dict(account=account_id, batch=posted_batch_id)):
+    """, (account_id,)):
         occurred = datetime.fromisoformat(tr['occurred_at']).astimezone(db.SHANGHAI)
-        if occurred <= earliest_as_of or (as_of is not None and occurred > as_of):
+        if occurred <= earliest_as_of:
             continue
         event = json.loads(tr['event'])
         shares = int(event['shares'])
         price = Decimal(str(event['price']))
         trades.append(dict(id=tr['id'], occurred_at=occurred, date=occurred.date().isoformat(), side=event['kind'],
-                           code=event['code'], price=price, shares=shares, remaining_shares=shares, matched_rec_ids=set()))
+                           code=event['code'], price=price, shares=shares, remaining_shares=shares))
 
     # Repeats share one quantity, not the time between expired and renewed instructions.
     root_index: dict[tuple, dict] = {}
@@ -154,9 +151,8 @@ def match(conn: sqlite3.Connection, account_scope: str | None, records: list[dic
                 matched = min(leg['remaining_shares'], trade['remaining_shares'])
                 leg['remaining_shares'] -= matched
                 trade['remaining_shares'] -= matched
-                trade['matched_rec_ids'].add(leg['rec_id'])
 
-    today = as_of.date() if as_of else date.fromisoformat(db.now()[:10])
+    today = date.fromisoformat(db.now()[:10])
     by_root = defaultdict(list)
     for leg in root_legs:
         leg['pending'] = leg['remaining_shares'] > 0 and any(end >= today for _, end in leg['windows'])

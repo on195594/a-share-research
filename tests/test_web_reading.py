@@ -320,20 +320,21 @@ def test_home_separates_missing_monitor_from_unvalued_portfolio():
     figures = dict(total_assets=None, cash=None, cash_pct=None, stop_risk_pct=None)
     policy = dict(current=True, path='/policy/evaluations/1', as_of='2026-12-07T15:00:00+08:00')
     view.update(policy=policy, figures=figures, gaps=[], attention=dict(urgent=[], review=[], watch=[]))
-    html = render('home.html', view=view)
-    assert '暂不合计总资产' in html and 'id="portfolio-assets"' not in html
+    unpriced = BeautifulSoup(render('home.html', view=view), 'html.parser').get_text(' ', strip=True)
+    assert '暂不合计总资产' in unpriced and '暂无待处理事项' in unpriced
+    assert '总资产' not in unpriced.replace('暂不合计总资产', '')
     view['attention'].update(urgent=[dict(who='华东医药', text='跌破止损线')], review=[dict(who='新乳业', text='需要复核')],
                              watch=[dict(who='观察公司', text='持续观察')])
     figures.update(total_assets=Decimal('1234567.8'), stock_value=976567.8, stock_pct=79.1, cash=258000, cash_pct=20.9,
                    stop_risk_pct=Decimal('3.25'), stop_risk_limit_pct=18, stop_risk=40123)
-    html = render('home.html', view=view)
-    assert html.index('总资产') < html.index('资金决定') < html.index('跌破止损线') < html.index('需要复核') < html.index('>持仓')
-    assert html.index('<details class="watch-list') < html.index('持续观察') < html.index('</details>')
-    assert html.count('评估于') == 1 and html.count('1,234,568<small>元</small>') == 1
-    assert '<strong>79.1%</strong>' in html and '<dd>3.2%' in html and '评估于 2026-12-07 15:00' in html
+    page = BeautifulSoup(render('home.html', view=view), 'html.parser')
+    text = page.get_text(' ', strip=True)
+    assert '总资产 1,234,568 元' in text and '股票 79.1%' in text and '组合止损风险 3.2%' in text
+    assert '2026-12-07 15:00' in text and '跌破止损线' in text and '需要复核' in text
+    assert any('持续观察' in group.text and '跌破止损线' not in group.text for group in page.find_all('details'))
     figures.update(cash=None, cash_pct=None, stop_risk=None, stop_risk_limit_pct=None)
-    legacy = render('home.html', view=view)
-    assert '现金</dt><dd><span>未记录</span></dd>' in legacy and '上限' not in legacy
+    legacy = BeautifulSoup(render('home.html', view=view), 'html.parser').get_text(' ', strip=True)
+    assert '现金 未记录' in legacy and '上限' not in legacy
 
 
 def test_pending_items_merge_by_company_without_hiding_a_stop_or_conflict():
