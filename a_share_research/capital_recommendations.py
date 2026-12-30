@@ -2,7 +2,7 @@
 from collections import Counter
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
 import json
@@ -85,6 +85,14 @@ class CandidateEvidence(Fields):
         return self
 
 
+@dataclass(frozen=True)
+class OrderCalendar:
+    source: str
+    fetched_at: str
+    ex_date: date | None
+    announced: date | None
+
+
 @dataclass(frozen=True, kw_only=True)
 class Snapshot:
     as_of: datetime
@@ -100,6 +108,7 @@ class Snapshot:
     evidence_refs: dict[str, list[int]]
     posted_batch_id: int | None = None
     review_items: tuple[ReviewItem, ...] | None = None
+    order_calendars: Annotated[dict[str, OrderCalendar | None], Field(exclude_if=lambda v: not v)] = field(default_factory=dict)
 
     @property
     def review_ids(self) -> tuple[str, ...]:
@@ -638,7 +647,8 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
             raise ProposalError('proposal.keep_reason 须说明维持理由')
     _one_leg_per_code((leg for change in parsed.changes for leg in change.legs), 'proposal.changes')
     for i, change in enumerate(parsed.changes):
-        if date.fromisoformat(change.valid_until) <= snapshot.as_of.date():
+        expiry = date.fromisoformat(change.valid_until)
+        if expiry <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
         validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.changes[{i}].legs')
@@ -646,6 +656,11 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
             if leg.order is not None:
                 close = snapshot.holdings[leg.code].close if leg.code in held else snapshot.candidate_closes[leg.code]
                 _validate_order(leg, leg.order, close, f'proposal.changes[{i}].legs[{j}].order')
+                calendar = snapshot.order_calendars.get(leg.code)
+                if calendar is None:
+                    raise ProposalError(f'{leg.code} 未能核实除权除息日，不能确定挂单有效期')
+                if calendar.ex_date is not None and expiry >= calendar.ex_date:
+                    raise ProposalError(f'proposal.changes[{i}].valid_until 须早于 {leg.code} 除权除息日 {calendar.ex_date}')
     for i, alternative in enumerate(parsed.alternatives):
         validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.alternatives[{i}].legs')

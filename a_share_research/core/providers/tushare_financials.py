@@ -8,7 +8,8 @@ from a_share_research.core.providers.tushare_common import (
     FrameResult, TushareProviderBase, compact_date, invalid_argument_result, normalize_columns,
     replace_frame_result, schema_failure_result,
 )
-from a_share_research.core.stock_codes import to_tushare_stock_code
+from a_share_research.core.boards import exchange_fund
+from a_share_research.core.stock_codes import to_tushare_security_code, to_tushare_stock_code
 
 FINA_INDICATOR_SOURCE = "tushare.fina_indicator"
 INCOME_SOURCE = "tushare.income"
@@ -95,6 +96,31 @@ class TushareDividendProvider(TushareProviderBase):
             return invalid_argument_result(DIVIDEND_SOURCE, exc)
         result = self._request_frame(DIVIDEND_SOURCE, "dividend", params, DIVIDEND_REQUIRED_COLUMNS, allow_empty=True)
         return result if result.value is None else _normalize_history(result, "dividend")
+
+    def fetch_ex_dates(self, code: str) -> FrameResult:
+        """Implementation announcements only. A plan or shareholder vote is not an ex-date."""
+        api, announced = ("fund_div", "imp_anndate") if exchange_fund(code) else ("dividend", "imp_ann_date")
+        try:
+            symbol = to_tushare_security_code(code)
+        except ValueError as exc:
+            return invalid_argument_result(f"tushare.{api}", exc)
+        fields = ("ts_code", "div_proc", announced, "ex_date")
+        result = self._request_frame(f"tushare.{api}", api, {"ts_code": symbol, "fields": ",".join(fields)},
+                                     set(fields), allow_empty=True)
+        frame = result.value
+        if frame is None:
+            return result
+        try:
+            if not frame["ts_code"].fillna("").eq(symbol).all() or any(
+                    not isinstance(status, str) or not status.strip() for status in frame["div_proc"]):
+                raise ValueError("Invalid distribution symbol or status")
+            dates = frame.loc[frame["div_proc"] == "实施", [announced, "ex_date"]].rename(columns={announced: "imp_ann_date"})
+            dates = normalize_columns(dates, ("imp_ann_date", "ex_date"))
+            if dates["ex_date"].isna().any():
+                raise ValueError("Missing implementation ex-date")
+        except (ValueError, OverflowError) as exc:
+            return schema_failure_result(result, exc)
+        return replace_frame_result(result, dates, _maximum_date(dates, "imp_ann_date"))
 
 
 def _history_params(code: str, start_date: str | None, end_date: str | None) -> dict[str, str]:

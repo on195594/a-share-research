@@ -10,8 +10,9 @@ from a_share_research import db, market, research_queries
 from a_share_research.account import ledger, nav
 from a_share_research.account.reconciliation import Projection
 from a_share_research.core.market_data import positive_finite
+from a_share_research.core.providers.tushare_financials import TushareDividendProvider
 from a_share_research.core.stock_codes import to_tushare_stock_code
-from a_share_research.capital_recommendations import PricedHolding, ReviewItem, Snapshot
+from a_share_research.capital_recommendations import OrderCalendar, PricedHolding, ReviewItem, Snapshot
 from a_share_research.policy import account_view, domain, identity, models, monitor_engine, registry, risk, service
 from a_share_research.industry import industry_cache_path
 
@@ -26,6 +27,26 @@ class FrozenSnapshot(Snapshot):
     candidate_industries: dict[str, str]
     csi800_total_return_pct: dict[str, float | None]
     market_breadth: dict[str, float] | None
+
+
+def order_calendar(code: str, *, close_day: date, as_of: date) -> OrderCalendar | None:
+    """Freeze the first announced price reset after the quoted close. None means unverified."""
+    result = TushareDividendProvider().fetch_ex_dates(code)
+    if (result.status != 'ok' or result.value is None
+            or datetime.fromisoformat(result.fetched_at).astimezone(db.SHANGHAI).date() != as_of):
+        return None
+    upcoming = []
+    for row in market.frame_records(result.value):
+        ex_date = date.fromisoformat(row['ex_date'])
+        if ex_date <= close_day:
+            continue
+        if not row['imp_ann_date']:
+            return None
+        announced = date.fromisoformat(row['imp_ann_date'])
+        if announced <= as_of:
+            upcoming.append((ex_date, announced))
+    ex_date, announced = min(upcoming, default=(None, None))
+    return OrderCalendar(result.source, result.fetched_at, ex_date, announced)
 
 
 def _review_items(holdings: dict[str, PricedHolding], monitor: models.MonitorSnapshot | None) -> tuple[ReviewItem, ...]:

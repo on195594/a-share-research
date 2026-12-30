@@ -8,6 +8,7 @@ import json
 import sqlite3
 
 import anyio
+import pandas as pd
 import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
@@ -29,6 +30,7 @@ from a_share_research.policy.monitor_engine import DividendHistory
 from support.batches import groups
 from support.policy import bind_empty_ledger, initialize_open_baselines
 from a_share_research.core.providers.sina_quotes import PriceQuote
+from a_share_research.core.providers.tushare_financials import TushareDividendProvider
 from a_share_research.tools.registry import Context, ToolError, invoke
 from support.policy import scoped_parameters
 
@@ -67,6 +69,8 @@ def buy(shares, valid_until='2026-12-07'):
 def offline_evaluation(monkeypatch):
     """Payouts and halts the holdings evaluation asks for beside the quotes each account stubs."""
     monkeypatch.setattr(market, 'session_halts', lambda day: set())
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', lambda self, code: MarketDataResult(
+        pd.DataFrame(columns=['imp_ann_date', 'ex_date']), 'ok', 'tushare.dividend', db.now()))
     monkeypatch.setattr(policy_service, '_history', lambda code: DividendHistory(
         rows=[], status='ok', source='tushare.dividend', fetched_at=datetime.fromisoformat(db.now())))
 
@@ -1351,6 +1355,72 @@ def test_owner_sees_order_prices_beside_the_worst_outcome(ready_account, monkeyp
                  web_module.capital_detail(owner_request('/capital/1'), 1).body.decode()):
         assert '高于 29.68 不买' in html and '跌到 27.8 或以下先停手' in html
         assert '股票和 ETF 合计仓位' in html
+
+
+def test_order_expiry_is_checked_for_the_whole_plan_and_owner_corrections(ready_account, monkeypatch):
+    ctx, _ = ready_account
+    conn = ctx.connection
+    checked = []
+
+    def dates(self, code):
+        assert not conn.in_transaction
+        checked.append(code)
+        rows = [('2026-11-27', '2026-12-04'), ('2026-11-26', '2026-12-02'), ('2026-11-26', '2026-12-02'),
+                ('2026-11-28', '2026-12-01'), (None, '2026-11-27')] if code == '515800' else []
+        return MarketDataResult(pd.DataFrame(rows, columns=['imp_ann_date', 'ex_date']), 'ok',
+                                'tushare.fund_div' if code == '515800' else 'tushare.dividend', db.now())
+
+    def mixed(end):
+        plan = priced_buy(100)
+        fund, = owner_correction()['proposal']['changes']
+        plan['changes'].append(fund | {'valid_until': end})
+        return plan
+
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', dates)
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [mixed('2026-12-07'), mixed('2026-12-02'), mixed('2026-12-01')])
+    assert worker.run_once(conn, 'fast')
+    assert len(replies) == 3 and not replies[-1].is_error
+    for rejection in replies[:2]:
+        assert rejection.is_error
+        problem = rejection.structured_content['error']
+        assert '515800' in problem and '2026-12-02' in problem
+    assert sorted(checked) == ['515800', '601899']
+    original = capital_recommendations.get(conn, 1)
+    calendars = original['snapshot']['order_calendars']
+    assert calendars['515800'] == dict(ex_date='2026-12-02', announced='2026-11-26',
+                                      fetched_at=db.now(), source='tushare.fund_div')
+    assert calendars['601899']['ex_date'] is None
+
+    correction = owner_correction()
+    with pytest.raises(ToolError, match='2026-12-02'):
+        invoke(ctx, 'capital_decision_correct', correction)
+    assert conn.execute('SELECT count(*) FROM capital_recommendations').fetchone()[0] == 1
+    correction['proposal']['changes'][0]['valid_until'] = '2026-12-01'
+    receipt = invoke(ctx, 'capital_decision_correct', correction)
+    assert capital_recommendations.get(conn, 2)['snapshot']['order_calendars'] == {'515800': calendars['515800']}
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', lambda *_: pytest.fail('replayed input'))
+    assert invoke(ctx, 'capital_decision_correct', correction) == receipt
+    assert capital_recommendations.get(conn, 1) == original
+
+
+@pytest.mark.parametrize('failure', ['unavailable', 'undated', 'stale'])
+def test_unverified_distribution_blocks_the_order_but_not_keep(ready_account, monkeypatch, failure):
+    ctx, _ = ready_account
+    missing = pd.DataFrame([dict(imp_ann_date=None, ex_date='2026-12-02')])
+    result = {
+        'unavailable': MarketDataResult(None, 'failed', 'tushare.dividend', db.now(), error_code='TIMEOUT'),
+        'undated': MarketDataResult(missing, 'ok', 'tushare.dividend', db.now()),
+        'stale': MarketDataResult(missing.iloc[:0], 'ok', 'tushare.dividend', (CLOSE - timedelta(days=1)).isoformat()),
+    }[failure]
+    monkeypatch.setattr(TushareDividendProvider, 'fetch_ex_dates', lambda self, code: result)
+    invoke(ctx, 'capital_decision_request', {})
+    replies = scripted(monkeypatch, [priced_buy(100), KEEP])
+    assert worker.run_once(ctx.connection, 'fast')
+    assert replies[0].is_error and '601899' in replies[0].structured_content['error']
+    assert not replies[1].is_error
+    saved = capital_recommendations.get(ctx.connection, 1)
+    assert saved['proposal'] == KEEP and 'order_calendars' not in saved['snapshot']
 
 
 def owner_correction(units=200, **order):

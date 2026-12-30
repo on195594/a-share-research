@@ -38,6 +38,9 @@ class _FakeFinancialClient:
     def dividend(self, **kwargs: object) -> pd.DataFrame:
         return self._response("dividend", kwargs)
 
+    def fund_div(self, **kwargs: object) -> pd.DataFrame:
+        return self._response("fund_div", kwargs)
+
 
 def _statement_frame() -> pd.DataFrame:
     return pd.DataFrame(
@@ -151,6 +154,30 @@ def test_statement_history_preserves_point_in_time_keys(
     assert client.calls[0][0] == endpoint
     assert client.calls[0][1]["start_date"] == "20250101"
     assert client.calls[0][1]["end_date"] == "20260720"
+
+
+@pytest.mark.parametrize(('code', 'symbol', 'endpoint', 'announced'), [
+    ('002620', '002620.SZ', 'dividend', 'imp_ann_date'),
+    ('515220', '515220.SH', 'fund_div', 'imp_anndate'),
+])
+def test_order_calendar_uses_the_securitys_implementation_notice(code, symbol, endpoint, announced):
+    # Actual 2026-12-31 ex-dates: stock distribution and exchange-traded fund payout.
+    day = '20261226' if endpoint == 'dividend' else '20261228'
+    frame = pd.DataFrame([{'ts_code': symbol, 'div_proc': '实施', announced: day, 'ex_date': '20261231'},
+                          {'ts_code': symbol, 'div_proc': '预案', announced: None, 'ex_date': None}])
+    client = _FakeFinancialClient({endpoint: frame})
+    provider = TushareDividendProvider(token='fixture', client=client)
+    result = provider.fetch_ex_dates(code)
+    assert result.status == 'ok' and result.source == f'tushare.{endpoint}'
+    assert result.value.to_dict('records') == [{'imp_ann_date': f'2026-12-{day[-2:]}', 'ex_date': '2026-12-31'}]
+    assert client.calls[0][1]['ts_code'] == symbol
+
+    client.frames[endpoint] = frame.iloc[:0]
+    assert provider.fetch_ex_dates(code).value.empty
+    for bad in (frame.drop(columns=[announced]), frame.assign(ts_code='601899.SH'),
+                frame.assign(ex_date=None), frame.assign(ex_date='20260231'), frame.assign(div_proc=None)):
+        client.frames[endpoint] = bad
+        assert provider.fetch_ex_dates(code).status == 'failed'
 
 
 def test_dividend_history_preserves_tax_semantics_and_dates() -> None:

@@ -3,8 +3,9 @@ import logging
 import time
 import uuid
 from collections.abc import Iterable
+from dataclasses import replace
 from datetime import datetime, time as clock_time
-from functools import partial
+from functools import cache, partial
 
 from jsonschema import Draft202012Validator
 from mcp import types
@@ -101,6 +102,8 @@ class FrozenMaterial:
         self.frameworks = {c['code']: c['framework'] for c in material['companies']}
         self.companies = set(self.frameworks)
         self.candidate_codes = self.companies | snapshot.candidate_closes.keys()
+        # Only main orders need a validity window. Revisions must see the same dates for each security.
+        self._calendar = cache(capital_snapshot.order_calendar)
 
     def _bind_leg(self, leg: dict) -> dict:
         # A rejected earlier buy does not open a position. Bind every opening attempt independently.
@@ -116,8 +119,14 @@ class FrozenMaterial:
         proposal = ProposalInput.model_validate(proposal).model_dump(exclude_unset=True)
         for group in proposal['changes'] + proposal.get('alternatives', []):
             group['legs'] = [self._bind_leg(leg) for leg in group['legs']]
-        return proposal, capital_recommendations.validate_proposal(
-            proposal, self.snapshot, self.candidate_codes, frameworks=self.frameworks)
+        requested = {leg['code'] for change in proposal['changes'] for leg in change['legs']}
+        quoted = self.snapshot.holdings.keys() | self.snapshot.candidate_closes.keys()
+        calendars = {code: self._calendar(code, close_day=self.snapshot.close_day, as_of=self.snapshot.as_of.date())
+                     for code in sorted(requested & quoted)}
+        snapshot = replace(self.snapshot, order_calendars=calendars)
+        parsed = capital_recommendations.validate_proposal(proposal, snapshot, self.candidate_codes, frameworks=self.frameworks)
+        self.snapshot = snapshot
+        return proposal, parsed
 
     def _adjudicate(self, parsed) -> dict:
         legs = [leg for change in parsed.changes for leg in change.legs]
@@ -234,6 +243,7 @@ class CapitalSession(FrozenMaterial):
         if self.finished or not self.attempt:
             raise ValueError('资金提议须对应本任务尚未冻结的模型调用')
         try:
+            self._authorize()
             return self._freeze(*self._parse(proposal))
         except ValidationError as exc:
             self.problem = validation_message(exc.errors(include_input=False))
@@ -344,7 +354,7 @@ def correct(conn, principal, recommendation_id: int, reason: str, proposal: dict
         require_newest()
         frozen._recheck(conn)
         record = capital_recommendations.save(
-            conn, request_id=request_id, created_by=principal.key_id, snapshot=snapshot, proposal=proposal, ruling=ruling,
+            conn, request_id=request_id, created_by=principal.key_id, snapshot=frozen.snapshot, proposal=proposal, ruling=ruling,
             candidate_codes=frozen.candidate_codes, close_day=original['close_day'], parsed=parsed)
         capital_recommendations.record_correction(conn, record['id'], recommendation_id, reason, created_by=principal.key_id)
         # The close day's newest task answers repeat requests, so it must name the correction. No model was called.
