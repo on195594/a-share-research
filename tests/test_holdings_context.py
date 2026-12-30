@@ -10,7 +10,6 @@ import pytest
 
 from a_share_research.workspace import evidence_files
 from a_share_research import db, holdings_context, reading, research, research_queries, service
-from a_share_research.research_tools import research_methods
 from support import offline_scoring
 
 offline = offline_scoring.load()
@@ -196,7 +195,7 @@ def test_blind_never_descends_from_holdings(conn):
     assert 'request' not in context[0]
 
 
-def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
+def test_holdings_corrections_stay_out_of_blind_context(tmp_path):
     captured = json.loads((DATA / 'research-methods.json').read_text())['reports']
     conn = db.migrate_database(tmp_path / 'app.db')
     for row in captured:
@@ -205,11 +204,8 @@ def test_holdings_corrections_neither_join_nor_retire_blind_methods(tmp_path):
         conn.execute('INSERT INTO reports(id,run_id,code,period,passed,body,created_at) VALUES (?,?,?,?,?,?,?)',
                      (row['id'], row['run_id'], row['code'], row['period'], row['passed'],
                       json.dumps(row['body']), row['created_at']))
-    keys = lambda: {(r['report_id'], r['location']) for r in research_methods(conn, '现金流 口径')}
-    assert (12, 'methods[0]') in keys() and (11, 'methods[0]') not in keys()
     # Marked variant: the reviewed correction (run 18) was accepted as holdings-aware research.
     conn.execute("UPDATE runs SET request=json_set(request, '$.holdings_context', json('true')) WHERE id=18")
-    assert (12, 'methods[0]') not in keys() and (11, 'methods[0]') in keys()
     blind_context = research._research_context(conn, '600519.SH', None)
     assert 12 not in {entry['report_id'] for entry in blind_context}
     assert 12 in {entry['report_id'] for entry in research._research_context(conn, '600519.SH', None, holdings=True)}

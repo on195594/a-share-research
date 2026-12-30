@@ -68,7 +68,7 @@ OUTCOMES = ('priced', 'not_priced', 'no_stance', 'unpassed', 'failed', 'unfinish
 CONTROLS = ('market.date', 'market.close', 'material.document', 'material.financials',
             'question.request', 'question.answered', 'holdings.snapshot', 'prior.report')
 CONDITIONS = (
-    'code', 'instructions', 'methods', 'input', 'author', 'reviewer',
+    'code', 'instructions', 'input', 'author', 'reviewer',
     'classifier.support', 'tools', 'budget', 'run_seconds', 'model_call_seconds', 'pi_version',
 )
 
@@ -230,11 +230,9 @@ def _controls(request: dict | None, body: dict, calc: dict) -> dict:
 
 def _execution(conn, run, extra, config, identity) -> tuple[dict, str | None]:
     """Bound evidence only. A database copy need not own the sessions next to it."""
-    methods = extra.get('method_catalog')
     explore_model = None
     seen = {
         'code': [config['code_commit'] or config['application_sha256']],
-        'methods': [_digest(methods) if methods is not None else None],
         'budget': [identity.get('effective_model_call_limit')],
         'run_seconds': [identity.get('run_seconds')],
         'model_call_seconds': [identity.get('model_call_seconds')],

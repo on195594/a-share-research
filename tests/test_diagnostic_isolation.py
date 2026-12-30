@@ -6,7 +6,6 @@ from pathlib import Path
 import pytest
 
 from a_share_research import db, reading, research, service, worker
-from a_share_research.research_tools import method_catalog, research_methods
 from support import offline_scoring
 
 offline = offline_scoring.load()
@@ -43,15 +42,13 @@ def consumers(conn, path):
         "stock_reports": [r["id"] for r in reading.stock_reports(conn, CODE)],
         "prior": (lambda r: r and r["report_id"])(research._prior_report(conn, CODE, 10_000)),
         "context": [c["report_id"] for c in research._research_context(conn, CODE, None)],
-        "methods": [m["report_id"] for m in research_methods(conn, "现金流 口径")],
-        "method_catalog": method_catalog(conn),
     }
 
 
 def test_diagnostic_changes_no_formal_reader(stored):
     conn, path = stored
     before = consumers(conn, path)
-    # A later correction-shaped diagnostic is the worst case: it reads as the newest report and a method source.
+    # A later correction-shaped diagnostic is the worst case: it reads as the newest report.
     insert(conn, CAPTURED[1], run_id=500, report_id=500, kind="diagnostic")
     conn.commit()
     assert consumers(conn, path) == before

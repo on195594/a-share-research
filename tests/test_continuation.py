@@ -242,11 +242,7 @@ def test_independent_blind_rerun_skips_prior_and_corrections_but_keeps_events(co
     for dropped in ("需要谨慎", "反馈部分成立", "预收支持减弱", "请核查这条结论是否把证据边界收得过紧",
                     "98,421,697,395.39", "claims_to_recheck", "prior_agenda"):
         assert dropped not in prompt, dropped
-    # Historical corrections remain searchable only for ordinary work.
-    from a_share_research.research_tools import research_methods
-    assert 12 in {m.get("report_id") for m in research_methods(conn, "现金流")}
-    assert all("card" in m for m in seen["extra"]["method_catalog"])
-    assert 12 not in {m.get("report_id") for m in research_methods(conn, "现金流", catalog=seen["extra"]["method_catalog"])}
+    # Historical corrections reach only ordinary work.
     full = next(entry for entry in ordinary if entry["report_id"] == 12)
     assert full["risks"] == [r["text"] for r in BODY[12]["risks"]]
     assert "claims_to_recheck" not in full and "request" not in full

@@ -140,7 +140,6 @@ def _recorded_trial(
     author_session: str | None = 'a' * 32,
     review_session: str | None = 'b' * 32,
     support_classifier: dict | None = {'provider': 'openai', 'model': 'gpt-6-luna'},
-    methods: list[dict] | None = [{'card': 'cash-conversion', 'title': '现金流核对', 'method': {'text': '核对回款'}}],
     review_model: str | None = None,
     market_date: str | None = None,
     prior: int | None = 37,
@@ -164,17 +163,15 @@ def _recorded_trial(
         "UPDATE reports SET body=json_set(body, '$.judgment', json(?)) WHERE run_id=?",
         (json.dumps({k: identity[k] for k in ('contract', 'profile_sha256', 'author', 'reviewer')}, ensure_ascii=False), run_id),
     )
-    if methods is not None or evidence:
-        extra = {'method_catalog': methods} if methods is not None else {}
+    if evidence:
         mat = Material(
             code=sample['code'], name='东方电缆', doc=Document(**BODY['document']),
             pages={}, raw_pages={}, table=BODY['table'],
             market_date=market_date or sample['valuation_calc']['as_of'],
-            extra=extra | ({'context': context} if context is not None else {}),
+            extra={'context': context} if context is not None else {},
         )
-        if evidence:
-            # Recorded the way ResearchSession does when it first writes the workspace.
-            mat.extra[INITIAL_EVIDENCE] = evidence_sha256(evidence_files(mat))
+        # Recorded the way ResearchSession does when it first writes the workspace.
+        mat.extra[INITIAL_EVIDENCE] = evidence_sha256(evidence_files(mat))
         db.save_material(conn, run_id, facts.pack_material(conn, mat.snapshot()))
     author_call = {
         'requested': {k: identity['author'][k] for k in ('provider', 'model')},

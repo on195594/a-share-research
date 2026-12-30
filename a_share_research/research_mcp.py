@@ -24,7 +24,7 @@ from a_share_research.gate import canonical
 from a_share_research.material import METRICS, Material
 from a_share_research.model_profile import ActiveProfile, load_active
 from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording, wording_version
-from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LEVEL, EvidenceSession, OperandArgs
+from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, EvidenceSession, OperandArgs
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp
 from a_share_research.valuation import Priced
@@ -164,18 +164,15 @@ _DESCRIPTIONS = load_texts("research/tools/descriptions.json", *EVIDENCE_TOOLS, 
     "announcements": {"days": sources.DEFAULT_ANNOUNCEMENT_DAYS},
 })
 _FIELDS = tool_wording("research/tools/evidence.fields.json", {
-    "industry_trend": (EVIDENCE_TOOLS["industry_trend"], ("level",)),
     "peers": (EVIDENCE_TOOLS["peers"], ("level",)),
     "valuation": (Priced, tuple(Priced.model_fields)),
     "scenario": (valuation.Scenario, tuple(valuation.Scenario.model_fields)),
     "calculate": (EVIDENCE_TOOLS["calculate"], tuple(EVIDENCE_TOOLS["calculate"].model_fields)),
     "operand": (OperandArgs, tuple(OperandArgs.model_fields)),
 }, templates={
-    "industry_trend.level": {"level": TREND_LEVEL},
     "peers.level": {"level": PEER_LEVEL},
 })
 _EVIDENCE_WORDING = {
-    "industry_trend": schema_for(_FIELDS["industry_trend"]),
     "peers": schema_for(_FIELDS["peers"]),
     "valuation": schema_for(_FIELDS["valuation"], _FIELDS["scenario"]),
     "calculate": schema_for(_FIELDS["calculate"], _FIELDS["operand"]),
@@ -245,11 +242,10 @@ def author_prompt(material: Material, *, model_calls: int | None = None, run_sec
                   last_rejection: dict | None = None) -> dict[str, str]:
     labels = {key: label for key, label, *_ in METRICS}
     latest = max(material.extra.get("catalog", {}).items(), key=lambda item: item[1].get("period", ""), default=None)
-    cards = [m["title"] for m in material.extra.get("method_catalog", []) if "card" in m]
     if latest and latest[1].get("period", "") <= material.doc.period:
         latest = None
     return {"system_prompt": render_prompt("research/author_system.j2", headings=memo.HEADINGS),
-            "prompt": render_prompt("research/author.j2", latest=latest, cards=cards, holdings=_holdings_status(material),
+            "prompt": render_prompt("research/author.j2", latest=latest, holdings=_holdings_status(material),
                                     headings=memo.HEADINGS, bases={key: labels[key] for key in valuation.PROFIT_BASES},
                                     no_evidence=sorted(agenda.NO_EVIDENCE),
                                     budget=_budget_view(model_calls, run_seconds),

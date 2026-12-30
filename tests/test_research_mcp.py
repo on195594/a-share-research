@@ -26,7 +26,7 @@ pytestmark = pytest.mark.anyio
 # the annual report pages and TuShare rows only, without requests or account data.
 SNAPSHOT = Path(__file__).parent / "data/600519-frozen-run-7.json.gz"
 EVIDENCE_TOOLS = {
-    "industry_trend", "macro", "commodities", "commodity", "research_methods", "announcements",
+    "macro", "commodities", "commodity", "announcements",
     "peers", "disclosures", "read_disclosure", "financials", "valuation", "calculate",
 }
 CONTROL_TOOLS = {"submit", "review_submit", "classify_result", "record_call", "record_read"}
@@ -247,7 +247,7 @@ async def test_rejects_bad_arguments_before_download_and_caches_fetches(scan_db,
             rejected = await client.call_tool("read_disclosure", {"source": "D0"} | args)
             assert rejected.is_error
         for tool, args in [("announcements", {"code": "600519", "days": 1.0}),
-                           ("industry_trend", {"code": "123456"}), ("macro", {"series": "pmi", "count": 1.0})]:
+                           ("peers", {"code": "123456"}), ("macro", {"series": "pmi", "count": 1.0})]:
             rejected = await client.call_tool(tool, args)
             assert rejected.is_error
         assert not calls
@@ -289,10 +289,8 @@ async def test_same_session_author_and_review_log_metadata_and_pass_integrity(sc
     from a_share_research import integrity
 
     run = bind(scan_db)
-    run.material.extra["methods_used"] = [{"card": "cyclical-earnings-normalization", "title": "周期利润正常化"}]
     async with connected(run) as client:
         await client.read_resource("research://run/context")
-        assert "周期利润正常化" not in (run.workspace.review / "company.md").read_text()
         identity = {"requested": {"provider": "openai-codex", "model": "gpt-6.2-sol"},
                     "actual": {"provider": "openai-codex", "model": "gpt-6.2-sol"}}
         c1 = (await client.call_tool("record_call", {

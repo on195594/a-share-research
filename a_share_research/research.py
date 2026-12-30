@@ -21,7 +21,7 @@ from a_share_research import workspace
 from a_share_research.research_mcp import MAX_REVIEW_REJECTIONS, ResearchSession, wording_identity
 from a_share_research.material import Material, ResearchError, ScopeError, estimate_rows, estimate_source, gather
 from a_share_research.drafts import published
-from a_share_research.research_tools import method_cards_dir, run_method_catalog, workspace_digest
+from a_share_research.research_tools import workspace_digest
 
 log = logging.getLogger(__name__)
 
@@ -322,9 +322,6 @@ def _restore(conn, run_id: int, run, attempt: _Attempt) -> tuple[ResearchSession
             events = scan_events(conn, material, [event.model_dump() for event in frozen])
         if events:
             material.extra["events"] = events
-    material.extra["method_catalog"] = run_method_catalog(conn, before=started_at, cards_dir=method_cards_dir())
-    if independent:
-        material.extra["method_catalog"] = [m for m in material.extra["method_catalog"] if "card" in m]
     material.extra["replay_start"] = material.replay_start()
     with runner_process.time_left(deadline):
         workspace.preload(material)
@@ -367,7 +364,6 @@ def _publish_session(session: ResearchSession, parent_id: int | None, identity: 
         "gaps": material.extra.get("gaps", []) + (report.get("gaps", []) if isinstance(report.get("gaps"), list) else []),
         "tool_calls": len(material.extra.get("tools", [])),
         "announcement_searches": material.extra.get("announcement_searches", []),
-        "methods_used": material.extra.get("methods_used", []),
     }
     if registry:
         body.update(document=registry["D0"]["document"], pages=registry["D0"]["read_pages"])

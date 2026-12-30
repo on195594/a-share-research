@@ -10,7 +10,6 @@ import pytest
 from a_share_research import db, model_profile, prompts, research_mcp, valuation
 from a_share_research.report import UserQuestionRun
 from a_share_research.capital_decide import render_capital_system_prompt
-from a_share_research.research_tools import method_cards
 from a_share_research.workspace import Submission, evidence_files
 from support.continuation import BODY
 from support.reports import MATERIAL, report
@@ -141,7 +140,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     mat.extra["catalog"] = {key: item["document"] for key, item in draft["sources"].items()}
     events = [row["raw"] for row in json.loads((DATA / "periodic-announcements.json").read_text())["items"]
               if row["code"] == mat.code[:6]]
-    cards = method_cards(DATA / "method-cards")
 
     def stages(case, *, model_calls=40, run_seconds=1800):
         return (author_prompt(case, model_calls=model_calls, run_seconds=run_seconds),
@@ -149,7 +147,7 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
 
     baseline = stages(mat)
     for field, value in (("request", UserQuestionRun(question=draft["question"])), ("prior", draft["prior"]),
-                         ("events", events), ("method_catalog", cards)):
+                         ("events", events)):
         case = deepcopy(mat)
         assert value
         if field == "request":
@@ -159,9 +157,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
         rendered = stages(case)
         assert [p["system_prompt"] for p in rendered] == [p["system_prompt"] for p in baseline], field
         assert rendered[0]["prompt"] != baseline[0]["prompt"], field
-        if field == "method_catalog":
-            assert cards[0]["title"] in rendered[0]["prompt"]
-            assert cards[0]["title"] not in rendered[1]["prompt"]
 
     # Budget overrides alter only the user prompt, never the cacheable system prompt.
     smaller_budget = stages(mat, model_calls=17, run_seconds=913)
@@ -177,9 +172,6 @@ def test_research_system_prompts_are_invariant_to_run_inputs():
     assert valuation.years(earlier.table) != valuation.years(mat.table)
     assert [p["system_prompt"] for p in stages(earlier)] == [p["system_prompt"] for p in baseline]
     assert stages(earlier)[0]["prompt"] != baseline[0]["prompt"]
-
-    mat.extra["methods_used"] = cards
-    assert "methods_used" not in "".join(evidence_files(mat).values()) and stages(mat) == baseline
 
 
 def test_two_stage_prefix_bytes_match_across_companies(scan_db):

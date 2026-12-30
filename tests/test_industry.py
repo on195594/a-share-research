@@ -100,21 +100,6 @@ def test_saved_reports_without_peer_rows_still_replay():
     industry.validate_rows(rows, rows)
 
 
-def test_tool_compares_same_basis_returns_only(monkeypatch):
-    rows = industry.industry_rows(deepcopy(DATA))
-    monkeypatch.setattr(industry, 'industry_trend', lambda code, level: {'rows': rows, 'basis': industry.BASIS, 'metrics': {}})
-    material = deepcopy(MATERIAL)
-    result = ResearchTools(material, None).industry_trend(material.code[:6])
-    pairs = {tuple(i['ref'].rsplit('.', 1)[-1].rsplit('_', 1)[0] for i in c['calculation']['inputs']) for c in result['changes']}
-    assert len(result['changes']) == 12
-    assert pairs == {('weighted', 'benchmark'), ('weighted_ex', 'benchmark'), ('company', 'median'), ('company', 'weighted_ex')}
-    by_id = {r['id'].rsplit('.', 1)[-1]: r for r in rows}
-    period = next(iter(by_id['weighted_ex_60']['values']))
-    change = next(c for c in result['changes'] if [i['ref'].rsplit('.', 1)[-1] for i in c['calculation']['inputs']] == ['company_60', 'weighted_ex_60'])
-    assert Decimal(change['exact_values']['result']) == (Decimal(by_id['company_60']['exact_values'][period])
-                                                         - Decimal(by_id['weighted_ex_60']['exact_values'][period]))
-
-
 def test_peers_exclude_subject_and_keep_classification_provenance():
     result = peer_members(PEER_SUBJECT, PEER_MEMBERS, "l3")
     codes = [m["code"] for m in result["members"]]

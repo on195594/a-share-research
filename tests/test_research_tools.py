@@ -235,14 +235,12 @@ def test_research_session_hands_frozen_submission_to_review_without_author_metho
     from a_share_research import research_mcp
 
     material = deepcopy(MATERIAL)
-    methods = [{'card': 'earnings-quality-and-cash-conversion', 'title': '盈利质量'}]
-    material.extra['method_catalog'] = methods
     with closing(db.migrate_database(tmp_path / 'app.db')) as conn:
         run_id = db.create_run(conn, material.code)
         session = research_mcp.ResearchSession(conn, run_id, material, effective_model_call_limit=17)
         initial = session._context()
-        # The call budget, the method card, the decision fields and the quarter after the 2025 annual report.
-        for expected in ('最多 17 次模型调用', '盈利质量', '"verdict"', '"valuation"', '"stance"', '"forecasts"', '2026-03-31'):
+        # The call budget, the decision fields and the quarter after the 2025 annual report.
+        for expected in ('最多 17 次模型调用', '"verdict"', '"valuation"', '"stance"', '"forecasts"', '2026-03-31'):
             assert expected in initial['prompt'], expected
         # The author is told which two files to deliver.
         assert all(name in initial['system_prompt'] for name in ('report.md', 'decision.json'))
@@ -253,7 +251,6 @@ def test_research_session_hands_frozen_submission_to_review_without_author_metho
         for role in (session.workspace.author, session.workspace.review):
             assert json.loads((role / "tables/calculations.jsonl").read_text()) == material.table[-1]
         assert session._context() == initial
-        material.extra['methods_used'] = methods
         memos.write(session)
         submitted = [(session.workspace.author / name).read_text().strip() for name in ('report.md', 'decision.json')]
         receipt = session._call('submit', {}).structured_content

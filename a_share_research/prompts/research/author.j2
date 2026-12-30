@@ -1,5 +1,4 @@
-{% if cards %}本次可检索的分析方法卡：{{ cards | join("；") }}。
-{% endif %}{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
+{% if latest %}起始年报之后已有更新定期报告 {{ latest[0] }}（{{ latest[1].period }}），当期经营以它为准。
 {% endif %}{% if question %}用户原问见 company.md，答在 ## {{ headings.answer }}。题设不是事实出处；比较时给出有据的实际值，说明是否达到题设条件。
 {% endif %}{% if discovery %}{% with event=discovery, trap=discovery.windfall, one_off=discovery.one_off %}{% include "research/discovery_question.j2" %}{% endwith %}
 {% endif %}{% if events %}逐份按 company.md 待核查公告的 source 用 read_disclosure 载入、read 核对原文，再判断它是否改变估值、行动或检查点。

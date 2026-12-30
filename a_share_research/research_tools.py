@@ -14,8 +14,7 @@ from typing import Annotated, Literal
 
 from pydantic import MISSING, BaseModel, Field, PositiveInt, ValidationError
 
-from a_share_research import report as report_body
-from a_share_research import conditions, db, evidence, market, research_queries, sources, valuation as valuations
+from a_share_research import conditions, db, evidence, market, sources, valuation as valuations
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
 from a_share_research.core.json_schema import validation_message
@@ -24,7 +23,6 @@ from a_share_research.material import financial_table
 
 log = logging.getLogger(__name__)
 
-TREND_LEVEL = "l2"
 PEER_LEVEL = "l3"
 MAX_LABEL_CHARS = 160
 MAX_ASSUMPTION_CHARS = 200
@@ -61,10 +59,6 @@ class _CommoditiesArgs(_StrictArgs):
 
 class _CommodityArgs(_StrictArgs):
     code: str
-
-
-class _ResearchMethodsArgs(_StrictArgs):
-    query: str = Field(min_length=1, max_length=80)
 
 
 class _AnnouncementsArgs(_StrictArgs):
@@ -107,11 +101,9 @@ COMPUTE_TOOLS = {
     "calculate": _CalculateArgs,
 }
 EVIDENCE_TOOLS = {
-    "industry_trend": _PeersArgs,
     "macro": _MacroArgs,
     "commodities": _CommoditiesArgs,
     "commodity": _CommodityArgs,
-    "research_methods": _ResearchMethodsArgs,
     "announcements": _AnnouncementsArgs,
     "peers": _PeersArgs,
     "disclosures": _DisclosuresArgs,
@@ -159,45 +151,6 @@ ROW_LABEL = re.compile(r"[，。；]|[：:]\s*$|分类\s*$"
                        r"|(?:现金流|损益|综合收益|所有者|股东权益|利润分配|专项储备)(?!.*表\s*$)")
 
 
-# Shortcut: scan existing report JSON; add an index only when measured history size needs it.
-ACTIVE_METHODS = (
-    "SELECT r.id, r.code, r.created_at, r.body, m.key FROM reports r"
-    " JOIN runs u ON u.id = r.run_id JOIN json_each(r.body, '$.methods') m"
-    " WHERE r.passed = 1 AND u.status = 'done' AND u.kind = 'research'"
-    " AND json_type(u.request, '$.feedback') = 'object'"
-    " AND json_type(r.body, '$.methods') = 'array'"
-    # Methods learned with holdings in view neither join the shared library nor retire a blind method.
-    f" AND NOT ({research_queries.holdings_aware('u')})"
-    " AND NOT EXISTS (SELECT 1 FROM reports newer JOIN runs n ON n.id = newer.run_id"
-    " WHERE newer.passed = 1 AND n.status = 'done' AND n.kind = 'research'"
-    f" AND NOT ({research_queries.holdings_aware('n')})"
-    " AND json_type(newer.body, '$.methods') = 'array'"
-    " AND n.parent_report_id = r.id"
-    " AND json_extract(n.request, '$.feedback.location') = 'methods[' || m.key || ']')"
-)
-
-
-def method_catalog(conn, *, before=None) -> list[dict]:
-    """Freeze retrievable methods at a run/batch boundary, including later supersessions."""
-    sql = ACTIVE_METHODS.replace(
-        " AND n.parent_report_id = r.id",
-        " AND (? IS NULL OR newer.created_at <= ?) AND n.parent_report_id = r.id")
-    rows = conn.execute(sql + " AND (? IS NULL OR r.created_at <= ?) ORDER BY r.id DESC, m.key",
-                        (before, before, before, before)).fetchall()
-    found = []
-    for row in rows:
-        body = report_body.load_report_body(row["body"], conn)
-        method = body["methods"][row["key"]]
-        sources_by_id = {"D0": {"document": body.get("document", {})}, **body["sources"]}
-        found.append({"report_id": row["id"], "code": row["code"], "created_at": row["created_at"],
-                      "location": f"methods[{row['key']}]", "method": method,
-                      "sources": {c.get("source", "D0"): sources_by_id.get(c.get("source", "D0"))
-                                  for c in method["cites"] if "ref" not in c},
-                      "table": [r for r in body["table"]
-                                if r["id"] in {c.get("ref") for c in method["cites"]}]})
-    return found
-
-
 def _frontmatter(block: str) -> dict[str, str]:
     """Parse top-level YAML-like key/value pairs, merging indented continuation/list lines."""
     meta: dict[str, str] = {}
@@ -223,7 +176,7 @@ def method_cards_dir() -> Path:
 
 
 def method_cards(root) -> list[dict]:
-    """Reviewed guidance shares method.text with correction methods but carries no report or evidence identity."""
+    """Reviewed guidance for the reader's own checks; research runs never see it."""
     cards = []
     for path in sorted(Path(root).glob("*.md")):
         raw = path.read_text(encoding="utf-8")
@@ -237,30 +190,6 @@ def method_cards(root) -> list[dict]:
     if not cards:
         log.warning("方法卡目录没有可用卡片：%s", root)
     return cards
-
-
-def run_method_catalog(conn, *, before, cards_dir=None) -> list[dict]:
-    catalog = method_catalog(conn, before=before)
-    return catalog if not cards_dir else catalog + method_cards(cards_dir)
-
-
-def research_methods(conn, query: str, *, catalog=None) -> list[dict]:
-    if not isinstance(query, str) or not 1 <= len(query.strip()) <= 80:
-        raise ToolInputError("方法检索关键词须为 1–80 字")
-    methods = method_catalog(conn) if catalog is None else catalog
-    terms = query.split()
-    found = [method for method in methods if any(term in method["method"]["text"] for term in terms)]
-    if len(found) > 5 and any("card" in method for method in found):
-        def explicit_card(method):
-            if "card" not in method:
-                return False
-            line = re.search(r"^关键词：(.+)$", method["method"]["text"], re.M)
-            keywords = {word.strip() for word in line[1].removesuffix("。").split("、")} if line else set()
-            return query.strip() == method["title"] or any(term in keywords for term in terms)
-
-        # Stable partition on a new list; Relations links remain ordinary substring hits.
-        found = sorted(found, key=lambda method: not explicit_card(method))
-    return found[:5]
 
 
 def _table_headings(text: str) -> list[int]:
@@ -694,8 +623,6 @@ class ResearchTools:
         return self.cache[key]
 
     def _condition_rows(self, rows):
-        from a_share_research.industry import validate_rows
-        validate_rows(rows, [*self.material.table, *rows])
         existing = {r["id"]: r for r in self.material.table}
         for row in rows:
             if row["id"] in existing:
@@ -707,29 +634,6 @@ class ResearchTools:
             else:
                 self.material.table.append(row)
         return rows
-
-    def industry_trend(self, code: str, level: str = TREND_LEVEL):
-        from a_share_research.industry import industry_trend
-        result = industry_trend(code, level)
-        rows = self._condition_rows(result['rows'])
-        changes = []
-        by_metric = {r['id'].rsplit('.', 1)[-1]: r for r in rows}
-        for window in (20, 60, 120):
-            # The median is not compared with the cap-weighted index: their style gap can flip the sign.
-            for left, right, label in (('weighted', 'benchmark', '行业加权相对中证800差'),
-                                       ('weighted_ex', 'benchmark', '同业（剔除本公司）加权相对中证800差'),
-                                       ('company', 'median', '本公司相对行业收益中位数差'),
-                                       ('company', 'weighted_ex', '本公司相对同业（剔除本公司）加权差')):
-                a, b = by_metric.get(f'{left}_{window}'), by_metric.get(f'{right}_{window}')
-                if a is None or b is None:  # An industry with no other weighted member has no peer row.
-                    continue
-                period = next(iter(a['values']))
-                changes.append(self.calculate(label=f'{window}交易日{label}', operation='difference',
-                                              left={'ref': a['id'], 'period': period}, right={'ref': b['id'], 'period': period}))
-        # The full replay inputs stay in material; keep the model-facing response concise.
-        result['rows'] = [{**r, 'source': {k: v for k, v in r['source'].items()
-                                          if k not in ('dataset', 'eligible', 'sessions', 'members')}} for r in rows]
-        return result | {'changes': changes}
 
     def macro(self, series: str, count: int = conditions.DEFAULT_MACRO_COUNT):
         return self._condition_rows(conditions.macro(series, count))
@@ -762,14 +666,6 @@ class ResearchTools:
         if coverage["truncated"]:
             self.material.extra["gaps"].append(f"{code} 公告检索超过{sources.ANNOUNCEMENT_PAGE_SIZE * sources.ANNOUNCEMENT_MAX_PAGES}条，仅返回部分目录。")
         return {"documents": found, "coverage": coverage}
-
-    def research_methods(self, query: str):
-        found = research_methods(self.conn, query, catalog=self.material.extra.get("method_catalog"))
-        used = self.material.extra.setdefault("methods_used", [])
-        for method in found:
-            if method not in used:
-                used.append(method)
-        return found
 
     def read_disclosure(self, source: str, query: str = "", page: int = 1, count: int = 3):
         catalog = self.material.extra["catalog"]

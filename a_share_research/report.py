@@ -381,7 +381,7 @@ class ReportFields(TypedDict, total=False):
     # malformed model list still reaches a failed report instead of aborting the write.
     tool_calls: int  # Program: evidence tool call count.
     announcement_searches: list[dict]  # Program: announcement search coverage.
-    methods_used: list[dict]  # Program: retrieved research methods.
+    methods_used: list[dict]  # Program: methods retrieved by reports up to 2026-12.
     verdict: str  # Model: checked conclusion.
     summary: str  # Model: checked summary.
     memo: str  # Model: the frozen research memo the checked entries were parsed from.

@@ -1,5 +1,4 @@
 {
-  "industry_trend.level": "申万行业层级，默认 {{ level }}，样本不足可放宽至 l1。",
   "peers.level": "申万行业层级，默认 {{ level }}（最细），可逐级放宽至 l2、l1。",
   "valuation.basis": "采用财务表 T.* 中对应的利润口径。",
   "valuation.years": "本公司最新年报之后的三个年度，按时间顺序。",
