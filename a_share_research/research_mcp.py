@@ -23,7 +23,7 @@ from a_share_research.evidence import EvidenceError, citation_errors
 from a_share_research.gate import canonical
 from a_share_research.material import METRICS, Material
 from a_share_research.model_profile import ActiveProfile, load_active
-from a_share_research.prompts import load_texts, meanings, render_prompt, schema_for, tool_wording, wording_version
+from a_share_research.prompts import load_texts, render_prompt, schema_for, tool_wording, wording_version
 from a_share_research.research_tools import EVIDENCE_TOOLS, PEER_LEVEL, TREND_LEVEL, EvidenceSession, OperandArgs
 from a_share_research.reviewing import ReviewFormatError
 from a_share_research import runner_mcp
@@ -227,11 +227,6 @@ def _holdings_status(material: Material) -> str | None:
     return snapshot["status"] if snapshot else None
 
 
-def _choices(values: tuple[str, ...]) -> dict[str, str]:
-    """Allow ordered lists and strict lookup by the actual contract key, never its position."""
-    return {name: name for name in values}
-
-
 def _author_fields(material: Material) -> dict:
     """Only the author sees this request's agenda and the program's valuation constraints."""
     prior = material.extra.get("prior")
@@ -239,18 +234,11 @@ def _author_fields(material: Material) -> dict:
     request = material.request
     next_period = (forecasts.next_period(base) if base else None) or "下一期"
     hurdle_pct = f"{float(valuation.HURDLE_RATE) * 100:g}"
-    scenarios = _choices(valuation.SCENARIOS)
-    actions = _choices(stance.ACTIONS)
-    dispositions = get_args(report.Disposition)
     return dict(question=bool(material.question), prior=bool(prior), events=bool(material.extra.get("events")),
                 discovery=request.trigger if isinstance(request, report.DiscoveryScreenRun) else None,
                 years=valuation.years(material.table), next_period=next_period, hurdle_pct=hurdle_pct,
-                scenarios=scenarios, actions=actions, verdicts=report.VERDICTS, dispositions=dispositions,
-                actions_explained=meanings("research/actions.json", stance.ACTIONS, next_period=next_period,
-                                           operators=stance.OPERATORS, hurdle_pct=hurdle_pct),
-                verdicts_explained=meanings("research/verdicts.json", report.VERDICTS, scenarios=scenarios,
-                                            headings=memo.HEADINGS, actions=actions),
-                dispositions_explained=meanings("research/dispositions.json", dispositions))
+                actions=stance.ACTIONS, verdicts=report.VERDICTS,
+                dispositions=get_args(report.Disposition), operators=stance.OPERATORS)
 
 
 def author_prompt(material: Material, *, model_calls: int | None = None, run_seconds: int | None = None,

@@ -16,9 +16,8 @@ def render_prompt(template: str, **facts: object) -> str:
     return _ENV.get_template(template).render(**facts)
 
 
-def load_texts(resource: str, *keys: str, source_order: bool = False,
-               templates: dict[str, dict[str, object]] | None = None) -> dict[str, str]:
-    """Verify the contract's keys. Prose can order them independently of the tool schema."""
+def load_texts(resource: str, *keys: str, templates: dict[str, dict[str, object]] | None = None) -> dict[str, str]:
+    """Load shipped text in file order after matching its keys to the contract."""
     values = gate.loads_strict((_ROOT / resource).read_text(encoding="utf-8"))
     if not isinstance(values, dict) or values.keys() != set(keys):
         raise ValueError(f"{resource}: expected keys {keys}")
@@ -28,13 +27,7 @@ def load_texts(resource: str, *keys: str, source_order: bool = False,
         values[key] = _ENV.from_string(values[key]).render(**facts)
         if not values[key].strip():
             raise ValueError(f"{resource}: empty rendered text for {key}")
-    return values if source_order else {key: values[key] for key in keys}
-
-
-def meanings(resource: str, choices: tuple[str, ...], **facts: object) -> dict[str, str]:
-    """One explanation for every allowed answer, in the author's presentation order."""
-    return load_texts(resource, *choices, source_order=True,
-                      templates={label: dict(label=label, **facts) for label in choices})
+    return values
 
 
 def wording_version(capability: str, *, tools: bool = True) -> str:

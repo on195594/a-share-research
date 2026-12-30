@@ -9,7 +9,7 @@
 # decision.json
 {
   "verdict": "{{ verdicts | join(' | ') }}",
-  "valuation": {"basis": "{{ bases | join(' 或 ') }}", "years": {{ years }}, "scenarios": {"{{ scenarios.保守 }}": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "{{ scenarios.中性 }}": {…}, "{{ scenarios.乐观 }}": {…}}, "payout_pct": 派息率},
+  "valuation": {"basis": "{{ bases | join(' 或 ') }}", "years": {{ years }}, "scenarios": {"保守": {"profit": [三年利润], "exit_pe": 退出倍数, "probability": 概率}, "中性": {…}, "乐观": {…}}, "payout_pct": 派息率},
   "stance": {"action": "{{ actions | join(' | ') }}"},
   "forecasts": [{"checkpoint": 1, "metric": "T.* 行标识", "period": "{{ next_period }}", "low": 数字, "high": 数字, "confidence": {{ confidence | join(' | ') }}}],
   "gaps": ["缺少的关键资料"]{% if prior %},
@@ -19,22 +19,27 @@
 
 valuation
 - 利润为 {{ years }} 三年，单位亿元，basis 选{% for key, label in bases.items() %}{{ label }} {{ key }}{% if not loop.last %} 或{% endif %}{% endfor %}。
-- {{ scenarios.中性 }}是你认为最可能发生的结果，不另留安全边际，安全边际已由程序的 {{ hurdle_pct }}% 回报要求承担。
-- 利润看公司已经证明的能力能走到哪：已披露的经营结果、订单和产能爬坡、供需与价格，以及管理层过去说到做到的程度。还没有证据支撑的计划放进{{ scenarios.乐观 }}情景。
-- M.profit_base_p25、p50、p75 是过去一年利润增幅与本公司相近的公司，同样期限后利润的实际变化，增长越猛的那组后来回落越多。取数前先看它，再用本公司已披露的证据决定偏离多少。valuation 返回各情景落在哪一档：{{ scenarios.中性 }}高于 P75，是说这家会好过历史上四分之三的同类，写明凭哪项证据；同类有四分之一低于 P25，{{ scenarios.保守 }}的概率与此相当、利润却高出一截时，写明哪项证据排除了更坏的结果。没有这几行时不作比较。
+- 中性是你认为最可能发生的结果，不另留安全边际，安全边际已由程序的 {{ hurdle_pct }}% 回报要求承担。
+- 利润看公司已经证明的能力能走到哪：已披露的经营结果、订单和产能爬坡、供需与价格，以及管理层过去说到做到的程度。还没有证据支撑的计划放进乐观情景。
+- M.profit_base_p25、p50、p75 是过去一年利润增幅与本公司相近的公司，同样期限后利润的实际变化，增长越猛的那组后来回落越多。取数前先看它，再用本公司已披露的证据决定偏离多少。valuation 返回各情景落在哪一档：中性高于 P75，是说这家会好过历史上四分之三的同类，写明凭哪项证据；同类有四分之一低于 P25，保守的概率与此相当、利润却高出一截时，写明哪项证据排除了更坏的结果。没有这几行时不作比较。
 - exit_pe 是第三年末市场最可能为这门生意付的倍数，由那时的增速、资本回报和所处周期决定。近五年市盈率分布和同业现值是参照，不是起点；参照须与 basis 同口径，扣非利润对 M.core_pe_ttm 各行，归母利润对 M.pe_ttm 各行，缺同口径的行就不作比较；明显偏离近五年中位数时，写明是什么长期变化让过去不再适用。周期高点的利润配更低的倍数。
-- {{ scenarios.保守 }}和{{ scenarios.乐观 }}从{{ scenarios.中性 }}向两边展开。利润难估就把情景拉开。
+- 保守和乐观从中性向两边展开。利润难估就把情景拉开。
 - payout_pct 指买入后还能收到的分红占前两年利润之和的比例：行情日前已除权的中期分红先扣掉，valuation 会返回它约占多少。
 - 每个情景的概率反映哪些证据支持它、哪些证据削弱它。在 ## {{ headings.valuation }} 解释最影响权重的证据和仍然拿不准的假设。
 - 用 valuation 测算最终情景，它会指出不合规的输入；## {{ headings.valuation }} 引用它返回的现价隐含利润 C.n。定价输入改动后重算，引用须与最终情景一致。
 - 只有持续亏损、利润靠一次性损益、周期极值找不到正常化基准，或股本分红口径待核实时，才不定价，改填 {"not_priced": true, "next_evidence": "最该先拿到的证据"}。
 
 stance.action
-{% for name, meaning in actions_explained.items() %}- {{ name }} 表示{{ meaning }}
-{% endfor %}
+- 现在分批 表示现价值得开始建仓，可加 "add_trigger": {"metric": "T.* 行标识", "period": "{{ next_period }}", "op": "{{ operators | join(' 或 ') }}", "value": 数字} 指定后续加仓条件。
+- 等价格 表示已定价，且现价高于程序按期望年化 {{ hurdle_pct }}% 算出的门槛价。
+- 等证据 表示即使价格合适也要先核实关键事实。保留有依据的估值，在 gaps 列出缺口，说明看到什么会改变行动。
+- 回避 表示没有持有的理由。
+
 verdict 评公司本身，现价贵不贵由 stance 表达。
-{% for name, meaning in verdicts_explained.items() %}- {{ name }} 表示{{ meaning }}
-{% endfor %}
+- 值得继续研究 表示靠什么赚钱、未来三年利润由什么决定都看得清，中性情景有已披露的经营结果支撑，价格合适就愿意持有。
+- 需要谨慎 表示出现以下任一情况：一件已经发生的事足以推翻中性情景，而现有资料判断不了它会不会；中性利润明显高于最近四个季度，靠的却是还没有产出的项目或还没有出现的修复。在 ## {{ headings.summary }} 写明是哪件事、看到什么就能解除。行业周期、客户集中、竞争这类常态风险已经算进情景，不归这一档。
+- 暂不值得 表示生意在持续变差，或者赚的钱到不了股东手里，便宜也不想持有，stance 选回避。
+
 forecasts
 - 至少给 {{ min_forecasts }} 条检查点配预测，检查点不足 {{ min_forecasts }} 条就全部配；checkpoint 是检查点列表的序号，从 1 起。
 - metric 选下一期定期报告（{{ next_period }}，同单位、同累计口径）里最能检验核心判断的收入、利润率、利润或经营现金流。low、high 是闭区间，confidence 是实际值落在区间内的把握。
@@ -49,7 +54,7 @@ prior_status
 {%- if events %}
 
 sources
-- 待核查公告逐份填写。{{ dispositions_explained.values() | join }}
+- 待核查公告逐份填写。影响了决定用 included，正文引用该公告的行。读过原文且影响轻微用 immaterial，正文不写。缺资料判断不了用 unable，缺什么写进 gaps。
 {%- endif %}
 {%- if last_rejection %}
 

@@ -26,43 +26,25 @@ def review_prompt(mat, draft):
     return research_mcp.review_prompt(mat, submission, draft=draft, doubts=[])
 
 
-def test_decision_meanings_do_not_depend_on_choice_order(monkeypatch):
-    from typing import Literal, get_args
+def test_every_decision_choice_is_explained_once():
+    import re
+    from typing import get_args
 
     from a_share_research import report as reports, stance
 
     case = material()
     case.extra["events"] = [{"id": "D1"}]
-    original = author_prompt(case)["prompt"]
-    expected = original
-    for module, key in ((reports, "VERDICTS"), (stance, "ACTIONS"), (reports, "Disposition")):
-        choices = get_args(reports.Disposition) if key == "Disposition" else getattr(module, key)
-        reordered = choices[::-1]
-        expected = expected.replace(" | ".join(choices), " | ".join(reordered))
-        monkeypatch.setattr(module, key, Literal[*reordered] if key == "Disposition" else reordered)
-    monkeypatch.setattr(valuation, "SCENARIOS", valuation.SCENARIOS[::-1])
-    # Only the lists may follow the new order, never the meanings or the example's scenario keys.
-    assert author_prompt(case)["prompt"] == expected != original
+    text = author_prompt(case)["prompt"]
 
-    monkeypatch.setattr(stance, "ACTIONS", tuple(a for a in stance.ACTIONS if a != "等证据"))
-    with pytest.raises(ValueError, match="actions.json"):
-        author_prompt(case)
+    def section(start, end=None):
+        body = text.split(f"\n{start}", 1)[1]
+        return body.split(f"\n{end}", 1)[0] if end else body
 
-
-@pytest.mark.parametrize("key", ["actions", "verdicts", "dispositions"])
-def test_new_choice_requires_an_explanation(monkeypatch, key):
-    from typing import Literal, get_args
-    from a_share_research import report as reports, stance
-
-    extra = "新增未解释选项"
-    if key == "actions":
-        monkeypatch.setattr(stance, "ACTIONS", (*stance.ACTIONS, extra))
-    elif key == "verdicts":
-        monkeypatch.setattr(reports, "VERDICTS", (*reports.VERDICTS, extra))
-    else:
-        monkeypatch.setattr(reports, "Disposition", Literal[*get_args(reports.Disposition), extra])
-    with pytest.raises(ValueError, match=key + ".json"):
-        author_prompt(material())
+    for body, pattern, choices in (
+            (section("stance.action\n", "verdict "), r"^- (\S+) 表示", stance.ACTIONS),
+            (section("verdict ", "forecasts\n"), r"^- (\S+) 表示", reports.VERDICTS),
+            (section("sources\n"), r"用 (\w+)，", get_args(reports.Disposition))):
+        assert sorted(re.findall(pattern, body, re.M)) == sorted(choices)
 
 
 @pytest.mark.parametrize("renewal,events", [(False, False), (True, False), (False, True), (True, True)])
@@ -101,6 +83,15 @@ def test_decision_examples_match_the_submission_fields(renewal, events):
         return None
 
     text = author_prompt(mat)["prompt"]
+    # A field added to the schema must reach the author even when the samples above omit it.
+    schema = research_mcp.Decision.model_json_schema()
+    fields = set(schema["properties"]).union(*(model["properties"] for model in schema["$defs"].values()))
+    if not renewal:
+        fields -= {"prior_status", *research_mcp.PriorStatus.model_fields}
+    if not events:
+        fields -= {"sources", *research_mcp.Disposition.model_fields}
+    assert set(re.findall(r'"(\w+)"\s*:', text)) == fields
+
     main = example(text.split("# decision.json", 1)[1])
     scenarios = main["valuation"]["scenarios"]
     # The two abbreviated scenarios have the same shape as the fully spelled-out one.

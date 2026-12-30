@@ -1,5 +1,0 @@
-{
-  "included": "影响了决定用 {{ label }}，正文引用该公告的行。",
-  "immaterial": "读过原文且影响轻微用 {{ label }}，正文不写。",
-  "unable": "缺资料判断不了用 {{ label }}，缺什么写进 gaps。"
-}

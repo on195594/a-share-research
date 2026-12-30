@@ -30,7 +30,7 @@ class LabelError(ValueError):
 
 
 def system_prompt() -> str:
-    labels = load_texts('announcement/labels.json', *SEVERITY, source_order=True)
+    labels = load_texts('announcement/labels.json', *SEVERITY)
     return render_prompt(INSTRUCTION_TEMPLATE, labels=labels)
 
 
