@@ -354,7 +354,7 @@ def test_web_page_renders_the_tool_result_and_reports_tool_errors(web, book, bin
             assert [cell.text for cell in newest.find_all('td')[:2]] == ['-1.50%', '-3.45%']
             assert html.select_one('.nav-performance .lead').get_text(' ', strip=True) == '跑赢基准 1.95 个百分点'
             section = html.select_one('#daily')
-            assert '2026-11-23' in section.h2.get_text() and '没有资金决定记录' in section.get_text()
+            assert '2026-11-23' in section.h2.get_text() and '没有资金决定' in section.get_text()
             earlier = section.select_one('.day-nav a[rel=prev]')['href']
             other = BeautifulSoup((await browser.get('/account/nav' + earlier.split('#')[0])).text, 'html.parser')
             assert '2026-11-20' in other.select_one('#daily h2').get_text()

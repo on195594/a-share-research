@@ -40,8 +40,8 @@ def test_yesterdays_advice_is_set_against_todays_trades(account, monkeypatch):  
     assert {(t['code'], t['shares'], t['advised']) for t in day['trades']} == {('600001', 100, 60), ('515800', 1000, 0)}
     assert day['advice']['legs'][0]['order'] is None  # Advice frozen before orders carried prices.
     assert day['codes'] == {'600001', '515800'}
-    # A past day without a decision is a hole in the record; today it is still to come.
-    assert day['decision']['status'] == 'missing' and read('2026-11-11')['decision']['status'] == 'pending'
+    # An evening with nothing new makes no decision, so today's absence promises none.
+    assert day['decision']['status'] == read('2026-11-11')['decision']['status'] == 'missing'
     assert day['evaluation'] == dict(status='missing', brief=None)
 
     refused = [dict(leg, index=0, requested_shares=60, executed_shares=0, status='rejected', detail='上限')]

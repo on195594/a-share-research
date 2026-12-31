@@ -1,5 +1,5 @@
-"""The evening after a close: disclosures, one evaluation of the holdings, reviews of those in question, the capital
-decision, then one message.
+"""The evening after a close: disclosures, one evaluation of the holdings, reviews of those in question, a capital
+decision when something it rests on is new, then one message.
 
 Each call moves the run as far as finished work allows. Facts stay in their own tables; the run keeps only how far it
 got, so pages never read it.
@@ -47,13 +47,13 @@ def _trade_days(conn, account: str) -> list[str]:
 
 
 def ledger_reminder(conn, day: str) -> str:
-    """Ask before the evening decision for trades the ledger may lack, only on a day that had advice to act on."""
+    """Ask before the evening message for trades the ledger may lack, only on a day that had advice to act on."""
     if _closes(conn)[-1] != day:
         return ''
     account = account_view.bound_account_id(conn)
     unposted = conn.execute("SELECT id, status, created_at FROM account_batches WHERE account_id=? ORDER BY id DESC LIMIT 1", (account,)).fetchone()
     if unposted is not None and unposted['status'] != 'posted' and unposted['created_at'][:10] == day:
-        return f"🧾 对账回执 #{unposted['id']} 还没入账。21:00 前补好，今晚的资金决定才会按最新持仓计算。\n"
+        return f"🧾 对账回执 #{unposted['id']} 还没入账。21:00 前补好，今晚的收盘复盘才会按最新持仓计算。\n"
     if day in _trade_days(conn, account):
         return ''
     scope = overview.bound_scope(conn)
@@ -62,7 +62,7 @@ def ledger_reminder(conn, day: str) -> str:
                    and any(leg['valid_until'] >= day for leg in rec['executable_legs'])), None)
     if not advice:
         return ''
-    text = '🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的资金决定才会按最新持仓计算；没有就不用管。'
+    text = '🧾 账本里没有今天的成交。如果今天买卖过，请在 21:00 前入账，今晚的收盘复盘才会按最新持仓计算；没有就不用管。'
     matches = capital_execution.match(conn, scope, records)
     done = {f['code'] for f in matches.fills(advice) if f['filled'] >= f['shares']}
     answered = capital_recommendations.latest_responses(conn, advice['id'])
@@ -80,6 +80,10 @@ def _held(conn) -> set[str]:
         return set()
 
 
+def _in_question(signals) -> list[models.Escalation]:
+    return [e for e in signals if e.reason_code in REVIEW_SIGNALS]
+
+
 def _review_holdings(conn, day: str, closes: list[str], evaluation_id: int) -> list[int]:
     """Only the initial monitor can dispatch a review. Never pass a position or reminder to the researcher."""
     saved = account_view.current_monitor(conn)
@@ -87,11 +91,32 @@ def _review_holdings(conn, day: str, closes: list[str], evaluation_id: int) -> l
         return []
     signals = list(models.reminded_escalations(saved.snapshot))
     names = {h.code: h.name for h in saved.snapshot.holdings if h.code != domain.BENCHMARK}
-    codes = {e.code for e in signals if e.reason_code in REVIEW_SIGNALS} | models.thesis_alert_codes(signals)
+    codes = {e.code for e in _in_question(signals)} | models.thesis_alert_codes(signals)
     recent, since = research_queries.recent_blind_run_days(conn), closes[-REVIEW_COOLDOWN:][0]
     return [research_queries.enqueue_blind_run(conn, f'{db.HOLDING_REVIEW}{day}-{code}', code=code, name=names[code],
                                                run_request=BlindSecondCheckRun())
             for code in sorted(names.keys() & codes) if recent.get(code, '') < since]
+
+
+def _unchanged_since(conn, day: str) -> int | None:
+    """The last decision when nothing it rests on is new: research on a holding, a reminder that questions one, or cash
+    moved in or out. A price that only moved is not new, or every evening would reopen the same decision."""
+    last = conn.execute('SELECT id, snapshot FROM capital_recommendations WHERE account_scope=? ORDER BY id DESC LIMIT 1',
+                        (overview.bound_scope(conn),)).fetchone()
+    saved = account_view.closing_evaluation(conn, day)
+    if last is None or saved is None or saved.snapshot is None:
+        return None  # Without this evening's reminders nobody can say that nothing is new.
+    snapshot = json.loads(last['snapshot'])
+    answered = {tuple(item['dedup_key']) for item in snapshot.get('review_items') or ()}
+    if {e.dedup_key for e in _in_question(models.reminded_escalations(saved.snapshot))} - answered:
+        return None
+    if _held(conn) & _unread(conn, last['id']).keys():
+        return None
+    posted = snapshot.get('posted_batch_id') or 0
+    if any(row['batch_id'] > posted and json.loads(row['event'])['kind'] in ('deposit', 'withdrawal')
+           for row in position_store.active_journal(conn, account_view.bound_account_id(conn))):
+        return None
+    return last['id']
 
 
 def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | None:
@@ -138,13 +163,16 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
                 except (registry.PolicyError, LedgerError, MarketDataError) as exc:
                     log.warning('Closing %s kept its first evaluation: %s', day, market.redact_error(exc))
             note(refreshed=refreshed)
-        # Asked once an evening: a failed decision is reported, not paid for again.
-        error = None
-        try:
-            service.request_capital_decision(conn, ctx.principal)
-        except (registry.PolicyError, LedgerError, service.RequestError, MarketDataError) as exc:
-            error = market.redact_error(exc)
-        note(decision_requested=True, decision_error=error)
+        if (unchanged := _unchanged_since(conn, day)) is not None:
+            note(decision_requested=False, unchanged_since=unchanged)
+        else:
+            # Asked once an evening: a failed decision is reported, not paid for again until the next one.
+            error = None
+            try:
+                service.request_capital_decision(conn, ctx.principal)
+            except (registry.PolicyError, LedgerError, service.RequestError, MarketDataError) as exc:
+                error = market.redact_error(exc)
+            note(decision_requested=True, decision_error=error)
     if trading:
         with db.transaction(conn, immediate=False):
             task = capital_recommendations.latest_task(conn, overview.bound_scope(conn), day)
@@ -253,8 +281,9 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                     # A newer report has withdrawn the one this signal was read from.
                     opportunities = [p for p in saved.monitoring['review_prompts'] if p['kind'] == 'research_opportunity'
                                      and _still_current(conn, p)]
-            sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside)
-                         + '\n' + advisor_text.ledger_line(_trade_days(conn, account), day),
+            sections += [advisor_text.decision_text(decision, names, progress.get('decision_error'), outside,
+                                                    progress.get('unchanged_since'))
+                         + '\n' + advisor_text.ledger_line(_trade_days(conn, account), day, decided='id' in decision),
                          advisor_text.reminder_text(review['evaluation'] | dict(stale_reason=stale), names,
                                                     progress.get('evaluation_error'), behind)]
         disclosures = advisor_text.scan_text(found, held, outcomes)

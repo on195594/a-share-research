@@ -77,7 +77,7 @@ def _decision(conn: sqlite3.Connection, scope: str | None, day: str) -> dict:
                           FROM capital_recommendations WHERE account_scope=? AND close_day=? ORDER BY id DESC LIMIT 1""",
                        (scope, day)).fetchone()
     if row is None:
-        return dict(status='pending' if day == db.now()[:10] else 'missing', task=unfinished)
+        return dict(status='missing', task=unfinished)
     orders = dict(enumerate(leg.get('order') for change in json.loads(row['changes'] or '[]') for leg in change['legs']))
     legs = [leg | dict(order=orders.get(leg['index'])) for leg in json.loads(row['legs'])]
     return dict(status=capital_recommendations.outcome(row['decision'], legs), id=row['id'], legs=legs,

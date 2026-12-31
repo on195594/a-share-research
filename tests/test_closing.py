@@ -386,6 +386,43 @@ def test_a_recent_report_of_any_origin_keeps_a_standing_reminder_from_buying_ano
     assert step(minutes=1)['result']['reviews'] == [] and not holding_run(conn)
 
 
+@pytest.mark.parametrize('new', [None, 'research', 'reminder', 'cash', 'trade'])
+def test_only_a_new_fact_reopens_the_last_decision(in_question, monkeypatch, new):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    db.create_run(conn, code, status='failed', created_at=f'{DAY}T09:00:00+08:00')  # The stop is not researched again.
+    batch, = conn.execute('SELECT max(id) FROM account_batches').fetchone()
+    report, = conn.execute('SELECT max(id) FROM reports').fetchone()
+    if new == 'research':
+        report = conn.execute('SELECT max(id) FROM reports WHERE company_key=?', (code,)).fetchone()[0] - 1
+    scope, = conn.execute('SELECT account_scope FROM account_books').fetchone()
+    active = registry.read_activation(conn)
+    snapshot = dict(
+        account_scope=scope, identity=active['identity'], activation_id=active['id'], as_of='2026-11-26T21:00:00+08:00', holdings={}, posted_batch_id=0 if new == 'trade' else batch,
+        evidence_refs=dict(report_ids=[report]),
+        review_items=[] if new == 'reminder' else [dict(id='R1', code=code, dedup_key=[code, 'price_stop_1'])])
+    conn.execute("INSERT INTO capital_recommendations(request_id,created_at,created_by,snapshot,proposal,ruling,close_day) "
+                 "VALUES ('r',?,?,?,?,?,'2026-11-26')",
+                 (snapshot['as_of'], ctx.principal.key_id, json.dumps(snapshot), json.dumps(KEEP), json.dumps(dict(legs=[]))))
+    if new == 'cash':
+        sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
+        posted = invoke(ctx, 'account_submit', dict(account_id='fictional-asset-book', batch=dict(
+            expected_version=1, evidence_hashes=[sha],
+            events=[dict(kind='deposit', cash=1, occurred_at=CLOSE.replace(hour=14).isoformat())],
+            snapshot=dict(positions={code: 500}, market_values={code: 11000}, cash=106996, total_assets=117996))))
+        assert posted['data']['status'] == 'posted'
+    step()
+    scan()
+    told = step(minutes=1)
+    asked = conn.execute('SELECT count(*) FROM capital_decision_tasks').fetchone()[0]
+    if new in ('research', 'reminder', 'cash'):
+        assert told['result']['decision_requested'] and asked == 1
+    else:
+        assert told['status'] == 'ready' and not asked
+        assert '决定：没有新事实，不重新决定（上次是 #1）\n账本：没有今天的成交' in told['text']
+        assert '第一档止损' in told['text'] and '重新发起决定' not in told['text']
+
+
 def test_a_review_message_names_the_stance_change_and_stays_quiet_about_unheld_companies_that_kept_theirs():
     judgment = dict(verdict='需要谨慎', zone='中性区', stance='等证据')
     moved = dict(id=1, code='603501', name='豪威集团', status='done', error=None, changed=True, judgment=judgment,

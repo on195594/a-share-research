@@ -112,7 +112,8 @@ def scan_text(found: list[dict], held_codes: set[str] | None, outcomes: Sequence
     return '\n'.join(lines)
 
 
-def decision_text(decision: dict, names: dict[str, str], error: str | None, outside: Sequence[str] = ()) -> str:
+def decision_text(decision: dict, names: dict[str, str], error: str | None, outside: Sequence[str] = (),
+                  unchanged_since: int | None = None) -> str:
     """The evening's ruling as the owner would place it; the page holds the reasons."""
     task = decision.get('task')
     if task is not None:
@@ -120,7 +121,8 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
     elif error:
         error = f'资金决定未能发起：{error}'
     if 'id' not in decision:
-        return '决定：' + (error or '没有资金决定')
+        unchanged = f'没有新事实，不重新决定（上次是 #{unchanged_since}）' if unchanged_since else None
+        return '决定：' + (error or unchanged or '没有资金决定')
     if reason := decision.get('stale_reason'):
         return '\n'.join(filter(None, (f"决定：#{decision['id']} 已不适用：{reason}", error and f'- {error}')))
     label = {'keep': '维持，不调仓', 'change': '调仓', 'rejected': '提出调仓，全部被政策拒绝'}[decision['status']]
@@ -148,12 +150,13 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
     return '\n'.join(lines)
 
 
-def ledger_line(trade_days: Sequence[str], day: str) -> str:
+def ledger_line(trade_days: Sequence[str], day: str, *, decided: bool) -> str:
     """Which trades the evening knew of; one the owner forgot to post is invisible to every figure above it."""
+    missed = '如有遗漏，补录后需重新发起决定' if decided else '如有遗漏，请补录'
     if today := trade_days.count(day):
-        return f'账本：今天已入账 {today} 笔成交；如有遗漏，补录后需重新发起决定'
+        return f'账本：今天已入账 {today} 笔成交；{missed}'
     last = f'，最近一笔在 {trade_days[-1][5:]}' if trade_days else ''
-    return f'账本：没有今天的成交{last}；如有遗漏，补录后需重新发起决定'
+    return f'账本：没有今天的成交{last}；{missed}'
 
 
 def reminder_text(evaluation: dict, names: dict[str, str], error: str | None, behind: Sequence[str] = ()) -> str:
