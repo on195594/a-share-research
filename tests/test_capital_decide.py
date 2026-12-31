@@ -17,7 +17,7 @@ from support.continuation import insert_captured_report
 from a_share_research.report import BlindSecondCheckRun, UserQuestionRun
 from a_share_research import (
     api_keys, candidates, capital_decide, capital_execution, capital_material, capital_recommendations, capital_scoring,
-    capital_simulation, contract,
+    capital_simulation, capital_snapshot, contract,
     cycle_review, db, market, model_profile, overview, reading, ready_set, report as report_body, research_queries,
     service, stance, worker,
 )
@@ -437,11 +437,13 @@ def test_detail_page_replays_what_the_author_opened_and_tried(ready_account, web
     monkeypatch.setattr(sources, 'reports', lambda code, **kw: [filing])
     monkeypatch.setattr(sources, 'announcements', lambda code, **kw: ([], {}))
     leg = dict(side='buy', code='601899', shares=100)
+    tight = dict(side='buy', code='515800', shares=1400,
+                 order=dict(limit_price=10, review_price=9.5, worst_price=11, basis='按上限核对现金'))
     steps = [('research_report', {'code': '601899'}), ('research_report', {'code': '000001'}),
              ('public_data', {'topic': 'announcements', 'code': '601899'}),
              ('disclosure_page', {'document': 1, 'query': '毛利率'}), ('disclosure_page', {'document': 1, 'page': 3}),
              ('evaluate_legs', {'legs': [leg]}), ('evaluate_legs', {'legs': [leg | dict(shares=70000)]}),
-             ('evaluate_legs', {'legs': []})]
+             ('evaluate_legs', {'legs': [tight]}), ('evaluate_legs', {'legs': []})]
 
     def converse(session):
         handlers = {'research_report': session._research_report, 'evaluate_legs': session._evaluate_legs}
@@ -465,12 +467,15 @@ def test_detail_page_replays_what_the_author_opened_and_tried(ready_account, web
     document, = trail['disclosures']
     assert document['pages'] == [2, 3] and document['source_url'] == filing.url
     assert [d['topic'] for d in trail['data']] == ['announcements']
-    tried, rejected, invalid = trail['evaluations']
+    tried, rejected, priced, invalid = trail['evaluations']
+    assert tried['worst_case'] is None and priced['legs'][0]['status'] == 'executable'
+    assert priced['worst_case']['problems'][0]['reason_code'] == 'insufficient_cash'
     assert tried['legs'][0]['executed_shares'] == 100 and rejected['legs'][0]['status'] == 'rejected' and invalid['error']
     assert [f['code'] for f in trail['failures']] == ['000001']
 
     fold = BeautifulSoup(web.capital_detail(owner_request('/capital/1'), 1).body, 'html.parser').select_one('#evidence-trail')
-    assert '研究 1 份 · 原文 1 份 · 试算 3 次' in fold.summary.text and '读了第 2、3 页' in fold.text
+    assert '按最差价成交时不成立' in fold.text and '最多买 1300 股' in fold.text
+    assert '研究 1 份 · 原文 1 份 · 试算 4 次' in fold.summary.text and '读了第 2、3 页' in fold.text
     assert fold.select_one(f'a[href="{filing.url}"]') and fold.select_one(f'a[href="{trail["reports"][0]["path"]}"]')
     # A decision without a recorded conversation says so instead of claiming nothing was read.
     conn.execute("UPDATE capital_decision_tasks SET calls='[]'")
@@ -1095,8 +1100,15 @@ def test_evaluate_legs_read_only_validation_and_last_attempt_keeps_the_ruling(fu
                 ]})
                 assert not too_big.is_error and too_big.structured_content['legs'][0]['reason_code'] == 'insufficient_cash'
 
+                priced = priced_buy(100)['changes'][0]['legs'][0]
+                preview = await client.call_tool('evaluate_legs', {'legs': [priced]})
+                assert not preview.is_error and not preview.structured_content['worst_case']['problems']
+                assert 'total_assets' not in json.dumps(preview.structured_content)
+                assert not session.snapshot.order_calendars and not session.finished
                 for bad_args, snippet in [
                     ({'legs': []}, 'legs'),
+                    ({'legs': [priced, dict(code='600990', side='sell', shares=100)]}, '每笔'),
+                    ({'legs': [priced | dict(order=priced['order'] | dict(worst_price=29))]}, 'review_price < limit_price'),
                     ({'legs': [{'side': 'buy', 'code': '600999', 'shares': 100}]}, '候选或持仓代码'),
                     ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': None}]}, 'legs.0.framework'),
                     ({'legs': [{'side': 'buy', 'code': '601899', 'shares': 100, 'framework': 'A'}]}, 'legs.0.framework'),
@@ -1148,7 +1160,7 @@ def test_evaluate_legs_read_only_validation_and_last_attempt_keeps_the_ruling(fu
     with pytest.raises(capital_recommendations.ProposalError, match='候选或持仓代码'):
         capital_recommendations.validate_legs(
             capital_recommendations.Proposal.model_validate(out_of_universe).changes[0].legs,
-            held={'600990'}, candidate_codes={'601899', '600992'},
+            snapshot=capital_snapshot.freeze(conn), candidate_codes={'601899', '600992'},
             frameworks={'601899': 'C资源', '600992': None},
         )
 

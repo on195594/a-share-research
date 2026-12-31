@@ -237,6 +237,14 @@ class Evaluation(dict):
     snapshot: models.MonitorSnapshot | None = None
 
     @property
+    def blind_report_ids(self) -> dict[str, int] | None:
+        """The full input, not just the valid candidates retained in the monitor's output."""
+        research = self['input'].get('research_result')
+        if not research or research['status'] != 'ok':
+            return None
+        return {card['code']: card['report_id'] for card in research['cards']}
+
+    @property
     def monitoring(self) -> dict:
         """The stored account snapshot; a daily brief keeps it beside its text and dividend check."""
         brief = self['capture_context']['request']['action'] == 'policy.daily_brief'

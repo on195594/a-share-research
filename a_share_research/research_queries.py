@@ -101,9 +101,10 @@ def referenced_pdfs(conn: sqlite3.Connection) -> list[str]:
 
 # Resolve the winning row before projecting JSON, even when several reports match.
 # Cards, scan reviews and entry decisions read blind research only; holdings-aware reports sit beside them.
+_FORMAL_ORDER = "r.created_at DESC, r.id DESC"
 LATEST_FORMAL_REPORT_ID = (
     "SELECT r.id FROM reports r JOIN runs u ON u.id=r.run_id "
-    f"WHERE r.company_key=? AND {BLIND_FORMAL_REPORT} ORDER BY r.created_at DESC,r.id DESC LIMIT 1"
+    f"WHERE r.company_key=? AND {BLIND_FORMAL_REPORT} ORDER BY {_FORMAL_ORDER} LIMIT 1"
 )
 
 
@@ -249,6 +250,15 @@ def enqueue_blind_run(conn: sqlite3.Connection, request_id: str, *, code: str, r
     code = submission_code(code, request_id)
     key = request_key(requester, request_id) if requester is not None else request_id
     return insert_research_run(conn, code, key, name, db.now(), run_request)
+
+
+def blind_report_ids(conn: sqlite3.Connection) -> dict[str, int]:
+    """The complete card set in one read, including a company's first report and cards pending review."""
+    return dict(conn.execute(f"""
+        SELECT company_key, id FROM (
+            SELECT r.company_key, r.id, row_number() OVER (PARTITION BY r.company_key ORDER BY {_FORMAL_ORDER}) AS rank
+            FROM reports r JOIN runs u ON u.id=r.run_id WHERE {BLIND_FORMAL_REPORT}
+        ) WHERE rank=1 ORDER BY company_key"""))
 
 
 def blind_card_codes(conn):

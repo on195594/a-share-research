@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_capital_ruling.html" import leg_title, review_items, ruling, scenario_amount, window %}
+{% from "_capital_ruling.html" import leg_title, review_items, ruling, scenario_amount, window, worst_case %}
 {% from "_capital_score.html" import execution, terms %}
 {% macro company_records(company) %}
 {% set named = company.reports + company.later_reports %}
@@ -38,7 +38,8 @@
   <ul class="list">{% for item in trail.evaluations %}<li>{% if item.error %}未受理 · {{ item.error }}{% else %}
     {% for leg in item.legs %}{% if not loop.first %} → {% endif %}{{ leg_title(leg) }}{% endfor %}
     <span class="small muted">{% if item.plan and item.plan.comparable %}相对维持，扣费后预期 {{ scenario_amount(item.plan.expected_net_diff_yuan) }}{% else %}扣费后预期差额未知{% endif %}</span>
-    {% for leg in item.legs if leg.status != 'executable' %}<p class="flag">{{ leg.detail }}</p>{% endfor %}{% endif %}</li>{% endfor %}</ul>{% endif %}
+    {% for leg in item.legs if leg.status != 'executable' %}<p class="flag">{{ leg.detail }}</p>{% endfor %}
+    {{ worst_case(item, only_problems=true) }}{% endif %}</li>{% endfor %}</ul>{% endif %}
   {% if trail.failures %}<h3>没有取到的资料</h3>
   <ul class="list">{% for item in trail.failures %}<li>{% if item.code %}{{ company(item) }} · {% endif %}{{ topics.get(item.topic) or tools.get(item.tool, '公开数据') }} · {{ item.reason }}</li>{% endfor %}</ul>{% endif %}
   {% endif %}

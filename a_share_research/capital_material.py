@@ -11,7 +11,7 @@ from a_share_research import (capital_execution, capital_recommendations, capita
 from a_share_research.account import ledger
 from a_share_research.capital_recommendations import Snapshot
 from a_share_research.core import boards
-from a_share_research.policy import domain, models, portfolio_scenario, research_cards, risk
+from a_share_research.policy import domain, models, portfolio_scenario, registry, research_cards, risk
 from a_share_research.policy.domain import BENCHMARK
 
 PlanKind = Literal['keep', 'cash_buy', 'sell_to_cash', 'sell_then_buy']
@@ -498,12 +498,20 @@ def _companies(
 
 
 def prepare_session(
-    conn: sqlite3.Connection, *, order_prices: bool = True,
+    conn: sqlite3.Connection, *, monitor: registry.Evaluation | None = None, order_prices: bool = True,
 ) -> tuple[capital_snapshot.FrozenSnapshot, dict[str, Any], dict[str, Any], dict[str, dict[str, Any] | None]]:
     """Freeze the account, then list what is known. What to read next is the decision author's choice."""
-    codes = research_queries.blind_card_codes(conn)
+    reports = research_queries.blind_report_ids(conn) if monitor is None else monitor.blind_report_ids
+    if reports is None:
+        raise ValueError('持仓评估未能核实研究报告，未作资金决定')
+    codes = sorted(reports)
     snapshot = capital_snapshot.freeze(conn, candidate_codes=(*codes, BENCHMARK))
     with db.transaction(conn, immediate=False):
+        if monitor is not None and snapshot.evidence_refs['monitor_evaluation_ids'] != [monitor['id']]:
+            raise ValueError('持仓评估之后账本、政策或监控又有变化，未作资金决定')
+        # This read pins the same SQLite snapshot as the cards below, after the out-of-transaction quote fetch.
+        if reports != research_queries.blind_report_ids(conn):
+            raise ValueError('持仓评估后研究报告又有更新，未作资金决定，请重新发起')
         parameters = capital_snapshot.decision_parameters(conn, snapshot)
         evidence_as_of = datetime.fromisoformat(db.now())
         if evidence_as_of.date() != snapshot.as_of.date():

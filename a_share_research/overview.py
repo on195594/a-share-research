@@ -512,7 +512,8 @@ def _capital_trail(conn, recommendation: dict) -> dict | None:
             if tool == 'evaluate_legs':
                 evaluations.append(
                     dict(error=result['error'], legs=[]) if 'error' in result else
-                    dict(error=None, legs=result['legs'], plan=(result.get('comparison') or {}).get('proposed')))
+                    dict(error=None, legs=result['legs'], plan=(result.get('comparison') or {}).get('proposed'),
+                         worst_case=result.get('worst_case')))
             elif tool not in ('research_report', 'public_data', 'disclosure_page'):
                 continue
             elif 'error' in result:

@@ -438,7 +438,8 @@ def test_a_holding_still_being_researched_is_named_beside_the_decision(in_questi
     assert '，研究中）的研究，本次决定未纳入' in step(minutes=1)['text']
 
 
-def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, monkeypatch):
+@pytest.mark.parametrize('recovered', [True, False])
+def test_a_failed_refresh_cannot_pair_old_reminders_with_new_research(in_question, monkeypatch, recovered):
     ctx, step, scan, code = in_question
     conn = ctx.connection
     step()
@@ -453,10 +454,73 @@ def test_a_failed_second_evaluation_is_named_beside_its_reminders(in_question, m
         patch.setattr(policy_service, '_bounded_collect', unavailable)
         asked = step(minutes=1)['result']
     assert asked['decision_requested'] and asked['refreshed'] is False
+    if recovered:
+        scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
+    else:
+        monkeypatch.setattr(policy_service, '_bounded_collect', unavailable)
+        monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda _: pytest.fail('no paid call'))
+    assert worker.run_once(conn, 'fast')
+    done = step(minutes=1)
+    assert len(holding_run(conn)) == 1
+    if not recovered:
+        assert '以上提醒未纳入' in done['text'] and '资金决定失败' in done['text']
+        assert not conn.execute('SELECT 1 FROM capital_recommendations').fetchone()
+        return
+    assert '以上提醒未纳入' not in done['text'] and '本次决定未纳入' not in done['text']
+    assert done['evaluation_id'] != asked['review_evaluation_id']
+    assert done['evaluation_id'] == conn.execute(
+        "SELECT snapshot ->> '$.evidence_refs.monitor_evaluation_ids[0]' FROM capital_recommendations").fetchone()[0]
+
+
+def test_queued_decision_picks_up_a_timed_out_review_without_dispatching_again(in_question, monkeypatch):
+    ctx, step, scan, code = in_question
+    conn = ctx.connection
+    step()
+    scan()
+    step(minutes=1)
+    initial = step(minutes=60)['result']
+    assert initial['decision_requested'] and not initial['refreshed']
+    finish(conn, holding_run(conn)[0]['id'], '等证据')
+    newest = research_queries.company_card(conn, code)['report_id']
     scripted(monkeypatch, [KEEP | dict(holdings={code: dict(reason='核验')})])
     assert worker.run_once(conn, 'fast')
-    text = step(minutes=1)['text']
-    assert '以上提醒未纳入' in text and '本次决定未纳入' not in text
+    done = step(minutes=1)
+    refs = json.loads(conn.execute("SELECT snapshot -> '$.evidence_refs' FROM capital_recommendations").fetchone()[0])
+    assert refs['monitor_evaluation_ids'] == [done['evaluation_id']] and newest in refs['report_ids']
+    assert account_view.current_monitor(conn).blind_report_ids[code] == newest
+    assert done['result']['review_evaluation_id'] == initial['evaluation_id'] != done['evaluation_id']
+    assert '未纳入' not in done['text'] and len(holding_run(conn)) == 1
+    step(minutes=1)
+    assert work(conn) == [2, 1, 1]
+
+
+def test_first_candidate_report_arriving_during_pricing_stops_before_a_paid_call(evening, monkeypatch):
+    ctx, step, scan = evening
+    conn = ctx.connection
+    step()
+    scan()
+    assert step(minutes=1)['result']['decision_requested']
+    fetch = market.fetch_monitor_price_quotes
+
+    def publish_while_pricing(*args, **kwargs):
+        assert not conn.in_transaction
+        finish(conn, db.create_run(conn, '601899', 'manual'), '等证据')
+        return fetch(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(market, 'fetch_monitor_price_quotes', publish_while_pricing)
+        patch.setattr(capital_decide.runner_process, 'run_fast', lambda _: pytest.fail('no paid call'))
+        assert worker.run_once(conn, 'fast')
+    failed = conn.execute('SELECT status, error FROM capital_decision_tasks').fetchone()
+    assert failed['status'] == 'failed' and '研究报告又有更新' in failed['error']
+    assert not conn.execute('SELECT 1 FROM capital_recommendations').fetchone()
+    # An explicit retry uses the new candidate, without repeating the schedule or creating another decision task.
+    invoke(ctx, 'capital_decision_request', {})
+    scripted(monkeypatch, [KEEP])
+    assert worker.run_once(conn, 'fast')
+    refs = json.loads(conn.execute("SELECT snapshot -> '$.evidence_refs' FROM capital_recommendations").fetchone()[0])
+    assert account_view.current_monitor(conn).blind_report_ids['601899'] in refs['candidate_report_ids']
+    assert work(conn) == [2, 1, 1]
 
 
 def test_a_message_read_again_shows_a_later_result_without_settling_it(in_question):

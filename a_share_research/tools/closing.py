@@ -80,10 +80,10 @@ def _held(conn) -> set[str]:
         return set()
 
 
-def _review_holdings(conn, day: str, closes: list[str]) -> list[int]:
-    """Queue one independent report for each holding in question. It is not told about the position or the reminder."""
-    saved = account_view.closing_evaluation(conn, day)
-    if saved is None or saved.snapshot is None:
+def _review_holdings(conn, day: str, closes: list[str], evaluation_id: int) -> list[int]:
+    """Only the initial monitor can dispatch a review. Never pass a position or reminder to the researcher."""
+    saved = account_view.current_monitor(conn)
+    if saved is None or saved['id'] != evaluation_id or saved.snapshot is None:
         return []
     signals = list(models.reminded_escalations(saved.snapshot))
     names = {h.code: h.name for h in saved.snapshot.holdings if h.code != domain.BENCHMARK}
@@ -92,18 +92,6 @@ def _review_holdings(conn, day: str, closes: list[str]) -> list[int]:
     return [research_queries.enqueue_blind_run(conn, f'{db.HOLDING_REVIEW}{day}-{code}', code=code, name=names[code],
                                                run_request=BlindSecondCheckRun())
             for code in sorted(names.keys() & codes) if recent.get(code, '') < since]
-
-
-def _behind(conn, saved) -> dict[str, set[str]]:
-    """Companies the evaluation read an older report of than the one now standing, holdings and candidates apart."""
-    research = saved.snapshot.research if saved is not None and saved.snapshot is not None else {}
-    return {group: {row['code'] for row in research.get(group) or [] if row['report_id'] != _newest_report(conn, row['code'])}
-            for group in ('holdings', 'candidates')}
-
-
-def _newest_report(conn, code: str) -> int | None:
-    row = conn.execute(research_queries.LATEST_FORMAL_REPORT_ID, (code,)).fetchone()
-    return row[0] if row else None
 
 
 def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | None:
@@ -135,13 +123,15 @@ def advance(ctx, row, progress: dict, evaluate: Callable) -> tuple[str, dict] | 
                     return None
         if 'evaluation_id' in progress and 'reviews' not in progress:
             with db.transaction(conn):
-                note(reviews=_review_holdings(conn, day, closes))
+                initial = progress['evaluation_id']
+                note(review_evaluation_id=initial, reviews=_review_holdings(conn, day, closes, initial))
         if reviewing():
             return None
         if 'evaluation_id' in progress and 'refreshed' not in progress:
             # Otherwise the evaluation, the decision and the message would rest on different reports.
             refreshed = False
-            if any(_behind(conn, account_view.closing_evaluation(conn, day)).values()):
+            saved = account_view.closing_evaluation(conn, day)
+            if saved is not None and saved.blind_report_ids != research_queries.blind_report_ids(conn):
                 try:
                     note(evaluation_id=evaluate(row, again=True)['id'])
                     refreshed = True
@@ -248,7 +238,12 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
             if (saved := account_view.closing_evaluation(conn, day)) is not None:
                 stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
                                                           activation=account_view.active_activation(conn))
-                late = _behind(conn, saved)['holdings']
+                # The fast worker may have replaced a stale monitor while the decision waited in the queue.
+                if 'review_evaluation_id' in progress:
+                    progress.update(evaluation_id=saved['id'], refreshed=saved['id'] != progress['review_evaluation_id'])
+                latest = research_queries.blind_report_ids(conn)
+                late = {item['code'] for item in (saved.monitoring.get('research') or {}).get('holdings', ())
+                        if item['report_id'] != latest.get(item['code'])}
                 named = overview.code_names(conn, account, late)
                 behind = [named.get(code, code) for code in sorted(late)]
                 if stale is None:

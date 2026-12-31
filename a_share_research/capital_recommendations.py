@@ -594,11 +594,12 @@ def _one_leg_per_code(legs: Iterable[ProposedLeg], path: str) -> None:
         raise ProposalError(f'{path} 同一证券只能有一条交易腿，请合并 {repeated}')
 
 
-def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candidate_codes: Collection[str],
+def validate_legs(legs: Collection[ProposedLeg], *, snapshot: Snapshot, candidate_codes: Collection[str],
                   frameworks: Mapping[str, str | None] | None = None,
                   path_prefix: str = 'legs') -> None:
-    """Check that each leg names a researched or held company and opens under the framework of its industry."""
-    allowed = set(held) | set(candidate_codes)
+    """Validate tradable names, frameworks and prices without fetching a submission's ex-date calendar."""
+    held = snapshot.holdings
+    allowed = held.keys() | set(candidate_codes)
     _one_leg_per_code(legs, path_prefix)
     for j, leg in enumerate(legs):
         code_path = f'{path_prefix}[{j}].code'
@@ -616,6 +617,9 @@ def validate_legs(legs: Collection[ProposedLeg], *, held: Collection[str], candi
                     raise ProposalError(f'{path} 须为 {expected}，即材料中该公司按行业给出的框架')
             elif leg.framework is None:
                 raise ProposalError(f'{path} 是新开仓必填字段')
+        if leg.order is not None:
+            close = held[leg.code].close if leg.code in held else snapshot.candidate_closes[leg.code]
+            _validate_order(leg, leg.order, close, f'{path_prefix}[{j}].order')
 
 
 def _validate_order(leg: ProposedLeg, order: Order, close: Decimal, path: str) -> None:
@@ -659,19 +663,17 @@ def validate_proposal(proposal: dict, snapshot: Snapshot, candidate_codes: Colle
         expiry = date.fromisoformat(change.valid_until)
         if expiry <= snapshot.as_of.date():
             raise ProposalError(f'proposal.changes[{i}].valid_until 须晚于资金决定日期，供后续交易日执行')
-        validate_legs(change.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
+        validate_legs(change.legs, snapshot=snapshot, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.changes[{i}].legs')
-        for j, leg in enumerate(change.legs):
+        for leg in change.legs:
             if leg.order is not None:
-                close = snapshot.holdings[leg.code].close if leg.code in held else snapshot.candidate_closes[leg.code]
-                _validate_order(leg, leg.order, close, f'proposal.changes[{i}].legs[{j}].order')
                 calendar = snapshot.order_calendars.get(leg.code)
                 if calendar is None:
                     raise ProposalError(f'{leg.code} 未能核实除权除息日，不能确定挂单有效期')
                 if calendar.crosses(expiry):
                     raise ProposalError(f'proposal.changes[{i}].valid_until 须早于 {leg.code} 除权除息日 {calendar.ex_date}')
     for i, alternative in enumerate(parsed.alternatives):
-        validate_legs(alternative.legs, held=held, candidate_codes=candidate_codes, frameworks=frameworks,
+        validate_legs(alternative.legs, snapshot=snapshot, candidate_codes=candidate_codes, frameworks=frameworks,
                       path_prefix=f'proposal.alternatives[{i}].legs')
     return parsed
 

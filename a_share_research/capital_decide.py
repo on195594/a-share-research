@@ -45,8 +45,12 @@ _PROPOSAL_WORDING = tool_wording("capital/tools/proposal.fields.json", {
 PROPOSAL_SCHEMA = schema_for(*_PROPOSAL_WORDING.values())
 
 
+class TrialLeg(capital_recommendations.RequestedLeg):
+    order: capital_recommendations.Order | None = None
+
+
 class EvaluateLegsInput(capital_recommendations.Fields):
-    legs: list[capital_recommendations.RequestedLeg] = Field(min_length=1)
+    legs: list[TrialLeg] = Field(min_length=1)
 
 
 class ResearchReportInput(capital_recommendations.Fields):
@@ -59,7 +63,7 @@ REPORT_FIELDS = ('verdict', 'summary', 'memo', 'answer', 'business', 'financial'
                  'stance', 'stance_calc', 'judgment', 'checkpoints', 'open_questions', 'gaps', 'market_date', 'review_audit')
 RESEARCH_REPORT = types.Tool(name='research_report', description=_DESCRIPTIONS['research_report'],
                              input_schema=strict_tool_schema(ResearchReportInput, omit_optional_nulls=True))
-EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput)
+EVALUATE_LEGS_SCHEMA = strict_tool_schema(EvaluateLegsInput, omit_optional_nulls=True, schema_generator=PROPOSAL_SCHEMA)
 EVALUATE_LEGS = types.Tool(
     name='evaluate_legs',
     description=_DESCRIPTIONS['evaluate_legs'],
@@ -111,9 +115,15 @@ class FrozenMaterial:
             return leg | {'framework': self.frameworks.get(leg['code'])}
         return leg
 
-    def _rule(self, proposals):
-        return capital_material.rule(self.snapshot, self.parameters, capital_material.scenario_legs(proposals),
-                                     cards=self.cards)
+    def _rule(self, legs):
+        priced = sum(leg.order is not None for leg in legs)
+        if priced and priced != len(legs):
+            raise capital_recommendations.ProposalError('试算须每笔都给 order，或全部省略按收盘价试算')
+        ruling = capital_material.rule(self.snapshot, self.parameters, capital_material.scenario_legs(legs),
+                                       cards=self.cards)
+        if priced:
+            ruling['worst_case'] = capital_material.worst_case(self.snapshot, self.parameters, legs, ruling, self.cards)
+        return ruling
 
     def _parse(self, proposal):
         proposal = ProposalInput.model_validate(proposal).model_dump(exclude_unset=True)
@@ -131,8 +141,6 @@ class FrozenMaterial:
     def _adjudicate(self, parsed) -> dict:
         legs = [leg for change in parsed.changes for leg in change.legs]
         ruling = self._rule(legs)
-        if legs:
-            ruling['worst_case'] = capital_material.worst_case(self.snapshot, self.parameters, legs, ruling, self.cards)
         if parsed.alternatives:
             # Only host-computed legs and comparisons are published for each alternative.
             alternatives = (self._rule(alternative.legs) for alternative in parsed.alternatives)
@@ -223,7 +231,7 @@ class CapitalSession(FrozenMaterial):
             requested = EvaluateLegsInput.model_validate(arguments)
             legs = [capital_recommendations.ProposedLeg(**self._bind_leg(leg.model_dump())) for leg in requested.legs]
             capital_recommendations.validate_legs(
-                legs, held=self.snapshot.holdings.keys(),
+                legs, snapshot=self.snapshot,
                 candidate_codes=self.candidate_codes, frameworks=self.frameworks, path_prefix='legs',
             )
             # The host retains the complete ruling for publication and simulation.
@@ -298,13 +306,12 @@ def prepare(conn, principal, **options):
     opened, database = conn.execute("""SELECT opened_at, (SELECT file FROM pragma_database_list WHERE name='main')
                                        FROM account_books WHERE account_id=?""", (account_view.bound_account_id(conn),)).fetchone()
     close = max(capital_snapshot.trading_days(opened, datetime.fromisoformat(db.now()), market.CloseHistory()))
-    if saved is None or datetime.fromisoformat(saved.monitoring['as_of']) < datetime.combine(close, clock_time(15), db.SHANGHAI):
+    # The queue may have outlasted a blind review. A direct request or owner correction has no scheduler at all.
+    if (saved is None or datetime.fromisoformat(saved.monitoring['as_of']) < datetime.combine(close, clock_time(15), db.SHANGHAI)
+            or saved.blind_report_ids != research_queries.blind_report_ids(conn)):
         activation, _ = account_view.effective_policy(conn)
-        policy_service.evaluate_monitor(conn, principal, database, f'capital-evaluation:{uuid.uuid4().hex}', activation['id'])
-    prepared = capital_material.prepare_session(conn, **options)
-    if prepared[0].monitor is None:
-        raise ValueError('持仓评估之后账本或政策又有变化，未作资金决定')
-    return prepared
+        saved = policy_service.evaluate_monitor(conn, principal, database, f'capital-evaluation:{uuid.uuid4().hex}', activation['id'])
+    return capital_material.prepare_session(conn, monitor=saved, **options)
 
 
 def correct(conn, principal, recommendation_id: int, reason: str, proposal: dict) -> dict:

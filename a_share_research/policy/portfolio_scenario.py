@@ -169,7 +169,11 @@ def adjudicate_plan(holdings: Mapping[str, Holding], closes: Mapping[str, Decima
         settlement = trading_costs.settle(leg.side, code, shares, closes[code], slippage)
         delta = settlement.cash_delta
         if cash + delta < 0:
-            return 0, "insufficient_cash", f"{code} 该腿含滑点和税费需 {-delta:.2f} 元，可用 {cash:.2f} 元，缺 {-delta-cash:.2f} 元。", None
+            detail = f"{code} 该腿含滑点和税费需 {-delta:.2f} 元，可用 {cash:.2f} 元，缺 {-delta-cash:.2f} 元。"
+            if leg.side == "buy":
+                cap = trading_costs.max_buy_shares(code, cash, settlement.fill_price)
+                detail += f"仅按本笔可用现金最多买 {cap} 股，未计后续交易及风险限制。"
+            return 0, "insufficient_cash", detail, None
         market_value = settlement.market_value
         assets_after = total_assets + delta + (market_value if leg.side == "buy" else -market_value)
         denominator_after = risk_denominator(assets_after, risk_policy)
