@@ -853,12 +853,14 @@ def update_run(conn: sqlite3.Connection, run_id: int, **fields) -> None:
 
 
 AUTO_RESUME_ERROR = "服务重启后自动恢复"
+HOLDING_REVIEW = "holding-"
+WORKER_RUN = "kind = 'research' AND request_id IS NOT NULL"
+QUEUE_ORDER = f"request_id GLOB '{HOLDING_REVIEW}*' DESC, id"
 
 
-def recover_runs(conn: sqlite3.Connection, kind: str) -> None:
+def recover_runs(conn: sqlite3.Connection) -> None:
     """Requeue an interrupted request once, within the lane's recovery transaction."""
-    rows = conn.execute("SELECT id, error FROM runs WHERE status='running' "
-                        "AND request_id IS NOT NULL AND kind=?", (kind,)).fetchall()
+    rows = conn.execute(f"SELECT id, error FROM runs WHERE status='running' AND {WORKER_RUN}").fetchall()
     for run_id, error in rows:
         if error == AUTO_RESUME_ERROR:
             update_run(conn, run_id, status="failed", step=None, finished_at=now(),
@@ -867,17 +869,16 @@ def recover_runs(conn: sqlite3.Connection, kind: str) -> None:
             update_run(conn, run_id, status="queued", step="resumed", finished_at=None, error=AUTO_RESUME_ERROR)
 
 
-def claim_run(conn: sqlite3.Connection, kind: str = "research") -> sqlite3.Row | None:
-    if kind != "research":
-        return None
-    return conn.execute("""
+def claim_run(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute(f"""
         UPDATE runs SET status='running', started_at=COALESCE(started_at, ?)
         WHERE id = (
-            SELECT id FROM runs WHERE status='queued' AND request_id IS NOT NULL AND kind=?
-            ORDER BY request_id GLOB 'holding-*' DESC, id LIMIT 1
+            SELECT id FROM runs WHERE status='queued' AND {WORKER_RUN}
+            ORDER BY {QUEUE_ORDER} LIMIT 1
         ) AND status='queued'
-        RETURNING id, kind
-    """, (now(), kind)).fetchone()
+        RETURNING id
+    """, (now(),)).fetchone()
+    return row[0] if row else None
 
 
 def log_call(conn, run_id: int, step: str, *, usage=None, seconds=None, error=None, identity=None) -> int:

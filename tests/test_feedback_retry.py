@@ -1,4 +1,4 @@
-"""Retry the captured Maotai feedback in an isolated store; no worker/model runs."""
+"""Web research acceptance, idempotent retries and read-only historical feedback."""
 
 from datetime import datetime, timedelta
 import json
@@ -172,7 +172,7 @@ def test_blank_web_question_runs_the_check_its_company_needs_from_every_entry(se
     assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == total
 
 
-def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):
+def test_retry_keeps_followup_and_is_idempotent(web):
     request, csrf = browser_request(web)
     followup = service.submit(web.conn, '600519', 'followup-failure', question='现金流是否一致？', parent_report_id=11)
     web.conn.execute("UPDATE runs SET status='failed' WHERE id=?", (followup,))
@@ -187,6 +187,10 @@ def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):
     original = web.conn.execute('SELECT request FROM runs WHERE id=?', (followup,)).fetchone()[0]
     assert web.conn.execute('SELECT request FROM runs WHERE id=?', (retry,)).fetchone()[0] == original
     assert followup not in [r['id'] for r in reading.active_runs(web.conn)]
+
+
+def test_retired_price_task_cannot_be_queried_or_retried(web):
+    request, csrf = browser_request(web)
     price_run = web.conn.execute(
         "INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) "
         "VALUES ('price', 'price', '600519.SH', 'price-failed', 'failed', ?, '{}')",
@@ -194,9 +198,13 @@ def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):
     ).lastrowid
     retired = web.run_page(request, price_run)
     assert retired.status_code == 410 and '该类任务已下线' in retired.body.decode()
-    with pytest.raises(service.RequestError, match='该类任务已下线') as error:
-        service.retry_run(web.conn, price_run)
-    assert error.value.status == 410
+    before = web.conn.total_changes
+    for compact in (True, False):
+        with pytest.raises(service.RequestError) as error:
+            service.research_status(web.conn, run_id=price_run, compact=compact)
+        assert error.value.status == 410
+    assert web.retry_run(request, price_run, csrf=csrf).status_code == 410
+    assert web.conn.total_changes == before
 
 
 def test_failed_followup_report_retries_saved_question(web):

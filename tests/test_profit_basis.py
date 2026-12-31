@@ -199,8 +199,8 @@ def test_authors_and_readers_see_what_the_percentiles_leave_out(monkeypatch):
     value = assumptions()
     body = deepcopy(BODY) | {"valuation": value, "valuation_calc": valuation.compute(
         value, BODY["table"], BODY["market_date"], pe_reference=reference | {"sample": note})}
-    page = render_template("report.html", report=RECORD | {"body": body}, body=body, feedback=None, feedback_label="", replay_of=None,
-                           rows={r["id"]: r for r in body["table"]}, price=None, followups=[], comparison={}, market=case.table, fin=[])
+    page = render_template("report.html", report=RECORD | {"body": body}, body=body,
+                           rows={r["id"]: r for r in body["table"]}, followups=[], comparison={}, market=case.table, fin=[])
     assert page.count(note) == 2 and "当时利润无法核实的日子" in page
     # daily_basic leaves losses blank, so its own history cannot tell the two apart.
     assert "数据源留空（含亏损） 0 天" in material.pe_quantile_rows(history(600), CODE, day)[0]["note"]

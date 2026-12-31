@@ -1,8 +1,11 @@
 """Read-only discovery and explicit report comparisons; never submits research."""
 import json
+import logging
+import os
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal, DecimalException, ROUND_HALF_UP
+from pathlib import Path
 
 from a_share_research import report as report_body
 from a_share_research import charts, db, research_queries, revisions, stance as stances, valuation
@@ -13,6 +16,39 @@ from a_share_research.valuation import finite_number
 
 PAGE_SIZE = 20
 RECENT_FAILURE_DAYS = 30
+
+
+def _frontmatter(block: str) -> dict[str, str]:
+    """Parse top-level YAML-like key/value pairs, merging indented continuation/list lines."""
+    meta: dict[str, str] = {}
+    key: str | None = None
+    for line in block.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[:1].isspace():
+            if key is not None:
+                meta[key] = f"{meta[key]}\n{line.strip()}".strip()
+        elif ":" in line:
+            raw_key, value = line.split(":", 1)
+            key = raw_key.strip()
+            meta[key] = value.strip()
+        else:
+            key = None
+    return meta
+
+
+def method_card(slug: str) -> dict | None:
+    """The owner can open a reviewed card, not an arbitrary file or a draft."""
+    root = Path(os.environ.get("METHOD_CARDS_DIR") or Path(__file__).resolve().parent.parent / "method-cards")
+    path = next((p for p in root.glob("*.md") if p.stem == slug), None)
+    if path is None:
+        return None
+    page = re.fullmatch(r"---\n(.*?)\n---\n(.*)", path.read_text(encoding="utf-8"), re.S)
+    if not page or (meta := _frontmatter(page[1])).get("status") != "stable" or not meta.get("title"):
+        logging.getLogger(__name__).warning("方法卡未载入（需 frontmatter 含 title 且 status: stable）：%s", path.name)
+        return None
+    return {"title": meta["title"], "text": page[2].strip(),
+            "source_urls": re.findall(r"https?://[^\s,\]]+", meta.get("sources", ""))}
 
 
 def stance_decision(stance: report_body.Stance | None, stance_calc: report_body.StanceCalc | None,
@@ -688,30 +724,25 @@ def active_runs(conn) -> list:
 
 
 def run(conn, run_id: int):
-    return conn.execute("SELECT id, kind, intent, code, name, status, step, error, started_at, finished_at, request, "
-                        "request_id, replay_of, batch_id FROM runs WHERE id = ?", (run_id,)).fetchone()
-
-
-def report_for_run(conn, run_id: int):
-    return conn.execute("SELECT id FROM reports WHERE run_id = ?", (run_id,)).fetchone()
-
-
-def queue_ahead(conn, run_id: int):
     return conn.execute("""
-        SELECT COUNT(*) FROM runs me JOIN runs u ON me.kind = 'research' AND u.kind = 'research'
-        WHERE me.id = ? AND u.id != me.id AND u.request_id IS NOT NULL AND (
-            u.status = 'running' OR (u.status = 'queued' AND u.id < me.id)
-        )
+        SELECT u.id, u.kind, u.intent, u.code, u.name, u.status, u.step, u.error, u.started_at, u.finished_at,
+               u.request, u.replay_of, u.batch_id, r.id AS report_id
+        FROM runs u LEFT JOIN reports r ON r.run_id=u.id WHERE u.id=?
     """, (run_id,)).fetchone()
 
 
-def queue_blockers(conn, kind: str = "research") -> dict[str, int]:
-    if kind != "research":
-        return {}
-    return dict(conn.execute("""
-        SELECT (SELECT COUNT(*) FROM scans WHERE status = 'running') AS scan,
-               (SELECT COUNT(*) FROM batches WHERE status = 'screening') AS batch
-    """).fetchone())
+def queue_status(conn, run_id: int) -> tuple[int, dict[str, int]]:
+    """Running work precedes every queued run. Rank the rest exactly as the worker claims them."""
+    ahead, scans, batches = conn.execute(f"""
+        WITH queue AS (
+            SELECT id, row_number() OVER (ORDER BY status='running' DESC, {db.QUEUE_ORDER}) - 1 AS ahead
+            FROM runs WHERE {db.WORKER_RUN} AND status IN ('running', 'queued')
+        )
+        SELECT (SELECT ahead FROM queue WHERE id=?),
+               (SELECT count(*) FROM scans WHERE status='running'),
+               (SELECT count(*) FROM batches WHERE status='screening')
+    """, (run_id,)).fetchone()
+    return ahead or 0, {"scan": scans, "batch": batches}
 
 
 def report(conn, report_id: int):
@@ -725,7 +756,7 @@ def last_passed_report(conn, code: str):
 
 
 def report_run(conn, run_id: int):
-    return conn.execute("SELECT kind, intent, status, request, request_id, identity, replay_of, material, batch_id "
+    return conn.execute("SELECT kind, intent, status, request, replay_of, material, batch_id "
                         "FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
@@ -765,21 +796,6 @@ def followups(conn, code: str, report_id: int):
               (r.company_key = ?1 AND (json_extract(r.body, '$.parent_report_id') = ?2 OR json_extract(r.body, '$.prior.report_id') = ?2)))
         ORDER BY u.id DESC
     """, (key, report_id)), _HISTORY_FIELDS)
-
-
-def api_run(conn, run_id: int):
-    row = conn.execute(
-        "SELECT u.id, u.kind, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
-        f" r.id AS report_id, {research_queries.report_fields_sql(('gaps',))} AS gaps,"
-        " json_extract(u.material, '$.data.extra.gaps') AS fallback"
-        " FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?", (run_id,)).fetchone()
-    if row is None:
-        return None
-    result = dict(row)
-    fallback = result.pop('fallback')
-    saved = report_body.load_report_body(result['gaps'], fields=('gaps',)) if result['gaps'] else {}
-    result['gaps'] = saved['gaps'] if 'gaps' in saved else json.loads(fallback or "[]")
-    return result
 
 
 def stock_reports(conn, code: str):

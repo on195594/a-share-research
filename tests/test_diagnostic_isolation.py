@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from a_share_research import db, reading, research, service, worker
+from a_share_research import db, reading, research, service
 from support import offline_scoring
 
 offline = offline_scoring.load()
@@ -55,13 +55,6 @@ def test_diagnostic_changes_no_formal_reader(stored):
     assert conn.execute("SELECT passed FROM reports WHERE id=500").fetchone()["passed"] == 1  # evidence is kept
 
 
-def _legacy_run(conn, code, kind, request_id=None, *, status="queued", request=None):
-    return conn.execute(
-        "INSERT INTO runs(kind,intent,code,request_id,status,created_at,request) VALUES (?,?,?,?,?,?,?)",
-        (kind, kind, code, request_id, status, db.now(), json.dumps({} if request is None else request)),
-    ).lastrowid
-
-
 def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(stored):
     conn, _ = stored
     insert(conn, CAPTURED[1], run_id=500, report_id=500, kind="diagnostic")
@@ -77,20 +70,10 @@ def test_diagnostic_is_not_a_base_for_formal_followups_and_stays_readable_by_id(
 def test_formal_submission_cannot_reuse_a_diagnostic_request(stored):
     conn, _ = stored
     payload = {'question': '核查缺口', 'parent_report_id': None, 'feedback': None}
-    _legacy_run(conn, CODE[:6], "diagnostic", "diag-1", status="done", request=payload)
+    conn.execute("INSERT INTO runs(kind,intent,code,request_id,status,created_at,request) "
+                 "VALUES ('diagnostic','diagnostic',?,'diag-1','done',?,?)", (CODE[:6], db.now(), json.dumps(payload)))
     with pytest.raises(service.RequestError):
         service.submit(conn, CODE[:6], 'diag-1', question='核查缺口')
-
-
-def test_worker_never_selects_legacy_diagnostics(stored):
-    conn, _ = stored
-    _legacy_run(conn, CODE, "diagnostic", "legacy")
-    _legacy_run(conn, CODE, "price", "legacy-price")
-    assert worker.claim_run(conn, "diagnostic") is None
-    assert worker.claim_run(conn, "price") is None
-    assert worker.claim_run(conn, "research") is None
-    formal = service.submit(conn, CODE[:6], "formal-1", question="现金流")
-    assert worker.claim_run(conn, "research")["id"] == formal
 
 
 REAL = json.loads((Path(__file__).parent / "data/valuation-warning-reports-20261105.json").read_text())["reports"]

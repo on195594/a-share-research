@@ -89,7 +89,7 @@ def _review_holdings(conn, day: str, closes: list[str]) -> list[int]:
     names = {h.code: h.name for h in saved.snapshot.holdings if h.code != domain.BENCHMARK}
     codes = {e.code for e in signals if e.reason_code in REVIEW_SIGNALS} | models.thesis_alert_codes(signals)
     recent, since = research_queries.recent_blind_run_days(conn), closes[-REVIEW_COOLDOWN:][0]
-    return [research_queries.enqueue_blind_run(conn, f'{scans.HOLDING_REVIEW}{day}-{code}', code=code, name=names[code],
+    return [research_queries.enqueue_blind_run(conn, f'{db.HOLDING_REVIEW}{day}-{code}', code=code, name=names[code],
                                                run_request=BlindSecondCheckRun())
             for code in sorted(names.keys() & codes) if recent.get(code, '') < since]
 

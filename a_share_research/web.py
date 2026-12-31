@@ -32,7 +32,6 @@ from a_share_research.account import LedgerError, ledger
 from a_share_research.account.nav import cumulative_returns
 from a_share_research.policy import registry as policies
 from a_share_research.policy.presentation import owner_view
-from a_share_research.research_tools import method_cards, method_cards_dir
 from a_share_research.tools.registry import TOOLS, authorize_tool
 from a_share_research.core import stock_codes
 from a_share_research.core.market_data import ProviderTransportError
@@ -123,7 +122,6 @@ templates.env.filters.update(template_filters.FILTERS)
 ASSET_VERSION = hashlib.sha256(b"".join(path.read_bytes() for path in sorted((HERE / "static").iterdir())
                                         if path.suffix in (".js", ".css"))).hexdigest()[:12]
 templates.env.globals.update(asset_version=ASSET_VERSION, funnel_chart=charts.funnel, citation_link=citation_link,
-                             report_source_view=report_source_view,
                              batch_status_labels=batches.STATUS_LABELS)
 conn = ThreadLocalConnectionProxy()
 
@@ -619,15 +617,8 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
                                           independent=bool(independent), again=bool(again)) | result)
 
 
-def _holdings_actions(request: Request | None = None) -> bool:
+def _holdings_actions(request: Request) -> bool:
     return web_account.principal(_page_conn(request)) is not None
-
-
-def _holdings_refusal(request: Request, session: str, mode: str | None):
-    if mode != "holdings_context" or _holdings_actions(request):
-        return None
-    return message(request, session, "无法提交知仓任务",
-                   "网页核查与重试需要已配置的账户代理和绑定账本；知仓研究也可通过 MCP 发起。", 403)
 
 
 @pages.get("/runs/{run_id}")
@@ -638,15 +629,13 @@ def run_page(request: Request, run_id: int):
     run = reading.run(conn, run_id)
     if run is None:
         return not_found(request, session)
-    if run["kind"] != "research" or run["intent"] in ("price", "diagnostic"):
+    if service.retired_run(run):
         return message(request, session, "该类任务已下线", service.RETIRED_RUN_MESSAGE, 410)
-    report = reading.report_for_run(conn, run_id)
-    if report and run["status"] in ("done", "failed"):
-        return RedirectResponse(f"/reports/{report['id']}", status_code=303)
+    if run["report_id"] is not None and run["status"] in ("done", "failed"):
+        return RedirectResponse(f"/reports/{run['report_id']}", status_code=303)
     ahead, blocker_key, blocker_text = 0, "", ""
     if run["status"] == "queued":
-        ahead = reading.queue_ahead(conn, run_id)[0]
-        blocker = reading.queue_blockers(conn, "research")
+        ahead, blocker = reading.queue_status(conn, run_id)
         blocker_key = ",".join(f"{key}:{count}" for key, count in blocker.items())
         blocker_text = "、".join(f"当前有{label}正在执行" for key, label in (
             ("scan", "披露扫描"), ("batch", "候选初筛")
@@ -657,27 +646,23 @@ def run_page(request: Request, run_id: int):
                   diagnostics=service.run_view(conn, run_id=run_id)["diagnostics"]
                   if run["status"] == "failed" else None,
                   retry=service.retry_view(run),
-                  mode=service.mode_view(run["request"]), holdings_actions=_holdings_actions(request),
-                  request_id=uuid.uuid4().hex)
-
-
-def _retry_page(request: Request, run_id: int, csrf: str, retry, expired: str, title: str):
-    conn = _page_conn(request)
-    session = current_session(request)
-    if error := owner_form_error(request, session, csrf, expired):
-        return error
-    if refused := _holdings_refusal(request, session, service.run_input_mode(conn, run_id)):
-        return refused
-    try:
-        next_run = retry(conn, run_id)
-    except service.RequestError as exc:
-        return message(request, session, title, str(exc), exc.status)
-    return RedirectResponse(f'/runs/{next_run}', status_code=303)
+                  mode=service.mode_view(run["request"]), holdings_actions=_holdings_actions(request))
 
 
 @pages.post('/runs/{run_id}/retry')
 def retry_run(request: Request, run_id: int, csrf: str = Form('')):
-    return _retry_page(request, run_id, csrf, service.retry_run, '请返回任务页面重新提交。', '无法重试')
+    conn = _page_conn(request)
+    session = current_session(request)
+    if error := owner_form_error(request, session, csrf, '请返回任务页面重新提交。'):
+        return error
+    if service.run_input_mode(conn, run_id) == "holdings_context" and not _holdings_actions(request):
+        return message(request, session, "无法重试知仓任务",
+                       "网页重试需要已配置的账户代理和绑定账本；知仓研究也可通过 MCP 发起。", 403)
+    try:
+        next_run = service.retry_run(conn, run_id)
+    except service.RequestError as exc:
+        return message(request, session, '无法重试', str(exc), exc.status)
+    return RedirectResponse(f'/runs/{next_run}', status_code=303)
 
 
 def _elapsed(run) -> int | None:
@@ -698,7 +683,8 @@ def report_page(request: Request, report_id: int):
     run = reading.report_run(conn, row["run_id"])
     if not service.ready(run["status"], row["passed"]):
         return message(request, session, "报告尚未就绪", "报告尚未就绪或状态不一致", 409)
-    latest = reading.latest_reports(conn, codes=[row['code']]) if run['kind'] == 'research' else []
+    can_research = not service.retired_run(run)
+    latest = reading.latest_reports(conn, codes=[row['code']]) if can_research else []
     newer_report = latest[0] if latest and latest[0]['id'] > report_id else None
     last_passed = None
     if not row['passed'] and latest and latest[0]['id'] == report_id:
@@ -717,13 +703,13 @@ def report_page(request: Request, report_id: int):
     comparison = reading.compare_with_parent(conn, row, body, run)
     mode = service.mode_view(run["request"])
     judgment = reading.report_judgment(row, body)
-    if run["kind"] == "research" and mode["input_mode"] == "blind":
+    if can_research and mode["input_mode"] == "blind":
         head = dict(row) | {"intent": run["intent"], "replay_of": run["replay_of"]}
         judgment["decision_change"] = reading.decision_change(conn, head, judgment, comparison)
     rows = {r["id"]: r for r in body["table"]}
     fin = [r for r in body["table"] if r["id"].startswith("T.")]
     independent_rerun = (candidates.rerun_is_independent(conn, row["code"])
-                         if run["kind"] == "research" and not run["replay_of"] and row["passed"] else False)
+                         if can_research and not run["replay_of"] and row["passed"] else False)
     return render(request, "report.html", session, report=row, body=body["stored"], evidence=evidence, run=run,
                   judgment=judgment, newer_report=newer_report, last_passed=last_passed,
                   source_view=report_source_view(body, facts.load_material(conn, run["material"]).get("data")),
@@ -733,7 +719,7 @@ def report_page(request: Request, report_id: int):
                   feedback=feedback, feedback_label=feedback_label, comparison=comparison,
                   mode=mode,
                   holdings_actions=_holdings_actions(request),
-                  independent_rerun=independent_rerun,
+                  can_research=can_research, independent_rerun=independent_rerun,
                   rows=rows, request_id=uuid.uuid4().hex,
                   market=[r for r in body["table"] if r["id"].startswith("M.")],
                   fin=fin,
@@ -800,7 +786,7 @@ def method_page(request: Request, slug: str):
     if not (session := current_session(request)):
         return login_required()
 
-    card = next((item for item in method_cards(method_cards_dir()) if item["card"] == slug), None)
+    card = reading.method_card(slug)
     if card is None:
         return not_found(request, session, "没有找到这张方法卡。")
     return render(request, "method.html", session, card=card)

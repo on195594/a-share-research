@@ -24,8 +24,6 @@ from a_share_research.research_queries import (
 
 log = logging.getLogger(__name__)
 EXTREMES = {'测算支持区', '测算透支区'}
-# Request keys of the reviews the closing run starts for a holding.
-HOLDING_REVIEW = 'holding-'
 
 
 def classify(title: str, types: Set[str], label: str) -> tuple[str, int] | None:
@@ -339,7 +337,7 @@ def untold_reviews(conn) -> list[dict]:
     """Automatic reviews no delivered message has reported, finished or not; a retry stands in for the failed run."""
     rows = conn.execute(f"""
         WITH RECURSIVE review(id) AS (
-            SELECT u.id FROM runs u WHERE u.request_id GLOB '{HOLDING_REVIEW}*'
+            SELECT u.id FROM runs u WHERE u.request_id GLOB '{db.HOLDING_REVIEW}*'
             UNION SELECT run_id FROM scan_events WHERE run_id IS NOT NULL
             UNION SELECT r.id FROM review v JOIN runs r ON r.request_id='web-retry:' || v.id)
         SELECT id FROM review WHERE NOT EXISTS (SELECT 1 FROM review_deliveries d WHERE d.run_id=review.id)

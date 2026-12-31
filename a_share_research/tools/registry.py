@@ -824,7 +824,7 @@ def _research_report(ctx: Context, args: Report) -> Payload:
 def _request_research(ctx: Context, args: service.ResearchRequest) -> Payload:
     requester = service.requester(ctx.connection, ctx.principal)
     receipt = service.request_research(ctx.connection, requester, **args.model_dump())
-    summary = service.run_summary(ctx.connection, receipt['run_id'])
+    summary = service.run_view(ctx.connection, run_id=receipt['run_id'], compact=True)
     return Payload(data=summary | receipt | {'request_id': args.request_id})
 
 

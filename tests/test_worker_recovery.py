@@ -156,12 +156,11 @@ def test_concurrent_claims_are_unique_and_skip_legacy_kinds(conn):
     def claim(_):
         with closing(db.migrate_database()) as other:
             start.wait(timeout=10)
-            claimed = worker.claim_run(other, "research")
-            return tuple(claimed) if claimed else None
+            return db.claim_run(other)
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         claims = list(pool.map(claim, range(4)))
-    assert claims.count((expected, "research")) == 1 and claims.count(None) == 3
+    assert claims.count(expected) == 1 and claims.count(None) == 3
     claimed = row(conn, expected)
     assert claimed["status"] == "running" and claimed["started_at"]
     assert [row(conn, run)["status"] for run in legacy] == ["queued", "queued"]

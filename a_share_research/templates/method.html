@@ -3,7 +3,7 @@
 {% block main %}
 <article class="overview">
   <h1>{{ card.title }}</h1>
-  {% for paragraph in card.method.text.split("\n\n") %}
+  {% for paragraph in card.text.split("\n\n") %}
     <p>{% for line in paragraph.splitlines() %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}</p>
   {% endfor %}
   {% if card.source_urls %}

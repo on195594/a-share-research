@@ -241,9 +241,8 @@ def _queue_submission(conn: sqlite3.Connection, code: str, key: str, name: str |
 RETIRED_RUN_MESSAGE = "该类任务已下线（历史价格参考与诊断任务不再支持查询或重试）"
 
 
-def _ensure_active_run_kind(kind: str, intent: str | None = None) -> None:
-    if kind != "research" or intent in ("price", "diagnostic"):
-        raise RequestError(RETIRED_RUN_MESSAGE, 410)
+def retired_run(run) -> bool:
+    return run["kind"] != "research" or run["intent"] in ("price", "diagnostic")
 
 
 def retry_view(run) -> dict | None:
@@ -261,11 +260,12 @@ def retry_view(run) -> dict | None:
 
 def retry_run(conn, run_id: int) -> int:
     """Retry the saved task once, even across refreshed pages or concurrent clicks."""
-    run = conn.execute('SELECT kind, intent, code, company_key, name, status, replay_of, request FROM runs WHERE id=?',
+    run = conn.execute('SELECT kind, intent, company_key, name, status, replay_of, request FROM runs WHERE id=?',
                        (run_id,)).fetchone()
     if run is None:
         raise RequestError('任务不存在', 404)
-    _ensure_active_run_kind(run['kind'], run['intent'])
+    if retired_run(run):
+        raise RequestError(RETIRED_RUN_MESSAGE, 410)
     try:
         run_request = report_body.executable_run_request(run['intent'], run['request'])
     except ValueError as exc:
@@ -274,7 +274,7 @@ def retry_run(conn, run_id: int) -> int:
         raise RequestError('仅支持重试已失败的研究任务', 409)
     key = f'web-retry:{run_id}'
     with db.transaction(conn):
-        previous = conn.execute('SELECT id, kind, code, company_key FROM runs WHERE request_id=?', (key,)).fetchone()
+        previous = conn.execute('SELECT id, kind, company_key FROM runs WHERE request_id=?', (key,)).fetchone()
         if previous is not None:
             # The retry key is owned by run_id, so an existing research retry is this task's receipt even when
             # another version serialized its request differently (e.g. independent before and after contract 25).
@@ -442,13 +442,26 @@ def continuation(conn, row, body: report_body.Report, saved_sources: dict, searc
             "limits": "仅对比已存表格变化；观察条件须重新取证。"}
 
 
-def run_view(conn, *, run_id: int) -> dict:
-    row = conn.execute("SELECT u.id, u.kind, u.intent, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
-                       " u.material, u.identity, u.request, r.id AS report_id, r.body AS report_body FROM runs u LEFT JOIN reports r ON r.run_id = u.id"
-                       " WHERE u.id = ?", (run_id,)).fetchone()
+def run_view(conn, *, run_id: int, compact: bool = False) -> dict:
+    fields = (f"{research_queries.report_fields_sql(('gaps',))} AS report_body,"
+              " json_extract(u.material, '$.data.extra.gaps') AS material_gaps" if compact else
+              "r.body AS report_body, u.material, u.identity")
+    row = conn.execute(
+        "SELECT u.id, u.kind, u.intent, u.code, u.name, u.status, u.step, u.error, u.created_at, u.finished_at,"
+        f" u.request, r.id AS report_id, {fields} FROM runs u LEFT JOIN reports r ON r.run_id = u.id WHERE u.id = ?",
+        (run_id,)).fetchone()
     if row is None:
-        raise RequestError("研究任务不存在；未找到不代表原提交确定失败，请勿换编号重复提交", 404)
-    _ensure_active_run_kind(row["kind"], row["intent"])
+        raise RequestError("研究任务不存在", 404)
+    if retired_run(row):
+        raise RequestError(RETIRED_RUN_MESSAGE, 410)
+    public = {key: row[key] for key in ("id", "kind", "code", "name", "status", "step", "error",
+                                        "created_at", "finished_at", "report_id")}
+    public.update(version=VERSION, **mode_view(row["request"]))
+    if compact:
+        saved = report_body.load_report_body(row["report_body"], fields=("gaps",)) if row["report_body"] else {}
+        gaps = saved["gaps"] if "gaps" in saved else json.loads(row["material_gaps"] or "[]")
+        return public | {"gaps": ([row["error"]] if row["error"] else []) + gaps}
+
     body: dict[str, Any] = (
         dict(report_body.load_report_body(row["report_body"], conn)["stored"]) if row["report_body"] else {}
     )
@@ -458,24 +471,11 @@ def run_view(conn, *, run_id: int) -> dict:
     for key in ("failure", "review_audit", "stop_reasons"):
         if key in metadata:
             body.setdefault(key, metadata[key])
-    public = {key: row[key] for key in row.keys() if key not in {"intent", "report_body", "material", "identity", "request"}}
-    return {"version": VERSION, **public, **mode_view(row["request"]),
+    return {**public,
             "budget": run_budget(conn, row["id"]),
             "diagnostics": diagnostics(row["status"], body, gaps=extra.get("gaps"),
                                        announcement_searches=extra.get("announcement_searches"),
                                        report_available=row["report_id"] is not None)}
-
-
-def run_summary(conn, run_id: int) -> dict:
-    row = reading.api_run(conn, run_id)
-    if row is None:
-        raise RequestError("任务不存在", 404)
-    meta = conn.execute("SELECT intent, request FROM runs WHERE id=?", (run_id,)).fetchone()
-    _ensure_active_run_kind(row["kind"], meta["intent"])
-    result = {"version": VERSION, **dict(row), **mode_view(meta["request"])}
-    gaps = result["gaps"]
-    result["gaps"] = ([row["error"]] if row["error"] else []) + gaps
-    return result
 
 
 def research_status(conn, *, requester: str | None = None, request_id: str | None = None,
@@ -488,14 +488,9 @@ def research_status(conn, *, requester: str | None = None, request_id: str | Non
             run_id = previous["id"]
         elif request_id is not None or run_id is None:
             raise RequestError("run_id 与 request_id 须提供且仅提供一个")
-        row = conn.execute("SELECT kind, intent FROM runs WHERE id=?", (run_id,)).fetchone()
-        if row is None:
-            raise RequestError("研究任务不存在", 404)
-        _ensure_active_run_kind(row["kind"], row["intent"])
-        view = run_summary(conn, run_id) if compact else run_view(conn, run_id=run_id)
+        view = run_view(conn, run_id=run_id, compact=compact)
         if view["status"] == "queued":
-            view["queue_ahead"] = reading.queue_ahead(conn, run_id)[0]
-            view["queue_blockers"] = reading.queue_blockers(conn, "research")
+            view["queue_ahead"], view["queue_blockers"] = reading.queue_status(conn, run_id)
         return view
 
 

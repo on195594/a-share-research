@@ -2,17 +2,15 @@
 {% from "_macros.html" import holdings_summary, item, items, cites, claim_actions, spark, research_form, financial_period, followup_link, flip_sensitivity, library_back %}
 {% from "_charts.html" import figure, verdict_scale, vitals as vitals_panel %}
 {% from "_card.html" import decision_change %}
-{% block title %}{{ report.name }} · {{ '历史记录' if run.intent == 'diagnostic' else '研究报告' }}{% endblock %}
+{% block title %}{{ report.name }} · {{ '研究报告' if can_research else '历史记录' }}{% endblock %}
 {% block body_attrs %} class="reading-page"{% endblock %}
 {% macro trigger(t, rows) -%}
 {{ t.period }} {{ rows[t.metric].label if t.metric in rows else t.metric }} {{ '≥' if t.op == '>=' else '≤' }} <span class="num">{{ t.value }}</span>{{ rows[t.metric].unit if t.metric in rows else '' }}
 {%- endmacro %}
 {% block main %}
-{% set source_view = source_view if source_view is defined else report_source_view(body) %}
 {% set documents = source_view.sources %}
 {% set content = body if report.passed else body.get('facts', {}) %}
 {% set holdings_aware = mode.input_mode == 'holdings_context' %}
-{% set can_research = run.intent != 'diagnostic' %}
 {% set can_follow_up = can_research and not run.replay_of and not holdings_aware %}
 {% set can_retry = can_research and retry and not report.passed and (not holdings_aware or holdings_actions) %}
 {% set focus = request.query_params.get('claim', '') if request else '' %}

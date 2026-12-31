@@ -3,12 +3,10 @@
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from collections.abc import Iterable
 from copy import deepcopy
-from pathlib import Path
 from decimal import Decimal, DecimalException, ROUND_HALF_UP, localcontext
 from typing import Annotated, Literal
 
@@ -149,47 +147,6 @@ CONTINUATION_MARK = re.compile(r"续表|续上表|接上页|[（(]续[）)]")
 AMOUNT_CELL = re.compile(r"\d{1,3}(?:,\d{3})+|\d+\.\d+")
 ROW_LABEL = re.compile(r"[，。；]|[：:]\s*$|分类\s*$"
                        r"|(?:现金流|损益|综合收益|所有者|股东权益|利润分配|专项储备)(?!.*表\s*$)")
-
-
-def _frontmatter(block: str) -> dict[str, str]:
-    """Parse top-level YAML-like key/value pairs, merging indented continuation/list lines."""
-    meta: dict[str, str] = {}
-    key: str | None = None
-    for line in block.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        if line[:1].isspace():
-            if key is not None:
-                meta[key] = f"{meta[key]}\n{line.strip()}".strip()
-        elif ":" in line:
-            raw_key, value = line.split(":", 1)
-            key = raw_key.strip()
-            meta[key] = value.strip()
-        else:
-            key = None
-    return meta
-
-
-def method_cards_dir() -> Path:
-    """The reviewed method-card directory: METHOD_CARDS_DIR, else the repository copy."""
-    return Path(os.environ.get("METHOD_CARDS_DIR") or Path(__file__).resolve().parent.parent / "method-cards")
-
-
-def method_cards(root) -> list[dict]:
-    """Reviewed guidance for the reader's own checks; research runs never see it."""
-    cards = []
-    for path in sorted(Path(root).glob("*.md")):
-        raw = path.read_text(encoding="utf-8")
-        page = re.fullmatch(r"---\n(.*?)\n---\n(.*)", raw, re.S)
-        if not page or (meta := _frontmatter(page[1])).get("status") != "stable" or not meta.get("title"):
-            log.warning("方法卡未载入（需 frontmatter 含 title 且 status: stable）：%s", path.name)
-            continue
-        cards.append({"card": path.stem, "title": meta["title"], "verified_at": meta.get("verified_at") or None,
-                      "source_urls": re.findall(r"https?://[^\s,\]]+", meta.get("sources", "")),
-                      "method": {"text": page[2].strip()}})
-    if not cards:
-        log.warning("方法卡目录没有可用卡片：%s", root)
-    return cards
 
 
 def _table_headings(text: str) -> list[int]:

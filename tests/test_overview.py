@@ -802,8 +802,8 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
 
     legacy_record = next(r['report'] for r in RECORDS if r['report']['id'] == 11)
     legacy_html = render_template(
-        'report.html', report=legacy_record, body=legacy_record['body'], feedback=None, feedback_label='',
-        replay_of=None, rows={r['id']: r for r in legacy_record['body']['table']}, price=None,
+        'report.html', report=legacy_record, body=legacy_record['body'],
+        rows={r['id']: r for r in legacy_record['body']['table']},
         followups=[], comparison={}, market=[], fin=[])
     assert '公告可得日期未记录' in legacy_html and '基础披露抓取于：未记录' in legacy_html
     assert '公告日不完整</summary>' in legacy_html and '未记录明确的证据缺口。' in legacy_html
@@ -813,8 +813,8 @@ def test_home_legacy_and_failed_reports_preserve_evidence_and_hide_unapproved_cl
     failed_body = failed_record['body']
     failed_body['facts'] = {}
     failed_html = render_template(
-        'report.html', report=failed_record, body=failed_body, feedback=None, feedback_label='',
-        replay_of=None, rows={}, price=None, followups=[], comparison={}, market=[], fin=[],
+        'report.html', report=failed_record, body=failed_body,
+        rows={}, followups=[], comparison={}, market=[], fin=[],
         retry={'label': '重新运行这次研究', 'note': None})
     assert failed_body['summary'] not in failed_html and '不展示结论' in failed_html
     assert failed_body['gaps'][0] in failed_html

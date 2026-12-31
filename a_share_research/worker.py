@@ -9,7 +9,6 @@ import time
 
 from a_share_research import (api_keys, capital_decide, capital_order_checks, consensus_backfill, db, event_discovery, fs_atomic,
                               portfolio_analysis, runner_process, screening, scans)
-from a_share_research.db import claim_run
 from a_share_research.research import execute as execute_research
 
 log = logging.getLogger(__name__)
@@ -40,13 +39,7 @@ def recover(conn, lane: str = "slow") -> None:
         else:
             screening.recover(conn)
             scans.recover(conn)
-            db.recover_runs(conn, "research")
-
-
-def execute_run(conn, row):
-    log.info("run %s started", row["id"])
-    execute_research(conn, row["id"])
-    log.info("run %s finished", row["id"])
+            db.recover_runs(conn)
 
 
 def run_once(conn, lane: str) -> bool:
@@ -73,9 +66,10 @@ def run_once(conn, lane: str) -> bool:
         return True
     if _stopping():
         return False
-    row = claim_run(conn, "research")
-    if row is not None:
-        execute_run(conn, row)
+    if (run_id := db.claim_run(conn)) is not None:
+        log.info("run %s started", run_id)
+        execute_research(conn, run_id)
+        log.info("run %s finished", run_id)
         return True
     if _stopping():
         return False

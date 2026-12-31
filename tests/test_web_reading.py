@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from bs4 import BeautifulSoup
-from markupsafe import Markup, escape
+from markupsafe import Markup
 
 from a_share_research import db, research_queries, service, template_filters
 from a_share_research.report import UserQuestionRun
@@ -50,24 +50,49 @@ def run_progress(web, run_id):
     return html, re.search(r'data-refresh="4" data-key="([^"]+)"', html).group(1)
 
 
+def test_queue_positions_follow_the_worker_even_when_a_holding_review_jumps_ahead(web, monkeypatch):
+    from a_share_research import worker
+
+    conn = web.conn
+    ordinary = service.submit(conn, '603606', 'ordinary')
+    review = service.submit(conn, '600519', 'holding-2026-12-30-600519', independent=True)
+    second = service.submit(conn, '600001', 'holding-2026-12-30-600001', independent=True)
+    running = db.create_run(conn, '600002', 'already-started', status='running')
+    db.create_run(conn, '600003', status='running')  # CLI, outside the worker queue
+    for run, ahead in ((ordinary, 3), (review, 1), (second, 2)):
+        assert f'前面还有 {ahead} 项任务' in run_progress(web, run)[0]
+        for compact in (True, False):
+            assert service.research_status(conn, run_id=run, compact=compact)['queue_ahead'] == ahead
+
+    db.update_run(conn, running, status='done')
+    claimed = []
+    monkeypatch.setattr(worker, 'execute_research', lambda _, run: claimed.append(run))
+    for run in (review, second, ordinary):
+        assert service.research_status(conn, run_id=run)['queue_ahead'] == 0
+        assert worker.run_once(conn, 'slow') and claimed[-1] == run
+        db.update_run(conn, run, status='done')
+
+
 def test_research_queue_reports_scan_and_batch_blockers_without_counting_legacy_runs(web):
     conn = web.conn
     conn.execute("INSERT INTO runs(kind, intent, code, request_id, status, created_at, request) "
                  "VALUES ('price', 'price', '603606.SH', 'price-ahead', 'running', ?, '{}')", (db.now(),))
     research = service.submit(conn, '603606', 'queued-research')
     html, idle_key = run_progress(web, research)
-    assert '同一队列前面还有' not in html and idle_key.endswith('|0|scan:0,batch:0')
+    assert '同一队列前面还有' not in html
 
     scan = enqueue_scan(conn)
     batch = service.create_batch(conn, 'queue-status-test', created_at='2026-11-30T12:00:00+08:00')
     assert run_progress(web, research)[1] == idle_key
     conn.execute("UPDATE scans SET status='running' WHERE id=?", (scan,))
     html, scan_key = run_progress(web, research)
-    assert '当前有披露扫描正在执行' in html and scan_key.endswith('|0|scan:1,batch:0')
+    assert '当前有披露扫描正在执行' in html and scan_key != idle_key
+    assert service.research_status(conn, run_id=research)['queue_blockers'] == {'scan': 1, 'batch': 0}
     conn.execute("UPDATE scans SET status='done' WHERE id=?", (scan,))
     conn.execute("UPDATE batches SET status='screening' WHERE id=?", (batch,))
     html, batch_key = run_progress(web, research)
-    assert '当前有候选初筛正在执行' in html and batch_key.endswith('|0|scan:0,batch:1')
+    assert '当前有候选初筛正在执行' in html and batch_key not in (scan_key, idle_key)
+    assert service.research_status(conn, run_id=research)['queue_blockers'] == {'scan': 0, 'batch': 1}
     assert '当前有披露扫描正在执行' not in html
     conn.execute("UPDATE batches SET status='frozen' WHERE id=?", (batch,))
     html, cleared_key = run_progress(web, research)
@@ -300,23 +325,30 @@ def test_mechanical_batch_page_shows_candidates_without_research_failures(web, m
     assert '未通过复核或研究失败' not in html and '选定公司各自表现' not in html and '/freeze' not in html
 
 
-def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, monkeypatch):
-    from a_share_research.research_tools import method_cards
-
+def test_method_page_requires_login_and_serves_reviewed_cards(reading_server, monkeypatch, tmp_path):
     _, client, url, *_ = reading_server
     root = ROOT / 'method-cards'
     monkeypatch.setenv('METHOD_CARDS_DIR', str(root))
-    cards = method_cards(root)
     path = '/methods/cyclical-earnings-normalization'
     login = client.get(path, follow_redirects=False)
     assert login.status_code == 303 and login.headers['location'] == '/login'
     client.post('/auth/dev', headers={'Origin': url}, follow_redirects=False)
-    for card in cards:
-        page = client.get(f'/methods/{card["card"]}')
-        assert page.status_code == 200 and f'<h1>{card["title"]}</h1>' in page.text
-        assert str(escape(card['method']['text'].splitlines()[0])) in page.text
-        assert all(f'href="{source}"' in page.text for source in card['source_urls'])
+    for card in root.glob('*.md'):
+        page = client.get(f'/methods/{card.stem}')
+        assert page.status_code == 200
+        html = BeautifulSoup(page.text, 'html.parser')
+        _, meta, body = card.read_text().split('---', 2)
+        assert f'title: {html.h1.get_text()}' in meta and body.strip().splitlines()[0] in html.article.get_text()
+        sources = [link['href'] for link in html.select('article .source a')]
+        expected = [word.strip('[],') for word in meta.split() if word.lstrip('[').startswith(('http://', 'https://'))]
+        assert sources and sources == expected
     assert client.get('/methods/unknown-slug').status_code == 404
+
+    monkeypatch.setenv('METHOD_CARDS_DIR', str(tmp_path))
+    raw = (root / 'cyclical-earnings-normalization.md').read_text()
+    for content in (raw.replace('status: stable', 'status: draft'), '# no frontmatter'):
+        (tmp_path / 'cyclical-earnings-normalization.md').write_text(content)
+        assert client.get(path).status_code == 404
 
 
 def test_report_and_usage_pages_total_model_requests_by_month(web, owner_request):

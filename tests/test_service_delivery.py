@@ -89,7 +89,10 @@ def test_exception_without_report_retains_material_gaps_and_does_not_restart(rec
     assert "error 与 diagnostics.gaps" in result["diagnostics"]["next_step"]
     assert "已取证材料" not in result["diagnostics"]["next_step"]
     assert result["diagnostics"]["problems"] == []
-    assert "material" not in result and "report_body" not in result
+    summary = service.research_status(records, run_id=run)
+    assert summary["gaps"] == ["调用超时", *FAILURE["gaps"]]
+    for view in (result, summary):
+        assert not {"material", "report_body", "request", "identity", "material_gaps"} & view.keys()
     assert records.total_changes == before
 
 
