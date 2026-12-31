@@ -233,7 +233,9 @@ def replacing(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | No
 
 
 def previous(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | None:
-    """The newest advice from an earlier close, with why the owner changed it. Older advice and trades stay out."""
+    """The newest advice from an earlier close, with why the owner changed it and which trades they disagreed with.
+
+    Older advice, trades and the other responses, which only explain a missed fill, stay out."""
     row = conn.execute("""
         SELECT id, close_day, proposal, ruling -> '$.legs' AS legs FROM capital_recommendations
         WHERE account_scope=? AND close_day<? ORDER BY close_day DESC, id DESC LIMIT 1
@@ -245,6 +247,8 @@ def previous(conn: sqlite3.Connection, scope: str, close_day: str) -> dict | Non
         WHERE r.account_scope=? AND r.close_day=? ORDER BY r.id
     """, (scope, row['close_day'])).fetchall()
     holdings = json.loads(row['proposal'])['holdings']
+    responses = capital_recommendations.latest_responses(conn, row['id'])
     return _advice(row) | dict(
         holdings={code: {key: held[key] for key in ('action', 'reason') if key in held} for code, held in holdings.items()},
-        owner_corrections=[reason for reason, in corrections])
+        owner_corrections=[reason for reason, in corrections],
+        owner_objections={code: said['note'] for code, said in responses.items() if said['response'] == 'disagreed'})

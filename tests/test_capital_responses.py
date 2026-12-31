@@ -231,7 +231,7 @@ def test_ledger_reminder_mentions_reply_only_when_unresponded(account, monkeypat
     assert '账本里没有今天的成交' in with_resp and '回复原因' not in with_resp
 
 
-def test_response_never_enters_model_inputs_or_changes_scores(account, monkeypatch):  # noqa: F811
+def test_only_a_disagreement_reaches_the_next_decision_and_never_changes_scores(account, monkeypatch):  # noqa: F811
     ctx, *_ = account
     conn = ctx.connection
     scope = overview.bound_scope(conn)
@@ -248,14 +248,17 @@ def test_response_never_enters_model_inputs_or_changes_scores(account, monkeypat
         assert material['previous']['recommendation_id'] == rec_id
         return position, facts.model_input(), material
 
-    before = model_inputs()
+    position, facts, material = model_inputs()
+    assert material['previous']['owner_objections'] == {}
     scores = overview.capital_scores(conn, scope)
     rec = overview.capital_recommendation(conn, scope, rec_id)['recommendation']
-    response = invoke(ctx, 'capital_decision_respond', {
-        'recommendation_id': rec_id, 'code': code, 'response': 'disagreed', 'note': SENTINEL,
-    })['data']
-    assert response['note'] == SENTINEL
-    assert model_inputs() == before
+    for choice, objections in (('waiting', {}), ('disagreed', {code: SENTINEL})):
+        response = invoke(ctx, 'capital_decision_respond', {
+            'recommendation_id': rec_id, 'code': code, 'response': choice, 'note': SENTINEL,
+        })['data']
+        assert response['note'] == SENTINEL
+        told = material | {'previous': material['previous'] | {'owner_objections': objections}}
+        assert model_inputs() == (position, facts, told)
     assert overview.capital_scores(conn, scope) == scores
     assert overview.capital_recommendation(conn, scope, rec_id)['recommendation'] == (
         rec | {'owner_responses': {code: response}})
