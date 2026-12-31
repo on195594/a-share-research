@@ -59,6 +59,11 @@ def _policy_notice(conn: sqlite3.Connection, snapshot: dict) -> str | None:
     return None
 
 
+def partial_fill_text(leg: dict) -> str:
+    approved, filled = leg['executed_shares'], leg['filled_shares']
+    return f'原获准 {approved} 股，已成交 {filled} 股，原案剩余 {approved - filled} 股'
+
+
 def _comparable_terms(simulation: dict) -> dict:
     return {k: v for k, v in simulation['checkpoints'].items() if k not in simulation.get('checkpoint_conflicts', {})}
 
@@ -216,8 +221,14 @@ def _capital_recommendation(conn: sqlite3.Connection, account_scope: str | None,
         for index, shares in filled.items():
             legs[index]['filled_shares'] = shares
         done = sum(shares >= legs[index]['executed_shares'] for index, shares in filled.items())
-        trade_notice = ('建议已全部按原案成交，无需再下单' if done == len(filled) else
-                        f'已按建议成交 {done}/{len(filled)} 笔')
+        if done == len(filled):
+            trade_notice = '建议已全部按原案成交，无需再下单'
+        else:
+            partial = [f"{legs[i]['name'] or legs[i]['code']} {partial_fill_text(legs[i])}"
+                       for i, shares in filled.items() if 0 < shares < legs[i]['executed_shares']]
+            if done:
+                partial.insert(0, f'已全部成交 {done}/{len(filled)} 笔')
+            trade_notice = '；'.join(partial) or '尚未成交'
     elif count:
         trade_notice = f'快照后已入账 {count} 笔成交，本建议未计入，下次资金决定按最新账本计算'
     elif ledger_updated:

@@ -226,7 +226,10 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
             decision, stale, outside, behind = review['decision'], None, [], []
             if 'id' in decision:
                 advice = overview.capital_recommendation(conn, scope, decision['id'])['recommendation']
-                decision = decision | dict(stale_reason=advice['applicability']['reason'])
+                # The ruling lists sales first; the live legs (including fills) follow proposal order.
+                legs = [leg for change in advice['changes'] for leg in change['legs']]
+                decision = decision | dict(stale_reason=advice['applicability']['reason'],
+                                           legs=[legs[leg['index']] for leg in decision['legs']])
                 unread = _unread(conn, decision['id'])
                 # Research still running matters where the decision holds or buys.
                 running = ((held or set()) | {leg['code'] for leg in decision['legs'] if leg['side'] == 'buy'}

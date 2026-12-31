@@ -14,7 +14,8 @@ from support.scans import CapturedSources
 from support.account_analysis import rewrite
 from support.continuation import insert_captured_report
 from test_capital_decide import (  # noqa: F401
-    CLOSE, KEEP, SAMPLES, account, buy, funded_account, offline_evaluation, owner_correction, post_transfer, priced_buy, ready_account, scripted,
+    CLOSE, KEEP, SAMPLES, account, buy, funded_account, offline_evaluation, owner_correction, post_transfer, priced_buy,
+    ready_account, scripted, trade,
 )
 
 DAY = CLOSE.date().isoformat()
@@ -237,6 +238,42 @@ def test_new_distribution_withdraws_the_same_order_everywhere(ready_account, mon
     assert not worker.run_once(conn, 'fast')
     assert applicability(ctx, web_module, owner_request) == status
     assert requests == ['601899'] and originals() == frozen
+
+
+@pytest.mark.parametrize('finish', [True, False], ids=['complete', 'outside-entry'])
+def test_pending_message_reports_progress_in_ruling_order(funded_account, monkeypatch, finish):  # noqa: F811
+    ctx, step, scan = nightly(funded_account(), monkeypatch)
+    proposal = priced_buy(100)
+    proposal['holdings'] = {'600990': dict(reason='换仓')}
+    # Proposed buy first, ruled sale first. The two fills must not be zipped to the wrong legs.
+    proposal['changes'][0]['legs'].append(dict(side='sell', code='600990', shares=500))
+    decide(ctx, step, scan, monkeypatch, proposal)
+    initial = step(minutes=1)
+    assert initial['text'].index('500 股，挂 30.0 元') < initial['text'].index('100 股，挂 29.25 元')
+    step(hours=62)  # Monday morning: refresh the calendar before looking for fills.
+    assert not worker.run_once(ctx.connection, 'fast')
+    sale = dict(kind='sell', code='600990', shares=500, price=30, occurred_at='2026-11-30T09:50:00+08:00')
+    trade(ctx, 1, 50, 29, cash=120545, extra=[sale])
+    before = work(ctx.connection)
+    partial = step(minutes=1)
+    assert partial == step(minutes=1) and work(ctx.connection) == before
+    rec = invoke(ctx, 'capital_recommendation', {'compact': False})['data']['recommendation']
+    assert rec['applicability']['status'] == 'current'
+    assert '剩余 50 股' in rec['trade_notice']
+    assert '30.0 元' not in partial['text']
+    buy_line = next(line for line in partial['text'].splitlines() if '买入' in line)
+    assert '已成交 50 股' in buy_line and '剩余 50 股' in buy_line and '29.25 元' in buy_line
+
+    if finish:
+        trade(ctx, 2, 50, 29, held=100, cash=119095, at='2026-11-30T10:30:00+08:00')
+    else:
+        deposit = dict(kind='deposit', cash=1, occurred_at='2026-11-30T10:30:00+08:00')
+        trade(ctx, 2, 0, 0, held=50, cash=120546, extra=[deposit])
+    final = step(minutes=1)
+    assert ('无需再下单' if finish else '已不适用') in final['text']
+    assert '29.25 元' not in final['text'] and '剩余 50 股' not in final['text']
+    acked = invoke(ctx, 'schedule_ack', dict(run_id=initial['run_id']))['data']
+    assert step(minutes=1) == acked and acked['text'] == final['text']
 
 
 def test_an_undelivered_message_follows_the_owner_correction(ready_account, monkeypatch):  # noqa: F811

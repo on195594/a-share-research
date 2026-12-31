@@ -2,6 +2,7 @@
 from collections import Counter
 from collections.abc import Sequence
 
+from a_share_research import overview
 from a_share_research.policy import models
 
 
@@ -124,10 +125,22 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
         return '\n'.join(filter(None, (f"决定：#{decision['id']} 已不适用：{reason}", error and f'- {error}')))
     label = {'keep': '维持，不调仓', 'change': '调仓', 'rejected': '提出调仓，全部被政策拒绝'}[decision['status']]
     lines = [f"决定：{label}（#{decision['id']}）"]
+    outstanding = False
     for leg in decision['legs']:
-        price = f"，挂 {leg['order']['limit_price']} 元" if leg.get('order') and leg['executed_shares'] else ''
-        shares = f"{leg['executed_shares']} 股" if leg['executed_shares'] else f"{leg['requested_shares']} 股（已拒绝）"
-        lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}{price}")
+        approved = leg['executed_shares']
+        filled = leg.get('filled_shares', 0)
+        if approved and filled >= approved:
+            continue
+        if not approved:
+            shares = f"{leg['requested_shares']} 股（已拒绝）"
+        else:
+            outstanding = True
+            shares = overview.partial_fill_text(leg) if filled else f'{approved} 股'
+            if leg.get('order'):
+                shares += f"，{'原挂单价' if filled else '挂'} {leg['order']['limit_price']} 元"
+        lines.append(f"- {'买入' if leg['side'] == 'buy' else '卖出'} {names.get(leg['code'], leg['code'])} {shares}")
+    if decision['status'] == 'change' and not outstanding:
+        lines.append('- 已全部按原案成交，无需再下单')
     if outside:
         lines.append(f"- 注意：{'、'.join(outside)}的研究，本次决定未纳入")
     if error:

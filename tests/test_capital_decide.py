@@ -1698,7 +1698,9 @@ def advised(ready_account, monkeypatch, web_module, owner_request):
     def read():
         rec = invoke(ctx, 'capital_recommendation', {})['data']['recommendation']
         page = web_module.home(owner_request('/')).body.decode()
-        web_module.capital_detail(owner_request(f"/capital/{rec['id']}"), rec['id'])
+        detail = web_module.capital_detail(owner_request(f"/capital/{rec['id']}"), rec['id']).body.decode()
+        if rec['applicability']['status'] == 'current' and rec['trade_notice']:
+            assert rec['trade_notice'] in detail
         assert ('这份建议已不适用' in page) == (rec['applicability']['status'] != 'current')
         return rec, page
     return ctx, read
@@ -1808,6 +1810,7 @@ def test_the_rest_of_a_plan_stands_after_part_of_it_is_carried_out(advised):
     rec, page = read()
     assert rec['applicability'] == dict(status='current', reason=None)
     assert rec['changes'][0]['legs'][0]['filled_shares'] == 50
+    assert '已成交 50 股' in rec['trade_notice'] and '剩余 50 股' in rec['trade_notice']
     assert '已成交 50 股，还剩 50 股' in page and '最高追到' in page
     trade(ctx, 1, 50, 29.68, held=100, cash=15000 - 1475 - 1484, at='2026-11-30T10:30:00+08:00')
     rec, page = read()
