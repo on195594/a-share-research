@@ -2,6 +2,7 @@
 {% from "_macros.html" import analysis_composer, spark, states %}
 {% block title %}AI 持仓分析 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-wide analysis-page"{% endblock %}
+{% block ask_href %}{{ '#ask-portfolio' if analysis_request else super() }}{% endblock %}
 {% macro number(value, spec=',.2f') -%}{{ value|decimal_format(spec) if value is not none else '—' }}{%- endmacro %}
 {% macro change(value) -%}
   {%- if value is none %}—{% elif value|float == 0 %}0.00{% else -%}
@@ -15,7 +16,7 @@
 <header class="desk-heading">
   <h1 class="page-title">AI 持仓分析</h1>
   <nav aria-label="查看分析">
-    {% if not refresh %}<a href="#ask-portfolio">新问题</a>{% endif %}
+    {% if analysis_request %}<a href="#ask-portfolio">新问题</a>{% endif %}
     {% if view.history|length > (1 if analysis else 0) %}<a href="#analysis-history">历史分析</a>{% endif %}
   </nav>
 </header>
@@ -74,11 +75,13 @@
 </section>
 {% endif %}
 <aside class="desk-rail" aria-label="分析工作区">
-  {% if not refresh %}
+  {% if analysis_request %}
   <section id="ask-portfolio" tabindex="-1" class="ask-panel">
     <header class="section-head"><h2>{{ spark() }} {{ '重新分析' if error else '问当前持仓' }}</h2></header>
     {{ analysis_composer(csrf, analysis_request, max_question, (analysis.question or '') if error else '') }}
   </section>
+  {% elif not refresh %}
+  <p class="notice" role="status">最近一次提问{{ states[view.history[0].status] }}，完成后可再提问。<a href="{{ view.history[0].path }}">查看进度</a></p>
   {% endif %}
   {% set others = view.history | rejectattr('id', 'equalto', analysis.task_id if analysis else 0) | list %}
   {% if others %}

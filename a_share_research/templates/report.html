@@ -71,7 +71,7 @@
     {% if report.passed %}
       {{ verdict_scale(judgment.verdict) }}
       <p class="conclusion" id="claim-summary-0" tabindex="-1">{% if not judgment.verdict %}研究判断：{% endif %}{{ judgment.summary|plain_text if judgment.summary else '本报告未记录一句话结论，请阅读正文与反证。' }}</p>
-      {% if memo.summary %}<div id="claim-memo-{{ memo.summary_index }}" tabindex="-1">{% if can_follow_up %}{{ claim_actions(memo.summary, rows, documents, focus == 'memo:' ~ memo.summary_index, 'memo[' ~ memo.summary_index ~ ']', '研究结论') }}{% else %}{{ cites(memo.summary, rows, documents, focus == 'memo:' ~ memo.summary_index) }}{% endif %}
+      {% if memo.summary %}<div id="claim-memo-{{ memo.summary_index }}" tabindex="-1">{% if can_follow_up %}{{ claim_actions(memo.summary, rows, documents, focus == 'memo:' ~ memo.summary_index, '研究结论') }}{% else %}{{ cites(memo.summary, rows, documents, focus == 'memo:' ~ memo.summary_index) }}{% endif %}
         {% for q in body.open_questions if q.id in (memo.summary.question_ids or []) %}<p class="notice caution">复核待核 · {{ q.problem }}</p>{% endfor %}</div>{% endif %}
       {% if judgment.decision_change %}
         {{ decision_change(judgment.decision_change) }}
@@ -166,7 +166,7 @@
       <ul class="items">{{ item(content[p.section][n], n, rows, documents, p.section, (p.section ~ ':' ~ n) if opened else focus, followup=can_follow_up) }}</ul>
       {% else %}
       {{ p.text | analysis_markdown }}
-      {% if can_follow_up and p.cites %}{{ claim_actions(p, rows, documents, opened, 'memo[' ~ loop.index0 ~ ']', '原文') }}
+      {% if can_follow_up and p.cites %}{{ claim_actions(p, rows, documents, opened, '原文') }}
       {% else %}{{ cites(p, rows, documents, opened) }}{% endif %}
       {% endif %}
       {% for q in body.open_questions if q.id in (p.question_ids or []) %}<p class="notice caution">复核待核 · {{ q.problem }}</p>{% endfor %}
@@ -339,8 +339,8 @@
       <input type="hidden" name="q" value="{{ report.code[:6] }}">
       <input type="hidden" name="parent_report_id" value="{{ report.id }}">
       <label for="followup">{{ spark() }} 追问 {{ report.name or report.code }} · 报告 #{{ report.id }}</label>
-      <p id="followup-status" class="hint" role="status"></p>
-      <textarea id="followup" aria-describedby="followup-status" name="question" rows="3" maxlength="4000" required></textarea>
+      <textarea id="followup" aria-describedby="followup-hint" name="question" rows="3" maxlength="4000" required></textarea>
+      <p id="followup-hint" class="hint">请写明要核查的事实。为避免先入为主，原文的结论和估值不随问题发送。</p>
       <div class="send"><small>提交后发起新研究，不修改原报告。</small><button class="btn{% if can_retry %} secondary{% endif %}" type="submit">继续追问</button></div>
     </form>
     <dialog id="question-dialog" aria-labelledby="dialog-title">
@@ -348,6 +348,8 @@
         <h2 id="dialog-title">围绕原文追问</h2>
         <button type="button" class="link" aria-label="收起并保留问题">收起</button>
       </header>
+      {# Read beside the question, outside the form: the old judgment never travels with it. #}
+      <blockquote tabindex="0" aria-label="所问原文，仅供对照，不随问题提交"></blockquote>
     </dialog>
     {% endif %}
     {% if followups %}<h2>关联研究</h2><ul class="list">{% for followup in followups %}<li>{{ followup_link(followup) }} · {{ {'queued':'排队中','running':'研究中','done':'已完成','failed':'未完成'}.get(followup.status) }}</li>{% endfor %}</ul>{% endif %}

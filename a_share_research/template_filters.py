@@ -5,7 +5,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 from pydantic import TypeAdapter
 
-from a_share_research import overview, reading
+from a_share_research import capital_recommendations, overview, reading
 from a_share_research.policy import models
 from a_share_research.research_queries import aware_shanghai as instant
 
@@ -208,6 +208,6 @@ def analysis_markdown(body: str) -> Markup:
 
 
 FILTERS = dict(item_link=reading.item_link, analysis_markdown=analysis_markdown, highlight_terms=highlight_terms, plain_text=plain_text, excerpt=excerpt, monitor_page=monitor_page, receipt_status=models.receipt_status,
-               receipt_changes=receipt_changes,
+               receipt_changes=receipt_changes, capital_outcome=capital_recommendations.outcome,
                shanghai_minute=shanghai_minute, decimal_format=decimal_format,
                monitor_lines=monitor_lines, pending=pending)

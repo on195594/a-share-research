@@ -343,6 +343,7 @@ def test_desk_only_offers_questions_on_an_enabled_book_and_links_pending_work(we
     page = desk()
     assert not page.select_one(form)
     assert '检查 <script> 风险' in page.select_one(f'main a[href="{task["path"]}"]').get_text()
+    assert page.select_one('.ask-link')['href'] == '/portfolio/analysis' and not page.select('[data-draft]')
     assert len(analysis.history(conn, actor)) == 1
 
 
@@ -392,6 +393,23 @@ def test_question_reaches_the_author_and_past_answers_stay_reachable(web, owner_
     conn.execute("UPDATE portfolio_analysis_tasks SET status='failed',facts=NULL,body=NULL,completed_at=NULL,error='x' "
                  "WHERE id=?", (asked['task_id'],))
     assert '该不该走' in section(asked['task_id']).select_one('textarea[name=question]').text
+
+    # While the latest question runs, an older answer stays readable and still, and points to it instead of taking another.
+    running = ask(request_id='running', question='仓位是否过重？')
+
+    def whole(path, task_id=None):
+        response = web.analysis_detail(owner_request(path), task_id) if task_id else web.analysis_page(owner_request(path))
+        return BeautifulSoup(response.body, 'html.parser')
+    earlier = whole(general['path'], general['task_id'])
+    assert earlier.select_one('article') and not earlier.select_one('form[action="/portfolio/analysis"]')
+    assert not earlier.select_one('[data-refresh], meta[http-equiv=refresh]')
+    assert earlier.select_one('.desk-rail [role=status] a')['href'] == running['path']
+    assert earlier.select_one('.ask-link')['href'] == '/portfolio/analysis'
+    current = whole('/portfolio/analysis')
+    assert current.select_one('[data-refresh]') and not current.select_one('form[action="/portfolio/analysis"]')
+    assert analysis.run_one(conn)
+    settled = whole(general['path'], general['task_id'])
+    assert settled.select_one('form[action="/portfolio/analysis"]') and settled.select_one('.ask-link')['href'] == '#ask-portfolio'
 
 
 def test_private_evidence_roundtrip_independent_of_judgments(ledger_monitor, quotes, monkeypatch):

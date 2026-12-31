@@ -14,7 +14,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Self, get_args
+from typing import Annotated, Literal, Self, get_args
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, FastAPI, Form, Request, Query
@@ -329,11 +329,14 @@ def _desk(conn, _view):
     if actor := web_account.principal(conn):
         # The desk needs a link and state only, never a previous answer or its valuations.
         history = portfolio_analysis.history(conn, actor, latest_only=True)
-        fields.update(_analysis_form(), latest_analysis=history[0] if history else None)
+        fields.update(_analysis_form(history), latest_analysis=history[0] if history else None)
     return fields
 
 
-def _analysis_form():
+def _analysis_form(history):
+    """Pages offer a new question only while the latest one is settled; having ``analysis_request`` is that offer."""
+    if history and history[0]["status"] in ("queued", "running"):
+        return {}
     return dict(analysis_request=uuid.uuid4().hex, max_question=portfolio_analysis.MAX_QUESTION)
 
 
@@ -356,7 +359,7 @@ def _analysis_page(request, task_id=None):
     def form(_conn, view):
         task = view["analysis"]
         pending = task and task["status"] in ("queued", "running")
-        return dict(_analysis_form(), refresh=5 if pending else None,
+        return dict(_analysis_form(view["history"]), refresh=5 if pending else None,
                     refresh_key=f"{task['task_id']}:{task['status']}" if task else "")
 
     return _owner_read(request, "analysis.html", _analysis_view, task_id, extra=form)
@@ -551,18 +554,17 @@ async def adjust_policy(request: Request):
 
 
 @pages.get("/research-library")
-def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000), recent: bool = False):
+def research_library(request: Request, q: str = "", page: int = Query(1, ge=1, le=10000), recent: bool = False,
+                     group: Literal["held", "near", "far", "ready"] | None = None):
     if not (session := current_session(request)):
         return login_required()
-    return _research_page(request, session, uuid.uuid4().hex, q=q.strip(), page=page, recent=recent)
+    return _research_page(request, session, uuid.uuid4().hex, q=q.strip(), page=page, recent=recent, group=group)
 
 
-def _research_page(request, session, request_id, *, q, page=1, recent=False, status=200, submission=None):
+def _research_page(request, session, request_id, *, q, page=1, recent=False, group=None, status=200, submission=None):
     conn = _page_conn(request)
     if not q or submission:
-        if submission and submission.get("recent"):
-            submission = submission | {"independent_rerun": candidates.rerun_is_independent(conn, submission["recent"]["code"])}
-        return render(request, "research_library.html", session, status, q=q, recent=recent,
+        return render(request, "research_library.html", session, status, q=q, recent=recent, group=group,
                       request_id=request_id, submission=submission, active=reading.active_runs(conn),
                       reminders=overview.research_reminders(conn), **candidates.library(conn, recent=recent))
     results = reading.library_results(conn, q, page=page)
@@ -613,8 +615,8 @@ def start_research(request: Request, q: str = Form(""), request_id: str = Form("
     if "run_id" in result:
         return RedirectResponse(result["path"], status_code=303)
     return _research_page(request, session, request_id, q=result["q"], status=status,
-                          submission=result | dict(question=question, parent_report_id=parent_report_id,
-                                                   independent=bool(independent), again=bool(again)))
+                          submission=dict(question=question, parent_report_id=parent_report_id,
+                                          independent=bool(independent), again=bool(again)) | result)
 
 
 def _holdings_actions(request: Request | None = None) -> bool:

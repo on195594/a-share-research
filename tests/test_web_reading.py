@@ -145,6 +145,78 @@ def test_research_library_shows_all_verdicts_once_and_home_none(web, owner_reque
     assert '还没有可查的研究记录' in html and '值得继续研究' not in html
 
 
+def test_library_filter_lives_in_the_url_and_never_reads_a_gap_as_empty(web, server, monkeypatch):
+    from a_share_research import candidates
+
+    _, client, url = server
+    client.post('/auth/dev', headers={'Origin': url})
+    library = candidates.library
+    groups = {}
+
+    def sorted_into_groups(conn, *, recent=False):
+        view = library(conn, recent=recent)
+        for n, row in enumerate(sorted(view['rows'], key=lambda r: r['code'])):
+            row['group'] = groups.setdefault(row['code'], ('near', 'near', 'far')[n % 3])
+            row['ready'] = n == 0
+        return view | {'gaps': gaps}
+    monkeypatch.setattr(candidates, 'library', sorted_into_groups)
+    gaps = []
+
+    def page(path):
+        soup = BeautifulSoup(client.get(path).text, 'html.parser')
+        return soup, [row['id'].removeprefix('company-') for row in soup.select('.library-table tr[id]')]
+    _, everything = page('/research-library?recent=1')
+    near = [code for code in everything if groups[code] == 'near']
+    ready = min(everything)
+    assert ready in near and len(near) < len(everything)
+
+    soup, listed = page('/research-library?group=near&recent=1')
+    assert listed == near and f'{len(near)} 家' in soup.select_one('#results').text
+    options = {a.text.split()[0]: a for a in soup.select('.group-links a')}
+    # Counts describe the library, not the current selection; each link keeps the other choice.
+    assert options['其余'].text.split()[1] == str(len(everything) - len(near)) and '持仓' not in options
+    assert options['接近门槛'].has_attr('aria-current')
+    assert page(options['两研到价']['href'])[1] == [ready]
+    assert page(soup.select('.library-sort a')[0]['href'])[1] and 'group=near' in soup.select('.library-sort a')[0]['href']
+    assert page(options['全部']['href'])[1] == everything
+    # The shortcut to a ready company leaves the filter only when the filter hides it.
+    def shortcut(path):
+        return page(path)[0].select_one('.library-lede a')['href']
+    assert shortcut('/research-library?group=near') == shortcut('/research-library?group=ready') == f'#company-{ready}'
+    away = shortcut('/research-library?group=far&recent=1')
+    assert ready in page(away)[1] and away == f'/research-library?recent=1#company-{ready}'
+
+    soup, listed = page('/research-library?group=held')
+    assert not listed and '目前没有“持仓”的公司' in soup.text and '还没有可查的研究记录' not in soup.text
+    gaps.append('持仓范围未核实：测试')
+    soup, listed = page('/research-library?group=held')
+    assert not listed and '不能确定哪些公司属于“持仓”' in soup.text and '未核实' in soup.select_one('#results').text
+    assert '目前没有' not in soup.text and '0 家' not in soup.select_one('#results').text
+
+
+@pytest.mark.parametrize('decision, executed, title', [
+    ('keep', (), '维持现状'), ('change', (0, 100), '调仓'), ('change', (0, 0), '调仓全部被拒')])
+def test_home_tells_a_refused_plan_from_a_kept_book(decision, executed, title):
+    legs = [dict(code=f'60000{n}', name=None, side='buy', requested_shares=100, executed_shares=shares, detail='上限',
+                 status='executable' if shares else 'rejected') for n, shares in enumerate(executed)]
+    change = dict(legs=legs, funding_source='现金', destination='甲', reason_vs_keep='理由', invalidating_evidence='证据',
+                  valid_until='2026-12-31', expired=False)
+    recommendation = dict(id=1, close_day='2026-12-30', decision=decision, keep_reason='等待披露', changes=[change] if legs else [],
+                          cash_after='1', total_stop_risk_pct=1.0, owner_responses={})
+    html = render('_capital_decision.html', view={'task': None}, live=True, recommendation=recommendation)
+    assert BeautifulSoup(html, 'html.parser').h2.get_text(' ', strip=True).split('·')[1].strip() == title
+
+
+def test_followup_form_carries_the_report_number_but_none_of_its_judgment(web, owner_request):
+    soup = BeautifulSoup(web.report_page(owner_request('/reports/39'), 39).body, 'html.parser')
+    form = soup.select_one('#followup-form')
+    sent = {f['name']: f.get('value', f.text) for f in form.select('[name]')}
+    assert sent.keys() == {'csrf', 'request_id', 'q', 'parent_report_id', 'question'}
+    assert sent['parent_report_id'] == '39' and sent['question'] == ''
+    quote = soup.select_one('#question-dialog blockquote')
+    assert soup.select('[data-followup-text]') and not quote.find_parent('form') and not quote.text
+
+
 def test_library_groups_matches_and_keeps_a_failed_review_separate(web, owner_request):
     from urllib.parse import urlsplit
 

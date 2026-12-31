@@ -334,6 +334,13 @@ def recommendation_origin(ruling: Mapping[str, Any]) -> Origin:
     return _legacy_origin(ruling['legs'], ruling.get('reductions') or {})
 
 
+def outcome(decision: str, ruled_legs: Iterable[Mapping[str, Any]]) -> Literal['keep', 'change', 'rejected']:
+    """What a decision came to once ruled; whether it still applies today is a separate question."""
+    if decision == 'keep':
+        return 'keep'
+    return 'change' if any(leg['executed_shares'] for leg in ruled_legs) else 'rejected'
+
+
 LedgerStatus = Literal['no_postings', 'postings_recorded', 'unknown']
 
 

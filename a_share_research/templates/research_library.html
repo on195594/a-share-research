@@ -32,47 +32,57 @@
 </div>
 {%- endmacro %}
 
-{% macro start_form(query, question="", choices=none, direct=false) %}
-{% set parent = submission and submission.parent_report_id %}
-{% set independent = submission and submission.independent %}
-{% set again = submission and submission.again %}
-{% set editable = not query or (submission and not (choices or parent or independent or again)) %}
-<form method="post" action="/research" class="search{% if editable %} composer{% endif %}">
+{% macro question_field(question='', label='研究问题（选填）', required=false) %}
+<label for="question">{{ label }}</label>
+<textarea id="question" name="question" rows="3" maxlength="4000"{{ ' required' if required }}>{{ question }}</textarea>
+{% endmacro %}
+
+{# A new question. A blank one names no mode; the host picks it on acceptance. #}
+{% macro start_form(query='', question='', choices=none) %}
+<form method="post" action="/research" class="search composer">
   <input type="hidden" name="csrf" value="{{ csrf }}">
   <input type="hidden" name="request_id" value="{{ request_id }}">
-  {% if parent %}
-  <input type="hidden" name="parent_report_id" value="{{ parent }}">
-  <p>追问原报告 <a href="/reports/{{ parent }}">#{{ parent }}</a></p>
-  {% endif %}
-  {% if independent %}<input type="hidden" name="independent" value="1">{% endif %}
-  {% if again %}<input type="hidden" name="again" value="1">{% endif %}
-  {% if editable %}
+  {% if not choices %}
   <label for="subject">研究对象</label>
   <input name="q" id="subject" value="{{ query }}" placeholder="公司简称或六位代码" required maxlength="100" autocomplete="off">
   {% endif %}
-  {% if not independent %}
-  {% if direct %}<details><summary>研究问题（选填）</summary>
-  {% else %}<label for="question">{{ '追问内容' if parent else '研究问题（选填）' }}</label>{% endif %}
-  <textarea {% if direct %}aria-label="研究问题"{% else %}id="question"{% endif %} name="question" rows="3" maxlength="4000"{{ ' required' if parent }}>{{ question }}</textarea>
-  {% if direct %}</details>{% endif %}
-  {% endif %}
+  {{ question_field(question) }}
   {% if choices %}
   <div class="actions">
     {% for c in choices %}<button class="btn secondary" name="q" value="{{ c.code }}">{{ c.zwjc }} · {{ c.code }}</button>{% endfor %}
   </div>
-  {% elif editable %}
+  {% else %}
   {{ suggestions([
     ('盈利质量', '经营现金流和利润是否匹配？请从回款和存货变化核实。'),
     ('估值假设', '当前估值隐含了怎样的增长假设？历史数据支持吗？'),
     ('找反证', '哪些公开证据最可能推翻市场对这家公司的乐观判断？')
   ]) }}
-  <div class="send"><small>仅用公开资料，请勿填写持仓信息。</small><button class="btn" type="submit">提交研究</button></div>
-  {% else %}
-  <input type="hidden" name="q" value="{{ query }}">
-  <button class="btn secondary" type="submit">{{ '继续追问' if parent else ('独立重研' if independent else '研究') }} {{ query }}</button>
+  <div class="send"><small>留空则通盘研究。仅用公开资料，请勿填写持仓信息。</small><button class="btn" type="submit">提交研究</button></div>
   {% endif %}
 </form>
 {% endmacro %}
+
+{# A follow-up or a confirmed rerun that did not get through: the same request again, its company and mode fixed. #}
+{% macro resubmit_form() %}
+{% set parent = submission.parent_report_id %}
+<form method="post" action="/research" class="search">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="request_id" value="{{ request_id }}">
+  <input type="hidden" name="q" value="{{ q }}">
+  {% if submission.independent %}<input type="hidden" name="independent" value="1">{% endif %}
+  {% if submission.again %}<input type="hidden" name="again" value="1">{% endif %}
+  {% if parent %}
+  <input type="hidden" name="parent_report_id" value="{{ parent }}">
+  <p>追问原报告 <a href="/reports/{{ parent }}">#{{ parent }}</a></p>
+  {% endif %}
+  {% if parent or submission.question %}{{ question_field(submission.question, '追问内容' if parent else '研究问题', required=true) }}{% endif %}
+  <button class="btn secondary" type="submit">{{ '继续追问' if parent else ('独立重研' if submission.independent else '重新研究') }} {{ q }}</button>
+</form>
+{% endmacro %}
+
+{% macro library_url(group=none, recent=false) -%}
+/research-library{{ '?' if group or recent }}{{ 'group=' ~ group if group }}{{ '&' if group and recent }}{{ 'recent=1' if recent }}
+{%- endmacro %}
 
 {# One shared axis for every row: the line is the threshold, the bar runs to the close, and anything past +60% meets the edge. #}
 {% macro ruler(d) %}
@@ -81,7 +91,7 @@
 {% endmacro %}
 
 {% macro row(c) %}
-    <tr id="company-{{ c.code }}" class="{{ c.group }}{% if c.ready %} ready{% endif %}{% if c.distance is none %} unpriced{% endif %}">
+    <tr id="company-{{ c.code }}" class="{{ c.group }}{% if c.distance is none %} unpriced{% endif %}">
       <th scope="row">
         {{ company(c) }}
         {% if c.held and recent %}<span class="library-status">持仓</span>{% endif %}
@@ -114,7 +124,7 @@
 {% if not q and not submission %}
 <details id="new-research">
   <summary>{{ spark() }} 发起 AI 研究</summary>
-  {{ start_form('') }}
+  {{ start_form() }}
 </details>
 {% endif %}
 </div>
@@ -124,9 +134,10 @@
     {% set report = submission.recent %}
     <div class="notice" role="status">
       今天已经研究过 {{ report.name }}。<a href="/reports/{{ report.id }}">阅读报告</a>
-      {% set independent = submission.independent_rerun | default(false) %}
-      {{ research_form(report.code[:6], csrf, request_id, "仍要独立重研" if independent else "仍要重新研究", independent=independent) }}
+      {{ research_form(report.code[:6], csrf, request_id, "仍要独立重研" if submission.independent else "仍要重新研究", independent=submission.independent) }}
     </div>
+  {% elif submission.parent_report_id or submission.again or submission.independent %}
+    {{ resubmit_form() }}
   {% else %}
     {{ start_form(q, submission.question, submission.choices) }}
   {% endif %}
@@ -152,14 +163,14 @@
 {% for c in unresearched %}
   <li class="library-head">
     <span><strong>{{ c.name }}</strong> <span class="code">{{ c.code }}</span></span>
-    {% if c.financial %}<span class="small muted">金融类暂不支持</span>{% else %}{{ start_form(c.code, direct=true) }}{% endif %}
+    {% if c.financial %}<span class="small muted">金融类暂不支持</span>{% else %}{{ research_form(c.code, csrf, request_id, "研究 " ~ c.code, "btn secondary", again=false) }}{% endif %}
   </li>
 {% endfor %}
 </ul>
 {% endif %}
-{% if not unresearched and page == 1 and not error and (companies or (not hits and " " not in q)) %}
-  {% set target = companies[0].code[:6] if companies|length == 1 else q %}
-  <details><summary>发起研究 · {{ target }}</summary>{{ start_form(target) }}</details>
+{% set targets = companies or unresearched|rejectattr('financial')|list %}
+{% if page == 1 and not error and (targets or (not unresearched and not hits and " " not in q)) %}
+  <details><summary>{{ '带问题研究' if unresearched else '发起研究' }}</summary>{{ start_form(targets[0].code[:6] if targets|length == 1 else q) }}</details>
 {% endif %}
 {% if hits %}
 {% if unresearched %}<h3>其他研究里提到</h3>{% elif named and not scope_company %}<h3>报告内容</h3>{% endif %}
@@ -189,7 +200,10 @@
 {% endif %}
 {% else %}
 {% set groups = dict(rows|groupby('group')) if rows else {} %}
-{% set group_labels = {'held': '持仓', 'near': '接近门槛', 'far': '其余'} %}
+{% set ready = rows|selectattr('ready')|list %}
+{% set filter_labels = {'held': '持仓', 'near': '接近门槛', 'far': '其余', 'ready': '两研到价'} %}
+{% set filters = dict(groups, ready=ready) %}
+{% set shown = filters.get(group, []) if group else rows %}
 {% for gap in gaps %}<p class="notice caution" role="status">{{ gap }}</p>{% endfor %}
 {% if active or reminders %}
 <details class="research-news" id="attention">
@@ -214,39 +228,37 @@
 </details>
 {% endif %}
 {% if rows and not gaps %}
-{% set ready = rows|selectattr('ready')|list %}
 <div class="library-lede">
-  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家两研到价</span> {% for c in ready %}<a href="#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有两次研究都到价的公司{% endif %}</strong></p>
+  <p><strong>{% if ready %}<span class="pos">{{ ready|length }} 家两研到价</span> {% for c in ready %}<a href="{{ library_url(recent=recent) if c not in shown }}#company-{{ c.code }}">{{ c.name or c.code }}</a>{{ '、' if not loop.last }}{% endfor %}{% else %}目前没有两次研究都到价的公司{% endif %}</strong></p>
   {% if waiting %}<p>接近门槛的{{ '另外' if ready }} {{ waiting|sum(attribute=1) }} 家{% for reason, n in waiting %}<span>{{ n }} 家{{ reason }}</span>{% endfor %}</p>{% endif %}
 </div>
 {% endif %}
 <div class="library-tools">
-  <h2 id="results" tabindex="-1" aria-live="polite">全部公司 <span class="small muted">{{ rows|length }} 家</span></h2>
+  <h2 id="results" tabindex="-1">{{ filter_labels[group] if group else '全部公司' }} <span class="small muted">{{ '未核实' if gaps and not shown else shown|length ~ ' 家' }}</span></h2>
   {% if rows %}
-  <div class="group-links" role="group" aria-label="筛选公司" hidden>
-    <button type="button" data-scope="" aria-pressed="true">全部</button>
-    {% for key, label in group_labels.items() if key in groups %}
-    <button type="button" data-scope="{{ key }}" aria-pressed="false">{{ label }} {{ groups[key]|length }}</button>
+  <nav class="group-links" aria-label="筛选公司">
+    <a href="{{ library_url(recent=recent) }}#results"{% if not group %} aria-current="true"{% endif %}>全部</a>
+    {% for key, label in filter_labels.items() if filters.get(key) or key == group %}
+    <a href="{{ library_url(key, recent) }}#results"{% if key == group %} aria-current="true"{% endif %}>{{ label }} {{ filters.get(key)|length if filters.get(key) else ('未核实' if gaps else 0) }}</a>
     {% endfor %}
-    {% if ready %}<button type="button" data-scope="ready" aria-pressed="false">两研到价 {{ ready|length }}</button>{% endif %}
-  </div>
+  </nav>
   <nav class="library-sort" aria-label="公司排序">
-    <a href="/research-library"{% if not recent %} aria-current="true"{% endif %}>持仓优先</a>
-    <a href="/research-library?recent=1"{% if recent %} aria-current="true"{% endif %}>最新研究</a>
+    <a href="{{ library_url(group) }}"{% if not recent %} aria-current="true"{% endif %}>持仓优先</a>
+    <a href="{{ library_url(group, true) }}"{% if recent %} aria-current="true"{% endif %}>最新研究</a>
   </nav>
   {% endif %}
 </div>
-{% if rows %}
+{% if shown %}
 {% if close_date or coverage %}<p class="small muted library-asof">{% if close_date %}收盘 <time datetime="{{ close_date }}">{{ close_date }}</time>{% endif %}{% if coverage %}{{ ' · ' if close_date }}财务至 <time datetime="{{ coverage }}">{{ coverage }}</time>{% endif %} · 例外见行内</p>{% endif %}
 <table class="ledger-table library-table" aria-labelledby="results">
   <thead><tr>
     <th scope="col">公司</th><th scope="col">判断</th><th scope="col" class="watch">下期先看</th>
     <th scope="col" class="num price"><span class="close">收盘</span><span class="hurdle">门槛（元）</span></th><th scope="col" class="distance">距门槛</th>
   </tr></thead>
-  {% if recent %}
-  <tbody>{% for c in rows %}{{ row(c) }}{% endfor %}</tbody>
+  {% if recent or group %}
+  <tbody>{% for c in shown %}{{ row(c) }}{% endfor %}</tbody>
   {% else %}
-  {% for key, label in group_labels.items() if key in groups %}
+  {% for key, label in filter_labels.items() if key in groups %}
   <tbody aria-labelledby="group-{{ key }}">
     <tr class="group"><th colspan="5" scope="rowgroup" id="group-{{ key }}" tabindex="-1">
       {{ label }} <span class="count">{{ groups[key]|length }}</span>
@@ -258,6 +270,8 @@
   {% endif %}
 </table>
 <p class="small muted table-note">{% if not recent %}接近门槛指已到价，或高出门槛不超过 {{ near_distance|decimal_format('.0%') }}；组内按距门槛从低到高排列。{% endif %}门槛价取盲研卡中较低的价格，负数表示收盘价已低于门槛。到价还须两次独立研究都支持，才标“两研到价”。</p>
+{% elif rows %}
+<p class="notice" role="status">{% if gaps %}上面有未核实的范围，不能确定哪些公司属于“{{ filter_labels[group] }}”。{% else %}目前没有“{{ filter_labels[group] }}”的公司。{% endif %}<a href="{{ library_url(recent=recent) }}">查看全部公司</a></p>
 {% else %}
 <p class="notice">还没有可查的研究记录。</p>
 {% endif %}

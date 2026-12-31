@@ -1,10 +1,16 @@
 """Retry the captured Maotai feedback in an isolated store; no worker/model runs."""
 
+from datetime import datetime, timedelta
+import json
+
 import pytest
 from bs4 import BeautifulSoup
 
-from a_share_research import companies, db, reading, service
+from a_share_research import api_keys, companies, db, reading, service
 from a_share_research.core.market_data import ProviderTransportError
+from support import accounts
+from support.continuation import insert_captured_report
+from support.policy import bind_empty_ledger
 from support.web import browser_request
 
 
@@ -78,6 +84,92 @@ def test_library_redisplays_research_without_dispatch_until_confirmed(server, mo
     replay = client.post('/research', headers=origin, data=confirmed)
     assert replay.status_code == 303 and replay.headers['location'] == first.headers['location']
     assert [r[0] for r in conn.execute("SELECT request ->> '$.question' FROM runs")] == [query['question']]
+
+
+def test_blank_web_question_runs_the_check_its_company_needs_from_every_entry(server, tmp_path, monkeypatch):
+    conn, client, url = server
+    assert client.post('/auth/dev', headers={'Origin': url}).status_code == 303
+    principal = api_keys.authenticate(conn, api_keys.create(conn, 'blank-question'))
+    bind_empty_ledger(conn, principal, tmp_path)
+    book = conn, principal, tmp_path / 'account-evidence', conn.execute('SELECT opening_evidence FROM account_books').fetchone()[0]
+    assert accounts.submit(book, accounts.batch(book, events=[accounts.buy(code='600001', price=10.0)],
+                                                positions={'600001': 100}, cash='9000'))['status'] == 'posted'
+    names = {'600036': '示例制造', '600037': '示例制', '600001': '示例持仓', '000002': '示例待复核', '600002': '尚未研究'}
+    now = datetime.now(db.SHANGHAI)
+    day = (now - timedelta(days=1)).replace(hour=8, minute=0)
+    body = {'stance_calc': {'action': '等价格', 'price': 50.0, 'valid_until': (now + timedelta(days=180)).date().isoformat()}}
+    for code in ('600036', '600001', '000002'):
+        run = db.create_run(conn, code, status='done', intent='batch_screen', created_at=day.isoformat())
+        db.update_run(conn, run, finished_at=day.replace(minute=15).isoformat(), identity='{"contract":26}')
+        with monkeypatch.context() as clock:
+            clock.setattr(db, 'now', lambda: day.isoformat())
+            insert_captured_report(conn, run, code + ('.SZ' if code[0] == '0' else '.SH'), names[code], '2026-09-30', True, '需要谨慎', body)
+    scan = conn.execute("INSERT INTO scans(status,requested_at,started_at,finished_at,summary) VALUES ('done',?,?,?,'{}')",
+                        (db.now(),) * 3).lastrowid
+    conn.execute(
+        "INSERT INTO scan_events(scan_id,code,doc_key,title,announced,url,kind,severity,detected_at,action) VALUES "
+        "(?,'000002.SZ','risk','收到立案告知书',?,'https://static.cninfo.com.cn/risk.PDF','major_risk',3,?,'queued_review')",
+        (scan, now.date().isoformat(), db.now()))
+    monkeypatch.setattr(companies, 'stock_list', lambda: {code: dict(code=code, zwjc=name) for code, name in names.items()})
+
+    def fields(form, **typed):
+        return {f['name']: f.get('value', f.text) for f in form.select('input[name], textarea[name]')} | typed
+
+    def forms(path, **params):
+        return BeautifulSoup(client.get(path, params=params).text, 'html.parser').select('form[action="/research"]')
+
+    def submit(data):
+        response = client.post('/research', headers={'Origin': url}, data=data)
+        assert response.status_code == 303, response.text
+        run = int(response.headers['location'].split('/')[-1])
+        return run, *conn.execute('SELECT intent, request FROM runs WHERE id=?', (run,)).fetchone()
+
+    # A blank library question used to continue the old report, which then lost its second check.
+    composer, = forms('/research-library')
+    by_name = fields(composer, q='示例制造')
+    run, intent, saved = submit(by_name)
+    assert (intent, json.loads(saved)) == ('blind_second_check', {})
+    # A second check stores no typed name, so a partial one is confirmed first and the exact code is what gets accepted.
+    total = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
+    partial = client.post('/research', headers={'Origin': url}, data=fields(composer, q='例制造', request_id='partial'))
+    assert partial.status_code == 200 and conn.execute('SELECT count(*) FROM runs').fetchone()[0] == total
+    confirm = BeautifulSoup(partial.text, 'html.parser').select_one('form.composer')
+    assert [b['value'] for b in confirm.select('button[name=q]')] == ['600036']
+    confirmed = fields(confirm, q='600036')
+    assert confirmed['request_id'] == 'partial'
+    confirmed_run, intent, saved = submit(confirmed)
+    assert (intent, json.loads(saved)) == ('blind_second_check', {})
+    # Where the typed name is stored, a partial one still goes straight through.
+    by_partial = fields(composer, q='例持', request_id='by-partial')
+    continued = submit(by_partial)
+    assert continued[1] == 'continuation'
+    found, = forms('/research-library', q='600036')
+    assert submit(fields(found))[1] == 'blind_second_check'
+    button, = (f for f in forms('/stock/600036') if f.select_one('[name=independent]'))
+    assert submit(fields(button))[1] == 'blind_second_check'
+    asked = fields(composer, q='600036', question='回款是否改善？', request_id='asked')
+    assert submit(asked)[1] == 'user_question'
+    for code in ('600001', '000002', '600002'):
+        assert submit(fields(composer, q=code, request_id=code))[1] == 'continuation'
+    # A caller that names its intent keeps it.
+    explicit = service.request_research(conn, 'agent', 'explicit', '600036')['run_id']
+    assert conn.execute('SELECT intent FROM runs WHERE id=?', (explicit,)).fetchone()[0] == 'continuation'
+
+    # Replays answer from the accepted run, with the directory down and today's rule pointing the other way.
+    def offline():
+        raise ProviderTransportError('down')
+    monkeypatch.setattr(companies, 'stock_list', offline)
+    held = accounts.batch(book, version=1, events=[accounts.buy(code='600036', price=10.0, broker_id='later')],
+                          positions={'600001': 100, '600036': 100}, cash='8000')
+    assert accounts.submit(book, held)['status'] == 'posted'
+    assert submit(by_name)[:2] == (run, 'blind_second_check')
+    assert submit(confirmed)[0] == confirmed_run and submit(by_partial) == continued
+    total = conn.execute('SELECT count(*) FROM runs').fetchone()[0]
+    # 示例制 is another listed company whose name sits inside 示例制造.
+    for changed in (by_name | dict(q='示例制'), confirmed | dict(q='示例制'), by_name | dict(q='示例持仓'), by_name | dict(question='换成别的问题'), by_name | dict(q=''),
+                    fields(composer, q='600001', request_id='600001', independent='1')):
+        assert client.post('/research', headers={'Origin': url}, data=changed).status_code == 409
+    assert conn.execute('SELECT count(*) FROM runs').fetchone()[0] == total
 
 
 def test_retry_keeps_followup_and_price_kind_and_is_idempotent(web):

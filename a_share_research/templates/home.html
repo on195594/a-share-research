@@ -2,6 +2,7 @@
 {% from "_macros.html" import analysis_composer, spark, states %}
 {% block title %}收盘工作台 · 个股研究{% endblock %}
 {% block body_attrs %} class="page-wide home"{% endblock %}
+{% block ask_href %}{{ '#ask-portfolio' if analysis_request else super() }}{% endblock %}
 {% set recommendation = view.recommendation %}
 {% set applicability = recommendation.applicability if recommendation else none %}
 {% set live = applicability and applicability.status == 'current' %}
@@ -34,8 +35,6 @@
 {% set pending = view|pending %}
 {% set todo_count = (1 if unposted else 0) + failed_runs|default([])|length + pending.groups|sum(attribute='count') %}
 {% set weighed = f and f.total_assets is not none %}
-{% set running = latest_analysis and latest_analysis.status in ('queued', 'running') %}
-{% set can_ask = analysis_request and not running %}
 <header class="desk-heading">
   <h1 class="page-title">收盘工作台</h1>
   <nav aria-label="组合速览">
@@ -59,7 +58,7 @@
 {% set price_day = view.holdings|map(attribute='valuation')|select|map(attribute='as_of')|select|map('truncate', 10, true, '')|max|default('') if not evaluated else '' %}
 <div class="table-wrap" tabindex="0" role="region" aria-label="持仓明细"><table class="holdings-table" id="holdings">
   <thead><tr><th scope="col">证券{% if weighed %}<small>仓位</small>{% endif %}</th>
-    <th scope="col" class="num">当日</th><th scope="col" class="num">浮盈亏</th>{% if evaluated %}<th scope="col" class="num">距止损</th>{% endif %}{% if can_ask %}<th scope="col" class="row-ask" hidden>提问</th>{% endif %}</tr></thead>
+    <th scope="col" class="num">当日</th><th scope="col" class="num">浮盈亏</th>{% if evaluated %}<th scope="col" class="num">距止损</th>{% endif %}{% if analysis_request %}<th scope="col" class="row-ask" hidden>提问</th>{% endif %}</tr></thead>
   <tbody>
   {% for company in view.holdings %}
     {% set v = company.valuation %}
@@ -74,7 +73,7 @@
       <td class="num{% if dropped %} flag{% endif %}">{{ fmt(v.daily_change_pct, '+.1f', '%') }}{% if price_day and v and v.as_of and v.as_of[:10] != price_day %}<small class="nowrap">{{ v.as_of[5:10] }}</small>{% endif %}</td>
       <td class="num{% if gained %} pos{% endif %}">{{ fmt(v.gain_pct, sign ~ '.1f', '%') }}</td>
       {% if evaluated %}<td class="num{% if broken %} flag{% endif %}">{% if broken %}<span class="broken">已破</span> {% endif %}{{ fmt(p.stop_distance_pct, '+.1f', '%') }}</td>{% endif %}
-      {% if can_ask %}<td class="row-ask" hidden><button type="button" class="link" aria-label="分析持仓 {{ company.name or company.code }}" data-draft="请结合当前仓位，分析 {{ company.name or '' }}（{{ company.code }}）对组合的影响。什么证据会改变持有理由？">{{ spark() }}</button></td>{% endif %}</tr>
+      {% if analysis_request %}<td class="row-ask" hidden><button type="button" class="link" aria-label="分析持仓 {{ company.name or company.code }}" data-draft="请结合当前仓位，分析 {{ company.name or '' }}（{{ company.code }}）对组合的影响。什么证据会改变持有理由？">{{ spark() }}</button></td>{% endif %}</tr>
   {% endfor %}
   </tbody>
 </table></div>
@@ -83,12 +82,12 @@
 </section>
 </div>
 <aside class="desk-rail" aria-label="组合跟踪">
-{% if analysis_request %}
+{% if analysis_request or latest_analysis %}
 <section id="ask-portfolio" tabindex="-1" class="ask-panel">
   <header class="section-head"><h2>{{ spark() }} AI 持仓分析</h2>
     {% if latest_analysis %}<a href="/portfolio/analysis">查看分析 <span aria-hidden="true">→</span></a>{% endif %}
   </header>
-  {% if can_ask %}{{ analysis_composer(csrf, analysis_request, max_question) }}{% endif %}
+  {% if analysis_request %}{{ analysis_composer(csrf, analysis_request, max_question) }}{% endif %}
   {% if latest_analysis %}
   <a class="last-analysis" href="{{ latest_analysis.path }}">
     <span>{{ latest_analysis.created_at|shanghai_minute }} · {{ states[latest_analysis.status] }}{{ ' · 账本已变动' if latest_analysis.stale }}</span>

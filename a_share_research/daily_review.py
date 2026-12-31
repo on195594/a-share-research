@@ -80,9 +80,8 @@ def _decision(conn: sqlite3.Connection, scope: str | None, day: str) -> dict:
         return dict(status='pending' if day == db.now()[:10] else 'missing', task=unfinished)
     orders = dict(enumerate(leg.get('order') for change in json.loads(row['changes'] or '[]') for leg in change['legs']))
     legs = [leg | dict(order=orders.get(leg['index'])) for leg in json.loads(row['legs'])]
-    status = 'keep' if row['decision'] == 'keep' else (
-        'change' if any(leg['executed_shares'] for leg in legs) else 'rejected')
-    return dict(status=status, id=row['id'], legs=legs, reason=row['keep_reason'], task=unfinished,
+    return dict(status=capital_recommendations.outcome(row['decision'], legs), id=row['id'], legs=legs,
+                reason=row['keep_reason'], task=unfinished,
                 owner_responses=capital_recommendations.latest_responses(conn, row['id']))
 
 

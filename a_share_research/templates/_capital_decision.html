@@ -15,14 +15,11 @@
   <a class="response-link small" href="/capital/{{ recommendation.id }}#response-{{ leg.code }}"><span class="visually-hidden">{{ leg.name or leg.code }}：</span>{% if full %}当时的记录：{% endif %}{{ entry.label if entry else '记原因' }}</a>
   {% endif %}
 {% endmacro %}
-{% set legs = changes|map(attribute='legs')|sum(start=[]) %}
 <section class="decision{% if live %} live{% endif %}" aria-labelledby="decision-title">
   <header class="decision-head">
     <div class="decision-meta">
       <h2 id="decision-title">资金决定{% if live %} ·
-        {% if recommendation.decision == 'keep' %}维持现状
-        {% elif legs and not legs|rejectattr('status', 'equalto', 'rejected')|list %}调仓全部被拒
-        {% else %}调仓{% endif %}
+        {{ {'keep': '维持现状', 'change': '调仓', 'rejected': '调仓全部被拒'}[recommendation.decision|capital_outcome(changes|map(attribute='legs')|sum(start=[]))] }}
       {% endif %}</h2>
       {% if recommendation %}
       <p>{% if task %}上次建议 · {% endif %}<time datetime="{{ recommendation.close_day }}">{{ recommendation.close_day }} 收盘</time>{{ ' · 你已更正' if recommendation.correction }}</p>

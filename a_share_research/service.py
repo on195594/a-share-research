@@ -134,14 +134,16 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
     research_queries.validate_independent(independent, question=question, parent_report_id=parent_report_id,
                                           holdings_context=holdings_context)
     query = _form_query(code) if form else code
+    # A blank browser form names no mode: the host picks one on acceptance, and a replay keeps that pick.
+    unstated = form and not (question.strip() or holdings_context or independent) and parent_report_id is None
     previous = _previous_request(conn, requester, request_id)
     if previous:
         saved = research_queries.request_intent(previous["request"])
-        queries = (previous["company_key"], saved.get("company_query", previous["name"]))
-        if (previous["intent"] not in ("user_question", "continuation", "blind_second_check") or query not in queries
+        if (previous["intent"] not in ("user_question", "continuation", "blind_second_check")
+                or query not in (previous["company_key"], saved.get("company_query", previous["name"]))
                 or saved.get("question", "") != question.strip() or saved.get("parent_report_id") != parent_report_id
                 or research_queries.input_mode(saved) != research_queries.input_mode({"holdings_context": holdings_context})
-                or (previous["intent"] == "blind_second_check") != independent):
+                or ((previous["intent"] == "blind_second_check") != independent and not unstated)):
             raise RequestError("请求编号已用于不同内容，请换一个编号", 409)
         return run_link(previous["id"])
 
@@ -162,9 +164,14 @@ def request_research(conn, requester: str, request_id: str, code: str, *, questi
         if form:
             return {"q": code, "error": f"{name}属于银行、保险、券商等金融类公司，暂不支持研究。"}
         raise RequestError("金融类公司暂不支持研究")
-    if form and not again and not question.strip() and parent_report_id is None and not holdings_context and not independent:
-        if recent := reading.recent_report(conn, company["code"]):
-            return {"q": company["code"], "recent": recent}
+    if unstated:
+        from a_share_research import candidates
+        independent = candidates.rerun_is_independent(conn, company["code"])
+        if not again and (recent := reading.recent_report(conn, company["code"])):
+            return {"q": company["code"], "recent": recent, "independent": independent}
+        # A second check stores no input, so a partial name could not be recognised on replay; the owner picks the company.
+        if independent and query not in (company["code"], name):
+            return {"q": code, "error": "请确认要研究的公司", "choices": [company]}
     run_id = submit(conn, company["code"], request_id, name=name, question=question, parent_report_id=parent_report_id,
                     holdings_context=holdings_context, independent=independent, requester=requester,
                     company_query=query if query != company["code"] else None)
