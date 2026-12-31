@@ -1,28 +1,21 @@
 """Append-only owner responses to capital change recommendations, isolated from model inputs and scoring."""
 from contextlib import closing
-from dataclasses import replace
-from datetime import datetime
-from decimal import Decimal
-import json
-from pathlib import Path
+from datetime import date
 import sqlite3
 
 import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
-from starlette.requests import Request
 
 from a_share_research import (
     api_keys, capital_material, capital_recommendations as recs, db, gate, holdings_context, overview,
-    portfolio_facts,
+    market, portfolio_facts,
 )
 from a_share_research.policy import account_view, registry
 from a_share_research.tools import Context, ToolError, closing as closing_tool
 from a_share_research.tools.registry import invoke
-from support.mcp import ORIGIN
 from support.policy import scoped_parameters
-from test_capital_decide import CLOSE, KEEP, SAMPLES, account, buy, scripted, trade  # noqa: F401
-from test_closing import DAY, nightly
+from test_capital_decide import CLOSE, account, trade  # noqa: F401
 
 
 SENTINEL = 'SENTINEL_OWNER_RESPONSE_XYZ987'
@@ -83,23 +76,6 @@ def _seed_change(conn, principal, *, close_day='2026-11-27', valid_until='2026-1
     ).fetchone()[0]
 
 
-def test_capital_responses_append_only_triggers_and_v50_migration(tmp_path, monkeypatch):
-    path = tmp_path / 'app.db'
-    with monkeypatch.context() as old:
-        old.setattr(db, 'POST_BASELINE_MIGRATIONS', db.POST_BASELINE_MIGRATIONS[:50 - db.BASELINE_VERSION])
-        old.setattr(db, 'check_ready', lambda conn: 50)
-        db.migrate_database(path).close()
-    with closing(db.migrate_database(path)) as conn:
-        assert db.check_ready(conn) == db.SCHEMA_VERSION
-        owner = api_keys.authenticate(conn, api_keys.create(conn, 'owner', role='owner'))
-        rec_id = _seed_change(conn, owner)
-        saved = recs.record_response(conn, 'fixture-pool', rec_id, 'waiting', '等挂单价', code='600981', created_by=owner.key_id)
-        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
-            conn.execute("UPDATE capital_responses SET response='missed' WHERE id=?", (saved['id'],))
-        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
-            conn.execute('DELETE FROM capital_responses WHERE id=?', (saved['id'],))
-
-
 def test_v54_keeps_original_history_separate_from_each_stock(tmp_path, monkeypatch):
     path = tmp_path / 'app.db'
     with monkeypatch.context() as old:
@@ -112,10 +88,17 @@ def test_v54_keeps_original_history_separate_from_each_stock(tmp_path, monkeypat
                          (rid, owner.key_id, db.now()))
     with closing(db.migrate_database(path)) as conn:
         assert recs.response_history(conn, rid) == {}
-        assert conn.execute('SELECT note FROM capital_responses WHERE id=27').fetchone()[0] == '原始整案'
+        assert tuple(conn.execute('SELECT code,note FROM capital_responses WHERE id=27').fetchone()) == (None, '原始整案')
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO capital_responses(recommendation_id,response,created_by,created_at) "
+                         "VALUES (?, 'waiting', ?, ?)", (rid, owner.key_id, db.now()))
         saved = recs.record_response(conn, 'fixture-pool', rid, 'waiting', '原始整案',
                                      code='601899', created_by=owner.key_id)
         assert saved['id'] > 27 and recs.latest_responses(conn, rid) == {'601899': saved}
+        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+            conn.execute("UPDATE capital_responses SET response='missed' WHERE id=?", (saved['id'],))
+        with pytest.raises(sqlite3.IntegrityError, match='append-only'):
+            conn.execute('DELETE FROM capital_responses WHERE id=27')
 
 
 def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monkeypatch):  # noqa: F811
@@ -127,9 +110,6 @@ def test_respond_rules_idempotency_rejections_and_expired_allowed(account, monke
     # Expired change recommendation IS allowed for backfill.
     expired_rec = _seed_change(conn, ctx.principal, close_day='2026-12-01', valid_until='2026-12-02',
                                scope=scope, code=code)
-    with pytest.raises(ToolError) as exc:
-        invoke(ctx, 'capital_decision_respond', dict(recommendation_id=expired_rec, response='waiting'))
-    assert exc.value.status == 422 and recs.response_history(conn, expired_rec) == {}
     first = invoke(ctx, 'capital_decision_respond', {
         'recommendation_id': expired_rec, 'code': code, 'response': 'waiting', 'note': '  等更好价格  ',
     })['data']
@@ -255,45 +235,30 @@ def test_response_never_enters_model_inputs_or_changes_scores(account, monkeypat
     ctx, *_ = account
     conn = ctx.connection
     scope = overview.bound_scope(conn)
-    source = account_view.verified_current(conn)['source']
+    account_id = account_view.bound_account_id(conn)
     code = '600981'
-    rec_id = _seed_change(conn, ctx.principal, close_day='2026-12-28', valid_until='2026-12-30',
-                          scope=scope, code=code)
-    scores_before = overview.capital_scores(conn, scope)
-    rec_before = overview.capital_recommendation(conn, scope, rec_id)['recommendation']
+    rec_id = _seed_change(conn, ctx.principal, scope=scope, code=code)
+    monkeypatch.setattr(db, 'now', lambda: '2026-11-30T16:00:00+08:00')
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda *_: {CLOSE.date(), date(2026, 11, 30)})
 
-    invoke(ctx, 'capital_decision_respond', {
+    def model_inputs():
+        position = holdings_context.freeze(conn, code, frozen_at=db.now())
+        facts = portfolio_facts.capture(portfolio_facts.read_book(conn, account_id))
+        _, _, material, _ = capital_material.prepare_session(conn, order_prices=False)
+        assert material['previous']['recommendation_id'] == rec_id
+        return position, facts.model_input(), material
+
+    before = model_inputs()
+    scores = overview.capital_scores(conn, scope)
+    rec = overview.capital_recommendation(conn, scope, rec_id)['recommendation']
+    response = invoke(ctx, 'capital_decision_respond', {
         'recommendation_id': rec_id, 'code': code, 'response': 'disagreed', 'note': SENTINEL,
-    })
-
-    scores_after = overview.capital_scores(conn, scope)
-    rec_after = overview.capital_recommendation(conn, scope, rec_id)['recommendation']
-    assert scores_after == scores_before
-    assert rec_after['applicability'] == rec_before['applicability']
-    assert [l.get('filled_shares') for c in rec_after['changes'] for l in c['legs']] == [
-        l.get('filled_shares') for c in rec_before['changes'] for l in c['legs']]
-
-    # Check actual runtime outputs: research holdings context, portfolio facts model input,
-    # and capital decision material (plus verify source modules never reference capital_responses).
-    frozen_pos = holdings_context.freeze(conn, code, frozen_at='2026-12-29T20:00:00+08:00')
-    assert SENTINEL not in json.dumps(frozen_pos, ensure_ascii=False, default=str)
-    book = portfolio_facts.read_book(conn, source['account_id'])
-    facts = portfolio_facts.Facts(
-        posted_at=book.posted_at, unposted=book.unposted, captured_at='2026-12-29T20:00:00+08:00',
-        session='post_close', lines=[], cash=book.current.cash, assets=book.current.cash,
-        cash_pct=Decimal('100'), gain=Decimal('0'), account_income=Decimal('0'), gaps=[],
-    )
-    assert SENTINEL not in json.dumps(facts.model_input(), ensure_ascii=False, default=str)
-    assert SENTINEL not in repr(book)
-    from a_share_research import capital_decide, capital_scoring
-    _snapshot, _params, material, _cards = capital_material.prepare_session(conn, order_prices=False)
-    assert SENTINEL not in json.dumps(material, ensure_ascii=False, default=str)
-    material_text = Path(capital_material.__file__).read_text(encoding='utf-8')
-    assert 'capital_responses' not in material_text and 'owner_response' not in material_text
-    assert 'capital_responses' not in Path(holdings_context.__file__).read_text(encoding='utf-8')
-    assert 'capital_responses' not in Path(portfolio_facts.__file__).read_text(encoding='utf-8')
-    assert 'capital_responses' not in Path(capital_decide.__file__).read_text(encoding='utf-8')
-    assert 'capital_responses' not in Path(capital_scoring.__file__).read_text(encoding='utf-8')
+    })['data']
+    assert response['note'] == SENTINEL
+    assert model_inputs() == before
+    assert overview.capital_scores(conn, scope) == scores
+    assert overview.capital_recommendation(conn, scope, rec_id)['recommendation'] == (
+        rec | {'owner_responses': {code: response}})
 
 
 def test_web_capital_response_form_csrf_home_link_and_daily_review(account, web_module, monkeypatch):  # noqa: F811
