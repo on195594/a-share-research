@@ -7,7 +7,7 @@
   "disclosures": "列出本公司或同业的官方定期报告，最新在前。code 为六位代码。",
   "read_disclosure": "将 disclosures、announcements 或本次目录已列出的整份文档载入工作区，返回可用 read 打开的目录路径。query 支持空格分隔多关键词同页匹配，page 和 count 定位目标页。",
   "financials": "查询本公司或同业的可比财务指标及行情。返回可用于计算和引用的行，缺失不填零。",
-  "valuation": "按 decision.json 的定价情景生成可引用的 C.n 行，与报告页 valuation-v2 同源。返回期望回报门槛价、期望年化回报、各情景的年化和累计回报、现价隐含第三年利润，历史最高年度利润为正时另给两者之比。期限固定并返回实际年数，其他持有期用 calculate 的 annual_return。相同定价输入复用已有行。",
+  "valuation": "按 decision.json 的定价情景生成可引用的 C.n 行，与报告页 valuation-v2 同源。返回期望回报门槛价、期望年化回报、各情景的年化和累计回报、现价隐含第三年利润，历史最高年度利润为正时另给两者之比；有同类利润分布时另给各情景第三年利润较最近四季的变化和所在分布档；有已除权分红时另给它占中性前两年利润的比例。期限固定并返回实际年数，其他持有期用 calculate 的 annual_return。相同定价输入复用已有行。",
   "calculate": "精确计算并生成可引用的 C.n 行。可用表格、已有计算、工作区原文或显式假设。假设及其链式结果均标为假设测算。市净率 M.pb 为倍数，归母净资产直接引用 T.equity_parent，市值与净资产之比用 ratio。滚动股息率 M.dv_ttm 为百分比，与 ratio_pct（M.dps_ttm ÷ M.close）同单位。",
   "submit": "冻结并提交工作区的 report.md 与 decision.json，返回核验问题或复核结果。",
   "review_submit": "提交本轮复核。"
