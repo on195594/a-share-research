@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from a_share_research import capital_decide, db, market, ready_set, research_queries, scans, service, worker
+from a_share_research import capital_decide, capital_order_checks, db, market, ready_set, research_queries, scans, service, worker
 from a_share_research.core.market_data import MarketDataError
 from a_share_research.policy import account_view, registry, service as policy_service
 from a_share_research.tools import ToolError, advisor_text, closing
@@ -403,7 +403,8 @@ def test_only_a_new_fact_reopens_the_last_decision(in_question, monkeypatch, new
         review_items=[] if new == 'reminder' else [dict(id='R1', code=code, dedup_key=[code, 'price_stop_1'])])
     conn.execute("INSERT INTO capital_recommendations(request_id,created_at,created_by,snapshot,proposal,ruling,close_day) "
                  "VALUES ('r',?,?,?,?,?,'2026-11-26')",
-                 (snapshot['as_of'], ctx.principal.key_id, json.dumps(snapshot), json.dumps(KEEP), json.dumps(dict(legs=[]))))
+                 (snapshot['as_of'], ctx.principal.key_id, json.dumps(snapshot), json.dumps(KEEP),
+                  json.dumps(dict(legs=[], cash_after=0, total_stop_risk_pct=0))))
     if new == 'cash':
         sha, = conn.execute('SELECT opening_evidence FROM account_books').fetchone()
         posted = invoke(ctx, 'account_submit', dict(account_id='fictional-asset-book', batch=dict(
@@ -419,8 +420,62 @@ def test_only_a_new_fact_reopens_the_last_decision(in_question, monkeypatch, new
         assert told['result']['decision_requested'] and asked == 1
     else:
         assert told['status'] == 'ready' and not asked
-        assert '决定：没有新事实，不重新决定（上次是 #1）\n账本：没有今天的成交' in told['text']
+        expected = '原建议 #1 已不适用' if new == 'trade' else '决定：没有新事实，不重新决定（上次是 #1）\n账本：没有今天的成交'
+        assert expected in told['text']
         assert '第一档止损' in told['text'] and '重新发起决定' not in told['text']
+
+
+@pytest.mark.parametrize('scenario', ['policy', 'expired', 'unplanned_trade', 'partial_fill'])
+def test_unchanged_evening_reuses_original_applicability_and_rereads(ready_account, monkeypatch, web_module, owner_request,  # noqa: F811
+                                                                   scenario):
+    ctx, step, scan = nightly(ready_account[0], monkeypatch)
+    conn = ctx.connection
+    decide(ctx, step, scan, monkeypatch, priced_buy(100))
+    invoke(ctx, 'schedule_ack', dict(run_id=step(minutes=1)['run_id']))
+
+    monkeypatch.setattr(capital_decide.runner_process, 'run_fast', lambda session: pytest.fail('no paid call'))
+    frozen = tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations').fetchone())
+
+    next_day = '2026-12-08' if scenario == 'expired' else '2026-11-30'
+    days = 11 if scenario == 'expired' else 3
+    monkeypatch.setattr(market.CloseHistory, 'trading_days', lambda self, start, end: {CLOSE.date(), date.fromisoformat(next_day)})
+    step(days=days, day=next_day)
+    capital_order_checks.tick(conn)
+    scan()
+    ready = step(minutes=1, day=next_day)
+    done = work(conn)
+    assert ready['status'] == 'ready' and not ready['result']['decision_requested'] and ready['result']['unchanged_since'] == 1
+    assert done[1] == 1
+
+    if scenario == 'expired':
+        status = applicability(ctx, web_module, owner_request)
+        assert status['status'] == 'expired' and status['reason']
+        assert f"原建议 #1 已不适用，{status['reason']}" in ready['text']
+        assert '没有新事实' not in ready['text']
+        assert step(minutes=1, day=next_day) == ready and work(conn) == done
+    else:
+        assert '决定：没有新事实，不重新决定（上次是 #1）' in ready['text']
+        if scenario == 'policy':
+            active = account_view.active_activation(conn)
+            params = registry.read_version(conn, active['identity'])['parameters']
+            identity = registry.register(conn, params | dict(drawdown_halt_amount=100))['identity']
+            registry.activate(conn, identity, expected_id=active['id'], request_id='switch', reason='fixture')
+        elif scenario == 'unplanned_trade':
+            trade(ctx, 0, 50, 30.0, cash=13500)
+        else:
+            trade(ctx, 0, 50, 29.0, cash=13550)
+
+        reread = step(minutes=1, day=next_day)
+        status = applicability(ctx, web_module, owner_request)
+        if scenario == 'partial_fill':
+            assert status == dict(status='current', reason=None)
+            assert '决定：没有新事实，不重新决定（上次是 #1）' in reread['text'] and '已不适用' not in reread['text']
+        else:
+            assert status['status'] == ('policy_changed' if scenario == 'policy' else 'ledger_changed') and status['reason']
+            assert f"原建议 #1 已不适用，{status['reason']}" in reread['text']
+            assert '没有新事实' not in reread['text']
+        assert step(minutes=1, day=next_day) == reread and work(conn) == done
+    assert tuple(conn.execute('SELECT snapshot, proposal, ruling FROM capital_recommendations').fetchone()) == frozen
 
 
 def test_a_review_message_names_the_stance_change_and_stays_quiet_about_unheld_companies_that_kept_theirs():

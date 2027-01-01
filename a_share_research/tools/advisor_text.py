@@ -121,7 +121,11 @@ def decision_text(decision: dict, names: dict[str, str], error: str | None, outs
     elif error:
         error = f'资金决定未能发起：{error}'
     if 'id' not in decision:
-        unchanged = f'没有新事实，不重新决定（上次是 #{unchanged_since}）' if unchanged_since else None
+        unchanged = None
+        if unchanged_since:
+            reason = decision.get('stale_reason')
+            unchanged = (f'今晚未重新决定。原建议 #{unchanged_since} 已不适用，{reason}'
+                         if reason else f'没有新事实，不重新决定（上次是 #{unchanged_since}）')
         return '决定：' + (error or unchanged or '没有资金决定')
     if reason := decision.get('stale_reason'):
         return '\n'.join(filter(None, (f"决定：#{decision['id']} 已不适用：{reason}", error and f'- {error}')))

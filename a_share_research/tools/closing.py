@@ -266,6 +266,10 @@ def _message(ctx, row, progress) -> tuple[str, dict]:
                 for code in sorted(unread.keys() | running):
                     marks = ([f'报告 #{unread[code]}'] if code in unread else []) + (['研究中'] if code in running else [])
                     outside.append(f"{named.get(code, code)}（{'，'.join(marks)}）")
+            elif (unchanged := progress.get('unchanged_since')) is not None:
+                advice = overview.capital_recommendation(conn, scope, unchanged)['recommendation']
+                reason = '无法核实原建议，请先核对。' if advice is None else advice['applicability']['reason']
+                decision = decision | dict(stale_reason=reason)
             if (saved := account_view.closing_evaluation(conn, day)) is not None:
                 stale = account_view.monitor_stale_reason(saved, watermarks=account_view.account_watermarks(conn),
                                                           activation=account_view.active_activation(conn))
